@@ -1,0 +1,100 @@
+/**
+ * EPUB 内 HTML / XHTML 的纯文本转换。
+ *
+ * 阅读器只渲染纯文本，因此这里去掉脚本、样式与标签，
+ * 把段落级标签转换成换行，并解码常见 HTML 实体。
+ */
+
+const NAMED_ENTITIES: Record<string, string> = {
+  amp: '&',
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: "'",
+  nbsp: ' ',
+  ldquo: '“',
+  rdquo: '”',
+  lsquo: '‘',
+  rsquo: '’',
+  hellip: '…',
+  mdash: '—',
+  ndash: '–',
+  middot: '·',
+  copy: '©',
+  reg: '®',
+  trade: '™',
+};
+
+function decodeNumericEntity(entity: string): string | null {
+  const isHex = entity.startsWith('#x') || entity.startsWith('#X');
+  const code = Number.parseInt(entity.slice(isHex ? 2 : 1), isHex ? 16 : 10);
+
+  if (!Number.isFinite(code) || code < 0 || code > 0x10ffff) {
+    return null;
+  }
+
+  try {
+    return String.fromCodePoint(code);
+  } catch {
+    return null;
+  }
+}
+
+export function decodeHtmlEntities(input: string): string {
+  return input.replace(/&(#x?[0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]*);/g, (match, entity: string) => {
+    if (entity.startsWith('#')) {
+      return decodeNumericEntity(entity) ?? match;
+    }
+
+    return NAMED_ENTITIES[entity.toLowerCase()] ?? match;
+  });
+}
+
+/** 单行片段转文本：去标签、解实体、压缩空白 */
+export function decodeInlineHtml(fragment: string): string {
+  return decodeHtmlEntities(fragment.replace(/<[^>]+>/g, ' '))
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+const BLOCK_END_TAG = /<\/(?:p|div|section|article|li|h[1-6]|blockquote|pre|tr|td|title)\s*>/gi;
+
+export function htmlToText(html: string): string {
+  const withoutNoise = html
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<(script|style|head)\b[\s\S]*?<\/\1\s*>/gi, ' ')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(BLOCK_END_TAG, '\n')
+    .replace(/<[^>]+>/g, ' ');
+
+  return decodeHtmlEntities(withoutNoise)
+    .replace(/\r\n?/g, '\n')
+    .replace(/[ \t\u00a0]+/g, ' ')
+    .replace(/ *\n */g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+/** 从 HTML 中提取章节标题：优先 h1，其次 h2/h3，最后 title 标签 */
+export function extractHtmlTitle(html: string): string | null {
+  const patterns = [
+    /<h1\b[^>]*>([\s\S]*?)<\/h1\s*>/i,
+    /<h2\b[^>]*>([\s\S]*?)<\/h2\s*>/i,
+    /<h3\b[^>]*>([\s\S]*?)<\/h3\s*>/i,
+    /<title\b[^>]*>([\s\S]*?)<\/title\s*>/i,
+  ];
+
+  for (const pattern of patterns) {
+    const match = pattern.exec(html);
+
+    if (match?.[1]) {
+      const title = decodeInlineHtml(match[1]);
+
+      if (title.length > 0) {
+        return title.slice(0, 100);
+      }
+    }
+  }
+
+  return null;
+}

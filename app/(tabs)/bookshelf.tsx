@@ -23,6 +23,7 @@ import { SegmentedControl } from '@/components/ui/SegmentedControl';
 import { BookGridItem } from '@/features/bookshelf/components/BookGridItem';
 import { BookListItem } from '@/features/bookshelf/components/BookListItem';
 import { useBookshelfData } from '@/features/bookshelf/hooks/useBookshelfData';
+import { importEpubFile } from '@/services/epubImport';
 import { importTxtFile } from '@/services/txtImport';
 import {
   BOOKSHELF_GROUP_ALL,
@@ -117,26 +118,41 @@ export default function BookshelfScreen() {
         return;
       }
 
-      if (!asset.name.toLowerCase().endsWith('.txt')) {
-        Alert.alert('暂不支持该格式', '当前仅支持导入 TXT 文件。');
+      const lowerName = asset.name.toLowerCase();
+      const isEpub = lowerName.endsWith('.epub');
+
+      if (!isEpub && !lowerName.endsWith('.txt')) {
+        Alert.alert('暂不支持该格式', '当前支持导入 TXT 与 EPUB 文件。');
         return;
       }
 
       setImporting(true);
-      const imported = await importTxtFile({
-        uri: asset.uri,
-        name: asset.name,
-        size: asset.size,
-      });
+
+      let message: string;
+
+      if (isEpub) {
+        const imported = await importEpubFile({
+          uri: asset.uri,
+          name: asset.name,
+          size: asset.size,
+        });
+
+        message = `《${imported.title}》${imported.author ? ` · ${imported.author}` : ''}\n${imported.chapterCount} 章 · ${imported.characterCount} 字 · EPUB`;
+      } else {
+        const imported = await importTxtFile({
+          uri: asset.uri,
+          name: asset.name,
+          size: asset.size,
+        });
+
+        message = `《${imported.title}》\n${imported.chapterCount} 章 · ${imported.characterCount} 字 · ${imported.encoding}`;
+      }
 
       setKeyword('');
       setActiveGroup(BOOKSHELF_GROUP_ALL);
       await reload();
 
-      Alert.alert(
-        '导入成功',
-        `《${imported.title}》\n${imported.chapterCount} 章 · ${imported.characterCount} 字 · ${imported.encoding}`,
-      );
+      Alert.alert('导入成功', message);
     } catch (error) {
       Alert.alert('导入失败', getErrorMessage(error));
     } finally {

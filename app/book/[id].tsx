@@ -160,7 +160,12 @@ export default function BookDetailScreen() {
           </AppText>
 
           <AppText variant="subheadline" color="secondaryLabel" style={styles.centered}>
-            {book.author ?? (book.format === 'txt' ? '本地 TXT 书籍' : '未知作者')}
+            {book.author ??
+              (book.format === 'txt'
+                ? '本地 TXT 书籍'
+                : book.format === 'epub'
+                  ? '本地 EPUB 书籍'
+                  : '未知作者')}
           </AppText>
 
           <AppText

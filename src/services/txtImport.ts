@@ -1,8 +1,8 @@
-import { File, Paths } from 'expo-file-system';
-import * as FileSystem from 'expo-file-system/legacy';
+import { File } from 'expo-file-system';
 
 import { createRepositories, getDatabase } from '@/database';
 import type { Book } from '@/domain';
+import { persistSourceFile, type LocalBookAsset } from '@/features/local-books/sourceFile';
 import { decodeTextFile } from '@/features/local-books/txt/decoding';
 import { parseTxtChapters } from '@/features/local-books/txt/parser';
 import { AppError, getErrorMessage, toAppError } from '@/utils/errors';
@@ -15,11 +15,7 @@ import { createId } from '@/utils/id';
  * → 写入 books / chapters / chapter_contents。
  */
 
-export interface TxtImportAsset {
-  uri: string;
-  name: string;
-  size?: number;
-}
+export type TxtImportAsset = LocalBookAsset;
 
 export interface TxtImportResult {
   bookId: string;
@@ -27,28 +23,6 @@ export interface TxtImportResult {
   chapterCount: number;
   characterCount: number;
   encoding: string;
-}
-
-function sanitizeFileName(name: string): string {
-  return name.replace(/[\\/:*?"<>|]/g, '_');
-}
-
-function stripExtension(name: string): string {
-  return name.replace(/\.[^./\\]+$/, '').trim() || '未命名书籍';
-}
-
-async function persistSourceFile(asset: TxtImportAsset): Promise<{ uri: string; title: string }> {
-  const baseDirectory = FileSystem.documentDirectory ?? Paths.document.uri;
-  const booksDirectory = `${baseDirectory}books/`;
-
-  await FileSystem.makeDirectoryAsync(booksDirectory, { intermediates: true }).catch(
-    () => undefined,
-  );
-
-  const destination = `${booksDirectory}${Date.now()}-${sanitizeFileName(asset.name)}`;
-  await FileSystem.copyAsync({ from: asset.uri, to: destination });
-
-  return { uri: destination, title: stripExtension(asset.name) };
 }
 
 export async function importTxtFile(asset: TxtImportAsset): Promise<TxtImportResult> {
