@@ -37,6 +37,16 @@ export const bookSchema = z.object({
 });
 export type Book = z.infer<typeof bookSchema>;
 
+/**
+ * 书籍与阅读进度的联查结果，供书架与首页展示。
+ * 不属于数据库表结构，由 Repository 组装。
+ */
+export interface BookWithProgress extends Book {
+  /** 0 到 1 的阅读进度 */
+  percent: number;
+  progressChapterIndex: number;
+}
+
 export const chapterSchema = z.object({
   id: z.string().min(1),
   bookId: z.string().min(1),

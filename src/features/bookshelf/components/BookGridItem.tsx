@@ -2,12 +2,13 @@ import { Pressable, View } from 'react-native';
 
 import { AppText } from '@/components/ui/AppText';
 import { ProgressBar } from '@/components/ui/ProgressBar';
+import type { BookWithProgress } from '@/domain';
 import { useAppTheme } from '@/theme';
-import type { PreviewBook } from '@/features/preview/previewData';
+import { coverToneIndex } from '../utils/coverTone';
 import { BookCover } from './BookCover';
 
 interface BookGridItemProps {
-  book: PreviewBook;
+  book: BookWithProgress;
   width: number;
   onPress?: () => void;
 }
@@ -15,19 +16,20 @@ interface BookGridItemProps {
 export function BookGridItem({ book, width, onPress }: BookGridItemProps) {
   const theme = useAppTheme();
   const coverHeight = Math.round(width * 1.42);
+  const toneIndex = coverToneIndex(book.id, theme.coverTones.length);
 
   return (
     <Pressable
       disabled={!onPress}
       onPress={onPress}
       accessibilityRole="button"
-      accessibilityLabel={`${book.title}，${book.author}`}
+      accessibilityLabel={`${book.title}，${book.author ?? '未知作者'}`}
       style={({ pressed }) => [{ width, opacity: pressed ? 0.7 : 1 }]}
     >
       <BookCover
         title={book.title}
-        author={book.author}
-        toneIndex={book.toneIndex}
+        author={book.author ?? undefined}
+        toneIndex={toneIndex}
         width={width}
         height={coverHeight}
       />
@@ -37,12 +39,12 @@ export function BookGridItem({ book, width, onPress }: BookGridItemProps) {
       </AppText>
 
       <AppText variant="caption1" color="secondaryLabel" numberOfLines={1}>
-        {book.author}
+        {book.author ?? '未知作者'}
       </AppText>
 
-      {book.progress > 0 ? (
+      {book.percent > 0 ? (
         <View style={{ marginTop: theme.spacing.xs }}>
-          <ProgressBar ratio={book.progress} height={3} />
+          <ProgressBar ratio={book.percent} height={3} />
         </View>
       ) : null}
     </Pressable>

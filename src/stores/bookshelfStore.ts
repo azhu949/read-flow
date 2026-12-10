@@ -1,12 +1,14 @@
 import { create } from 'zustand';
 
+import type { BookSortKey } from '@/types';
+
 /**
  * 书架界面偏好。只保存视图状态，不保存书籍数据本身。
  */
 
 export type BookshelfViewMode = 'grid' | 'list';
 
-export type BookshelfSortKey = 'lastReadAt' | 'addedAt' | 'title' | 'author';
+export type BookshelfSortKey = BookSortKey;
 
 export const BOOKSHELF_SORT_LABELS: Record<BookshelfSortKey, string> = {
   lastReadAt: '最近阅读',

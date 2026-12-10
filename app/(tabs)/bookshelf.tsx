@@ -1,8 +1,18 @@
-import { LibraryBig, SlidersHorizontal } from 'lucide-react-native';
-import { useMemo, useState } from 'react';
-import { Alert, ScrollView, StyleSheet, View, useWindowDimensions } from 'react-native';
+import * as DocumentPicker from 'expo-document-picker';
+import { useRouter } from 'expo-router';
+import { LibraryBig, SlidersHorizontal, Upload } from 'lucide-react-native';
+import { useCallback, useMemo, useState } from 'react';
+import {
+  ActivityIndicator,
+  Alert,
+  ScrollView,
+  StyleSheet,
+  View,
+  useWindowDimensions,
+} from 'react-native';
 
 import { ActionSheet, type ActionSheetOption } from '@/components/ui/ActionSheet';
+import { AppButton } from '@/components/ui/AppButton';
 import { AppText } from '@/components/ui/AppText';
 import { Card } from '@/components/ui/Card';
 import { Chip } from '@/components/ui/Chip';
@@ -13,8 +23,11 @@ import { SearchInput } from '@/components/ui/SearchInput';
 import { SegmentedControl } from '@/components/ui/SegmentedControl';
 import { BookGridItem } from '@/features/bookshelf/components/BookGridItem';
 import { BookListItem } from '@/features/bookshelf/components/BookListItem';
-import { previewBookshelfBooks, type PreviewBook } from '@/features/preview/previewData';
+import { useBookshelfData } from '@/features/bookshelf/hooks/useBookshelfData';
+import { seedSampleBooks } from '@/services/devSeed';
+import { importTxtFile } from '@/services/txtImport';
 import {
+  BOOKSHELF_GROUP_ALL,
   BOOKSHELF_SORT_LABELS,
   BOOKSHELF_SORT_ORDER,
   useBookshelfStore,
@@ -22,15 +35,10 @@ import {
   type BookshelfViewMode,
 } from '@/stores/bookshelfStore';
 import { useAppTheme } from '@/theme';
+import { getErrorMessage } from '@/utils/errors';
 
-type GroupKey = 'all' | 'reading' | 'unread' | 'finished';
-
-const GROUP_OPTIONS: readonly { value: GroupKey; label: string }[] = [
-  { value: 'all', label: '全部' },
-  { value: 'reading', label: '在读' },
-  { value: 'unread', label: '未读' },
-  { value: 'finished', label: '已读完' },
-];
+/** 虚拟分组：未归入任何自定义分组的书籍 */
+const BOOKSHELF_GROUP_UNGROUPED = '__ungrouped__';
 
 const VIEW_OPTIONS: readonly { value: BookshelfViewMode; label: string }[] = [
   { value: 'grid', label: '网格' },
@@ -41,74 +49,124 @@ const SORT_OPTIONS: readonly ActionSheetOption<BookshelfSortKey>[] = BOOKSHELF_S
   (key) => ({ value: key, label: BOOKSHELF_SORT_LABELS[key] }),
 );
 
-function matchesGroup(book: PreviewBook, group: GroupKey): boolean {
-  switch (group) {
-    case 'reading':
-      return book.progress > 0 && book.progress < 1;
-    case 'unread':
-      return book.progress <= 0;
-    case 'finished':
-      return book.progress >= 1;
-    case 'all':
-    default:
-      return true;
-  }
-}
-
-function sortBooks(books: readonly PreviewBook[], sortKey: BookshelfSortKey): PreviewBook[] {
-  const list = [...books];
-
-  switch (sortKey) {
-    case 'title':
-      return list.sort((left, right) => left.title.localeCompare(right.title, 'zh-Hans-CN'));
-    case 'author':
-      return list.sort((left, right) => left.author.localeCompare(right.author, 'zh-Hans-CN'));
-    case 'addedAt':
-    case 'lastReadAt':
-    default:
-      return list.sort((left, right) => right.updatedAt - left.updatedAt);
-  }
-}
-
 export default function BookshelfScreen() {
   const theme = useAppTheme();
+  const router = useRouter();
   const { width } = useWindowDimensions();
 
   const viewMode = useBookshelfStore((state) => state.viewMode);
   const sortKey = useBookshelfStore((state) => state.sortKey);
+  const activeGroupId = useBookshelfStore((state) => state.activeGroupId);
   const keyword = useBookshelfStore((state) => state.keyword);
   const setViewMode = useBookshelfStore((state) => state.setViewMode);
   const setSortKey = useBookshelfStore((state) => state.setSortKey);
+  const setActiveGroup = useBookshelfStore((state) => state.setActiveGroup);
   const setKeyword = useBookshelfStore((state) => state.setKeyword);
 
-  const [group, setGroup] = useState<GroupKey>('all');
   const [searchOpen, setSearchOpen] = useState(false);
   const [sortOpen, setSortOpen] = useState(false);
+  const [seeding, setSeeding] = useState(false);
+  const [importing, setImporting] = useState(false);
+
+  const groupFilter =
+    activeGroupId === BOOKSHELF_GROUP_ALL
+      ? undefined
+      : activeGroupId === BOOKSHELF_GROUP_UNGROUPED
+        ? null
+        : activeGroupId;
+
+  const { status, books, groups, error, reload } = useBookshelfData({
+    keyword,
+    groupId: groupFilter,
+    sortKey,
+  });
+
+  const groupOptions = useMemo(
+    () => [
+      { value: BOOKSHELF_GROUP_ALL, label: '全部' },
+      { value: BOOKSHELF_GROUP_UNGROUPED, label: '未分组' },
+      ...groups.map((group) => ({ value: group.id, label: group.name })),
+    ],
+    [groups],
+  );
+
+  const hasFilters = keyword.trim().length > 0 || activeGroupId !== BOOKSHELF_GROUP_ALL;
+  const isInitialLoading = status === 'idle' || (status === 'loading' && books.length === 0);
+
+  const clearFilters = () => {
+    setKeyword('');
+    setActiveGroup(BOOKSHELF_GROUP_ALL);
+  };
+
+  const handleSeed = useCallback(async () => {
+    setSeeding(true);
+
+    try {
+      await seedSampleBooks();
+      await reload();
+    } catch (seedError) {
+      Alert.alert('写入示例数据失败', getErrorMessage(seedError));
+    } finally {
+      setSeeding(false);
+    }
+  }, [reload]);
+
+  const handleImport = useCallback(async () => {
+    if (importing) {
+      return;
+    }
+
+    try {
+      const result = await DocumentPicker.getDocumentAsync({
+        type: '*/*',
+        copyToCacheDirectory: true,
+        multiple: false,
+      });
+
+      if (result.canceled) {
+        return;
+      }
+
+      const asset = result.assets[0];
+
+      if (!asset) {
+        return;
+      }
+
+      if (!asset.name.toLowerCase().endsWith('.txt')) {
+        Alert.alert('暂不支持该格式', '当前仅支持导入 TXT 文件。');
+        return;
+      }
+
+      setImporting(true);
+      const imported = await importTxtFile({
+        uri: asset.uri,
+        name: asset.name,
+        size: asset.size,
+      });
+
+      setKeyword('');
+      setActiveGroup(BOOKSHELF_GROUP_ALL);
+      await reload();
+
+      Alert.alert(
+        '导入成功',
+        `《${imported.title}》\n${imported.chapterCount} 章 · ${imported.characterCount} 字 · ${imported.encoding}`,
+      );
+    } catch (error) {
+      Alert.alert('导入失败', getErrorMessage(error));
+    } finally {
+      setImporting(false);
+    }
+  }, [importing, reload, setActiveGroup, setKeyword]);
 
   const contentWidth =
     Math.min(width, theme.layout.maxContentWidth) - theme.layout.screenPadding * 2;
   const gridGap = theme.spacing.md;
   const gridItemWidth = Math.floor((contentWidth - gridGap * 2) / 3);
 
-  const books = useMemo(() => {
-    const normalized = keyword.trim().toLowerCase();
-    const filtered = previewBookshelfBooks.filter((book) => {
-      const matchesKeyword =
-        normalized.length === 0 ||
-        book.title.toLowerCase().includes(normalized) ||
-        book.author.toLowerCase().includes(normalized);
-
-      return matchesKeyword && matchesGroup(book, group);
-    });
-
-    return sortBooks(filtered, sortKey);
-  }, [group, keyword, sortKey]);
-
-  const hasFilters = keyword.trim().length > 0 || group !== 'all';
-
-  const clearFilters = () => {
-    setKeyword('');
-    setGroup('all');
+  const openBook = (bookId: string) => {
+    router.push({ pathname: '/book/[id]', params: { id: bookId } });
   };
 
   return (
@@ -117,6 +175,7 @@ export default function BookshelfScreen() {
         <AppText variant="largeTitle">书架</AppText>
 
         <View style={styles.headerActions}>
+          <IconButton icon={Upload} label="导入 TXT" onPress={handleImport} />
           <IconButton
             icon={LibraryBig}
             label="搜索书架"
@@ -148,6 +207,26 @@ export default function BookshelfScreen() {
         </View>
       ) : null}
 
+      {importing ? (
+        <View
+          style={[
+            styles.importing,
+            {
+              backgroundColor: theme.colors.accentSoft,
+              borderRadius: theme.radius.sm,
+              paddingHorizontal: theme.spacing.md,
+              paddingVertical: theme.spacing.sm,
+              marginTop: theme.spacing.md,
+            },
+          ]}
+        >
+          <ActivityIndicator size="small" color={theme.colors.accent} />
+          <AppText variant="footnote" color="accent">
+            正在导入并解析章节
+          </AppText>
+        </View>
+      ) : null}
+
       <View style={{ marginTop: theme.spacing.md }}>
         <SegmentedControl options={VIEW_OPTIONS} value={viewMode} onChange={setViewMode} />
       </View>
@@ -158,12 +237,12 @@ export default function BookshelfScreen() {
         contentContainerStyle={{ gap: theme.spacing.sm, paddingVertical: theme.spacing.md }}
         style={{ flexGrow: 0 }}
       >
-        {GROUP_OPTIONS.map((option) => (
+        {groupOptions.map((option) => (
           <Chip
             key={option.value}
             label={option.label}
-            selected={group === option.value}
-            onPress={() => setGroup(option.value)}
+            selected={activeGroupId === option.value}
+            onPress={() => setActiveGroup(option.value)}
           />
         ))}
       </ScrollView>
@@ -185,16 +264,52 @@ export default function BookshelfScreen() {
           ) : null}
         </View>
 
-        {books.length === 0 ? (
+        {status === 'error' ? (
           <EmptyState
             icon={LibraryBig}
-            title="没有符合条件的书籍"
-            description={
-              hasFilters ? '换个关键词或分组再试试' : '导入本地书籍或添加书源后，书籍会展示在这里'
-            }
-            actionLabel={hasFilters ? '清除筛选' : undefined}
-            onActionPress={hasFilters ? clearFilters : undefined}
+            title="书架加载失败"
+            description={error ?? '请稍后重试'}
+            actionLabel="重试"
+            onActionPress={reload}
           />
+        ) : isInitialLoading ? (
+          <View style={[styles.loading, { paddingVertical: theme.spacing.huge }]}>
+            <ActivityIndicator color={theme.colors.accent} />
+            <AppText variant="footnote" color="secondaryLabel">
+              正在读取书架
+            </AppText>
+          </View>
+        ) : books.length === 0 ? (
+          hasFilters ? (
+            <EmptyState
+              icon={LibraryBig}
+              title="没有符合条件的书籍"
+              description="换个关键词或分组再试试"
+              actionLabel="清除筛选"
+              onActionPress={clearFilters}
+            />
+          ) : (
+            <>
+              <EmptyState
+                icon={LibraryBig}
+                title="书架还是空的"
+                description="导入 TXT 文件后，书籍与章节目录会出现在这里"
+                actionLabel="导入 TXT 文件"
+                onActionPress={handleImport}
+              />
+
+              {__DEV__ ? (
+                <View style={[styles.devSeed, { marginTop: theme.spacing.md }]}>
+                  <AppButton
+                    label={seeding ? '正在写入' : '写入示例数据（开发）'}
+                    variant="plain"
+                    disabled={seeding}
+                    onPress={handleSeed}
+                  />
+                </View>
+              ) : null}
+            </>
+          )
         ) : viewMode === 'grid' ? (
           <View style={[styles.grid, { columnGap: gridGap, rowGap: theme.spacing.xl }]}>
             {books.map((book) => (
@@ -202,9 +317,7 @@ export default function BookshelfScreen() {
                 key={book.id}
                 book={book}
                 width={gridItemWidth}
-                onPress={() =>
-                  Alert.alert(book.title, '书籍详情与阅读器将在第二阶段接入，当前为界面预览。')
-                }
+                onPress={() => openBook(book.id)}
               />
             ))}
           </View>
@@ -215,9 +328,7 @@ export default function BookshelfScreen() {
                 key={book.id}
                 book={book}
                 showDivider={index < books.length - 1}
-                onPress={() =>
-                  Alert.alert(book.title, '书籍详情与阅读器将在第二阶段接入，当前为界面预览。')
-                }
+                onPress={() => openBook(book.id)}
               />
             ))}
           </Card>
@@ -254,5 +365,17 @@ const styles = StyleSheet.create({
   grid: {
     flexDirection: 'row',
     flexWrap: 'wrap',
+  },
+  loading: {
+    alignItems: 'center',
+    gap: 8,
+  },
+  importing: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  devSeed: {
+    alignItems: 'center',
   },
 });

@@ -2,7 +2,14 @@
  * SQLite 行（snake_case）与领域模型（camelCase）之间的映射。
  */
 
-import type { Book, BookSource, BookSourceGroup, ReadingProgress } from '@/domain';
+import type {
+  Book,
+  BookGroup,
+  BookSource,
+  BookSourceGroup,
+  BookWithProgress,
+  ReadingProgress,
+} from '@/domain';
 import type { SqlParams } from '../sqlite';
 
 export interface BookRow {
@@ -66,6 +73,18 @@ const bookSelectColumns = `
 
 export const BOOK_COLUMNS = bookSelectColumns;
 
+/** 联表查询使用的带别名列，字段名仍与 BookRow 保持一致 */
+export const BOOK_COLUMNS_ALIASED = `
+  b.id, b.title, b.author, b.cover_url, b.intro, b.source_id, b.group_id, b.local_path,
+  b.format, b.status, b.total_chapters, b.latest_chapter_title, b.word_count, b.is_favorite,
+  b.created_at, b.updated_at, b.last_read_at
+`;
+
+export interface BookWithProgressRow extends BookRow {
+  percent: number | null;
+  progress_chapter_index: number | null;
+}
+
 export function mapBookRow(row: BookRow): Book {
   return {
     id: row.id,
@@ -108,6 +127,14 @@ export function mapBookToParams(book: Book): SqlParams {
     book.updatedAt,
     book.lastReadAt,
   ];
+}
+
+export function mapBookWithProgressRow(row: BookWithProgressRow): BookWithProgress {
+  return {
+    ...mapBookRow(row),
+    percent: row.percent ?? 0,
+    progressChapterIndex: row.progress_chapter_index ?? 0,
+  };
 }
 
 export function mapBookSourceRow(row: BookSourceRow): BookSource {
@@ -178,4 +205,26 @@ export function mapReadingProgressToParams(progress: ReadingProgress): SqlParams
     progress.percent,
     progress.updatedAt,
   ];
+}
+
+export interface BookGroupRow {
+  id: string;
+  name: string;
+  sort_order: number;
+  created_at: number;
+  updated_at: number;
+}
+
+export function mapBookGroupRow(row: BookGroupRow): BookGroup {
+  return {
+    id: row.id,
+    name: row.name,
+    sortOrder: row.sort_order,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+export function mapBookGroupToParams(group: BookGroup): SqlParams {
+  return [group.id, group.name, group.sortOrder, group.createdAt, group.updatedAt];
 }

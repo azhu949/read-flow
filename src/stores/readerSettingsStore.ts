@@ -1,13 +1,16 @@
 import { create } from 'zustand';
 
+import type { ReaderThemeKey } from '@/theme/readerTheme';
+
 /**
  * 阅读器设置。字段与架构文档中的 ReaderConfig 保持一致，
- * Phase 1 只提供状态与取值约束，Phase 2 起接入阅读器渲染层。
+ * Phase 2 起接入阅读器渲染层。
  */
 
 export type ReaderMode = 'scroll' | 'slide' | 'simulation' | 'cover';
 
-export type ReaderThemeKey = 'paper' | 'sepia' | 'night' | 'green';
+export type { ReaderThemeKey };
+export { READER_THEME_LABELS, READER_THEME_ORDER } from '@/theme/readerTheme';
 
 export const READER_MODE_LABELS: Record<ReaderMode, string> = {
   scroll: '上下滚动',
@@ -16,16 +19,7 @@ export const READER_MODE_LABELS: Record<ReaderMode, string> = {
   cover: '覆盖翻页',
 };
 
-export const READER_THEME_LABELS: Record<ReaderThemeKey, string> = {
-  paper: '纸张',
-  sepia: '护眼',
-  night: '夜间',
-  green: '青绿',
-};
-
 export const READER_MODE_ORDER: readonly ReaderMode[] = ['scroll', 'slide', 'simulation', 'cover'];
-
-export const READER_THEME_ORDER: readonly ReaderThemeKey[] = ['paper', 'sepia', 'night', 'green'];
 
 export const FONT_SIZE_RANGE = { min: 12, max: 32 } as const;
 

@@ -4,13 +4,14 @@ import { StyleSheet, View } from 'react-native';
 import { AppText } from '@/components/ui/AppText';
 import { Card } from '@/components/ui/Card';
 import { ProgressBar } from '@/components/ui/ProgressBar';
+import type { BookWithProgress } from '@/domain';
 import { useAppTheme } from '@/theme';
 import { formatPercent } from '@/utils/format';
-import type { PreviewBook } from '@/features/preview/previewData';
 import { BookCover } from '@/features/bookshelf/components/BookCover';
+import { coverToneIndex } from '@/features/bookshelf/utils/coverTone';
 
 interface ContinueReadingCardProps {
-  book: PreviewBook;
+  book: BookWithProgress;
   onPress: () => void;
 }
 
@@ -19,13 +20,14 @@ interface ContinueReadingCardProps {
  */
 export function ContinueReadingCard({ book, onPress }: ContinueReadingCardProps) {
   const theme = useAppTheme();
+  const toneIndex = coverToneIndex(book.id, theme.coverTones.length);
 
   return (
     <Card style={{ gap: theme.spacing.md }}>
       <View style={styles.row}>
         <BookCover
           title={book.title}
-          toneIndex={book.toneIndex}
+          toneIndex={toneIndex}
           width={64}
           height={90}
           borderRadius={theme.radius.xs}
@@ -37,7 +39,7 @@ export function ContinueReadingCard({ book, onPress }: ContinueReadingCardProps)
           </AppText>
 
           <AppText variant="footnote" color="secondaryLabel" numberOfLines={1}>
-            {book.author}
+            {book.author ?? '未知作者'}
           </AppText>
 
           <AppText
@@ -46,16 +48,16 @@ export function ContinueReadingCard({ book, onPress }: ContinueReadingCardProps)
             numberOfLines={1}
             style={styles.chapter}
           >
-            {book.chapterTitle}
+            {book.latestChapterTitle ?? '尚未开始阅读'}
           </AppText>
 
           <View style={[styles.progressRow, { marginTop: theme.spacing.sm }]}>
             <View style={styles.progressBar}>
-              <ProgressBar ratio={book.progress} />
+              <ProgressBar ratio={book.percent} />
             </View>
 
             <AppText variant="caption1" color="tertiaryLabel">
-              {formatPercent(book.progress)}
+              {formatPercent(book.percent)}
             </AppText>
           </View>
         </View>
@@ -72,7 +74,7 @@ export function ContinueReadingCard({ book, onPress }: ContinueReadingCardProps)
         ]}
       >
         <AppText variant="footnote" color="secondaryLabel" style={styles.actionHint}>
-          上次阅读到第 {Math.max(1, Math.round(book.progress * book.totalChapters))} 章
+          第 {Math.max(1, book.progressChapterIndex + 1)} 章 · 共 {book.totalChapters} 章
         </AppText>
 
         <View style={styles.continueEntry}>

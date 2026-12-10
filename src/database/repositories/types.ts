@@ -5,21 +5,45 @@
  * Phase 1 只实现书架、书源、设置、阅读进度四组基础能力。
  */
 
-import type { AppSetting, Book, BookSource, BookSourceGroup, ReadingProgress } from '@/domain';
+import type {
+  AppSetting,
+  Book,
+  BookGroup,
+  BookSource,
+  BookSourceGroup,
+  BookWithProgress,
+  Chapter,
+  ReadingProgress,
+} from '@/domain';
+import type { BookSortKey, BookStatusFilter } from '@/types';
 import type { SqlDatabase } from '../sqlite';
+
+export type { BookSortKey, BookStatusFilter } from '@/types';
 
 export interface BookQuery {
   /** 按书名或作者模糊匹配 */
   keyword?: string;
   /** undefined 表示不过滤；null 表示未分组 */
   groupId?: string | null;
+  /** 按阅读状态过滤 */
+  status?: BookStatusFilter;
+  /** 排序方式，只允许白名单内的值 */
+  sortKey?: BookSortKey;
   limit?: number;
 }
 
 export interface BookRepository {
   list(query?: BookQuery): Promise<Book[]>;
+  /** 联查阅读进度，供书架展示进度条 */
+  listWithProgress(query?: BookQuery): Promise<BookWithProgress[]>;
+  /** 最近阅读：存在阅读进度的书籍，按最近阅读时间倒序 */
+  listRecentRead(limit?: number): Promise<BookWithProgress[]>;
+  /** 最近添加：按创建时间倒序 */
+  listRecentlyAdded(limit?: number): Promise<Book[]>;
   getById(id: string): Promise<Book | null>;
   save(book: Book): Promise<void>;
+  /** 记录一次阅读：更新最近阅读时间，并把未读完的书标记为在读 */
+  touchRead(bookId: string, at: number): Promise<void>;
   remove(id: string): Promise<void>;
   count(): Promise<number>;
 }
@@ -53,8 +77,31 @@ export interface ReadingProgressRepository {
   remove(bookId: string): Promise<void>;
 }
 
+export interface BookGroupRepository {
+  list(): Promise<BookGroup[]>;
+  getById(id: string): Promise<BookGroup | null>;
+  save(group: BookGroup): Promise<void>;
+  remove(id: string): Promise<void>;
+}
+
+export interface ChapterInput {
+  title: string;
+  content: string;
+}
+
+export interface ChapterRepository {
+  listByBook(bookId: string): Promise<Chapter[]>;
+  countByBook(bookId: string): Promise<number>;
+  /** 读取章节正文缓存，未缓存时返回 null */
+  getContent(chapterId: string): Promise<string | null>;
+  /** 整体替换一本书的章节与正文缓存，返回写入的章节数 */
+  replaceChapters(bookId: string, chapters: readonly ChapterInput[]): Promise<number>;
+}
+
 export interface Repositories {
   books: BookRepository;
+  chapters: ChapterRepository;
+  groups: BookGroupRepository;
   sources: BookSourceRepository;
   settings: SettingsRepository;
   progress: ReadingProgressRepository;

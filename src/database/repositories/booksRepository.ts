@@ -1,37 +1,120 @@
-import type { Book } from '@/domain';
+import type { Book, BookWithProgress } from '@/domain';
 import type { SqlDatabase, SqlParams } from '../sqlite';
-import { BOOK_COLUMNS, mapBookRow, mapBookToParams, type BookRow } from './mappers';
-import type { BookQuery, BookRepository } from './types';
+import {
+  BOOK_COLUMNS_ALIASED,
+  mapBookRow,
+  mapBookToParams,
+  mapBookWithProgressRow,
+  type BookRow,
+  type BookWithProgressRow,
+} from './mappers';
+import type { BookQuery, BookRepository, BookSortKey } from './types';
 
 const DEFAULT_LIMIT = 200;
+
+/**
+ * 排序白名单。
+ * 只允许映射表内的固定 SQL 片段，绝不把外部输入拼进 ORDER BY。
+ */
+const ORDER_BY: Record<BookSortKey, string> = {
+  lastReadAt: 'COALESCE(b.last_read_at, b.updated_at) DESC',
+  addedAt: 'b.created_at DESC',
+  title: 'b.title COLLATE NOCASE ASC',
+  author: "COALESCE(b.author, '') COLLATE NOCASE ASC",
+};
+
+interface BookFilters {
+  where: string;
+  params: SqlParams;
+}
+
+function buildFilters(query: BookQuery): BookFilters {
+  const clauses: string[] = [];
+  const params: SqlParams = [];
+
+  if (query.keyword) {
+    clauses.push("(b.title LIKE ? OR COALESCE(b.author, '') LIKE ?)");
+    const pattern = `%${query.keyword}%`;
+    params.push(pattern, pattern);
+  }
+
+  if (query.groupId !== undefined) {
+    if (query.groupId === null) {
+      clauses.push('b.group_id IS NULL');
+    } else {
+      clauses.push('b.group_id = ?');
+      params.push(query.groupId);
+    }
+  }
+
+  if (query.status && query.status !== 'all') {
+    clauses.push('b.status = ?');
+    params.push(query.status);
+  }
+
+  return {
+    where: clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '',
+    params,
+  };
+}
+
+function resolveOrderBy(sortKey: BookSortKey | undefined): string {
+  return ORDER_BY[sortKey ?? 'lastReadAt'] ?? ORDER_BY.lastReadAt;
+}
 
 export function createBookRepository(db: SqlDatabase): BookRepository {
   return {
     async list(query: BookQuery = {}): Promise<Book[]> {
-      const clauses: string[] = [];
-      const params: SqlParams = [];
-
-      if (query.keyword) {
-        clauses.push('(title LIKE ? OR author LIKE ?)');
-        const pattern = `%${query.keyword}%`;
-        params.push(pattern, pattern);
-      }
-
-      if (query.groupId !== undefined) {
-        if (query.groupId === null) {
-          clauses.push('group_id IS NULL');
-        } else {
-          clauses.push('group_id = ?');
-          params.push(query.groupId);
-        }
-      }
-
-      const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-      params.push(query.limit ?? DEFAULT_LIMIT);
+      const { where, params } = buildFilters(query);
 
       const rows = await db.getAllAsync<BookRow>(
-        `SELECT ${BOOK_COLUMNS} FROM books ${where} ORDER BY COALESCE(last_read_at, updated_at) DESC LIMIT ?`,
-        params,
+        `SELECT ${BOOK_COLUMNS_ALIASED} FROM books b ${where} ORDER BY ${resolveOrderBy(
+          query.sortKey,
+        )} LIMIT ?`,
+        [...params, query.limit ?? DEFAULT_LIMIT],
+      );
+
+      return rows.map(mapBookRow);
+    },
+
+    async listWithProgress(query: BookQuery = {}): Promise<BookWithProgress[]> {
+      const { where, params } = buildFilters(query);
+
+      const rows = await db.getAllAsync<BookWithProgressRow>(
+        `SELECT ${BOOK_COLUMNS_ALIASED},
+           p.percent AS percent,
+           COALESCE(p.chapter_index, 0) AS progress_chapter_index
+         FROM books b
+         LEFT JOIN reading_progress p ON p.book_id = b.id
+         ${where}
+         ORDER BY ${resolveOrderBy(query.sortKey)}
+         LIMIT ?`,
+        [...params, query.limit ?? DEFAULT_LIMIT],
+      );
+
+      return rows.map(mapBookWithProgressRow);
+    },
+
+    async listRecentRead(limit: number = 10): Promise<BookWithProgress[]> {
+      const rows = await db.getAllAsync<BookWithProgressRow>(
+        `SELECT ${BOOK_COLUMNS_ALIASED},
+           p.percent AS percent,
+           p.chapter_index AS progress_chapter_index
+         FROM books b
+         INNER JOIN reading_progress p ON p.book_id = b.id
+         WHERE b.last_read_at IS NOT NULL
+         ORDER BY b.last_read_at DESC
+         LIMIT ?`,
+        [limit],
+      );
+
+      return rows.map(mapBookWithProgressRow);
+    },
+
+    async listRecentlyAdded(limit: number = 10): Promise<Book[]> {
+      const rows = await db.getAllAsync<BookRow>(
+        `SELECT ${BOOK_COLUMNS_ALIASED} FROM books b ORDER BY b.created_at DESC LIMIT ?`,
+        [limit],
       );
 
       return rows.map(mapBookRow);
@@ -39,7 +122,7 @@ export function createBookRepository(db: SqlDatabase): BookRepository {
 
     async getById(id: string): Promise<Book | null> {
       const row = await db.getFirstAsync<BookRow>(
-        `SELECT ${BOOK_COLUMNS} FROM books WHERE id = ? LIMIT 1`,
+        `SELECT ${BOOK_COLUMNS_ALIASED} FROM books b WHERE b.id = ? LIMIT 1`,
         [id],
       );
 
@@ -70,6 +153,17 @@ export function createBookRepository(db: SqlDatabase): BookRepository {
           updated_at = excluded.updated_at,
           last_read_at = excluded.last_read_at`,
         mapBookToParams(book),
+      );
+    },
+
+    async touchRead(bookId: string, at: number): Promise<void> {
+      await db.runAsync(
+        `UPDATE books
+         SET last_read_at = ?,
+             status = CASE WHEN status = 'finished' THEN status ELSE 'reading' END,
+             updated_at = ?
+         WHERE id = ?`,
+        [at, at, bookId],
       );
     },
 

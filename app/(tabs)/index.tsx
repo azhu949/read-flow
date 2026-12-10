@@ -1,15 +1,17 @@
 import { useRouter } from 'expo-router';
 import { BookOpen, Search } from 'lucide-react-native';
-import { Alert, Pressable, ScrollView, StyleSheet, View } from 'react-native';
+import { ActivityIndicator, Pressable, ScrollView, StyleSheet, View } from 'react-native';
 
+import { AppButton } from '@/components/ui/AppButton';
 import { AppText } from '@/components/ui/AppText';
+import { Card } from '@/components/ui/Card';
 import { EmptyState } from '@/components/ui/EmptyState';
 import { Screen } from '@/components/ui/Screen';
 import { SearchEntry } from '@/components/ui/SearchEntry';
 import { SectionHeader } from '@/components/ui/SectionHeader';
 import { ContinueReadingCard } from '@/features/home/components/ContinueReadingCard';
 import { RecentBookCard } from '@/features/home/components/RecentBookCard';
-import { previewRecentBooks, previewRecentBooksAdded } from '@/features/preview/previewData';
+import { useHomeFeed } from '@/features/home/hooks/useHomeFeed';
 import { useAppTheme } from '@/theme';
 import { formatRelativeTime } from '@/utils/format';
 
@@ -17,10 +19,17 @@ export default function HomeScreen() {
   const theme = useAppTheme();
   const router = useRouter();
 
-  const continueBook = previewRecentBooks[0] ?? null;
-  const latestUpdatedAt = previewRecentBooks[0]?.updatedAt ?? null;
+  const { status, continueReading, recentRead, recentlyAdded, error, reload } = useHomeFeed();
+
   const openBookstore = () => router.navigate('/(tabs)/bookstore');
   const openBookshelf = () => router.navigate('/(tabs)/bookshelf');
+  const openBook = (bookId: string) =>
+    router.push({ pathname: '/book/[id]', params: { id: bookId } });
+  const openReader = (bookId: string) =>
+    router.push({ pathname: '/reader/[id]', params: { id: bookId } });
+
+  const isLoading = status === 'idle' || status === 'loading';
+  const latestReadAt = recentRead[0]?.lastReadAt ?? null;
 
   return (
     <Screen scroll>
@@ -48,13 +57,36 @@ export default function HomeScreen() {
         <SearchEntry placeholder="搜索书名、作者或关键词" onPress={openBookstore} />
       </View>
 
+      {status === 'error' ? (
+        <Card style={{ marginTop: theme.spacing.md }}>
+          <AppText variant="headline">本地数据读取失败</AppText>
+          <AppText
+            variant="subheadline"
+            color="secondaryLabel"
+            style={{ marginTop: theme.spacing.xs }}
+          >
+            {error ?? '请稍后重试'}
+          </AppText>
+          <View style={{ marginTop: theme.spacing.md }}>
+            <AppButton label="重试" variant="secondary" onPress={reload} />
+          </View>
+        </Card>
+      ) : null}
+
       <View style={{ marginTop: theme.layout.sectionGap }}>
         <SectionHeader title="继续阅读" />
 
-        {continueBook ? (
+        {isLoading ? (
+          <View style={[styles.loading, { paddingVertical: theme.spacing.xxxl }]}>
+            <ActivityIndicator color={theme.colors.accent} />
+            <AppText variant="footnote" color="secondaryLabel">
+              正在读取本地数据
+            </AppText>
+          </View>
+        ) : continueReading ? (
           <ContinueReadingCard
-            book={continueBook}
-            onPress={() => Alert.alert('继续阅读', '阅读器将在第二阶段接入，当前为界面预览。')}
+            book={continueReading}
+            onPress={() => openReader(continueReading.id)}
           />
         ) : (
           <EmptyState
@@ -68,23 +100,25 @@ export default function HomeScreen() {
       <View style={{ marginTop: theme.layout.sectionGap }}>
         <SectionHeader title="最近阅读" actionLabel="书架" onActionPress={openBookshelf} />
 
-        <ScrollView
-          horizontal
-          showsHorizontalScrollIndicator={false}
-          contentContainerStyle={{ gap: theme.spacing.md, paddingRight: theme.spacing.sm }}
-        >
-          {previewRecentBooks.map((book) => (
-            <RecentBookCard
-              key={book.id}
-              book={book}
-              onPress={() => Alert.alert(book.title, '书籍详情将在第二阶段接入，当前为界面预览。')}
-            />
-          ))}
-        </ScrollView>
+        {recentRead.length > 0 ? (
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={{ gap: theme.spacing.md, paddingRight: theme.spacing.sm }}
+          >
+            {recentRead.map((book) => (
+              <RecentBookCard key={book.id} book={book} onPress={() => openBook(book.id)} />
+            ))}
+          </ScrollView>
+        ) : (
+          <AppText variant="footnote" color="tertiaryLabel">
+            暂无最近阅读
+          </AppText>
+        )}
 
-        {latestUpdatedAt !== null ? (
+        {latestReadAt !== null ? (
           <AppText variant="caption1" color="tertiaryLabel" style={{ marginTop: theme.spacing.sm }}>
-            最近一次更新于 {formatRelativeTime(latestUpdatedAt)}
+            最近一次阅读于 {formatRelativeTime(latestReadAt)}
           </AppText>
         ) : null}
       </View>
@@ -92,19 +126,17 @@ export default function HomeScreen() {
       <View style={{ marginTop: theme.layout.sectionGap }}>
         <SectionHeader title="最近添加" actionLabel="书架" onActionPress={openBookshelf} />
 
-        {previewRecentBooksAdded.length > 0 ? (
+        {recentlyAdded.length > 0 ? (
           <ScrollView
             horizontal
             showsHorizontalScrollIndicator={false}
             contentContainerStyle={{ gap: theme.spacing.md, paddingRight: theme.spacing.sm }}
           >
-            {previewRecentBooksAdded.map((book) => (
+            {recentlyAdded.map((book) => (
               <RecentBookCard
                 key={book.id}
-                book={book}
-                onPress={() =>
-                  Alert.alert(book.title, '书籍详情将在第二阶段接入，当前为界面预览。')
-                }
+                book={{ ...book, percent: 0, progressChapterIndex: 0 }}
+                onPress={() => openBook(book.id)}
               />
             ))}
           </ScrollView>
@@ -133,5 +165,9 @@ const styles = StyleSheet.create({
     height: 36,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  loading: {
+    alignItems: 'center',
+    gap: 8,
   },
 });

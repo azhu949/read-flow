@@ -1,13 +1,14 @@
 import { Pressable, StyleSheet } from 'react-native';
 
 import { AppText } from '@/components/ui/AppText';
+import type { BookWithProgress } from '@/domain';
 import { useAppTheme } from '@/theme';
 import { formatPercent } from '@/utils/format';
-import type { PreviewBook } from '@/features/preview/previewData';
+import { coverToneIndex } from '@/features/bookshelf/utils/coverTone';
 import { BookCover } from '@/features/bookshelf/components/BookCover';
 
 interface RecentBookCardProps {
-  book: PreviewBook;
+  book: BookWithProgress;
   onPress?: () => void;
 }
 
@@ -16,18 +17,19 @@ interface RecentBookCardProps {
  */
 export function RecentBookCard({ book, onPress }: RecentBookCardProps) {
   const theme = useAppTheme();
+  const toneIndex = coverToneIndex(book.id, theme.coverTones.length);
 
   return (
     <Pressable
       disabled={!onPress}
       onPress={onPress}
       accessibilityRole="button"
-      accessibilityLabel={`${book.title}，${book.author}`}
+      accessibilityLabel={`${book.title}，${book.author ?? '未知作者'}`}
       style={({ pressed }) => [styles.container, { opacity: pressed ? 0.65 : 1 }]}
     >
       <BookCover
         title={book.title}
-        toneIndex={book.toneIndex}
+        toneIndex={toneIndex}
         width={92}
         height={130}
         borderRadius={theme.radius.sm}
@@ -38,7 +40,7 @@ export function RecentBookCard({ book, onPress }: RecentBookCardProps) {
       </AppText>
 
       <AppText variant="caption2" color="tertiaryLabel" numberOfLines={1}>
-        {book.progress > 0 ? formatPercent(book.progress) : book.author}
+        {book.percent > 0 ? formatPercent(book.percent) : (book.author ?? '未知作者')}
       </AppText>
     </Pressable>
   );

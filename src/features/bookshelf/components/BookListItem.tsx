@@ -2,26 +2,28 @@ import { Pressable, StyleSheet, View } from 'react-native';
 
 import { AppText } from '@/components/ui/AppText';
 import { ProgressBar } from '@/components/ui/ProgressBar';
+import type { BookWithProgress } from '@/domain';
 import { useAppTheme } from '@/theme';
 import { formatPercent } from '@/utils/format';
-import type { PreviewBook } from '@/features/preview/previewData';
+import { coverToneIndex } from '../utils/coverTone';
 import { BookCover } from './BookCover';
 
 interface BookListItemProps {
-  book: PreviewBook;
+  book: BookWithProgress;
   showDivider?: boolean;
   onPress?: () => void;
 }
 
 export function BookListItem({ book, showDivider = false, onPress }: BookListItemProps) {
   const theme = useAppTheme();
+  const toneIndex = coverToneIndex(book.id, theme.coverTones.length);
 
   return (
     <Pressable
       disabled={!onPress}
       onPress={onPress}
       accessibilityRole="button"
-      accessibilityLabel={`${book.title}，${book.author}`}
+      accessibilityLabel={`${book.title}，${book.author ?? '未知作者'}`}
       style={({ pressed }) => [
         styles.container,
         {
@@ -34,7 +36,7 @@ export function BookListItem({ book, showDivider = false, onPress }: BookListIte
     >
       <BookCover
         title={book.title}
-        toneIndex={book.toneIndex}
+        toneIndex={toneIndex}
         width={56}
         height={80}
         borderRadius={theme.radius.xs}
@@ -46,7 +48,7 @@ export function BookListItem({ book, showDivider = false, onPress }: BookListIte
         </AppText>
 
         <AppText variant="footnote" color="secondaryLabel" numberOfLines={1}>
-          {book.author}
+          {book.author ?? '未知作者'}
         </AppText>
 
         <AppText
@@ -55,16 +57,16 @@ export function BookListItem({ book, showDivider = false, onPress }: BookListIte
           numberOfLines={1}
           style={{ marginTop: 2 }}
         >
-          {book.chapterTitle}
+          {book.latestChapterTitle ?? '尚未开始阅读'}
         </AppText>
 
         <View style={[styles.progressRow, { marginTop: theme.spacing.sm }]}>
           <View style={styles.progressBar}>
-            <ProgressBar ratio={book.progress} height={3} />
+            <ProgressBar ratio={book.percent} height={3} />
           </View>
 
           <AppText variant="caption2" color="tertiaryLabel">
-            {formatPercent(book.progress)}
+            {formatPercent(book.percent)}
           </AppText>
         </View>
       </View>
