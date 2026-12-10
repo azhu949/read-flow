@@ -40,10 +40,6 @@ export interface BookRepository {
   list(query?: BookQuery): Promise<Book[]>;
   /** 联查阅读进度，供书架展示进度条 */
   listWithProgress(query?: BookQuery): Promise<BookWithProgress[]>;
-  /** 最近阅读：存在阅读进度的书籍，按最近阅读时间倒序 */
-  listRecentRead(limit?: number): Promise<BookWithProgress[]>;
-  /** 最近添加：按创建时间倒序 */
-  listRecentlyAdded(limit?: number): Promise<Book[]>;
   getById(id: string): Promise<Book | null>;
   /** 按来源与详情页地址查找在线书籍，用于加入书架去重 */
   getByOrigin(sourceId: string, originUrl: string): Promise<Book | null>;

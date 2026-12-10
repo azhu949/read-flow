@@ -180,9 +180,9 @@ export default function SourcePreviewScreen() {
         [
           { text: '留在本页', style: 'cancel' },
           {
-            text: '查看书籍',
+            text: '开始阅读',
             onPress: () => {
-              router.replace({ pathname: '/book/[id]', params: { id: result.bookId } });
+              router.replace({ pathname: '/reader/[id]', params: { id: result.bookId } });
             },
           },
         ],
@@ -272,9 +272,9 @@ export default function SourcePreviewScreen() {
               <ListRow
                 icon={BookOpen}
                 title="已在书架"
-                subtitle="点击打开书籍"
+                subtitle="点击继续阅读"
                 onPress={() => {
-                  router.push({ pathname: '/book/[id]', params: { id: shelfBookId } });
+                  router.push({ pathname: '/reader/[id]', params: { id: shelfBookId } });
                 }}
               />
             ) : (

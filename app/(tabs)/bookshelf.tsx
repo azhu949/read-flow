@@ -1,6 +1,6 @@
 import * as DocumentPicker from 'expo-document-picker';
 import { useRouter } from 'expo-router';
-import { LibraryBig, SlidersHorizontal, Upload } from 'lucide-react-native';
+import { LibraryBig, Search, SlidersHorizontal, Upload } from 'lucide-react-native';
 import { useCallback, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
@@ -171,8 +171,9 @@ export default function BookshelfScreen() {
   const gridGap = theme.spacing.md;
   const gridItemWidth = Math.floor((contentWidth - gridGap * 2) / 3);
 
-  const openBook = (bookId: string) => {
-    router.push({ pathname: '/book/[id]', params: { id: bookId } });
+  /** 书架点击直接进入阅读器，跳过书籍详情页 */
+  const openReader = (bookId: string) => {
+    router.push({ pathname: '/reader/[id]', params: { id: bookId } });
   };
 
   return (
@@ -183,7 +184,7 @@ export default function BookshelfScreen() {
         <View style={styles.headerActions}>
           <IconButton icon={Upload} label="导入 TXT" onPress={handleImport} />
           <IconButton
-            icon={LibraryBig}
+            icon={Search}
             label="搜索书架"
             active={searchOpen}
             onPress={() => {
@@ -313,7 +314,7 @@ export default function BookshelfScreen() {
                 key={book.id}
                 book={book}
                 width={gridItemWidth}
-                onPress={() => openBook(book.id)}
+                onPress={() => openReader(book.id)}
               />
             ))}
           </View>
@@ -324,7 +325,7 @@ export default function BookshelfScreen() {
                 key={book.id}
                 book={book}
                 showDivider={index < books.length - 1}
-                onPress={() => openBook(book.id)}
+                onPress={() => openReader(book.id)}
               />
             ))}
           </Card>

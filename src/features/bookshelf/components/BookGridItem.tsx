@@ -29,6 +29,7 @@ export function BookGridItem({ book, width, onPress }: BookGridItemProps) {
       <BookCover
         title={book.title}
         author={book.author ?? undefined}
+        coverUrl={book.coverUrl}
         toneIndex={toneIndex}
         width={width}
         height={coverHeight}

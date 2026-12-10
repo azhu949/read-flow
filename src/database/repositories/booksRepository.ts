@@ -99,31 +99,6 @@ export function createBookRepository(db: SqlDatabase): BookRepository {
       return rows.map(mapBookWithProgressRow);
     },
 
-    async listRecentRead(limit: number = 10): Promise<BookWithProgress[]> {
-      const rows = await db.getAllAsync<BookWithProgressRow>(
-        `SELECT ${BOOK_COLUMNS_ALIASED},
-           p.percent AS percent,
-           p.chapter_index AS progress_chapter_index
-         FROM books b
-         INNER JOIN reading_progress p ON p.book_id = b.id
-         WHERE b.last_read_at IS NOT NULL
-         ORDER BY b.last_read_at DESC
-         LIMIT ?`,
-        [limit],
-      );
-
-      return rows.map(mapBookWithProgressRow);
-    },
-
-    async listRecentlyAdded(limit: number = 10): Promise<Book[]> {
-      const rows = await db.getAllAsync<BookRow>(
-        `SELECT ${BOOK_COLUMNS_ALIASED} FROM books b ORDER BY b.created_at DESC LIMIT ?`,
-        [limit],
-      );
-
-      return rows.map(mapBookRow);
-    },
-
     async getById(id: string): Promise<Book | null> {
       const row = await db.getFirstAsync<BookRow>(
         `SELECT ${BOOK_COLUMNS_ALIASED} FROM books b WHERE b.id = ? LIMIT 1`,

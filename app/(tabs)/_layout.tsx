@@ -1,5 +1,5 @@
 import { Tabs } from 'expo-router';
-import { Compass, House, LibraryBig, Rss, UserRound } from 'lucide-react-native';
+import { Compass, LibraryBig, Rss, UserRound } from 'lucide-react-native';
 
 import { useAppTheme } from '@/theme';
 
@@ -23,17 +23,6 @@ export default function TabsLayout() {
         },
       }}
     >
-      <Tabs.Screen
-        name="index"
-        options={{
-          title: '首页',
-          tabBarAccessibilityLabel: '首页',
-          tabBarIcon: ({ color, focused }) => (
-            <House size={23} color={color} strokeWidth={focused ? 2.2 : 1.8} />
-          ),
-        }}
-      />
-
       <Tabs.Screen
         name="bookshelf"
         options={{
@@ -77,6 +66,9 @@ export default function TabsLayout() {
           ),
         }}
       />
+
+      {/* 首页已移除，仅保留根路径 `/` 到书架的重定向 */}
+      <Tabs.Screen name="index" options={{ href: null }} />
     </Tabs>
   );
 }

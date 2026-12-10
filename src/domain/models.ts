@@ -40,7 +40,7 @@ export const bookSchema = z.object({
 export type Book = z.infer<typeof bookSchema>;
 
 /**
- * 书籍与阅读进度的联查结果，供书架与首页展示。
+ * 书籍与阅读进度的联查结果，供书架展示。
  * 不属于数据库表结构，由 Repository 组装。
  */
 export interface BookWithProgress extends Book {

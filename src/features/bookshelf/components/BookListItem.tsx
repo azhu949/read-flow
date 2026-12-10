@@ -36,6 +36,7 @@ export function BookListItem({ book, showDivider = false, onPress }: BookListIte
     >
       <BookCover
         title={book.title}
+        coverUrl={book.coverUrl}
         toneIndex={toneIndex}
         width={56}
         height={80}
