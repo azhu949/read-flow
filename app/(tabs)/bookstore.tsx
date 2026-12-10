@@ -1,8 +1,8 @@
-import { Clock3, Compass, Sparkles } from 'lucide-react-native';
-import { useState } from 'react';
-import { Alert, View } from 'react-native';
+import { useRouter } from 'expo-router';
+import { ChevronRight, Clock3, Search } from 'lucide-react-native';
+import { useCallback, useMemo, useState } from 'react';
+import { ActivityIndicator, FlatList, Pressable, ScrollView, StyleSheet, View } from 'react-native';
 
-import { AppButton } from '@/components/ui/AppButton';
 import { AppText } from '@/components/ui/AppText';
 import { Card } from '@/components/ui/Card';
 import { Chip } from '@/components/ui/Chip';
@@ -10,37 +10,109 @@ import { EmptyState } from '@/components/ui/EmptyState';
 import { Screen } from '@/components/ui/Screen';
 import { SearchInput } from '@/components/ui/SearchInput';
 import { SectionHeader } from '@/components/ui/SectionHeader';
-import { previewBookCategories } from '@/features/preview/previewData';
+import type { SourceSearchBook } from '@/engine/source/legadoSearch';
+import {
+  searchAcrossSources,
+  type MultiSourceSearchResult,
+  type SourceSearchGroup,
+} from '@/services/sourceSearch';
 import { useAppStore } from '@/stores/appStore';
 import { useAppTheme } from '@/theme';
+import { getErrorMessage } from '@/utils/errors';
+
+const BOOKS_PER_SOURCE = 20;
+
+type ResultRow =
+  | { kind: 'group'; key: string; group: SourceSearchGroup }
+  | { kind: 'book'; key: string; group: SourceSearchGroup; book: SourceSearchBook };
 
 export default function BookstoreScreen() {
   const theme = useAppTheme();
+  const router = useRouter();
 
   const [query, setQuery] = useState('');
-  const [submittedKeyword, setSubmittedKeyword] = useState<string | null>(null);
+  const [searching, setSearching] = useState(false);
+  const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
+  const [result, setResult] = useState<MultiSourceSearchResult | null>(null);
+  const [error, setError] = useState<string | null>(null);
 
   const searchHistory = useAppStore((state) => state.searchHistory);
   const addSearchHistory = useAppStore((state) => state.addSearchHistory);
   const clearSearchHistory = useAppStore((state) => state.clearSearchHistory);
 
-  const handleSubmit = (value: string) => {
-    const keyword = value.trim();
+  const runSearch = useCallback(
+    async (value: string) => {
+      const keyword = value.trim();
 
-    if (!keyword) {
+      if (!keyword) {
+        return;
+      }
+
+      addSearchHistory(keyword);
+      setQuery(keyword);
+      setSearching(true);
+      setResult(null);
+      setError(null);
+      setProgress({ done: 0, total: 0 });
+
+      try {
+        const data = await searchAcrossSources(keyword, (done, total) => {
+          setProgress({ done, total });
+        });
+
+        setResult(data);
+      } catch (searchError) {
+        setError(getErrorMessage(searchError));
+      } finally {
+        setSearching(false);
+        setProgress(null);
+      }
+    },
+    [addSearchHistory],
+  );
+
+  const handleSubmit = (value: string) => {
+    if (searching) {
       return;
     }
 
-    addSearchHistory(keyword);
-    setSubmittedKeyword(keyword);
+    void runSearch(value);
   };
 
-  const handleCategoryPress = (category: string) => {
-    Alert.alert('分类浏览', `「${category}」分类需要接入书源发现规则后才能使用。`);
+  const rows = useMemo<ResultRow[]>(() => {
+    if (!result) {
+      return [];
+    }
+
+    const list: ResultRow[] = [];
+
+    result.groups.forEach((group) => {
+      if (group.books.length === 0) {
+        return;
+      }
+
+      list.push({ kind: 'group', key: `group-${group.sourceId}`, group });
+      group.books.slice(0, BOOKS_PER_SOURCE).forEach((book, index) => {
+        list.push({ kind: 'book', key: `book-${group.sourceId}-${index}`, group, book });
+      });
+    });
+
+    return list;
+  }, [result]);
+
+  const openPreview = (book: SourceSearchBook, group: SourceSearchGroup) => {
+    if (!book.bookUrl) {
+      return;
+    }
+
+    router.push({
+      pathname: '/source/preview',
+      params: { sourceId: group.sourceId, bookUrl: book.bookUrl, title: book.name },
+    });
   };
 
   return (
-    <Screen scroll>
+    <Screen>
       <View style={{ paddingTop: theme.spacing.md }}>
         <AppText variant="largeTitle">书城</AppText>
       </View>
@@ -54,96 +126,194 @@ export default function BookstoreScreen() {
         />
       </View>
 
-      {submittedKeyword ? (
+      {searching ? (
         <Card style={{ marginTop: theme.spacing.md }}>
-          <AppText variant="headline">尚未接入书源搜索</AppText>
-          <AppText
-            variant="subheadline"
-            color="secondaryLabel"
-            style={{ marginTop: theme.spacing.xs }}
-          >
-            已记录关键词「{submittedKeyword}
-            」。多书源并发搜索会在书源解析引擎完成后开放，当前不接入任何未经授权的书籍内容服务。
+          <View style={styles.rowCenter}>
+            <ActivityIndicator size="small" color={theme.colors.accent} />
+
+            <AppText variant="footnote" color="secondaryLabel" style={{ marginLeft: 8 }}>
+              {progress && progress.total > 0
+                ? `已搜索 ${progress.done} / ${progress.total} 个书源`
+                : '正在准备搜索'}
+            </AppText>
+          </View>
+        </Card>
+      ) : null}
+
+      {error ? (
+        <Card style={{ marginTop: theme.spacing.md }}>
+          <AppText variant="subheadline" color="danger">
+            搜索失败
+          </AppText>
+
+          <AppText variant="footnote" color="secondaryLabel" style={{ marginTop: 6 }}>
+            {error}
           </AppText>
         </Card>
       ) : null}
 
-      <View style={{ marginTop: theme.layout.sectionGap }}>
-        <SectionHeader title="分类" />
-
-        <View style={[styles.categoryGrid, { gap: theme.spacing.sm }]}>
-          {previewBookCategories.map((category) => (
-            <Chip key={category} label={category} onPress={() => handleCategoryPress(category)} />
-          ))}
-        </View>
-      </View>
-
-      <View style={{ marginTop: theme.layout.sectionGap }}>
-        <SectionHeader
-          title="搜索历史"
-          actionLabel={searchHistory.length > 0 ? '清空' : undefined}
-          onActionPress={searchHistory.length > 0 ? clearSearchHistory : undefined}
-        />
-
-        {searchHistory.length > 0 ? (
-          <View style={[styles.historyRow, { gap: theme.spacing.sm }]}>
-            {searchHistory.map((keyword) => (
-              <Chip key={keyword} label={keyword} onPress={() => setQuery(keyword)} />
-            ))}
-          </View>
-        ) : (
+      {result ? (
+        result.totalBooks === 0 ? (
           <EmptyState
-            icon={Clock3}
-            title="暂无搜索历史"
-            description="搜索过的关键词会保存在这里，方便再次查找"
+            icon={Search}
+            title="没有找到相关书籍"
+            description={
+              result.failedSources > 0
+                ? `${result.failedSources} 个书源请求失败，可稍后重试或到书源页测试`
+                : `已搜索 ${result.searchedSources} 个书源，换个关键词试试`
+            }
           />
-        )}
-      </View>
+        ) : (
+          <FlatList
+            data={rows}
+            keyExtractor={(item) => item.key}
+            style={{ flex: 1, marginTop: theme.spacing.sm }}
+            showsVerticalScrollIndicator={false}
+            ListHeaderComponent={
+              <AppText
+                variant="caption1"
+                color="secondaryLabel"
+                style={{ paddingVertical: theme.spacing.sm }}
+              >
+                已搜索 {result.searchedSources} 个书源 · {result.totalBooks} 条结果
+                {result.failedSources > 0 ? ` · ${result.failedSources} 个失败` : ''}
+              </AppText>
+            }
+            renderItem={({ item }) =>
+              item.kind === 'group' ? (
+                <View style={[styles.groupHeader, { marginTop: theme.spacing.md }]}>
+                  <AppText variant="body" style={styles.groupTitle} numberOfLines={1}>
+                    {item.group.sourceName}
+                  </AppText>
 
-      <View style={{ marginTop: theme.layout.sectionGap }}>
-        <SectionHeader title="推荐" />
+                  <AppText variant="caption1" color="tertiaryLabel">
+                    {item.group.books.length} 条 · {item.group.elapsedMs} ms
+                  </AppText>
+                </View>
+              ) : (
+                <Pressable
+                  onPress={() => openPreview(item.book, item.group)}
+                  disabled={!item.book.bookUrl}
+                  accessibilityRole="button"
+                  accessibilityLabel={`查看 ${item.book.name}`}
+                  style={({ pressed }) => [
+                    styles.bookRow,
+                    {
+                      backgroundColor: pressed ? theme.colors.fill : theme.colors.surface,
+                      borderBottomColor: theme.colors.separator,
+                      opacity: item.book.bookUrl ? 1 : 0.6,
+                    },
+                  ]}
+                >
+                  <View style={styles.bookText}>
+                    <AppText variant="body" numberOfLines={1}>
+                      {item.book.name}
+                    </AppText>
 
-        <Card>
-          <View style={[styles.recommendHeader, { gap: theme.spacing.sm }]}>
-            <Sparkles size={20} color={theme.colors.accent} strokeWidth={2} />
-            <AppText variant="headline">推荐区域占位</AppText>
-          </View>
+                    <AppText
+                      variant="caption1"
+                      color="secondaryLabel"
+                      numberOfLines={1}
+                      style={{ marginTop: 2 }}
+                    >
+                      {[item.book.author, item.book.latestChapter]
+                        .filter((value) => Boolean(value))
+                        .join(' · ') || '无附加信息'}
+                    </AppText>
+                  </View>
 
-          <AppText
-            variant="subheadline"
-            color="secondaryLabel"
-            style={{ marginTop: theme.spacing.xs }}
-          >
-            推荐内容会在接入经授权的数据源后展示。第一阶段只搭建页面框架，不接入内容服务。
-          </AppText>
-
-          <View style={{ marginTop: theme.spacing.md }}>
-            <AppButton
-              label="了解书源机制"
-              variant="secondary"
-              icon={Compass}
-              onPress={() =>
-                Alert.alert('书源机制', '在「书源」页面导入 Legado 书源后，可使用搜索与发现能力。')
-              }
+                  <ChevronRight size={16} strokeWidth={2.2} color={theme.colors.tertiaryLabel} />
+                </Pressable>
+              )
+            }
+          />
+        )
+      ) : (
+        <ScrollView
+          style={{ flex: 1 }}
+          showsVerticalScrollIndicator={false}
+          contentContainerStyle={{ paddingBottom: theme.spacing.huge }}
+        >
+          <View style={{ marginTop: theme.layout.sectionGap }}>
+            <SectionHeader
+              title="搜索历史"
+              actionLabel={searchHistory.length > 0 ? '清空' : undefined}
+              onActionPress={searchHistory.length > 0 ? clearSearchHistory : undefined}
             />
+
+            {searchHistory.length > 0 ? (
+              <View style={[styles.historyRow, { gap: theme.spacing.sm }]}>
+                {searchHistory.map((keyword) => (
+                  <Chip
+                    key={keyword}
+                    label={keyword}
+                    onPress={() => {
+                      if (!searching) {
+                        void runSearch(keyword);
+                      }
+                    }}
+                  />
+                ))}
+              </View>
+            ) : (
+              <EmptyState
+                icon={Clock3}
+                title="暂无搜索历史"
+                description="搜索过的关键词会保存在这里，方便再次查找"
+              />
+            )}
           </View>
-        </Card>
-      </View>
+
+          <View style={{ marginTop: theme.layout.sectionGap }}>
+            <Card>
+              <AppText variant="headline">多书源搜索</AppText>
+
+              <AppText
+                variant="subheadline"
+                color="secondaryLabel"
+                style={{ marginTop: theme.spacing.xs }}
+              >
+                在书源页导入并启用书源后，这里会同时向多个书源发起搜索，单次最多搜索 30 个书源。
+                点击搜索结果可以预览详情、目录与正文。
+              </AppText>
+            </Card>
+          </View>
+        </ScrollView>
+      )}
     </Screen>
   );
 }
 
-const styles = {
-  categoryGrid: {
-    flexDirection: 'row' as const,
-    flexWrap: 'wrap' as const,
+const styles = StyleSheet.create({
+  rowCenter: {
+    flexDirection: 'row',
+    alignItems: 'center',
   },
   historyRow: {
-    flexDirection: 'row' as const,
-    flexWrap: 'wrap' as const,
+    flexDirection: 'row',
+    flexWrap: 'wrap',
   },
-  recommendHeader: {
-    flexDirection: 'row' as const,
-    alignItems: 'center' as const,
+  groupHeader: {
+    flexDirection: 'row',
+    alignItems: 'baseline',
+    justifyContent: 'space-between',
+    gap: 12,
+    paddingHorizontal: 4,
+    paddingBottom: 6,
   },
-};
+  groupTitle: {
+    flex: 1,
+    fontWeight: '600',
+  },
+  bookRow: {
+    minHeight: 60,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    paddingHorizontal: 16,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  bookText: {
+    flex: 1,
+  },
+});
