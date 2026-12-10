@@ -52,6 +52,7 @@ export async function importTxtFile(asset: TxtImportAsset): Promise<TxtImportRes
       sourceId: null,
       groupId: null,
       localPath: stored.uri,
+      originUrl: null,
       format: 'txt',
       status: 'unread',
       totalChapters: chapters.length,

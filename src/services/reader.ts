@@ -1,6 +1,7 @@
 import { createRepositories, getDatabase, type Repositories } from '@/database';
 import type { Book, Bookmark, Chapter, ReadingProgress } from '@/domain';
-import { AppError, toAppError } from '@/utils/errors';
+import { fetchOnlineChapter } from '@/services/onlineBook';
+import { AppError, getErrorMessage, toAppError } from '@/utils/errors';
 
 /**
  * 阅读相关数据服务。
@@ -61,12 +62,35 @@ export async function loadReaderSession(bookId: string): Promise<ReaderSession> 
   };
 }
 
-/** 读取单章正文，未缓存时返回 null */
-export async function loadChapterContent(chapterId: string): Promise<string | null> {
+/** 读取单章正文：优先本地缓存，在线书籍未缓存时按需请求并写回 */
+export interface LoadChapterInput {
+  book: Book;
+  chapter: Chapter;
+}
+
+export async function loadChapterContent(input: LoadChapterInput): Promise<string | null> {
   try {
-    return await withRepositories((repositories) => repositories.chapters.getContent(chapterId));
+    const cached = await withRepositories((repositories) =>
+      repositories.chapters.getContent(input.chapter.id),
+    );
+
+    if (cached !== null) {
+      return cached;
+    }
+
+    if (input.book.format !== 'online' || !input.book.sourceId || !input.chapter.url) {
+      return null;
+    }
+
+    const content = await fetchOnlineChapter(input.book.sourceId, input.chapter.url);
+
+    await withRepositories((repositories) =>
+      repositories.chapters.saveContent(input.chapter.id, content),
+    );
+
+    return content;
   } catch (error) {
-    throw toAppError(error, 'DATABASE_QUERY_FAILED', '读取章节内容失败');
+    throw toAppError(error, 'UNKNOWN', `读取章节内容失败：${getErrorMessage(error)}`);
   }
 }
 

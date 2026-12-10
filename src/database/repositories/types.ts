@@ -43,6 +43,8 @@ export interface BookRepository {
   /** 最近添加：按创建时间倒序 */
   listRecentlyAdded(limit?: number): Promise<Book[]>;
   getById(id: string): Promise<Book | null>;
+  /** 按来源与详情页地址查找在线书籍，用于加入书架去重 */
+  getByOrigin(sourceId: string, originUrl: string): Promise<Book | null>;
   save(book: Book): Promise<void>;
   /** 记录一次阅读：更新最近阅读时间，并把未读完的书标记为在读 */
   touchRead(bookId: string, at: number): Promise<void>;
@@ -104,7 +106,10 @@ export interface BookGroupRepository {
 
 export interface ChapterInput {
   title: string;
-  content: string;
+  /** 正文内容；在线书籍只写目录时传 null */
+  content: string | null;
+  /** 在线章节地址，本地书籍为 null */
+  url?: string | null;
 }
 
 export interface ChapterRepository {
@@ -114,6 +119,8 @@ export interface ChapterRepository {
   getContent(chapterId: string): Promise<string | null>;
   /** 整体替换一本书的章节与正文缓存，返回写入的章节数 */
   replaceChapters(bookId: string, chapters: readonly ChapterInput[]): Promise<number>;
+  /** 写入单章正文并标记已缓存，用于在线阅读按需加载 */
+  saveContent(chapterId: string, content: string): Promise<void>;
 }
 
 export interface SourceDebugLogRepository {

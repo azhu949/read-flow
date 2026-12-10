@@ -75,25 +75,58 @@ export function createChapterRepository(db: SqlDatabase): ChapterRepository {
           }
 
           const id = `${bookId}-c${index + 1}`;
+          const content = chapter.content;
 
           await db.runAsync(
             `INSERT INTO chapters (
               id, book_id, chapter_index, title, url, is_cached, created_at, updated_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-            [id, bookId, index, chapter.title, null, 1, now, now],
+            [
+              id,
+              bookId,
+              index,
+              chapter.title,
+              chapter.url ?? null,
+              content !== null ? 1 : 0,
+              now,
+              now,
+            ],
           );
 
-          await db.runAsync(
-            `INSERT INTO chapter_contents (chapter_id, content, byte_size, cached_at)
-             VALUES (?, ?, ?, ?)`,
-            [id, chapter.content, chapter.content.length, now],
-          );
+          if (content !== null) {
+            await db.runAsync(
+              `INSERT INTO chapter_contents (chapter_id, content, byte_size, cached_at)
+               VALUES (?, ?, ?, ?)`,
+              [id, content, content.length, now],
+            );
+          }
 
           inserted += 1;
         }
       });
 
       return inserted;
+    },
+
+    async saveContent(chapterId: string, content: string): Promise<void> {
+      const now = Date.now();
+
+      await db.withTransactionAsync(async () => {
+        await db.runAsync(
+          `INSERT INTO chapter_contents (chapter_id, content, byte_size, cached_at)
+           VALUES (?, ?, ?, ?)
+           ON CONFLICT(chapter_id) DO UPDATE SET
+             content = excluded.content,
+             byte_size = excluded.byte_size,
+             cached_at = excluded.cached_at`,
+          [chapterId, content, content.length, now],
+        );
+
+        await db.runAsync('UPDATE chapters SET is_cached = 1, updated_at = ? WHERE id = ?', [
+          now,
+          chapterId,
+        ]);
+      });
     },
   };
 }

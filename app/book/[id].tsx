@@ -165,7 +165,9 @@ export default function BookDetailScreen() {
                 ? '本地 TXT 书籍'
                 : book.format === 'epub'
                   ? '本地 EPUB 书籍'
-                  : '未知作者')}
+                  : book.format === 'online'
+                    ? '在线书籍'
+                    : '未知作者')}
           </AppText>
 
           <AppText

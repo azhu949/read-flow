@@ -25,6 +25,8 @@ export const bookSchema = z.object({
   sourceId: z.string().nullable(),
   groupId: z.string().nullable(),
   localPath: z.string().nullable(),
+  /** 在线书籍的来源详情页地址，本地书籍为 null */
+  originUrl: z.string().nullable(),
   format: bookFormatSchema,
   status: bookStatusSchema,
   totalChapters: z.number().int().nonnegative(),

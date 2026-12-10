@@ -1,14 +1,24 @@
 import { useLocalSearchParams, useRouter } from 'expo-router';
-import { ChevronLeft, ChevronRight, Server, X } from 'lucide-react-native';
+import { ChevronLeft, ChevronRight, Plus, Server, X } from 'lucide-react-native';
 import { useCallback, useEffect, useState } from 'react';
-import { ActivityIndicator, Modal, Pressable, ScrollView, StyleSheet, View } from 'react-native';
+import {
+  ActivityIndicator,
+  Alert,
+  Modal,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  View,
+} from 'react-native';
 
 import { AppText } from '@/components/ui/AppText';
 import { Card } from '@/components/ui/Card';
 import { EmptyState } from '@/components/ui/EmptyState';
 import { IconButton } from '@/components/ui/IconButton';
+import { ListRow } from '@/components/ui/ListRow';
 import { Screen } from '@/components/ui/Screen';
 import type { SourceChapter } from '@/engine/source/legadoBook';
+import { addOnlineBook } from '@/services/onlineBook';
 import {
   loadSourceCatalog,
   loadSourceContent,
@@ -48,6 +58,7 @@ export default function SourcePreviewScreen() {
   const [contentError, setContentError] = useState<string | null>(null);
   const [contentText, setContentText] = useState('');
   const [contentTitle, setContentTitle] = useState('');
+  const [adding, setAdding] = useState(false);
 
   useEffect(() => {
     if (missingParams) {
@@ -118,6 +129,42 @@ export default function SourcePreviewScreen() {
   const data = preview?.bookUrl === bookUrl ? preview.data : null;
   const detail = data?.detail ?? null;
   const chapters = data?.chapters ?? [];
+  const handleAddToShelf = useCallback(async () => {
+    if (adding || !detail) {
+      return;
+    }
+
+    setAdding(true);
+
+    try {
+      const result = await addOnlineBook({
+        sourceId,
+        bookUrl,
+        title: detail.name ?? initialTitle,
+      });
+
+      Alert.alert(
+        result.existed ? '已在书架' : '已加入书架',
+        result.existed
+          ? '这本书已经在书架中。'
+          : `已保存 ${result.chapterCount} 章目录，打开后按需加载正文。`,
+        [
+          { text: '留在本页', style: 'cancel' },
+          {
+            text: '查看书籍',
+            onPress: () => {
+              router.replace({ pathname: '/book/[id]', params: { id: result.bookId } });
+            },
+          },
+        ],
+      );
+    } catch (addError) {
+      Alert.alert('加入书架失败', getErrorMessage(addError));
+    } finally {
+      setAdding(false);
+    }
+  }, [adding, bookUrl, detail, initialTitle, router, sourceId]);
+
   const visibleChapters = chapters.slice(0, MAX_VISIBLE_CHAPTERS);
 
   return (
@@ -155,6 +202,15 @@ export default function SourcePreviewScreen() {
             {[detail?.author, detail?.kind].filter((value) => Boolean(value)).join(' · ') ||
               '未知作者'}
           </AppText>
+
+          <Card padded={false} style={{ marginTop: theme.spacing.md }}>
+            <ListRow
+              icon={Plus}
+              title={adding ? '正在加入书架' : '加入书架'}
+              subtitle="保存目录，阅读时按需加载正文"
+              onPress={adding ? undefined : handleAddToShelf}
+            />
+          </Card>
 
           <Card padded={false} style={{ marginTop: theme.spacing.xl }}>
             <InfoRow label="章节数" value={`${chapters.length} 章`} showDivider />

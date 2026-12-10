@@ -23,6 +23,7 @@ export interface BookRow {
   source_id: string | null;
   group_id: string | null;
   local_path: string | null;
+  origin_url: string | null;
   format: string;
   status: string;
   total_chapters: number;
@@ -69,7 +70,7 @@ export interface ReadingProgressRow {
 }
 
 const bookSelectColumns = `
-  id, title, author, cover_url, intro, source_id, group_id, local_path, format, status,
+  id, title, author, cover_url, intro, source_id, group_id, local_path, origin_url, format, status,
   total_chapters, latest_chapter_title, word_count, is_favorite, created_at, updated_at, last_read_at
 `;
 
@@ -78,8 +79,8 @@ export const BOOK_COLUMNS = bookSelectColumns;
 /** 联表查询使用的带别名列，字段名仍与 BookRow 保持一致 */
 export const BOOK_COLUMNS_ALIASED = `
   b.id, b.title, b.author, b.cover_url, b.intro, b.source_id, b.group_id, b.local_path,
-  b.format, b.status, b.total_chapters, b.latest_chapter_title, b.word_count, b.is_favorite,
-  b.created_at, b.updated_at, b.last_read_at
+  b.origin_url, b.format, b.status, b.total_chapters, b.latest_chapter_title, b.word_count,
+  b.is_favorite, b.created_at, b.updated_at, b.last_read_at
 `;
 
 export interface BookWithProgressRow extends BookRow {
@@ -97,6 +98,7 @@ export function mapBookRow(row: BookRow): Book {
     sourceId: row.source_id,
     groupId: row.group_id,
     localPath: row.local_path,
+    originUrl: row.origin_url,
     format: row.format as Book['format'],
     status: row.status as Book['status'],
     totalChapters: row.total_chapters,
@@ -119,6 +121,7 @@ export function mapBookToParams(book: Book): SqlParams {
     book.sourceId,
     book.groupId,
     book.localPath,
+    book.originUrl,
     book.format,
     book.status,
     book.totalChapters,

@@ -129,13 +129,24 @@ export function createBookRepository(db: SqlDatabase): BookRepository {
       return row ? mapBookRow(row) : null;
     },
 
+    async getByOrigin(sourceId: string, originUrl: string): Promise<Book | null> {
+      const row = await db.getFirstAsync<BookRow>(
+        `SELECT ${BOOK_COLUMNS_ALIASED} FROM books b
+         WHERE b.source_id = ? AND b.origin_url = ?
+         LIMIT 1`,
+        [sourceId, originUrl],
+      );
+
+      return row ? mapBookRow(row) : null;
+    },
+
     async save(book: Book): Promise<void> {
       await db.runAsync(
         `INSERT INTO books (
-          id, title, author, cover_url, intro, source_id, group_id, local_path, format, status,
-          total_chapters, latest_chapter_title, word_count, is_favorite, created_at, updated_at,
-          last_read_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          id, title, author, cover_url, intro, source_id, group_id, local_path, origin_url,
+          format, status, total_chapters, latest_chapter_title, word_count, is_favorite,
+          created_at, updated_at, last_read_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           title = excluded.title,
           author = excluded.author,
@@ -144,6 +155,7 @@ export function createBookRepository(db: SqlDatabase): BookRepository {
           source_id = excluded.source_id,
           group_id = excluded.group_id,
           local_path = excluded.local_path,
+          origin_url = excluded.origin_url,
           format = excluded.format,
           status = excluded.status,
           total_chapters = excluded.total_chapters,

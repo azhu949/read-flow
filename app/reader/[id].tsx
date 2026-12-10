@@ -186,14 +186,15 @@ export default function ReaderScreen() {
   }, [session]);
 
   useEffect(() => {
-    if (!currentChapter) {
+    if (!currentChapter || !session?.book) {
       return;
     }
 
+    const book = session.book;
     let active = true;
     scrollRef.current?.scrollTo({ y: 0, animated: false });
 
-    loadChapterContent(currentChapter.id)
+    loadChapterContent({ book, chapter: currentChapter })
       .then((text) => {
         if (!active) {
           return;
@@ -220,7 +221,7 @@ export default function ReaderScreen() {
     return () => {
       active = false;
     };
-  }, [currentChapter, contentToken]);
+  }, [currentChapter, contentToken, session]);
 
   const chapterContentMatches =
     currentChapter !== null && chapterContent?.chapterId === currentChapter.id;

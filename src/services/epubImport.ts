@@ -45,6 +45,7 @@ export async function importEpubFile(asset: EpubImportAsset): Promise<EpubImport
       sourceId: null,
       groupId: null,
       localPath: stored.uri,
+      originUrl: null,
       format: 'epub',
       status: 'unread',
       totalChapters: parsed.chapters.length,
