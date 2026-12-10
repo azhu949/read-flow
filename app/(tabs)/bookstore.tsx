@@ -1,6 +1,6 @@
 import { useRouter } from 'expo-router';
 import { ChevronDown, ChevronRight, Clock3, Search } from 'lucide-react-native';
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { ActivityIndicator, FlatList, Pressable, ScrollView, StyleSheet, View } from 'react-native';
 
 import { AppText } from '@/components/ui/AppText';
@@ -12,6 +12,7 @@ import { SearchInput } from '@/components/ui/SearchInput';
 import { SectionHeader } from '@/components/ui/SectionHeader';
 import { SegmentedControl } from '@/components/ui/SegmentedControl';
 import type { SourceSearchBook } from '@/engine/source/legadoSearch';
+import { loadSearchHistory, saveSearchHistory } from '@/services/searchHistory';
 import {
   aggregateSearchResults,
   searchAcrossSources,
@@ -52,8 +53,23 @@ export default function BookstoreScreen() {
   const [expandedKeys, setExpandedKeys] = useState<string[]>([]);
 
   const searchHistory = useAppStore((state) => state.searchHistory);
+  const setSearchHistory = useAppStore((state) => state.setSearchHistory);
   const addSearchHistory = useAppStore((state) => state.addSearchHistory);
   const clearSearchHistory = useAppStore((state) => state.clearSearchHistory);
+
+  useEffect(() => {
+    let active = true;
+
+    void loadSearchHistory().then((history) => {
+      if (active && history.length > 0) {
+        setSearchHistory(history);
+      }
+    });
+
+    return () => {
+      active = false;
+    };
+  }, [setSearchHistory]);
 
   const runSearch = useCallback(
     async (value: string) => {
@@ -64,6 +80,7 @@ export default function BookstoreScreen() {
       }
 
       addSearchHistory(keyword);
+      void saveSearchHistory(useAppStore.getState().searchHistory);
       setQuery(keyword);
       setSearching(true);
       setResult(null);
@@ -86,6 +103,11 @@ export default function BookstoreScreen() {
     },
     [addSearchHistory],
   );
+
+  const handleClearHistory = useCallback(() => {
+    clearSearchHistory();
+    void saveSearchHistory([]);
+  }, [clearSearchHistory]);
 
   const handleSubmit = (value: string) => {
     if (searching) {
@@ -407,7 +429,7 @@ export default function BookstoreScreen() {
             <SectionHeader
               title="搜索历史"
               actionLabel={searchHistory.length > 0 ? '清空' : undefined}
-              onActionPress={searchHistory.length > 0 ? clearSearchHistory : undefined}
+              onActionPress={searchHistory.length > 0 ? handleClearHistory : undefined}
             />
 
             {searchHistory.length > 0 ? (
@@ -433,20 +455,6 @@ export default function BookstoreScreen() {
             )}
           </View>
 
-          <View style={{ marginTop: theme.layout.sectionGap }}>
-            <Card>
-              <AppText variant="headline">多书源搜索</AppText>
-
-              <AppText
-                variant="subheadline"
-                color="secondaryLabel"
-                style={{ marginTop: theme.spacing.xs }}
-              >
-                在书源页导入并启用书源后，这里会同时向多个书源发起搜索，单次最多搜索 30 个书源。
-                搜索结果默认按同名书籍聚合，可切换为按书源查看；点击结果可预览详情、目录与正文。
-              </AppText>
-            </Card>
-          </View>
         </ScrollView>
       )}
     </Screen>

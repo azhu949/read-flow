@@ -12,6 +12,8 @@ interface AppButtonProps {
   variant?: ButtonVariant;
   icon?: LucideIcon;
   disabled?: boolean;
+  /** 占满父容器宽度，用于表单主操作与网格按钮 */
+  fullWidth?: boolean;
 }
 
 export function AppButton({
@@ -20,6 +22,7 @@ export function AppButton({
   variant = 'primary',
   icon,
   disabled = false,
+  fullWidth = false,
 }: AppButtonProps) {
   const theme = useAppTheme();
   const Icon = icon;
@@ -47,6 +50,7 @@ export function AppButton({
           borderRadius: theme.radius.sm,
           paddingHorizontal: theme.spacing.lg,
           paddingVertical: variant === 'plain' ? theme.spacing.xs : theme.spacing.md - 2,
+          alignSelf: fullWidth ? 'stretch' : 'flex-start',
           opacity: disabled ? 0.4 : pressed ? 0.75 : 1,
         },
       ]}

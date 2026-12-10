@@ -60,3 +60,23 @@ export function resolveUrl(baseUrl: string, href: string): string {
 
   return `${origin}${normalizePath(`${directory}${value}`)}`;
 }
+
+/**
+ * 处理规则产出的地址。
+ *
+ * 书源脚本会返回 data: 伪地址（内容直接内嵌），
+ * 这类地址带有协议头，不能被当作相对路径拼接。
+ */
+export function resolveRuleUrl(baseUrl: string, value: string): string {
+  const trimmed = value.trim();
+
+  if (!trimmed) {
+    return '';
+  }
+
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) {
+    return trimmed;
+  }
+
+  return resolveUrl(baseUrl, trimmed);
+}

@@ -1,0 +1,124 @@
+/**
+ * Legado 脚本运行时类型。
+ *
+ * 书源脚本把网络请求当作同步调用（java.ajax 直接返回响应体），
+ * 而 React Native 的 fetch 是异步的，所以这里把「请求」抽象成
+ * 可中断、可重放的一次执行单元，由内核负责补齐。
+ */
+
+export interface LegadoHttpRequest {
+  url: string;
+  method: 'GET' | 'POST';
+  headers: Record<string, string>;
+  body: string | null;
+}
+
+export interface LegadoHttpResponse {
+  url: string;
+  status: number;
+  text: string;
+  /**
+   * 请求失败原因。
+   *
+   * 书源常把 java.ajax 包在 try/catch 里做换线重试，所以网络失败不能
+   * 直接终止整个脚本：缓存失败原因，重放时在调用点抛出普通异常，
+   * 让书源自己的错误处理继续工作。
+   */
+  error?: string;
+  /** 响应下发的 Set-Cookie，等价于 Legado CookieJar 收到的内容 */
+  setCookie?: string[];
+}
+
+/** 一次脚本执行期间跨轮次保留的书源状态 */
+export interface LegadoSessionState {
+  /** 书源变量，对应 source.getVariable / setVariable */
+  variables: Record<string, unknown>;
+  /** 登录表单内容，对应 source.getLoginInfo / putLoginInfo */
+  loginInfo: Record<string, string>;
+  /** 按主机名保存的 Cookie 串，等价于 Legado 的 CookieJar */
+  cookies: Record<string, string>;
+  /** 对应 java.put / java.get，跨规则保留（例如目录写 book_id、正文读取） */
+  locals: Record<string, unknown>;
+  /** java.androidId 返回值，与 Legado 一样取真实的 ANDROID_ID */
+  deviceId: string;
+}
+
+export interface LegadoScriptValues {
+  /** 上一步结果，对应脚本里的 result */
+  result?: unknown;
+  /** 当前地址，对应 baseUrl */
+  baseUrl?: string;
+  /** 搜索关键字，对应 key */
+  key?: string;
+  /** 页码，对应 page */
+  page?: number;
+  /** 书籍信息，对应 book */
+  book?: Record<string, unknown>;
+  /** 章节信息，对应 chapter */
+  chapter?: Record<string, unknown>;
+  /** 登录界面取值，对应脚本里的 infoMap */
+  infoMap?: Record<string, string>;
+}
+
+export interface LegadoScriptInput {
+  /** jsLib，书源声明的公共函数库 */
+  lib: string;
+  /** 本次要执行的规则或函数调用 */
+  code: string;
+  values: LegadoScriptValues;
+  /** 书源名称，对应 source.bookSourceName */
+  sourceName: string;
+  /** 书源标识，对应 source.getKey */
+  sourceUrl: string;
+  /** 登录界面定义原文，对应 source.loginUi */
+  loginUi: string;
+}
+
+export type LegadoHttpSender = (request: LegadoHttpRequest) => Promise<LegadoHttpResponse>;
+
+/** 书源要求打开的网页（java.startBrowserAwait / java.startBrowser） */
+export interface LegadoBrowserRequest {
+  url: string;
+  title: string;
+}
+
+export interface LegadoScriptOptions {
+  input: LegadoScriptInput;
+  state: LegadoSessionState;
+  send: LegadoHttpSender;
+  /**
+   * 打开网页并返回用户完成后的 HTML。
+   *
+   * 对应 java.startBrowserAwait：书源设置页要在页面里改完再点确认，
+   * 脚本随后解析返回的 HTML 取值，所以这里必须等待用户操作完成。
+   */
+  openBrowser?: (request: LegadoBrowserRequest) => Promise<string>;
+  onLog?: (message: string) => void;
+  onToast?: (message: string) => void;
+  onOpenUrl?: (url: string, title?: string) => void;
+  /**
+   * 是否启用书源的 CookieJar。
+   *
+   * Legado 默认开启：响应里的 Set-Cookie 会被保存，后续请求自动带上；
+   * 书源脚本手写的 Cookie 也会与 CookieJar 合并。关掉后只使用脚本
+   * 显式传入的 Cookie。
+   */
+  enabledCookieJar?: boolean;
+  /** 单次执行的网络补齐轮数上限，防止脚本因重放不收敛而死循环 */
+  maxRounds?: number;
+}
+
+export interface LegadoScriptResult {
+  /** 脚本的完成值：通常是字符串、数组或 JSON 字符串 */
+  value: unknown;
+  /** 执行结束后的状态，调用方据此持久化变量、登录信息与 Cookie */
+  state: LegadoSessionState;
+  /** 实际执行的轮数，用于调试 */
+  rounds: number;
+}
+
+/** 书源脚本要求的宿主能力，后续接入 QuickJS 时由原生侧实现同一组接口 */
+export interface LegadoScriptEngine {
+  readonly kind: 'replay' | 'quickjs';
+  run(options: LegadoScriptOptions): Promise<LegadoScriptResult>;
+}

@@ -13,19 +13,30 @@ export interface SourceRequestOptions {
   headers?: Record<string, string>;
   body?: string | null;
   timeoutMs?: number;
+  /**
+   * 非 2xx 响应是否当作错误抛出。
+   *
+   * 规则解析页需要明确的失败信号，默认抛出；书源脚本里的 java.ajax
+   * 与 Legado 的 OkHttp 行为一致，4xx/5xx 仍把响应体交给脚本判断。
+   */
+  throwOnHttpError?: boolean;
 }
 
 export interface SourceResponse {
   url: string;
   status: number;
   text: string;
+  /** 响应下发的 Set-Cookie，用于还原 Legado 的 CookieJar 行为 */
+  setCookie: string[];
 }
 
 const DEFAULT_TIMEOUT_MS = 15000;
 
 const DEFAULT_HEADERS: Record<string, string> = {
+  // 与安卓 Legado 的 WebView UA 一致：部分书源站点按 UA 区分客户端平台，
+  // 发 iPhone UA 会被当成 iOS 阅读器，走的校验分支与安卓不同。
   'User-Agent':
-    'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1',
+    'Mozilla/5.0 (Linux; Android 14; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36',
   Accept: 'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8',
   'Accept-Language': 'zh-CN,zh-Hans;q=0.9,en;q=0.8',
 };
@@ -58,17 +69,19 @@ export async function requestText(
       signal: controller.signal,
     });
 
-    if (!response.ok) {
+    if (!response.ok && options.throwOnHttpError !== false) {
       throw new AppError('NETWORK_ERROR', `请求失败：HTTP ${response.status}`);
     }
 
     const buffer = await response.arrayBuffer();
     const decoded = decodeTextFile(new Uint8Array(buffer));
+    const setCookieHeader = response.headers.get('set-cookie');
 
     return {
       url: response.url || url,
       status: response.status,
       text: decoded.text,
+      setCookie: setCookieHeader ? [setCookieHeader] : [],
     };
   } catch (error) {
     if (error instanceof AppError) {

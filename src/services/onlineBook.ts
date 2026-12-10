@@ -1,10 +1,10 @@
 import { createRepositories, getDatabase } from '@/database';
 import type { Book } from '@/domain';
-import { requestText } from '@/engine/network/client';
+import { requestSourceContent } from '@/engine/legado-js/transport';
 import { parseContent, type SourceChapter } from '@/engine/source/legadoBook';
-import { readLegadoSourceConfig } from '@/engine/source/legadoConfig';
-import { loadBookSource } from '@/services/bookSources';
+import { scriptValueToText } from '@/engine/rule/script';
 import { loadSourceCatalog } from '@/services/sourcePreview';
+import { createRuleRunner, loadSourceRuntime, runSourceScript } from '@/services/sourceScript';
 import { AppError, getErrorMessage, toAppError } from '@/utils/errors';
 import { createId } from '@/utils/id';
 
@@ -72,10 +72,12 @@ export async function addOnlineBook(input: AddOnlineBookInput): Promise<AddOnlin
     }
 
     const catalog = await loadSourceCatalog(input.sourceId, input.bookUrl);
+    // 分卷标题只用于目录分组，不能写进章节目录，否则阅读器会把它当成正文
+    const chapters = catalog.chapters.filter((chapter) => !chapter.isVolume);
     const now = Date.now();
     const bookId = createId('book');
     const lastChapter =
-      catalog.detail.lastChapter ?? catalog.chapters[catalog.chapters.length - 1]?.name ?? null;
+      catalog.detail.lastChapter ?? chapters[chapters.length - 1]?.name ?? null;
 
     const book: Book = {
       id: bookId,
@@ -89,7 +91,7 @@ export async function addOnlineBook(input: AddOnlineBookInput): Promise<AddOnlin
       originUrl: input.bookUrl,
       format: 'online',
       status: 'unread',
-      totalChapters: catalog.chapters.length,
+      totalChapters: chapters.length,
       latestChapterTitle: lastChapter,
       wordCount: parseWordCount(catalog.detail.wordCount),
       isFavorite: false,
@@ -101,7 +103,7 @@ export async function addOnlineBook(input: AddOnlineBookInput): Promise<AddOnlin
     await repositories.books.save(book);
     const chapterCount = await repositories.chapters.replaceChapters(
       bookId,
-      catalog.chapters.map((chapter) => ({
+      chapters.map((chapter) => ({
         title: chapter.name,
         content: null,
         url: chapter.url,
@@ -147,8 +149,9 @@ export async function refreshOnlineBook(bookId: string): Promise<RefreshOnlineBo
     }
 
     const catalog = await loadSourceCatalog(book.sourceId, book.originUrl);
+    const chapters = catalog.chapters.filter((chapter) => !chapter.isVolume);
 
-    if (catalog.chapters.length === 0) {
+    if (chapters.length === 0) {
       throw new AppError('UNKNOWN', '目录解析结果为空，请检查书源的目录规则');
     }
 
@@ -158,7 +161,7 @@ export async function refreshOnlineBook(bookId: string): Promise<RefreshOnlineBo
     );
     const pending: SourceChapter[] = [];
 
-    for (const chapter of catalog.chapters) {
+    for (const chapter of chapters) {
       if (!chapter.url || knownUrls.has(chapter.url)) {
         continue;
       }
@@ -175,7 +178,7 @@ export async function refreshOnlineBook(bookId: string): Promise<RefreshOnlineBo
     const totalChapters = existing.length + addedCount;
     const latestChapterTitle =
       catalog.detail.lastChapter ??
-      catalog.chapters[catalog.chapters.length - 1]?.name ??
+      chapters[chapters.length - 1]?.name ??
       book.latestChapterTitle;
     const wordCount = parseWordCount(catalog.detail.wordCount);
 
@@ -209,9 +212,42 @@ export async function refreshOnlineBook(bookId: string): Promise<RefreshOnlineBo
 
 /** 按书源规则请求单章正文 */
 export async function fetchOnlineChapter(sourceId: string, chapterUrl: string): Promise<string> {
-  const { source } = await loadBookSource(sourceId);
-  const config = readLegadoSourceConfig(source.rawConfig);
-  const response = await requestText(chapterUrl, { headers: config.header });
+  const runtime = await loadSourceRuntime(sourceId);
+  const runner = createRuleRunner(runtime);
+  const response = await requestSourceContent(chapterUrl, { headers: runtime.config.header });
 
-  return parseContent(response.text, config, response.url);
+  // 段评地址是相对路径，存储正文时就要拼成完整地址。书源当前线路由
+  // jsLib 的 BaseUrl() 给出，正文规则本身就是基于它生成请求的。
+  let baseUrl = response.url;
+
+  try {
+    const base = await runSourceScript(runtime, 'BaseUrl()', { persist: false });
+    const origin = scriptValueToText(base.value).trim();
+
+    if (/^https?:\/\//i.test(origin)) {
+      baseUrl = origin;
+    }
+  } catch {
+    // 取不到线路时保留原地址，不影响正文解析
+  }
+
+  return parseContent(response.text, runtime.config, baseUrl, { runner });
+}
+
+/** 查询这本书是否已经在书架中，返回书架里的书籍 id */
+export async function findShelfBookId(sourceId: string, bookUrl: string): Promise<string | null> {
+  if (!sourceId || !bookUrl) {
+    return null;
+  }
+
+  try {
+    const db = await getDatabase();
+    const repositories = createRepositories(db);
+    const book = await repositories.books.getByOrigin(sourceId, bookUrl);
+
+    return book?.id ?? null;
+  } catch {
+    // 书架状态只影响按钮文案，查询失败时按未加入处理
+    return null;
+  }
 }

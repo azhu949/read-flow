@@ -19,11 +19,12 @@ export interface AppState {
   bootstrapError: string | null;
   /** 初始化完成后的数据库摘要，供设置页展示 */
   databaseInfo: DatabaseInfo | null;
-  /** 书城搜索历史，Phase 1 仅保存在内存中 */
+  /** 书城搜索历史，持久化在 app_settings 中 */
   searchHistory: string[];
   setBootstrapStatus: (status: BootstrapStatus) => void;
   setBootstrapError: (message: string | null) => void;
   setDatabaseInfo: (info: DatabaseInfo | null) => void;
+  setSearchHistory: (history: string[]) => void;
   addSearchHistory: (keyword: string) => void;
   clearSearchHistory: () => void;
 }
@@ -37,6 +38,7 @@ export const useAppStore = create<AppState>((set) => ({
   setBootstrapStatus: (bootstrapStatus) => set({ bootstrapStatus }),
   setBootstrapError: (bootstrapError) => set({ bootstrapError }),
   setDatabaseInfo: (databaseInfo) => set({ databaseInfo }),
+  setSearchHistory: (searchHistory) => set({ searchHistory }),
 
   addSearchHistory: (keyword) =>
     set((state) => {

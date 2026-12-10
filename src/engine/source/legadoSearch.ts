@@ -1,7 +1,7 @@
 import { AppError } from '@/utils/errors';
 
-import { resolveUrl } from '../network/url';
-import { extractField, selectItems } from '../rule';
+import { resolveRuleUrl, resolveUrl } from '../network/url';
+import { parseScriptRule, scriptValueToText, selectItemsAsync, extractFieldAsync, type RuleScriptRunner } from '../rule/script';
 import { parseSourceHeaders, readLegadoSourceConfig } from './legadoConfig';
 
 /**
@@ -9,6 +9,7 @@ import { parseSourceHeaders, readLegadoSourceConfig } from './legadoConfig';
  *
  * searchUrl 既可以是相对路径，也可以携带请求配置：
  *   /search?q={{key}},{"method":"POST","body":"key={{key}}"}
+ * 还可以是脚本（<js>...</js>），由脚本生成真实地址或 data: 伪地址。
  */
 
 export interface LegadoSearchConfig {
@@ -51,35 +52,56 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-export function buildSearchRequest(
+function splitTemplate(raw: string): { urlTemplate: string; options: Record<string, unknown> } {
+  const index = raw.indexOf(',{');
+
+  if (index < 0) {
+    return { urlTemplate: raw, options: {} };
+  }
+
+  try {
+    const parsed: unknown = JSON.parse(raw.slice(index + 1));
+    return { urlTemplate: raw.slice(0, index), options: isRecord(parsed) ? parsed : {} };
+  } catch {
+    return { urlTemplate: raw, options: {} };
+  }
+}
+
+async function resolveSearchUrl(
+  raw: string,
+  keyword: string,
+  runner?: RuleScriptRunner,
+): Promise<string> {
+  const script = parseScriptRule(raw);
+
+  if (!script) {
+    return raw;
+  }
+
+  if (!runner) {
+    throw new AppError('RULE_UNSUPPORTED', '书源搜索地址是脚本，但没有提供脚本执行器');
+  }
+
+  const result = await runner(script.code, { key: keyword, page: 1 });
+  const text = scriptValueToText(result).trim();
+
+  return text;
+}
+
+export async function buildSearchRequest(
   sourceUrl: string,
   config: LegadoSearchConfig,
   keyword: string,
-): SearchRequest {
+  runner?: RuleScriptRunner,
+): Promise<SearchRequest> {
   const raw = config.searchUrl.trim();
 
   if (!raw) {
     throw new AppError('RULE_UNSUPPORTED', '书源没有配置搜索地址 searchUrl');
   }
 
-  const optionIndex = raw.indexOf(',{');
-  let urlTemplate = raw;
-  let options: Record<string, unknown> = {};
-
-  if (optionIndex !== -1) {
-    urlTemplate = raw.slice(0, optionIndex);
-
-    try {
-      const parsed: unknown = JSON.parse(raw.slice(optionIndex + 1));
-
-      if (isRecord(parsed)) {
-        options = parsed;
-      }
-    } catch {
-      options = {};
-    }
-  }
-
+  const resolved = await resolveSearchUrl(raw, keyword, runner);
+  const { urlTemplate, options } = splitTemplate(resolved);
   const encodedKey = encodeURIComponent(keyword);
   const method =
     typeof options.method === 'string' && options.method.toUpperCase() === 'POST' ? 'POST' : 'GET';
@@ -99,40 +121,58 @@ export function buildSearchRequest(
   };
 }
 
-export function parseSearchResults(
+export async function parseSearchResults(
   content: string,
   config: LegadoSearchConfig,
   baseUrl: string,
-): SourceSearchBook[] {
-  const listRule = config.rules.bookList;
+  runner: RuleScriptRunner,
+): Promise<SourceSearchBook[]> {
+  return parseBookList(content, config.rules, baseUrl, runner, 'ruleSearch');
+}
+
+/**
+ * 按字段规则解析书籍列表。
+ *
+ * 搜索与发现页共用同一套结构（bookList/name/author/...），
+ * 只是规则集合不同。
+ */
+export async function parseBookList(
+  content: string,
+  rules: Record<string, string>,
+  baseUrl: string,
+  runner: RuleScriptRunner,
+  scope = 'ruleSearch',
+): Promise<SourceSearchBook[]> {
+  const listRule = rules.bookList;
 
   if (!listRule) {
-    throw new AppError('RULE_UNSUPPORTED', '书源没有配置搜索列表规则 ruleSearch.bookList');
+    throw new AppError('RULE_UNSUPPORTED', `书源没有配置书籍列表规则 ${scope}.bookList`);
   }
 
-  const items = selectItems(content, listRule);
+  const items = await selectItemsAsync(content, listRule, { runner, baseUrl });
+  const context = { runner, baseUrl };
   const books: SourceSearchBook[] = [];
 
-  items.forEach((item) => {
-    const name = extractField(item, config.rules.name ?? '');
-    const bookUrlRaw = extractField(item, config.rules.bookUrl ?? '', baseUrl);
-    const coverRaw = extractField(item, config.rules.coverUrl ?? '', baseUrl);
+  for (const item of items) {
+    const name = await extractFieldAsync(item, rules.name ?? '', context);
+    const bookUrlRaw = await extractFieldAsync(item, rules.bookUrl ?? '', context);
+    const coverRaw = await extractFieldAsync(item, rules.coverUrl ?? '', context);
 
     if (!name) {
-      return;
+      continue;
     }
 
     books.push({
       name,
-      author: extractField(item, config.rules.author ?? ''),
-      bookUrl: bookUrlRaw ? resolveUrl(baseUrl, bookUrlRaw) : null,
-      coverUrl: coverRaw ? resolveUrl(baseUrl, coverRaw) : null,
-      intro: extractField(item, config.rules.intro ?? ''),
-      kind: extractField(item, config.rules.kind ?? ''),
-      latestChapter: extractField(item, config.rules.lastChapter ?? ''),
-      wordCount: extractField(item, config.rules.wordCount ?? ''),
+      author: await extractFieldAsync(item, rules.author ?? '', context),
+      bookUrl: bookUrlRaw ? resolveRuleUrl(baseUrl, bookUrlRaw) : null,
+      coverUrl: coverRaw ? resolveRuleUrl(baseUrl, coverRaw) : null,
+      intro: await extractFieldAsync(item, rules.intro ?? '', context),
+      kind: await extractFieldAsync(item, rules.kind ?? '', context),
+      latestChapter: await extractFieldAsync(item, rules.lastChapter ?? '', context),
+      wordCount: await extractFieldAsync(item, rules.wordCount ?? '', context),
     });
-  });
+  }
 
   return books;
 }

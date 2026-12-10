@@ -1,5 +1,5 @@
-import { requestText } from '@/engine/network/client';
-import { resolveUrl } from '@/engine/network/url';
+import { requestSourceContent } from '@/engine/legado-js/transport';
+import { resolveRuleUrl } from '@/engine/network/url';
 import {
   parseBookDetail,
   parseCatalog,
@@ -7,22 +7,26 @@ import {
   type SourceBookDetail,
   type SourceChapter,
 } from '@/engine/source/legadoBook';
-import { readLegadoSourceConfig, type LegadoSourceConfig } from '@/engine/source/legadoConfig';
-import { loadBookSource } from '@/services/bookSources';
+import { createRuleRunner, flushSourceRuntime, loadSourceRuntime, type SourceRuntime } from '@/services/sourceScript';
 import { appendSourceDebugLog } from '@/services/sourceDebugLogs';
 import { AppError, getErrorMessage } from '@/utils/errors';
 
 /**
- * 书源预览。
+ * 书源书籍详情。
  *
  * 调试用：按书籍详情地址抓取详情页与目录，再按章节地址抓取正文。
  * 所有请求都会带上书源 header，结果与错误写入调试日志。
  */
 
-async function loadSourceConfig(sourceId: string): Promise<LegadoSourceConfig> {
-  const { source } = await loadBookSource(sourceId);
+interface PreviewRuntime {
+  runtime: SourceRuntime;
+  runner: ReturnType<typeof createRuleRunner>;
+}
 
-  return readLegadoSourceConfig(source.rawConfig);
+async function loadPreviewRuntime(sourceId: string): Promise<PreviewRuntime> {
+  const runtime = await loadSourceRuntime(sourceId);
+
+  return { runtime, runner: createRuleRunner(runtime) };
 }
 
 export interface SourceCatalogPreview {
@@ -36,28 +40,36 @@ export async function loadSourceCatalog(
   bookUrl: string,
 ): Promise<SourceCatalogPreview> {
   let requestUrl = bookUrl;
+  let preview: PreviewRuntime | null = null;
 
   try {
-    const config = await loadSourceConfig(sourceId);
-    const detailResponse = await requestText(bookUrl, { headers: config.header });
-    const detail = parseBookDetail(detailResponse.text, config, detailResponse.url);
+    preview = await loadPreviewRuntime(sourceId);
+    const { runner } = preview;
+    const config = preview.runtime.config;
+    const context = { runner };
+    const detailResponse = await requestSourceContent(bookUrl, { headers: config.header });
+    const detail = await parseBookDetail(detailResponse.text, config, detailResponse.url, context);
 
     const tocUrl = detail.tocUrl
-      ? resolveUrl(detailResponse.url, detail.tocUrl)
+      ? resolveRuleUrl(detailResponse.url, detail.tocUrl)
       : detailResponse.url;
     requestUrl = tocUrl;
 
     const tocHtml =
       tocUrl === detailResponse.url
         ? detailResponse.text
-        : (await requestText(tocUrl, { headers: config.header })).text;
+        : (await requestSourceContent(tocUrl, { headers: config.header })).text;
 
-    const chapters = parseCatalog(tocHtml, config, tocUrl);
+    const chapters = await parseCatalog(tocHtml, config, tocUrl, context);
+    const chapterCount = chapters.filter((chapter) => !chapter.isVolume).length;
 
     await appendSourceDebugLog({
       sourceId,
-      level: 'info',
-      message: `详情与目录解析成功：${detail.name ?? '未命名'}，共 ${chapters.length} 章`,
+      level: chapterCount > 0 ? 'info' : 'warn',
+      message:
+        chapterCount > 0
+          ? `详情与目录解析成功：${detail.name ?? '未命名'}，共 ${chapterCount} 章`
+          : `详情解析成功，目录为空：${detail.name ?? '未命名'}`,
       detail: tocUrl,
     }).catch(() => undefined);
 
@@ -73,6 +85,10 @@ export async function loadSourceCatalog(
     }).catch(() => undefined);
 
     throw error instanceof AppError ? error : new AppError('UNKNOWN', message, error);
+  } finally {
+    if (preview) {
+      await flushSourceRuntime(preview.runtime).catch(() => undefined);
+    }
   }
 }
 
@@ -85,10 +101,16 @@ export async function loadSourceContent(
   sourceId: string,
   chapterUrl: string,
 ): Promise<SourceContentPreview> {
+  let preview: PreviewRuntime | null = null;
+
   try {
-    const config = await loadSourceConfig(sourceId);
-    const response = await requestText(chapterUrl, { headers: config.header });
-    const text = parseContent(response.text, config, response.url);
+    preview = await loadPreviewRuntime(sourceId);
+    const response = await requestSourceContent(chapterUrl, {
+      headers: preview.runtime.config.header,
+    });
+    const text = await parseContent(response.text, preview.runtime.config, response.url, {
+      runner: preview.runner,
+    });
 
     await appendSourceDebugLog({
       sourceId,
@@ -109,5 +131,9 @@ export async function loadSourceContent(
     }).catch(() => undefined);
 
     throw error instanceof AppError ? error : new AppError('UNKNOWN', message, error);
+  } finally {
+    if (preview) {
+      await flushSourceRuntime(preview.runtime).catch(() => undefined);
+    }
   }
 }

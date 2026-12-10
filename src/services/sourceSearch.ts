@@ -1,4 +1,4 @@
-import { requestText } from '@/engine/network/client';
+import { requestSourceContent } from '@/engine/legado-js/transport';
 import {
   buildSearchRequest,
   parseSearchResults,
@@ -6,6 +6,7 @@ import {
   type SourceSearchBook,
 } from '@/engine/source/legadoSearch';
 import { loadSources } from '@/services/bookSources';
+import { createRuleRunner, createSourceRuntime, flushSourceRuntime, type SourceRuntime } from '@/services/sourceScript';
 import { appendSourceDebugLog } from '@/services/sourceDebugLogs';
 import { AppError, getErrorMessage } from '@/utils/errors';
 
@@ -150,16 +151,19 @@ export async function searchAcrossSources(
       }
 
       const startedAt = Date.now();
+      let runtime: SourceRuntime | null = null;
 
       try {
+        runtime = await createSourceRuntime(source);
+        const runner = createRuleRunner(runtime);
         const config = readLegadoSearchConfig(source.rawConfig);
-        const request = buildSearchRequest(source.url, config, trimmed);
-        const response = await requestText(request.url, {
+        const request = await buildSearchRequest(source.url, config, trimmed, runner);
+        const response = await requestSourceContent(request.url, {
           method: request.method,
           headers: request.headers,
           body: request.body,
         });
-        const books = parseSearchResults(response.text, config, response.url);
+        const books = await parseSearchResults(response.text, config, response.url, runner);
 
         groups[index] = {
           sourceId: source.id,
@@ -188,6 +192,10 @@ export async function searchAcrossSources(
           detail: source.url,
         }).catch(() => undefined);
       } finally {
+        if (runtime) {
+          await flushSourceRuntime(runtime).catch(() => undefined);
+        }
+
         done += 1;
         onProgress?.(done, sources.length);
       }

@@ -108,6 +108,9 @@ function RootNavigator() {
         <Stack.Screen name="source/groups" />
         <Stack.Screen name="source/order" />
         <Stack.Screen name="source/test/[id]" />
+        <Stack.Screen name="source/login/[id]" />
+        <Stack.Screen name="source/explore/[id]" />
+        <Stack.Screen name="source/logs/[id]" />
         <Stack.Screen name="source/preview" />
         <Stack.Screen name="source/edit/[id]" />
       </Stack>

@@ -44,3 +44,6 @@ example
 
 # 本地文档，不纳入版本控制
 docs/
+
+# Snow 工作区配置
+.snow/

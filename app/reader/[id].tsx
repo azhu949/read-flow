@@ -25,10 +25,12 @@ import {
   View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { SvgUri, SvgXml } from 'react-native-svg';
 
 import { AppText } from '@/components/ui/AppText';
 import { Chip } from '@/components/ui/Chip';
 import { ProgressBar } from '@/components/ui/ProgressBar';
+import { ReviewSheet } from '@/components/ui/ReviewSheet';
 import { SegmentedControl } from '@/components/ui/SegmentedControl';
 import type { Bookmark } from '@/domain';
 import { formatChapterContent } from '@/features/reader/utils/formatChapter';
@@ -91,6 +93,7 @@ export default function ReaderScreen() {
   } | null>(null);
   const [sessionToken, setSessionToken] = useState(0);
   const [contentToken, setContentToken] = useState(0);
+  const [reviewUrl, setReviewUrl] = useState<string | null>(null);
   const [catalogOpen, setCatalogOpen] = useState(false);
   const [catalogTab, setCatalogTab] = useState<'catalog' | 'bookmarks'>('catalog');
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -283,7 +286,7 @@ export default function ReaderScreen() {
         totalChapters: current.chapters.length,
       }).catch(() => undefined);
     }
-  }, []);
+  }, [setCatalogOpen, setChapterIndex]);
 
   const handleToggleBookmark = useCallback(async () => {
     if (!session || !currentChapter || bookmarkBusy) {
@@ -302,7 +305,13 @@ export default function ReaderScreen() {
           ),
         }));
       } else {
-        const excerpt = contentText ? contentText.replace(/\s+/g, ' ').trim().slice(0, 60) : null;
+        const excerpt = contentText
+          ? contentText
+              .replace(/\{\{[^}]*\}\}/g, ' ')
+              .replace(/\s+/g, ' ')
+              .trim()
+              .slice(0, 60) || null
+          : null;
         const created = await addChapterBookmark({
           bookId,
           chapterId: currentChapter.id,
@@ -472,16 +481,85 @@ export default function ReaderScreen() {
               {formatted.title}
             </AppText>
 
-            <AppText
-              style={{
-                color: palette.text,
-                fontSize,
-                lineHeight: fontSize * lineHeight,
-                marginTop: theme.spacing.lg,
-              }}
-            >
-              {formatted.body}
-            </AppText>
+            {formatted.blocks.some((block) => block.bubbles.length > 0) ? (
+              <View style={{ marginTop: theme.spacing.lg }}>
+                {formatted.blocks.map((block, index) => (
+                  <View
+                    key={`${index}-${block.bubbles.length}`}
+                    style={{
+                      marginTop: index === 0 ? 0 : theme.spacing.xs,
+                      flexDirection: 'row',
+                      flexWrap: 'wrap',
+                      alignItems: 'flex-end',
+                    }}
+                  >
+                    {block.text ? (
+                      <AppText
+                        style={{
+                          color: palette.text,
+                          fontSize,
+                          lineHeight: fontSize * lineHeight,
+                          flexShrink: 1,
+                        }}
+                      >
+                        {block.text}
+                      </AppText>
+                    ) : null}
+
+                    {block.bubbles.map((bubble, bubbleIndex) => (
+                      <Pressable
+                        key={`${bubbleIndex}-${bubble.url}`}
+                        onPress={() => {
+                          if (/^https?:\/\//i.test(bubble.url)) {
+                            setReviewUrl(bubble.url);
+                          }
+                        }}
+                        hitSlop={6}
+                        accessibilityLabel={bubble.label}
+                        style={{ marginLeft: 4, marginBottom: 2 }}
+                      >
+                        {bubble.kind === 'chapter' ? (
+                          bubble.image ? (
+                            <SvgUri uri={bubble.image} width={110} height={33} />
+                          ) : (
+                            <AppText
+                              style={{
+                                color: palette.mutedText,
+                                fontSize: Math.max(fontSize - 4, 11),
+                              }}
+                            >
+                              本章说
+                            </AppText>
+                          )
+                        ) : bubble.svg ? (
+                          <SvgXml xml={bubble.svg} width={fontSize + 6} height={fontSize + 6} />
+                        ) : (
+                          <AppText
+                            style={{
+                              color: palette.mutedText,
+                              fontSize: Math.max(fontSize - 4, 11),
+                            }}
+                          >
+                            段评
+                          </AppText>
+                        )}
+                      </Pressable>
+                    ))}
+                  </View>
+                ))}
+              </View>
+            ) : (
+              <AppText
+                style={{
+                  color: palette.text,
+                  fontSize,
+                  lineHeight: fontSize * lineHeight,
+                  marginTop: theme.spacing.lg,
+                }}
+              >
+                {formatted.body}
+              </AppText>
+            )}
           </View>
         ) : contentError ? (
           <View style={[styles.centered, { paddingVertical: theme.spacing.huge }]}>
@@ -505,6 +583,8 @@ export default function ReaderScreen() {
           </View>
         )}
       </ScrollView>
+
+      <ReviewSheet url={reviewUrl} onClose={() => setReviewUrl(null)} />
 
       <View
         style={[

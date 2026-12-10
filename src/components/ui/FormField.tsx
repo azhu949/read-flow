@@ -13,6 +13,9 @@ interface FormFieldProps {
   autoCapitalize?: TextInputProps['autoCapitalize'];
   autoCorrect?: boolean;
   multiline?: boolean;
+  secureTextEntry?: boolean;
+  /** 结束编辑时触发，设置项用它提交取值 */
+  onEndEditing?: () => void;
 }
 
 /**
@@ -28,6 +31,8 @@ export function FormField({
   autoCapitalize = 'sentences',
   autoCorrect = false,
   multiline = false,
+  secureTextEntry = false,
+  onEndEditing,
 }: FormFieldProps) {
   const theme = useAppTheme();
 
@@ -51,12 +56,14 @@ export function FormField({
         <TextInput
           value={value}
           onChangeText={onChangeText}
+          onEndEditing={onEndEditing}
           placeholder={placeholder}
           placeholderTextColor={theme.colors.tertiaryLabel}
           keyboardType={keyboardType}
           autoCapitalize={autoCapitalize}
           autoCorrect={autoCorrect}
           multiline={multiline}
+          secureTextEntry={secureTextEntry}
           style={[
             styles.input,
             {

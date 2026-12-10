@@ -1,5 +1,6 @@
+import { Image } from 'expo-image';
 import { useLocalSearchParams, useRouter } from 'expo-router';
-import { ChevronLeft, ChevronRight, Plus, Server, X } from 'lucide-react-native';
+import { BookOpen, ChevronLeft, ChevronRight, ListTree, Plus, Server, X } from 'lucide-react-native';
 import { useCallback, useEffect, useState } from 'react';
 import {
   ActivityIndicator,
@@ -18,7 +19,9 @@ import { IconButton } from '@/components/ui/IconButton';
 import { ListRow } from '@/components/ui/ListRow';
 import { Screen } from '@/components/ui/Screen';
 import type { SourceChapter } from '@/engine/source/legadoBook';
-import { addOnlineBook } from '@/services/onlineBook';
+import { BookCover } from '@/features/bookshelf/components/BookCover';
+import { coverToneIndex } from '@/features/bookshelf/utils/coverTone';
+import { addOnlineBook, findShelfBookId } from '@/services/onlineBook';
 import {
   loadSourceCatalog,
   loadSourceContent,
@@ -31,7 +34,7 @@ import { getErrorMessage } from '@/utils/errors';
 const MAX_VISIBLE_CHAPTERS = 200;
 
 /**
- * 书源预览。
+ * 书源书籍详情。
  *
  * 从搜索结果进入，抓取详情页与目录，点击章节后按需请求正文，
  * 用于验证 ruleBookInfo / ruleToc / ruleContent 的配置。
@@ -59,6 +62,8 @@ export default function SourcePreviewScreen() {
   const [contentText, setContentText] = useState('');
   const [contentTitle, setContentTitle] = useState('');
   const [adding, setAdding] = useState(false);
+  const [shelfBookId, setShelfBookId] = useState<string | null>(null);
+  const [failedCoverUrl, setFailedCoverUrl] = useState<string | null>(null);
 
   useEffect(() => {
     if (missingParams) {
@@ -85,6 +90,26 @@ export default function SourcePreviewScreen() {
         setError(getErrorMessage(loadError));
         setStatus('error');
       });
+
+    return () => {
+      active = false;
+    };
+  }, [bookUrl, missingParams, reloadToken, sourceId]);
+
+  useEffect(() => {
+    if (missingParams) {
+      return;
+    }
+
+    let active = true;
+
+    findShelfBookId(sourceId, bookUrl)
+      .then((bookId) => {
+        if (active) {
+          setShelfBookId(bookId);
+        }
+      })
+      .catch(() => undefined);
 
     return () => {
       active = false;
@@ -129,6 +154,8 @@ export default function SourcePreviewScreen() {
   const data = preview?.bookUrl === bookUrl ? preview.data : null;
   const detail = data?.detail ?? null;
   const chapters = data?.chapters ?? [];
+  const chapterCount = chapters.filter((chapter) => !chapter.isVolume).length;
+  const coverUrl = detail?.coverUrl ?? null;
   const handleAddToShelf = useCallback(async () => {
     if (adding || !detail) {
       return;
@@ -142,6 +169,8 @@ export default function SourcePreviewScreen() {
         bookUrl,
         title: detail.name ?? initialTitle,
       });
+
+      setShelfBookId(result.bookId);
 
       Alert.alert(
         result.existed ? '已在书架' : '已加入书架',
@@ -171,7 +200,7 @@ export default function SourcePreviewScreen() {
     <Screen scroll>
       <View style={[styles.header, { paddingTop: theme.spacing.sm }]}>
         <IconButton icon={ChevronLeft} label="返回" onPress={goBack} />
-        <AppText variant="headline">书源预览</AppText>
+        <AppText variant="headline">书籍详情</AppText>
         <View style={styles.headerSpacer} />
       </View>
 
@@ -180,7 +209,7 @@ export default function SourcePreviewScreen() {
       ) : status === 'error' ? (
         <EmptyState
           icon={Server}
-          title="预览失败"
+          title="详情加载失败"
           description={error ?? '请稍后重试'}
           actionLabel="重试"
           onActionPress={retry}
@@ -194,28 +223,68 @@ export default function SourcePreviewScreen() {
         </View>
       ) : (
         <>
-          <AppText variant="title2" numberOfLines={2} style={styles.title}>
-            {detail?.name ?? initialTitle}
-          </AppText>
+          <View style={[styles.hero, { marginTop: theme.spacing.lg }]}>
+            {coverUrl && coverUrl !== failedCoverUrl ? (
+              <Image
+                source={{ uri: coverUrl }}
+                style={[styles.cover, { borderRadius: theme.radius.sm }]}
+                contentFit="cover"
+                transition={150}
+                onError={() => setFailedCoverUrl(coverUrl)}
+              />
+            ) : (
+              <BookCover
+                title={detail?.name ?? initialTitle}
+                author={detail?.author ?? undefined}
+                toneIndex={coverToneIndex(bookUrl, theme.coverTones.length)}
+                width={96}
+                height={132}
+                borderRadius={theme.radius.sm}
+              />
+            )}
 
-          <AppText variant="footnote" color="secondaryLabel" style={styles.centered}>
-            {[detail?.author, detail?.kind].filter((value) => Boolean(value)).join(' · ') ||
-              '未知作者'}
-          </AppText>
+            <View style={styles.heroInfo}>
+              <AppText variant="title2" numberOfLines={2}>
+                {detail?.name ?? initialTitle}
+              </AppText>
 
-          <Card padded={false} style={{ marginTop: theme.spacing.md }}>
-            <ListRow
-              icon={Plus}
-              title={adding ? '正在加入书架' : '加入书架'}
-              subtitle="保存目录，阅读时按需加载正文"
-              onPress={adding ? undefined : handleAddToShelf}
-            />
-          </Card>
+              <AppText variant="footnote" color="secondaryLabel" numberOfLines={1}>
+                {[detail?.author, detail?.kind].filter((value) => Boolean(value)).join(' · ') ||
+                  '未知作者'}
+              </AppText>
 
-          <Card padded={false} style={{ marginTop: theme.spacing.xl }}>
-            <InfoRow label="章节数" value={`${chapters.length} 章`} showDivider />
-            <InfoRow label="最新章节" value={detail?.lastChapter ?? '未知'} showDivider />
-            <InfoRow label="目录地址" value={data.requestUrl} />
+              <AppText variant="footnote" color="tertiaryLabel">
+                {[`${chapterCount} 章`, detail?.wordCount ? `${detail.wordCount} 字` : '']
+                  .filter((value) => Boolean(value))
+                  .join(' · ')}
+              </AppText>
+
+              {detail?.lastChapter ? (
+                <AppText variant="caption1" color="secondaryLabel" numberOfLines={2}>
+                  最新：{detail.lastChapter}
+                </AppText>
+              ) : null}
+            </View>
+          </View>
+
+          <Card padded={false} style={{ marginTop: theme.spacing.lg }}>
+            {shelfBookId ? (
+              <ListRow
+                icon={BookOpen}
+                title="已在书架"
+                subtitle="点击打开书籍"
+                onPress={() => {
+                  router.push({ pathname: '/book/[id]', params: { id: shelfBookId } });
+                }}
+              />
+            ) : (
+              <ListRow
+                icon={Plus}
+                title={adding ? '正在加入书架' : '加入书架'}
+                subtitle="保存目录，阅读时按需加载正文"
+                onPress={adding ? undefined : handleAddToShelf}
+              />
+            )}
           </Card>
 
           {detail?.intro ? (
@@ -230,38 +299,78 @@ export default function SourcePreviewScreen() {
             <View style={styles.sectionHeader}>
               <AppText variant="headline">目录</AppText>
               <AppText variant="caption1" color="secondaryLabel">
-                共 {chapters.length} 章
+                共 {chapterCount} 章
               </AppText>
             </View>
 
-            <Card padded={false} style={{ marginTop: theme.spacing.md }}>
-              {visibleChapters.map((chapter, index) => (
-                <Pressable
-                  key={`${chapter.url}-${index}`}
-                  onPress={() => {
-                    void openChapter(chapter);
-                  }}
-                  accessibilityRole="button"
-                  accessibilityLabel={`预览章节 ${chapter.name}`}
-                  style={({ pressed }) => [
-                    styles.chapterRow,
-                    {
-                      paddingHorizontal: theme.layout.cardPadding,
-                      borderBottomWidth:
-                        index < visibleChapters.length - 1 ? theme.layout.hairline : 0,
-                      borderBottomColor: theme.colors.separator,
-                      backgroundColor: pressed ? theme.colors.fill : 'transparent',
-                    },
-                  ]}
-                >
-                  <AppText variant="body" numberOfLines={1} style={styles.chapterName}>
-                    {chapter.name}
-                  </AppText>
+            {visibleChapters.length === 0 ? (
+              <EmptyState
+                icon={ListTree}
+                title="没有解析到章节"
+                description="书源目录规则没有返回章节，详情仍可查看"
+              />
+            ) : (
+              <Card padded={false} style={{ marginTop: theme.spacing.md }}>
+                {visibleChapters.map((chapter, index) => {
+                  const showDivider = index < visibleChapters.length - 1;
 
-                  <ChevronRight size={16} strokeWidth={2.2} color={theme.colors.tertiaryLabel} />
-                </Pressable>
-              ))}
-            </Card>
+                  if (chapter.isVolume) {
+                    return (
+                      <View
+                        key={`volume-${chapter.name}-${index}`}
+                        style={[
+                          styles.volumeRow,
+                          {
+                            paddingHorizontal: theme.layout.cardPadding,
+                            borderBottomWidth: showDivider ? theme.layout.hairline : 0,
+                            borderBottomColor: theme.colors.separator,
+                            backgroundColor: theme.colors.fill,
+                          },
+                        ]}
+                      >
+                        <AppText variant="subheadline" color="secondaryLabel" numberOfLines={1}>
+                          {chapter.name}
+                        </AppText>
+                      </View>
+                    );
+                  }
+
+                  return (
+                    <Pressable
+                      key={`${chapter.url}-${index}`}
+                      onPress={() => {
+                        void openChapter(chapter);
+                      }}
+                      accessibilityRole="button"
+                      accessibilityLabel={`预览章节 ${chapter.name}`}
+                      style={({ pressed }) => [
+                        styles.chapterRow,
+                        {
+                          paddingHorizontal: theme.layout.cardPadding,
+                          borderBottomWidth: showDivider ? theme.layout.hairline : 0,
+                          borderBottomColor: theme.colors.separator,
+                          backgroundColor: pressed ? theme.colors.fill : 'transparent',
+                        },
+                      ]}
+                    >
+                      <View style={styles.chapterText}>
+                        <AppText variant="body" numberOfLines={1}>
+                          {chapter.name}
+                        </AppText>
+
+                        {chapter.volume || chapter.updateTime ? (
+                          <AppText variant="caption2" color="tertiaryLabel" numberOfLines={1}>
+                            {[chapter.volume, chapter.updateTime].filter(Boolean).join(' · ')}
+                          </AppText>
+                        ) : null}
+                      </View>
+
+                      <ChevronRight size={16} strokeWidth={2.2} color={theme.colors.tertiaryLabel} />
+                    </Pressable>
+                  );
+                })}
+              </Card>
+            )}
 
             {chapters.length > MAX_VISIBLE_CHAPTERS ? (
               <AppText
@@ -269,7 +378,7 @@ export default function SourcePreviewScreen() {
                 color="tertiaryLabel"
                 style={{ marginTop: theme.spacing.sm, textAlign: 'center' }}
               >
-                仅展示前 {MAX_VISIBLE_CHAPTERS} 章
+                仅展示前 {MAX_VISIBLE_CHAPTERS} 条目录
               </AppText>
             ) : null}
           </View>
@@ -335,40 +444,6 @@ export default function SourcePreviewScreen() {
   );
 }
 
-function InfoRow({
-  label,
-  value,
-  showDivider = false,
-}: {
-  label: string;
-  value: string;
-  showDivider?: boolean;
-}) {
-  const theme = useAppTheme();
-
-  return (
-    <View
-      style={[
-        styles.infoRow,
-        {
-          paddingVertical: theme.spacing.md,
-          paddingHorizontal: theme.layout.cardPadding,
-          borderBottomWidth: showDivider ? theme.layout.hairline : 0,
-          borderBottomColor: theme.colors.separator,
-        },
-      ]}
-    >
-      <AppText variant="body" color="secondaryLabel">
-        {label}
-      </AppText>
-
-      <AppText variant="body" numberOfLines={1} style={styles.infoValue}>
-        {value}
-      </AppText>
-    </View>
-  );
-}
-
 const styles = StyleSheet.create({
   header: {
     flexDirection: 'row',
@@ -382,13 +457,22 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 8,
   },
-  title: {
-    marginTop: 16,
-    textAlign: 'center',
+  hero: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 16,
   },
-  centered: {
-    marginTop: 4,
-    textAlign: 'center',
+  cover: {
+    width: 96,
+    height: 132,
+  },
+  heroInfo: {
+    flex: 1,
+    gap: 6,
+  },
+  volumeRow: {
+    minHeight: 40,
+    justifyContent: 'center',
   },
   sectionHeader: {
     flexDirection: 'row',
@@ -401,17 +485,9 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 12,
   },
-  chapterName: {
+  chapterText: {
     flex: 1,
-  },
-  infoRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 12,
-  },
-  infoValue: {
-    flexShrink: 1,
+    gap: 2,
   },
   modalHeader: {
     flexDirection: 'row',

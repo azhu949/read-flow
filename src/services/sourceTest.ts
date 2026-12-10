@@ -1,4 +1,4 @@
-import { requestText } from '@/engine/network/client';
+import { requestSourceContent } from '@/engine/legado-js/transport';
 import {
   buildSearchRequest,
   parseSearchResults,
@@ -6,6 +6,7 @@ import {
   type SourceSearchBook,
 } from '@/engine/source/legadoSearch';
 import { loadBookSource, recordSourceError } from '@/services/bookSources';
+import { createRuleRunner, flushSourceRuntime, loadSourceRuntime, type SourceRuntime } from '@/services/sourceScript';
 import { appendSourceDebugLog } from '@/services/sourceDebugLogs';
 import { AppError, getErrorMessage } from '@/utils/errors';
 
@@ -39,22 +40,25 @@ export async function testSourceSearch(
   const startedAt = Date.now();
   let sourceName = '';
   let requestUrl = '';
+  let runtime: SourceRuntime | null = null;
 
   try {
     const { source } = await loadBookSource(sourceId);
     sourceName = source.name;
 
+    runtime = await loadSourceRuntime(sourceId);
+    const runner = createRuleRunner(runtime);
     const config = readLegadoSearchConfig(source.rawConfig);
-    const request = buildSearchRequest(source.url, config, trimmed);
+    const request = await buildSearchRequest(source.url, config, trimmed, runner);
     requestUrl = request.url;
 
-    const response = await requestText(request.url, {
+    const response = await requestSourceContent(request.url, {
       method: request.method,
       headers: request.headers,
       body: request.body,
     });
 
-    const books = parseSearchResults(response.text, config, response.url);
+    const books = await parseSearchResults(response.text, config, response.url, runner);
     const elapsedMs = Date.now() - startedAt;
 
     await recordSourceError(sourceId, null).catch(() => undefined);
@@ -86,5 +90,9 @@ export async function testSourceSearch(
     }).catch(() => undefined);
 
     throw error instanceof AppError ? error : new AppError('UNKNOWN', message, error);
+  } finally {
+    if (runtime) {
+      await flushSourceRuntime(runtime).catch(() => undefined);
+    }
   }
 }

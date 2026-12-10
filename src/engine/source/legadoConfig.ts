@@ -12,9 +12,22 @@ export interface LegadoSourceConfig {
   charset: string | null;
   searchUrl: string;
   ruleSearch: Record<string, string>;
+  ruleExplore: Record<string, string>;
   ruleBookInfo: Record<string, string>;
   ruleToc: Record<string, string>;
   ruleContent: Record<string, string>;
+  /** 书源公共函数库，脚本规则会先加载它 */
+  jsLib: string;
+  /** 登录 JS 或登录说明，存在时说明书源支持登录 */
+  loginUrl: string;
+  /** 登录界面定义，JSON 字符串或数组 */
+  loginUi: string;
+  /** 登录状态检查脚本 */
+  loginCheckJs: string;
+  /** 发现页地址，可能同样包含脚本 */
+  exploreUrl: string;
+  /** 是否启用书源自己的 Cookie 管理 */
+  enabledCookieJar: boolean;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -85,8 +98,28 @@ export function readLegadoSourceConfig(rawConfig: string): LegadoSourceConfig {
         : null,
     searchUrl: typeof parsed.searchUrl === 'string' ? parsed.searchUrl : '',
     ruleSearch: readRuleSet(parsed.ruleSearch),
+    ruleExplore: readRuleSet(parsed.ruleExplore),
     ruleBookInfo: readRuleSet(parsed.ruleBookInfo),
     ruleToc: readRuleSet(parsed.ruleToc),
     ruleContent: readRuleSet(parsed.ruleContent),
+    jsLib: typeof parsed.jsLib === 'string' ? parsed.jsLib : '',
+    loginUrl: typeof parsed.loginUrl === 'string' ? parsed.loginUrl : '',
+    loginUi: readLoginUi(parsed.loginUi),
+    loginCheckJs: typeof parsed.loginCheckJs === 'string' ? parsed.loginCheckJs : '',
+    exploreUrl: typeof parsed.exploreUrl === 'string' ? parsed.exploreUrl : '',
+    enabledCookieJar: parsed.enabledCookieJar !== false,
   };
+}
+
+/** loginUi 在不同导出里可能是数组、JSON 字符串或空字符串，统一保留原文 */
+function readLoginUi(value: unknown): string {
+  if (typeof value === 'string') {
+    return value.trim();
+  }
+
+  if (Array.isArray(value) || isRecord(value)) {
+    return JSON.stringify(value);
+  }
+
+  return '';
 }

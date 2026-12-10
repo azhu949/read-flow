@@ -125,7 +125,7 @@ export function selectItems(content: string, rule: string): RuleItem[] {
 }
 
 /** 在单个条目上执行字段规则 */
-export function extractField(item: RuleItem, rule: string, baseUrl?: string): string | null {
+function extractFieldRaw(item: RuleItem, rule: string, baseUrl?: string): string | null {
   const value = rule.trim();
 
   if (!value) {
@@ -179,7 +179,7 @@ export function extractField(item: RuleItem, rule: string, baseUrl?: string): st
 }
 
 /** 对整段文本执行规则，返回全部取值 */
-export function extractAll(content: string, rule: string, baseUrl?: string): string[] {
+function extractAllRaw(content: string, rule: string, baseUrl?: string): string[] {
   const value = rule.trim();
 
   if (!value) {
@@ -215,6 +215,78 @@ export function extractAll(content: string, rule: string, baseUrl?: string): str
   return pickNodes(selectNodes(parseHtml(content), chain.selector), chain.index, chain.reverse)
     .map((node) => textOf(node))
     .filter((text) => text.length > 0);
+}
+
+export interface CleanRule {
+  pattern: string;
+  replacement: string;
+}
+
+/**
+ * 拆分规则末尾的净化段：`规则##正则##替换`。
+ *
+ * Legado 用这种写法清理书名里的别名、站点后缀等噪音，
+ * 替换内容为空表示删除匹配内容。
+ */
+export function splitCleanRule(rule: string): { rule: string; cleans: CleanRule[] } {
+  const index = rule.indexOf('##');
+
+  if (index < 0) {
+    return { rule, cleans: [] };
+  }
+
+  const base = rule.slice(0, index).trim();
+  const segments = rule.slice(index + 2).split('##');
+  const cleans: CleanRule[] = [];
+
+  for (let position = 0; position + 1 < segments.length; position += 2) {
+    const pattern = segments[position] ?? '';
+    const replacement = segments[position + 1] ?? '';
+
+    if (pattern.trim()) {
+      cleans.push({ pattern, replacement });
+    }
+  }
+
+  return { rule: base || rule, cleans };
+}
+
+export function applyCleanRules(text: string, cleans: readonly CleanRule[]): string {
+  let result = text;
+
+  cleans.forEach(({ pattern, replacement }) => {
+    try {
+      result = result.replace(new RegExp(pattern, 'g'), replacement);
+    } catch {
+      // 非法正则跳过，不影响其余规则
+    }
+  });
+
+  return result;
+}
+
+/** 在单个条目上执行字段规则，支持 ##正则## 净化 */
+export function extractField(item: RuleItem, rule: string, baseUrl?: string): string | null {
+  const cleaned = splitCleanRule(rule);
+  const value = extractFieldRaw(item, cleaned.rule, baseUrl);
+
+  if (value === null) {
+    return null;
+  }
+
+  return cleaned.cleans.length > 0 ? applyCleanRules(value, cleaned.cleans) : value;
+}
+
+/** 对整段文本执行规则，返回全部取值，支持 ##正则## 净化 */
+export function extractAll(content: string, rule: string, baseUrl?: string): string[] {
+  const cleaned = splitCleanRule(rule);
+  const values = extractAllRaw(content, cleaned.rule, baseUrl);
+
+  if (cleaned.cleans.length === 0) {
+    return values;
+  }
+
+  return values.map((value) => applyCleanRules(value, cleaned.cleans));
 }
 
 export function extractFirst(content: string, rule: string, baseUrl?: string): string | null {

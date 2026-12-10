@@ -1,5 +1,5 @@
 import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
-import { ChevronLeft, Pencil, Search, Server } from 'lucide-react-native';
+import { ChevronLeft, Compass, LogIn, Pencil, ScrollText, Search, Server } from 'lucide-react-native';
 import { useCallback, useMemo, useState } from 'react';
 import { ActivityIndicator, Alert, Platform, StyleSheet, Switch, View } from 'react-native';
 
@@ -151,6 +151,32 @@ export default function SourceDetailScreen() {
                 subtitle="用关键词验证搜索地址与规则是否可用"
                 onPress={() =>
                   router.push({ pathname: '/source/test/[id]', params: { id: sourceId } })
+                }
+              />
+              <ListRow
+                icon={LogIn}
+                title="登录书源"
+                subtitle="按书源的登录界面填写账号，登录后自动保存凭证"
+                onPress={() =>
+                  router.push({ pathname: '/source/login/[id]', params: { id: sourceId } })
+                }
+                showDivider
+              />
+              <ListRow
+                icon={Compass}
+                title="浏览发现页"
+                subtitle="执行书源的发现页脚本，按分类查看书籍"
+                onPress={() =>
+                  router.push({ pathname: '/source/explore/[id]', params: { id: sourceId } })
+                }
+                showDivider
+              />
+              <ListRow
+                icon={ScrollText}
+                title="书源日志"
+                subtitle="查看请求、登录与解析过程记录"
+                onPress={() =>
+                  router.push({ pathname: '/source/logs/[id]', params: { id: sourceId } })
                 }
               />
             </Card>
