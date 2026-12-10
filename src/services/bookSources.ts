@@ -512,3 +512,82 @@ export async function deleteSources(ids: string[]): Promise<void> {
     throw toAppError(error, 'DATABASE_QUERY_FAILED', '删除书源失败');
   }
 }
+
+export interface SourceOrderData {
+  sources: BookSource[];
+  groups: BookSourceGroup[];
+}
+
+/**
+ * 读取用于手动排序的书源列表。
+ *
+ * 列表按 weight 倒序展示，但导入的书源 weight 通常全为 0，
+ * 这种情况下先按当前顺序写入严格递减的连续权重，后续交换才有意义。
+ */
+export async function loadSourceOrder(): Promise<SourceOrderData> {
+  try {
+    const db = await getDatabase();
+    const repositories = createRepositories(db);
+    const [sources, groups] = await Promise.all([
+      repositories.sources.list({ limit: 10000 }),
+      repositories.sources.listGroups(),
+    ]);
+
+    const ordered = sources.every((source, index) => {
+      const previous = sources[index - 1];
+      return index === 0 || (previous !== undefined && previous.weight > source.weight);
+    });
+
+    if (ordered) {
+      return { sources, groups };
+    }
+
+    const total = sources.length;
+
+    await db.withTransactionAsync(async () => {
+      for (let index = 0; index < sources.length; index += 1) {
+        const source = sources[index];
+
+        if (!source) {
+          continue;
+        }
+
+        await db.runAsync('UPDATE book_sources SET weight = ? WHERE id = ?', [
+          total - index,
+          source.id,
+        ]);
+      }
+    });
+
+    return {
+      sources: sources.map((source, index) => ({ ...source, weight: total - index })),
+      groups,
+    };
+  } catch (error) {
+    throw toAppError(error, 'DATABASE_QUERY_FAILED', '读取书源排序失败');
+  }
+}
+
+/** 批量写入书源权重，用于手动排序 */
+export async function updateSourceWeights(
+  entries: readonly { id: string; weight: number }[],
+): Promise<void> {
+  if (entries.length === 0) {
+    return;
+  }
+
+  try {
+    const db = await getDatabase();
+
+    await db.withTransactionAsync(async () => {
+      for (const entry of entries) {
+        await db.runAsync('UPDATE book_sources SET weight = ? WHERE id = ?', [
+          entry.weight,
+          entry.id,
+        ]);
+      }
+    });
+  } catch (error) {
+    throw toAppError(error, 'DATABASE_QUERY_FAILED', '保存书源排序失败');
+  }
+}

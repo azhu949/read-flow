@@ -3,6 +3,7 @@ import { File, Paths } from 'expo-file-system';
 import { useRouter } from 'expo-router';
 import * as Sharing from 'expo-sharing';
 import {
+  ArrowUpDown,
   Download,
   Folder,
   Power,
@@ -480,6 +481,13 @@ export default function SourcesScreen() {
               title="分组管理"
               subtitle="新建、重命名或删除书源分组"
               onPress={() => router.push('/source/groups')}
+              showDivider
+            />
+            <ListRow
+              icon={ArrowUpDown}
+              title="排序管理"
+              subtitle="上下移动调整书源的优先顺序"
+              onPress={() => router.push('/source/order')}
             />
           </Card>
         </View>
