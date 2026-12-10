@@ -6,6 +6,7 @@ import { createBookSourceRepository } from './bookSourcesRepository';
 import { createChapterRepository } from './chaptersRepository';
 import { createReadingProgressRepository } from './readingProgressRepository';
 import { createSettingsRepository } from './settingsRepository';
+import { createSourceDebugLogRepository } from './sourceDebugLogsRepository';
 import type { Repositories } from './types';
 
 export * from './types';
@@ -17,6 +18,7 @@ export { createBookSourceRepository } from './bookSourcesRepository';
 export { createChapterRepository } from './chaptersRepository';
 export { createSettingsRepository } from './settingsRepository';
 export { createReadingProgressRepository } from './readingProgressRepository';
+export { createSourceDebugLogRepository } from './sourceDebugLogsRepository';
 
 /**
  * 基于同一个数据库连接创建全部仓库实例。
@@ -30,5 +32,6 @@ export function createRepositories(db: SqlDatabase): Repositories {
     settings: createSettingsRepository(db),
     progress: createReadingProgressRepository(db),
     bookmarks: createBookmarkRepository(db),
+    sourceLogs: createSourceDebugLogRepository(db),
   };
 }

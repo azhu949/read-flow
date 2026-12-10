@@ -23,6 +23,7 @@
     "expo-web-browser": "~58.1.0",
     "fflate": "^0.8.4",
     "lucide-react-native": "^1.89.0",
+    "node-html-parser": "^9.0.17",
     "react": "19.3.0",
     "react-dom": "19.3.0",
     "react-native": "0.88.2",

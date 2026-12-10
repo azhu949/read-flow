@@ -10,6 +10,7 @@ import type {
   BookSourceGroup,
   BookWithProgress,
   ReadingProgress,
+  SourceDebugLog,
 } from '@/domain';
 import type { SqlParams } from '../sqlite';
 
@@ -268,4 +269,28 @@ export function mapBookGroupRow(row: BookGroupRow): BookGroup {
 
 export function mapBookGroupToParams(group: BookGroup): SqlParams {
   return [group.id, group.name, group.sortOrder, group.createdAt, group.updatedAt];
+}
+
+export interface SourceDebugLogRow {
+  id: string;
+  source_id: string | null;
+  level: string;
+  message: string;
+  detail: string | null;
+  created_at: number;
+}
+
+export function mapSourceDebugLogRow(row: SourceDebugLogRow): SourceDebugLog {
+  return {
+    id: row.id,
+    sourceId: row.source_id,
+    level: row.level as SourceDebugLog['level'],
+    message: row.message,
+    detail: row.detail,
+    createdAt: row.created_at,
+  };
+}
+
+export function mapSourceDebugLogToParams(log: SourceDebugLog): SqlParams {
+  return [log.id, log.sourceId, log.level, log.message, log.detail, log.createdAt];
 }

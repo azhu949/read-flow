@@ -1,5 +1,5 @@
 import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
-import { ChevronLeft, Pencil, Server } from 'lucide-react-native';
+import { ChevronLeft, Pencil, Search, Server } from 'lucide-react-native';
 import { useCallback, useMemo, useState } from 'react';
 import { ActivityIndicator, Alert, Platform, StyleSheet, Switch, View } from 'react-native';
 
@@ -7,6 +7,7 @@ import { AppText } from '@/components/ui/AppText';
 import { Card } from '@/components/ui/Card';
 import { EmptyState } from '@/components/ui/EmptyState';
 import { IconButton } from '@/components/ui/IconButton';
+import { ListRow } from '@/components/ui/ListRow';
 import { Screen } from '@/components/ui/Screen';
 import { loadBookSource, updateSourceFlags, type BookSourceDetail } from '@/services/bookSources';
 import { useAppTheme } from '@/theme';
@@ -141,6 +142,19 @@ export default function SourceDetailScreen() {
             <InfoRow label="权重" value={String(source.weight)} showDivider />
             <InfoRow label="书源地址" value={source.url} />
           </Card>
+
+          <View style={{ marginTop: theme.spacing.md }}>
+            <Card padded={false}>
+              <ListRow
+                icon={Search}
+                title="测试搜索"
+                subtitle="用关键词验证搜索地址与规则是否可用"
+                onPress={() =>
+                  router.push({ pathname: '/source/test/[id]', params: { id: sourceId } })
+                }
+              />
+            </Card>
+          </View>
 
           <View style={{ marginTop: theme.spacing.md }}>
             <Card padded={false}>

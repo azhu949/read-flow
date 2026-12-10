@@ -156,3 +156,16 @@ export const appSettingSchema = z.object({
   updatedAt: z.number().int().nonnegative(),
 });
 export type AppSetting = z.infer<typeof appSettingSchema>;
+
+export const sourceDebugLogLevelSchema = z.enum(['debug', 'info', 'warn', 'error']);
+export type SourceDebugLogLevel = z.infer<typeof sourceDebugLogLevelSchema>;
+
+export const sourceDebugLogSchema = z.object({
+  id: z.string().min(1),
+  sourceId: z.string().nullable(),
+  level: sourceDebugLogLevelSchema,
+  message: z.string(),
+  detail: z.string().nullable(),
+  createdAt: z.number().int().nonnegative(),
+});
+export type SourceDebugLog = z.infer<typeof sourceDebugLogSchema>;

@@ -15,6 +15,7 @@ import type {
   BookWithProgress,
   Chapter,
   ReadingProgress,
+  SourceDebugLog,
 } from '@/domain';
 import type { BookSortKey, BookStatusFilter } from '@/types';
 import type { SqlDatabase } from '../sqlite';
@@ -115,6 +116,13 @@ export interface ChapterRepository {
   replaceChapters(bookId: string, chapters: readonly ChapterInput[]): Promise<number>;
 }
 
+export interface SourceDebugLogRepository {
+  append(log: SourceDebugLog): Promise<void>;
+  /** 按时间倒序读取某个书源的日志 */
+  listBySource(sourceId: string, limit?: number): Promise<SourceDebugLog[]>;
+  clear(sourceId: string): Promise<void>;
+}
+
 export interface Repositories {
   books: BookRepository;
   chapters: ChapterRepository;
@@ -123,6 +131,7 @@ export interface Repositories {
   settings: SettingsRepository;
   progress: ReadingProgressRepository;
   bookmarks: BookmarkRepository;
+  sourceLogs: SourceDebugLogRepository;
 }
 
 export type RepositoryFactory<T> = (db: SqlDatabase) => T;

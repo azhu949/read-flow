@@ -9,6 +9,8 @@ export type AppErrorCode =
   | 'DATABASE_QUERY_FAILED'
   | 'VALIDATION_FAILED'
   | 'NOT_FOUND'
+  | 'NETWORK_ERROR'
+  | 'RULE_UNSUPPORTED'
   | 'UNKNOWN';
 
 export class AppError extends Error {

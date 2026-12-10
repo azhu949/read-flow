@@ -591,3 +591,18 @@ export async function updateSourceWeights(
     throw toAppError(error, 'DATABASE_QUERY_FAILED', '保存书源排序失败');
   }
 }
+
+/** 记录书源最近一次解析错误，成功时传 null 清空 */
+export async function recordSourceError(sourceId: string, message: string | null): Promise<void> {
+  try {
+    const db = await getDatabase();
+    const now = Date.now();
+
+    await db.runAsync(
+      'UPDATE book_sources SET last_error = ?, last_error_at = ?, updated_at = ? WHERE id = ?',
+      [message, message ? now : null, now, sourceId],
+    );
+  } catch (error) {
+    throw toAppError(error, 'DATABASE_QUERY_FAILED', '更新书源错误状态失败');
+  }
+}
