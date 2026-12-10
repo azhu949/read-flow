@@ -66,7 +66,9 @@ export default function ProfileScreen() {
 
   const databaseSummary =
     bootstrapStatus === 'ready'
-      ? `已就绪 · ${databaseInfo?.tableCount ?? 0} 张表`
+      ? databaseInfo
+        ? `已就绪 · ${databaseInfo.tableCount} 张表`
+        : '当前平台未启用'
       : bootstrapStatus === 'error'
         ? '初始化失败'
         : '初始化中';

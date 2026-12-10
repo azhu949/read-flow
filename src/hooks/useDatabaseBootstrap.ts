@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef } from 'react';
+import { Platform } from 'react-native';
 
 import { bootstrapDatabase } from '@/services/database';
 import { useAppStore } from '@/stores/appStore';
@@ -18,6 +19,13 @@ export function useDatabaseBootstrap() {
   const run = useCallback(async () => {
     setStatus('initializing');
     setError(null);
+
+    // Web 仅用于界面布局预览，SQLite 的 WASM 实现不作为第一阶段交付目标。
+    if (Platform.OS === 'web') {
+      setDatabaseInfo(null);
+      setStatus('ready');
+      return;
+    }
 
     try {
       const result = await bootstrapDatabase();
