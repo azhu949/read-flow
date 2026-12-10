@@ -105,6 +105,7 @@ function RootNavigator() {
         <Stack.Screen name="book/[id]" />
         <Stack.Screen name="reader/[id]" />
         <Stack.Screen name="source/[id]" />
+        <Stack.Screen name="source/groups" />
         <Stack.Screen name="source/edit/[id]" />
       </Stack>
     </NavigationThemeProvider>

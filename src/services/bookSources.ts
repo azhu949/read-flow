@@ -347,3 +347,168 @@ export async function buildLegadoExport(): Promise<LegadoExportResult> {
 
   return { json: JSON.stringify(items, null, 2), count: items.length };
 }
+
+export async function createSourceGroup(name: string): Promise<BookSourceGroup> {
+  const trimmed = name.trim();
+
+  if (!trimmed) {
+    throw new AppError('VALIDATION_FAILED', '分组名称不能为空');
+  }
+
+  try {
+    return await withRepositories(async (repositories) => {
+      const duplicate = await repositories.sources.getGroupByName(trimmed);
+
+      if (duplicate) {
+        throw new AppError('VALIDATION_FAILED', '已存在同名分组');
+      }
+
+      const groups = await repositories.sources.listGroups();
+      const now = Date.now();
+      const group: BookSourceGroup = {
+        id: createId('sourcegroup'),
+        name: trimmed,
+        sortOrder: groups.length,
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      await repositories.sources.saveGroup(group);
+
+      return group;
+    });
+  } catch (error) {
+    throw toAppError(error, 'DATABASE_QUERY_FAILED', '新建分组失败');
+  }
+}
+
+export async function renameSourceGroup(id: string, name: string): Promise<BookSourceGroup> {
+  const trimmed = name.trim();
+
+  if (!trimmed) {
+    throw new AppError('VALIDATION_FAILED', '分组名称不能为空');
+  }
+
+  try {
+    return await withRepositories(async (repositories) => {
+      const groups = await repositories.sources.listGroups();
+      const group = groups.find((item) => item.id === id);
+
+      if (!group) {
+        throw new AppError('NOT_FOUND', '分组不存在');
+      }
+
+      if (groups.some((item) => item.id !== id && item.name === trimmed)) {
+        throw new AppError('VALIDATION_FAILED', '已存在同名分组');
+      }
+
+      const next: BookSourceGroup = { ...group, name: trimmed, updatedAt: Date.now() };
+      await repositories.sources.saveGroup(next);
+
+      return next;
+    });
+  } catch (error) {
+    throw toAppError(error, 'DATABASE_QUERY_FAILED', '重命名分组失败');
+  }
+}
+
+/** 删除分组，分组下的书源移动到未分组，书源本身保留 */
+export async function deleteSourceGroup(id: string): Promise<void> {
+  try {
+    const db = await getDatabase();
+    const now = Date.now();
+
+    await db.withTransactionAsync(async () => {
+      await db.runAsync(
+        'UPDATE book_sources SET group_id = NULL, updated_at = ? WHERE group_id = ?',
+        [now, id],
+      );
+      await db.runAsync('DELETE FROM book_source_groups WHERE id = ?', [id]);
+    });
+  } catch (error) {
+    throw toAppError(error, 'DATABASE_QUERY_FAILED', '删除分组失败');
+  }
+}
+
+const BATCH_SIZE = 500;
+
+function toPlaceholders(count: number): string {
+  return new Array(count).fill('?').join(', ');
+}
+
+/** 分批执行，避免单条 SQL 的参数数量超过 SQLite 上限 */
+async function forEachChunk<T>(items: T[], task: (chunk: T[]) => Promise<void>): Promise<void> {
+  for (let index = 0; index < items.length; index += BATCH_SIZE) {
+    await task(items.slice(index, index + BATCH_SIZE));
+  }
+}
+
+export async function setSourcesEnabled(ids: string[], enabled: boolean): Promise<void> {
+  if (ids.length === 0) {
+    return;
+  }
+
+  try {
+    const db = await getDatabase();
+    const now = Date.now();
+
+    await db.withTransactionAsync(async () => {
+      await forEachChunk(ids, async (chunk) => {
+        await db.runAsync(
+          `UPDATE book_sources SET enabled = ?, updated_at = ? WHERE id IN (${toPlaceholders(chunk.length)})`,
+          [enabled ? 1 : 0, now, ...chunk],
+        );
+      });
+    });
+  } catch (error) {
+    throw toAppError(error, 'DATABASE_QUERY_FAILED', '批量更新书源失败');
+  }
+}
+
+export async function moveSourcesToGroup(ids: string[], groupId: string | null): Promise<void> {
+  if (ids.length === 0) {
+    return;
+  }
+
+  try {
+    const db = await getDatabase();
+    const now = Date.now();
+
+    await db.withTransactionAsync(async () => {
+      await forEachChunk(ids, async (chunk) => {
+        await db.runAsync(
+          `UPDATE book_sources SET group_id = ?, updated_at = ? WHERE id IN (${toPlaceholders(chunk.length)})`,
+          [groupId, now, ...chunk],
+        );
+      });
+    });
+  } catch (error) {
+    throw toAppError(error, 'DATABASE_QUERY_FAILED', '移动书源分组失败');
+  }
+}
+
+export async function deleteSources(ids: string[]): Promise<void> {
+  if (ids.length === 0) {
+    return;
+  }
+
+  try {
+    const db = await getDatabase();
+    const now = Date.now();
+
+    await db.withTransactionAsync(async () => {
+      await forEachChunk(ids, async (chunk) => {
+        const placeholders = toPlaceholders(chunk.length);
+
+        // 解除书籍与书源的关联，避免留下悬空 source_id
+        await db.runAsync(
+          `UPDATE books SET source_id = NULL, updated_at = ? WHERE source_id IN (${placeholders})`,
+          [now, ...chunk],
+        );
+        await db.runAsync(`DELETE FROM book_sources WHERE id IN (${placeholders})`, chunk);
+      });
+    });
+  } catch (error) {
+    throw toAppError(error, 'DATABASE_QUERY_FAILED', '删除书源失败');
+  }
+}

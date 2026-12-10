@@ -2,22 +2,40 @@ import * as DocumentPicker from 'expo-document-picker';
 import { File, Paths } from 'expo-file-system';
 import { useRouter } from 'expo-router';
 import * as Sharing from 'expo-sharing';
-import { Download, Server, Upload } from 'lucide-react-native';
+import {
+  Download,
+  Folder,
+  Power,
+  PowerOff,
+  Server,
+  Trash,
+  Upload,
+  type LucideIcon,
+} from 'lucide-react-native';
 import { useCallback, useMemo, useState } from 'react';
-import { ActivityIndicator, Alert, ScrollView, StyleSheet, View } from 'react-native';
+import { ActivityIndicator, Alert, Pressable, ScrollView, StyleSheet, View } from 'react-native';
 
+import { ActionSheet } from '@/components/ui/ActionSheet';
 import { AppText } from '@/components/ui/AppText';
 import { Card } from '@/components/ui/Card';
 import { Chip } from '@/components/ui/Chip';
 import { EmptyState } from '@/components/ui/EmptyState';
 import { IconButton } from '@/components/ui/IconButton';
+import { ListRow } from '@/components/ui/ListRow';
 import { Screen } from '@/components/ui/Screen';
 import { SearchInput } from '@/components/ui/SearchInput';
 import type { BookSource } from '@/domain';
 import { decodeTextFile } from '@/features/local-books/txt/decoding';
 import { SourceListItem } from '@/features/source/components/SourceListItem';
 import { useSourcesData } from '@/features/sources/hooks/useSourcesData';
-import { buildLegadoExport, importLegadoSources, updateSourceFlags } from '@/services/bookSources';
+import {
+  buildLegadoExport,
+  deleteSources,
+  importLegadoSources,
+  moveSourcesToGroup,
+  setSourcesEnabled,
+  updateSourceFlags,
+} from '@/services/bookSources';
 import { useAppTheme } from '@/theme';
 import { getErrorMessage } from '@/utils/errors';
 
@@ -34,6 +52,10 @@ export default function SourcesScreen() {
   const [activeGroup, setActiveGroup] = useState<string>(SOURCE_GROUP_ALL);
   const [importing, setImporting] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [selectMode, setSelectMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [batchBusy, setBatchBusy] = useState(false);
+  const [groupSheetOpen, setGroupSheetOpen] = useState(false);
 
   const groupFilter =
     activeGroup === SOURCE_GROUP_ALL
@@ -62,12 +84,100 @@ export default function SourcesScreen() {
     [groups],
   );
 
+  const selectedCount = selectedIds.size;
+  const allSelected = sources.length > 0 && sources.every((source) => selectedIds.has(source.id));
   const hasFilters = keyword.trim().length > 0 || activeGroup !== SOURCE_GROUP_ALL;
   const isInitialLoading = status === 'idle' || (status === 'loading' && sources.length === 0);
 
   const clearFilters = () => {
     setKeyword('');
     setActiveGroup(SOURCE_GROUP_ALL);
+    setSelectedIds(new Set());
+  };
+
+  const handleKeywordChange = (value: string) => {
+    setKeyword(value);
+    setSelectedIds(new Set());
+  };
+
+  const handleGroupChange = (value: string) => {
+    setActiveGroup(value);
+    setSelectedIds(new Set());
+  };
+
+  const exitSelectMode = () => {
+    setSelectMode(false);
+    setSelectedIds(new Set());
+  };
+
+  const toggleSelect = (source: BookSource) => {
+    setSelectedIds((previous) => {
+      const next = new Set(previous);
+
+      if (next.has(source.id)) {
+        next.delete(source.id);
+      } else {
+        next.add(source.id);
+      }
+
+      return next;
+    });
+  };
+
+  const toggleSelectAll = () => {
+    setSelectedIds((previous) => {
+      if (allSelected) {
+        return new Set();
+      }
+
+      const next = new Set(previous);
+      sources.forEach((source) => next.add(source.id));
+      return next;
+    });
+  };
+
+  const runBatch = async (task: () => Promise<void>) => {
+    if (selectedCount === 0 || batchBusy) {
+      return;
+    }
+
+    setBatchBusy(true);
+
+    try {
+      await task();
+      await reload();
+      exitSelectMode();
+    } catch (batchError) {
+      Alert.alert('操作失败', getErrorMessage(batchError));
+    } finally {
+      setBatchBusy(false);
+    }
+  };
+
+  const handleBatchEnabled = (enabled: boolean) => {
+    const ids = [...selectedIds];
+    void runBatch(() => setSourcesEnabled(ids, enabled));
+  };
+
+  const handleBatchMove = (value: string) => {
+    const ids = [...selectedIds];
+    const groupId = value === SOURCE_GROUP_UNGROUPED ? null : value;
+    void runBatch(() => moveSourcesToGroup(ids, groupId));
+  };
+
+  const handleBatchDelete = () => {
+    const ids = [...selectedIds];
+
+    Alert.alert('删除书源', `确定删除选中的 ${ids.length} 个书源？此操作不可撤销。`, [
+      { text: '取消', style: 'cancel' },
+      {
+        text: '删除',
+        style: 'destructive',
+        onPress: () => {
+          void runBatch(() => deleteSources(ids));
+        },
+      },
+    ]);
   };
 
   const handleImport = useCallback(async () => {
@@ -170,66 +280,109 @@ export default function SourcesScreen() {
 
   return (
     <Screen>
-      <View style={[styles.header, { paddingTop: theme.spacing.md }]}>
-        <AppText variant="largeTitle">书源</AppText>
-
-        <View style={styles.headerActions}>
-          <IconButton icon={Download} label="导出书源" onPress={handleExport} active={exporting} />
-          <IconButton icon={Upload} label="导入书源" onPress={handleImport} />
-        </View>
-      </View>
-
-      <Card style={{ marginTop: theme.spacing.lg }}>
-        <View style={styles.stats}>
-          <View style={styles.statItem}>
-            <AppText variant="title2">{total}</AppText>
-            <AppText variant="caption1" color="secondaryLabel">
-              书源总数
+      {selectMode ? (
+        <View style={[styles.header, { paddingTop: theme.spacing.md }]}>
+          <Pressable onPress={exitSelectMode} hitSlop={8}>
+            <AppText variant="body" color="accent">
+              取消
             </AppText>
-          </View>
+          </Pressable>
 
-          <View style={[styles.statDivider, { backgroundColor: theme.colors.separator }]} />
+          <AppText variant="headline">已选 {selectedCount} 个</AppText>
 
-          <View style={styles.statItem}>
-            <AppText variant="title2">{enabledCount}</AppText>
-            <AppText variant="caption1" color="secondaryLabel">
-              已启用
+          <Pressable onPress={toggleSelectAll} hitSlop={8}>
+            <AppText variant="body" color="accent">
+              {allSelected ? '取消全选' : '全选'}
             </AppText>
-          </View>
+          </Pressable>
+        </View>
+      ) : (
+        <View style={[styles.header, { paddingTop: theme.spacing.md }]}>
+          <AppText variant="largeTitle">书源</AppText>
 
-          <View style={[styles.statDivider, { backgroundColor: theme.colors.separator }]} />
+          <View style={styles.headerActions}>
+            <Pressable
+              onPress={() => setSelectMode(true)}
+              hitSlop={8}
+              style={styles.selectButton}
+              accessibilityRole="button"
+              accessibilityLabel="批量选择书源"
+            >
+              <AppText variant="body" color="accent">
+                选择
+              </AppText>
+            </Pressable>
 
-          <View style={styles.statItem}>
-            <AppText variant="title2">{groups.length}</AppText>
-            <AppText variant="caption1" color="secondaryLabel">
-              分组
-            </AppText>
+            <IconButton
+              icon={Download}
+              label="导出书源"
+              onPress={handleExport}
+              active={exporting}
+            />
+            <IconButton icon={Upload} label="导入书源" onPress={handleImport} />
           </View>
         </View>
-      </Card>
+      )}
 
-      {importing ? (
-        <View
-          style={[
-            styles.importing,
-            {
-              backgroundColor: theme.colors.accentSoft,
-              borderRadius: theme.radius.sm,
-              paddingHorizontal: theme.spacing.md,
-              paddingVertical: theme.spacing.sm,
-              marginTop: theme.spacing.md,
-            },
-          ]}
-        >
-          <ActivityIndicator size="small" color={theme.colors.accent} />
-          <AppText variant="footnote" color="accent">
-            正在解析并写入书源
-          </AppText>
-        </View>
-      ) : null}
+      {selectMode ? null : (
+        <>
+          <Card style={{ marginTop: theme.spacing.lg }}>
+            <View style={styles.stats}>
+              <View style={styles.statItem}>
+                <AppText variant="title2">{total}</AppText>
+                <AppText variant="caption1" color="secondaryLabel">
+                  书源总数
+                </AppText>
+              </View>
+
+              <View style={[styles.statDivider, { backgroundColor: theme.colors.separator }]} />
+
+              <View style={styles.statItem}>
+                <AppText variant="title2">{enabledCount}</AppText>
+                <AppText variant="caption1" color="secondaryLabel">
+                  已启用
+                </AppText>
+              </View>
+
+              <View style={[styles.statDivider, { backgroundColor: theme.colors.separator }]} />
+
+              <View style={styles.statItem}>
+                <AppText variant="title2">{groups.length}</AppText>
+                <AppText variant="caption1" color="secondaryLabel">
+                  分组
+                </AppText>
+              </View>
+            </View>
+          </Card>
+
+          {importing ? (
+            <View
+              style={[
+                styles.importing,
+                {
+                  backgroundColor: theme.colors.accentSoft,
+                  borderRadius: theme.radius.sm,
+                  paddingHorizontal: theme.spacing.md,
+                  paddingVertical: theme.spacing.sm,
+                  marginTop: theme.spacing.md,
+                },
+              ]}
+            >
+              <ActivityIndicator size="small" color={theme.colors.accent} />
+              <AppText variant="footnote" color="accent">
+                正在解析并写入书源
+              </AppText>
+            </View>
+          ) : null}
+        </>
+      )}
 
       <View style={{ marginTop: theme.spacing.md }}>
-        <SearchInput value={keyword} placeholder="搜索书源名称或地址" onChangeText={setKeyword} />
+        <SearchInput
+          value={keyword}
+          placeholder="搜索书源名称或地址"
+          onChangeText={handleKeywordChange}
+        />
       </View>
 
       <ScrollView
@@ -243,7 +396,7 @@ export default function SourcesScreen() {
             key={option.value}
             label={option.label}
             selected={activeGroup === option.value}
-            onPress={() => setActiveGroup(option.value)}
+            onPress={() => handleGroupChange(option.value)}
           />
         ))}
       </ScrollView>
@@ -295,10 +448,16 @@ export default function SourcesScreen() {
                     source={source}
                     groupName={source.groupId ? (groupNames.get(source.groupId) ?? null) : null}
                     showDivider={index < sources.length - 1}
-                    onPress={() =>
-                      router.push({ pathname: '/source/[id]', params: { id: source.id } })
+                    selectable={selectMode}
+                    selected={selectedIds.has(source.id)}
+                    onPress={
+                      selectMode
+                        ? () => toggleSelect(source)
+                        : () => router.push({ pathname: '/source/[id]', params: { id: source.id } })
                     }
-                    onToggle={(enabled) => void handleToggle(source, enabled)}
+                    onToggle={
+                      selectMode ? undefined : (enabled) => void handleToggle(source, enabled)
+                    }
                   />
                 </View>
               ))}
@@ -313,8 +472,105 @@ export default function SourcesScreen() {
             </AppText>
           </>
         )}
+
+        <View style={{ marginTop: theme.layout.sectionGap }}>
+          <Card padded={false}>
+            <ListRow
+              icon={Folder}
+              title="分组管理"
+              subtitle="新建、重命名或删除书源分组"
+              onPress={() => router.push('/source/groups')}
+            />
+          </Card>
+        </View>
       </ScrollView>
+
+      {selectMode ? (
+        <View
+          style={[
+            styles.batchBar,
+            {
+              borderTopColor: theme.colors.separator,
+              backgroundColor: theme.colors.surface,
+            },
+          ]}
+        >
+          <BatchAction
+            icon={Power}
+            label="启用"
+            disabled={selectedCount === 0 || batchBusy}
+            onPress={() => handleBatchEnabled(true)}
+          />
+          <BatchAction
+            icon={PowerOff}
+            label="停用"
+            disabled={selectedCount === 0 || batchBusy}
+            onPress={() => handleBatchEnabled(false)}
+          />
+          <BatchAction
+            icon={Folder}
+            label="分组"
+            disabled={selectedCount === 0 || batchBusy}
+            onPress={() => setGroupSheetOpen(true)}
+          />
+          <BatchAction
+            icon={Trash}
+            label="删除"
+            danger
+            disabled={selectedCount === 0 || batchBusy}
+            onPress={handleBatchDelete}
+          />
+        </View>
+      ) : null}
+
+      <ActionSheet<string>
+        visible={groupSheetOpen}
+        title="移动到分组"
+        options={[
+          { value: SOURCE_GROUP_UNGROUPED, label: '未分组' },
+          ...groups.map((group) => ({ value: group.id, label: group.name })),
+        ]}
+        onSelect={handleBatchMove}
+        onClose={() => setGroupSheetOpen(false)}
+      />
     </Screen>
+  );
+}
+
+function BatchAction({
+  icon: Icon,
+  label,
+  onPress,
+  disabled,
+  danger = false,
+}: {
+  icon: LucideIcon;
+  label: string;
+  onPress: () => void;
+  disabled?: boolean;
+  danger?: boolean;
+}) {
+  const theme = useAppTheme();
+  const color = disabled
+    ? theme.colors.tertiaryLabel
+    : danger
+      ? theme.colors.danger
+      : theme.colors.label;
+
+  return (
+    <Pressable
+      onPress={onPress}
+      disabled={disabled}
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      accessibilityState={{ disabled: Boolean(disabled) }}
+      style={styles.batchAction}
+    >
+      <Icon size={20} color={color} strokeWidth={2} />
+      <AppText variant="caption2" style={{ color, marginTop: 2 }}>
+        {label}
+      </AppText>
+    </Pressable>
   );
 }
 
@@ -326,7 +582,12 @@ const styles = StyleSheet.create({
   },
   headerActions: {
     flexDirection: 'row',
+    alignItems: 'center',
     gap: 8,
+  },
+  selectButton: {
+    justifyContent: 'center',
+    paddingHorizontal: 2,
   },
   stats: {
     flexDirection: 'row',
@@ -349,5 +610,18 @@ const styles = StyleSheet.create({
   loading: {
     alignItems: 'center',
     gap: 8,
+  },
+  batchBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    borderTopWidth: StyleSheet.hairlineWidth,
+    paddingVertical: 6,
+    marginHorizontal: -20,
+  },
+  batchAction: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingVertical: 6,
   },
 });

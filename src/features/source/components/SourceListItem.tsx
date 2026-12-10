@@ -1,3 +1,4 @@
+import { Check } from 'lucide-react-native';
 import { Pressable, StyleSheet, Switch, View } from 'react-native';
 
 import { AppText } from '@/components/ui/AppText';
@@ -10,6 +11,9 @@ interface SourceListItemProps {
   showDivider?: boolean;
   onPress?: () => void;
   onToggle?: (enabled: boolean) => void;
+  /** 选择模式下显示勾选框并隐藏启用开关 */
+  selectable?: boolean;
+  selected?: boolean;
 }
 
 function stripScheme(url: string): string {
@@ -17,7 +21,7 @@ function stripScheme(url: string): string {
 }
 
 /**
- * 书源列表项。左侧显示名称与站点，右侧为启用开关。
+ * 书源列表项。普通模式右侧为启用开关，选择模式左侧为勾选框。
  */
 export function SourceListItem({
   source,
@@ -25,6 +29,8 @@ export function SourceListItem({
   showDivider = false,
   onPress,
   onToggle,
+  selectable = false,
+  selected = false,
 }: SourceListItemProps) {
   const theme = useAppTheme();
   const subtitle = `${stripScheme(source.url)} · ${groupName ?? '未分组'}`;
@@ -35,6 +41,7 @@ export function SourceListItem({
       onPress={onPress}
       accessibilityRole={onPress ? 'button' : undefined}
       accessibilityLabel={`${source.name}，${source.enabled ? '已启用' : '已停用'}`}
+      accessibilityState={selectable ? { selected } : undefined}
       style={({ pressed }) => [
         styles.container,
         {
@@ -45,6 +52,20 @@ export function SourceListItem({
         },
       ]}
     >
+      {selectable ? (
+        <View
+          style={[
+            styles.checkbox,
+            {
+              borderColor: selected ? theme.colors.accent : theme.colors.tertiaryLabel,
+              backgroundColor: selected ? theme.colors.accent : 'transparent',
+            },
+          ]}
+        >
+          {selected ? <Check size={12} color={theme.colors.onAccent} strokeWidth={3} /> : null}
+        </View>
+      ) : null}
+
       <View style={styles.info}>
         <AppText variant="body" numberOfLines={1} style={styles.name}>
           {source.name}
@@ -55,14 +76,16 @@ export function SourceListItem({
         </AppText>
       </View>
 
-      <Switch
-        value={source.enabled}
-        onValueChange={onToggle}
-        disabled={!onToggle}
-        trackColor={{ false: theme.colors.fill, true: theme.colors.accent }}
-        ios_backgroundColor={theme.colors.fill}
-        accessibilityLabel={`${source.name} 启用开关`}
-      />
+      {selectable ? null : (
+        <Switch
+          value={source.enabled}
+          onValueChange={onToggle}
+          disabled={!onToggle}
+          trackColor={{ false: theme.colors.fill, true: theme.colors.accent }}
+          ios_backgroundColor={theme.colors.fill}
+          accessibilityLabel={`${source.name} 启用开关`}
+        />
+      )}
     </Pressable>
   );
 }
@@ -72,6 +95,14 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 12,
+  },
+  checkbox: {
+    width: 22,
+    height: 22,
+    borderRadius: 11,
+    borderWidth: 1.5,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   info: {
     flex: 1,
