@@ -1,0 +1,241 @@
+import Constants from 'expo-constants';
+import {
+  BookOpen,
+  CircleUserRound,
+  Database,
+  HardDrive,
+  MoonStar,
+  Palette,
+  Type,
+} from 'lucide-react-native';
+import { useState } from 'react';
+import { Alert, StyleSheet, View } from 'react-native';
+
+import { ActionSheet, type ActionSheetOption } from '@/components/ui/ActionSheet';
+import { AppText } from '@/components/ui/AppText';
+import { Card } from '@/components/ui/Card';
+import { ListRow } from '@/components/ui/ListRow';
+import { Screen } from '@/components/ui/Screen';
+import { useAppStore } from '@/stores/appStore';
+import {
+  READER_MODE_LABELS,
+  READER_MODE_ORDER,
+  READER_THEME_LABELS,
+  READER_THEME_ORDER,
+  useReaderSettingsStore,
+} from '@/stores/readerSettingsStore';
+import {
+  THEME_MODE_LABELS,
+  THEME_MODE_ORDER,
+  useThemeStore,
+  type ThemeMode,
+} from '@/stores/themeStore';
+import { useAppTheme } from '@/theme';
+
+type SheetKey = 'readerMode' | 'readerTheme' | 'fontSize' | 'appearance' | null;
+
+const FONT_SIZE_OPTIONS: readonly ActionSheetOption[] = [14, 16, 18, 20, 22, 24].map((size) => ({
+  value: `${size}`,
+  label: `${size} pt`,
+}));
+
+const THEME_OPTIONS: readonly ActionSheetOption<ThemeMode>[] = THEME_MODE_ORDER.map((mode) => ({
+  value: mode,
+  label: THEME_MODE_LABELS[mode],
+}));
+
+export default function ProfileScreen() {
+  const theme = useAppTheme();
+
+  const [sheet, setSheet] = useState<SheetKey>(null);
+
+  const appVersion = Constants.expoConfig?.version ?? '0.1.0';
+
+  const themeMode = useThemeStore((state) => state.mode);
+  const setThemeMode = useThemeStore((state) => state.setMode);
+
+  const readerMode = useReaderSettingsStore((state) => state.mode);
+  const readerTheme = useReaderSettingsStore((state) => state.theme);
+  const fontSize = useReaderSettingsStore((state) => state.fontSize);
+  const setReaderMode = useReaderSettingsStore((state) => state.setMode);
+  const setReaderTheme = useReaderSettingsStore((state) => state.setTheme);
+  const setFontSize = useReaderSettingsStore((state) => state.setFontSize);
+
+  const bootstrapStatus = useAppStore((state) => state.bootstrapStatus);
+  const databaseInfo = useAppStore((state) => state.databaseInfo);
+
+  const databaseSummary =
+    bootstrapStatus === 'ready'
+      ? `已就绪 · ${databaseInfo?.tableCount ?? 0} 张表`
+      : bootstrapStatus === 'error'
+        ? '初始化失败'
+        : '初始化中';
+
+  return (
+    <Screen scroll>
+      <View style={{ paddingTop: theme.spacing.md }}>
+        <AppText variant="largeTitle">我的</AppText>
+      </View>
+
+      <Card style={[styles.profileCard, { marginTop: theme.spacing.lg }]}>
+        <View
+          style={[
+            styles.avatar,
+            { backgroundColor: theme.colors.accentSoft, borderRadius: theme.radius.pill },
+          ]}
+        >
+          <CircleUserRound size={28} color={theme.colors.accent} strokeWidth={1.9} />
+        </View>
+
+        <View style={[styles.profileInfo, { marginLeft: theme.spacing.md }]}>
+          <AppText variant="title3">ReadFlow</AppText>
+          <AppText variant="footnote" color="secondaryLabel">
+            本地优先的阅读空间
+          </AppText>
+        </View>
+
+        <AppText variant="caption1" color="tertiaryLabel">
+          v{appVersion}
+        </AppText>
+      </Card>
+
+      <View style={{ marginTop: theme.layout.sectionGap }}>
+        <AppText
+          variant="footnote"
+          color="secondaryLabel"
+          style={{ marginBottom: theme.spacing.sm, marginLeft: theme.spacing.xs }}
+        >
+          阅读
+        </AppText>
+
+        <Card padded={false}>
+          <ListRow
+            icon={BookOpen}
+            title="翻页模式"
+            trailing={READER_MODE_LABELS[readerMode]}
+            showDivider
+            onPress={() => setSheet('readerMode')}
+          />
+          <ListRow
+            icon={Type}
+            title="字号"
+            trailing={`${fontSize} pt`}
+            showDivider
+            onPress={() => setSheet('fontSize')}
+          />
+          <ListRow
+            icon={Palette}
+            title="阅读主题"
+            trailing={READER_THEME_LABELS[readerTheme]}
+            showDivider
+            onPress={() => setSheet('readerTheme')}
+          />
+          <ListRow
+            icon={MoonStar}
+            title="外观"
+            trailing={THEME_MODE_LABELS[themeMode]}
+            onPress={() => setSheet('appearance')}
+          />
+        </Card>
+      </View>
+
+      <View style={{ marginTop: theme.layout.sectionGap }}>
+        <AppText
+          variant="footnote"
+          color="secondaryLabel"
+          style={{ marginBottom: theme.spacing.sm, marginLeft: theme.spacing.xs }}
+        >
+          数据
+        </AppText>
+
+        <Card padded={false}>
+          <ListRow
+            icon={Database}
+            title="本地数据库"
+            subtitle="SQLite · 迁移版本随应用升级"
+            trailing={databaseSummary}
+            showDivider
+            onPress={() => Alert.alert('本地数据库', databaseSummary)}
+          />
+          <ListRow
+            icon={HardDrive}
+            title="数据备份与恢复"
+            subtitle="将在后续阶段提供"
+            onPress={() => Alert.alert('数据备份', '备份与恢复功能将在第七阶段提供。')}
+          />
+        </Card>
+      </View>
+
+      <View style={{ marginTop: theme.layout.sectionGap }}>
+        <AppText
+          variant="footnote"
+          color="secondaryLabel"
+          style={{ marginBottom: theme.spacing.sm, marginLeft: theme.spacing.xs }}
+        >
+          关于
+        </AppText>
+
+        <Card padded={false}>
+          <ListRow title="应用版本" trailing={`v${appVersion}`} showDivider />
+          <ListRow title="架构版本" trailing="V1.0 · Phase 1" />
+        </Card>
+      </View>
+
+      <ActionSheet
+        visible={sheet === 'readerMode'}
+        title="翻页模式"
+        options={READER_MODE_ORDER.map((mode) => ({
+          value: mode,
+          label: READER_MODE_LABELS[mode],
+        }))}
+        value={readerMode}
+        onSelect={setReaderMode}
+        onClose={() => setSheet(null)}
+      />
+
+      <ActionSheet
+        visible={sheet === 'readerTheme'}
+        title="阅读主题"
+        options={READER_THEME_ORDER.map((key) => ({ value: key, label: READER_THEME_LABELS[key] }))}
+        value={readerTheme}
+        onSelect={setReaderTheme}
+        onClose={() => setSheet(null)}
+      />
+
+      <ActionSheet
+        visible={sheet === 'fontSize'}
+        title="正文字号"
+        options={FONT_SIZE_OPTIONS}
+        value={`${fontSize}`}
+        onSelect={(value) => setFontSize(Number(value))}
+        onClose={() => setSheet(null)}
+      />
+
+      <ActionSheet<ThemeMode>
+        visible={sheet === 'appearance'}
+        title="外观"
+        options={THEME_OPTIONS}
+        value={themeMode}
+        onSelect={setThemeMode}
+        onClose={() => setSheet(null)}
+      />
+    </Screen>
+  );
+}
+
+const styles = StyleSheet.create({
+  profileCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  avatar: {
+    width: 52,
+    height: 52,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  profileInfo: {
+    flex: 1,
+    gap: 2,
+  },
+});

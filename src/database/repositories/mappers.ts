@@ -1,0 +1,181 @@
+/**
+ * SQLite 行（snake_case）与领域模型（camelCase）之间的映射。
+ */
+
+import type { Book, BookSource, BookSourceGroup, ReadingProgress } from '@/domain';
+import type { SqlParams } from '../sqlite';
+
+export interface BookRow {
+  id: string;
+  title: string;
+  author: string | null;
+  cover_url: string | null;
+  intro: string | null;
+  source_id: string | null;
+  group_id: string | null;
+  local_path: string | null;
+  format: string;
+  status: string;
+  total_chapters: number;
+  latest_chapter_title: string | null;
+  word_count: number | null;
+  is_favorite: number;
+  created_at: number;
+  updated_at: number;
+  last_read_at: number | null;
+}
+
+export interface BookSourceRow {
+  id: string;
+  name: string;
+  url: string;
+  group_id: string | null;
+  enabled: number;
+  enabled_search: number;
+  enabled_explore: number;
+  weight: number;
+  raw_config: string;
+  last_error: string | null;
+  last_error_at: number | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface BookSourceGroupRow {
+  id: string;
+  name: string;
+  sort_order: number;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface ReadingProgressRow {
+  book_id: string;
+  chapter_id: string | null;
+  chapter_index: number;
+  paragraph_index: number;
+  character_offset: number;
+  percent: number;
+  updated_at: number;
+}
+
+const bookSelectColumns = `
+  id, title, author, cover_url, intro, source_id, group_id, local_path, format, status,
+  total_chapters, latest_chapter_title, word_count, is_favorite, created_at, updated_at, last_read_at
+`;
+
+export const BOOK_COLUMNS = bookSelectColumns;
+
+export function mapBookRow(row: BookRow): Book {
+  return {
+    id: row.id,
+    title: row.title,
+    author: row.author,
+    coverUrl: row.cover_url,
+    intro: row.intro,
+    sourceId: row.source_id,
+    groupId: row.group_id,
+    localPath: row.local_path,
+    format: row.format as Book['format'],
+    status: row.status as Book['status'],
+    totalChapters: row.total_chapters,
+    latestChapterTitle: row.latest_chapter_title,
+    wordCount: row.word_count,
+    isFavorite: row.is_favorite === 1,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    lastReadAt: row.last_read_at,
+  };
+}
+
+export function mapBookToParams(book: Book): SqlParams {
+  return [
+    book.id,
+    book.title,
+    book.author,
+    book.coverUrl,
+    book.intro,
+    book.sourceId,
+    book.groupId,
+    book.localPath,
+    book.format,
+    book.status,
+    book.totalChapters,
+    book.latestChapterTitle,
+    book.wordCount,
+    book.isFavorite ? 1 : 0,
+    book.createdAt,
+    book.updatedAt,
+    book.lastReadAt,
+  ];
+}
+
+export function mapBookSourceRow(row: BookSourceRow): BookSource {
+  return {
+    id: row.id,
+    name: row.name,
+    url: row.url,
+    groupId: row.group_id,
+    enabled: row.enabled === 1,
+    enabledSearch: row.enabled_search === 1,
+    enabledExplore: row.enabled_explore === 1,
+    weight: row.weight,
+    rawConfig: row.raw_config,
+    lastError: row.last_error,
+    lastErrorAt: row.last_error_at,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+export function mapBookSourceToParams(source: BookSource): SqlParams {
+  return [
+    source.id,
+    source.name,
+    source.url,
+    source.groupId,
+    source.enabled ? 1 : 0,
+    source.enabledSearch ? 1 : 0,
+    source.enabledExplore ? 1 : 0,
+    source.weight,
+    source.rawConfig,
+    source.lastError,
+    source.lastErrorAt,
+    source.createdAt,
+    source.updatedAt,
+  ];
+}
+
+export function mapBookSourceGroupRow(row: BookSourceGroupRow): BookSourceGroup {
+  return {
+    id: row.id,
+    name: row.name,
+    sortOrder: row.sort_order,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+export function mapReadingProgressRow(row: ReadingProgressRow): ReadingProgress {
+  return {
+    bookId: row.book_id,
+    chapterId: row.chapter_id,
+    chapterIndex: row.chapter_index,
+    paragraphIndex: row.paragraph_index,
+    characterOffset: row.character_offset,
+    percent: row.percent,
+    updatedAt: row.updated_at,
+  };
+}
+
+export function mapReadingProgressToParams(progress: ReadingProgress): SqlParams {
+  return [
+    progress.bookId,
+    progress.chapterId,
+    progress.chapterIndex,
+    progress.paragraphIndex,
+    progress.characterOffset,
+    progress.percent,
+    progress.updatedAt,
+  ];
+}

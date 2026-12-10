@@ -1,0 +1,148 @@
+/**
+ * 领域模型与校验规则。
+ *
+ * 这一层只描述业务数据结构，不依赖 SQLite 与 React Native，
+ * 数据库层负责行与模型的相互转换。
+ */
+
+import { z } from 'zod';
+
+export const bookStatusSchema = z.enum(['unread', 'reading', 'finished', 'abandoned']);
+export type BookStatus = z.infer<typeof bookStatusSchema>;
+
+export const bookFormatSchema = z.enum(['online', 'txt', 'epub']);
+export type BookFormat = z.infer<typeof bookFormatSchema>;
+
+export const readerModeSchema = z.enum(['scroll', 'slide', 'simulation', 'cover']);
+export type ReaderMode = z.infer<typeof readerModeSchema>;
+
+export const bookSchema = z.object({
+  id: z.string().min(1),
+  title: z.string().min(1),
+  author: z.string().nullable(),
+  coverUrl: z.string().nullable(),
+  intro: z.string().nullable(),
+  sourceId: z.string().nullable(),
+  groupId: z.string().nullable(),
+  localPath: z.string().nullable(),
+  format: bookFormatSchema,
+  status: bookStatusSchema,
+  totalChapters: z.number().int().nonnegative(),
+  latestChapterTitle: z.string().nullable(),
+  wordCount: z.number().int().nonnegative().nullable(),
+  isFavorite: z.boolean(),
+  createdAt: z.number().int().nonnegative(),
+  updatedAt: z.number().int().nonnegative(),
+  lastReadAt: z.number().int().nonnegative().nullable(),
+});
+export type Book = z.infer<typeof bookSchema>;
+
+export const chapterSchema = z.object({
+  id: z.string().min(1),
+  bookId: z.string().min(1),
+  index: z.number().int().nonnegative(),
+  title: z.string().min(1),
+  url: z.string().nullable(),
+  isCached: z.boolean(),
+  createdAt: z.number().int().nonnegative(),
+  updatedAt: z.number().int().nonnegative(),
+});
+export type Chapter = z.infer<typeof chapterSchema>;
+
+export const chapterContentSchema = z.object({
+  chapterId: z.string().min(1),
+  content: z.string(),
+  cachedAt: z.number().int().nonnegative(),
+  byteSize: z.number().int().nonnegative().nullable(),
+});
+export type ChapterContent = z.infer<typeof chapterContentSchema>;
+
+export const bookSourceSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  url: z.string().min(1),
+  groupId: z.string().nullable(),
+  enabled: z.boolean(),
+  enabledSearch: z.boolean(),
+  enabledExplore: z.boolean(),
+  weight: z.number().int(),
+  /** Legado 原始规则配置，原样保留避免导入导出丢失字段 */
+  rawConfig: z.string(),
+  lastError: z.string().nullable(),
+  lastErrorAt: z.number().int().nonnegative().nullable(),
+  createdAt: z.number().int().nonnegative(),
+  updatedAt: z.number().int().nonnegative(),
+});
+export type BookSource = z.infer<typeof bookSourceSchema>;
+
+export const bookSourceGroupSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  sortOrder: z.number().int(),
+  createdAt: z.number().int().nonnegative(),
+  updatedAt: z.number().int().nonnegative(),
+});
+export type BookSourceGroup = z.infer<typeof bookSourceGroupSchema>;
+
+export const bookGroupSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  sortOrder: z.number().int(),
+  createdAt: z.number().int().nonnegative(),
+  updatedAt: z.number().int().nonnegative(),
+});
+export type BookGroup = z.infer<typeof bookGroupSchema>;
+
+export const readingProgressSchema = z.object({
+  bookId: z.string().min(1),
+  chapterId: z.string().nullable(),
+  chapterIndex: z.number().int().nonnegative(),
+  paragraphIndex: z.number().int().nonnegative(),
+  characterOffset: z.number().int().nonnegative(),
+  percent: z.number().min(0).max(1),
+  updatedAt: z.number().int().nonnegative(),
+});
+export type ReadingProgress = z.infer<typeof readingProgressSchema>;
+
+export const readingHistorySchema = z.object({
+  id: z.string().min(1),
+  bookId: z.string().min(1),
+  chapterId: z.string().nullable(),
+  chapterTitle: z.string().nullable(),
+  readAt: z.number().int().nonnegative(),
+  durationSeconds: z.number().int().nonnegative(),
+});
+export type ReadingHistory = z.infer<typeof readingHistorySchema>;
+
+export const bookmarkSchema = z.object({
+  id: z.string().min(1),
+  bookId: z.string().min(1),
+  chapterId: z.string().nullable(),
+  chapterIndex: z.number().int().nonnegative(),
+  paragraphIndex: z.number().int().nonnegative(),
+  characterOffset: z.number().int().nonnegative(),
+  excerpt: z.string().nullable(),
+  note: z.string().nullable(),
+  createdAt: z.number().int().nonnegative(),
+});
+export type Bookmark = z.infer<typeof bookmarkSchema>;
+
+export const readerSettingsSchema = z.object({
+  id: z.string().min(1),
+  mode: readerModeSchema,
+  fontSize: z.number().min(12).max(32),
+  lineHeight: z.number().min(1).max(2.4),
+  paragraphSpacing: z.number().min(0).max(2),
+  paddingHorizontal: z.number().min(0).max(60),
+  paddingVertical: z.number().min(0).max(60),
+  theme: z.enum(['paper', 'sepia', 'night', 'green']),
+  updatedAt: z.number().int().nonnegative(),
+});
+export type ReaderSettings = z.infer<typeof readerSettingsSchema>;
+
+export const appSettingSchema = z.object({
+  key: z.string().min(1),
+  value: z.string(),
+  updatedAt: z.number().int().nonnegative(),
+});
+export type AppSetting = z.infer<typeof appSettingSchema>;

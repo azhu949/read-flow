@@ -1,0 +1,108 @@
+import {
+  DarkTheme,
+  DefaultTheme,
+  Stack,
+  ThemeProvider as NavigationThemeProvider,
+} from 'expo-router';
+import * as SplashScreen from 'expo-splash-screen';
+import { StatusBar } from 'expo-status-bar';
+import { useEffect, useMemo } from 'react';
+import { View } from 'react-native';
+import { GestureHandlerRootView } from 'react-native-gesture-handler';
+import { SafeAreaProvider } from 'react-native-safe-area-context';
+
+import { AppButton } from '@/components/ui/AppButton';
+import { AppText } from '@/components/ui/AppText';
+import { useDatabaseBootstrap } from '@/hooks/useDatabaseBootstrap';
+import { AppThemeProvider, useAppTheme } from '@/theme';
+
+SplashScreen.preventAutoHideAsync().catch(() => {
+  // 启动屏可能已经隐藏，忽略重复调用
+});
+
+export default function RootLayout() {
+  return (
+    <GestureHandlerRootView style={{ flex: 1 }}>
+      <SafeAreaProvider>
+        <AppThemeProvider>
+          <RootNavigator />
+        </AppThemeProvider>
+      </SafeAreaProvider>
+    </GestureHandlerRootView>
+  );
+}
+
+function RootNavigator() {
+  const theme = useAppTheme();
+  const { status, error, retry } = useDatabaseBootstrap();
+
+  useEffect(() => {
+    if (status === 'ready' || status === 'error') {
+      SplashScreen.hideAsync().catch(() => {
+        // 启动屏已隐藏时忽略
+      });
+    }
+  }, [status]);
+
+  const navigationTheme = useMemo(() => {
+    const baseTheme = theme.scheme === 'dark' ? DarkTheme : DefaultTheme;
+
+    return {
+      ...baseTheme,
+      colors: {
+        ...baseTheme.colors,
+        primary: theme.colors.accent,
+        background: theme.colors.background,
+        card: theme.colors.surface,
+        text: theme.colors.label,
+        border: theme.colors.separator,
+        notification: theme.colors.accent,
+      },
+    };
+  }, [theme]);
+
+  if (status === 'error') {
+    return (
+      <View
+        style={{
+          flex: 1,
+          alignItems: 'center',
+          justifyContent: 'center',
+          padding: theme.spacing.xxl,
+          backgroundColor: theme.colors.background,
+        }}
+      >
+        <AppText variant="title2" style={{ textAlign: 'center' }}>
+          无法打开本地数据库
+        </AppText>
+
+        <AppText
+          variant="subheadline"
+          color="secondaryLabel"
+          style={{ marginTop: theme.spacing.sm, textAlign: 'center' }}
+        >
+          {error ?? '请稍后重试'}
+        </AppText>
+
+        <View style={{ marginTop: theme.spacing.xl }}>
+          <AppButton label="重试" onPress={retry} />
+        </View>
+      </View>
+    );
+  }
+
+  return (
+    <NavigationThemeProvider value={navigationTheme}>
+      <StatusBar style={theme.scheme === 'dark' ? 'light' : 'dark'} />
+
+      <Stack
+        screenOptions={{
+          headerShown: false,
+          contentStyle: { backgroundColor: theme.colors.background },
+        }}
+      >
+        <Stack.Screen name="(tabs)" />
+      </Stack>
+    </NavigationThemeProvider>
+  );
+}
