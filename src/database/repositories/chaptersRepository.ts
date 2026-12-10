@@ -26,6 +26,44 @@ function mapChapterRow(row: ChapterRow): Chapter {
   };
 }
 
+async function insertChapter(
+  db: SqlDatabase,
+  input: {
+    bookId: string;
+    index: number;
+    title: string;
+    url: string | null;
+    content: string | null;
+    now: number;
+  },
+): Promise<void> {
+  const id = `${input.bookId}-c${input.index + 1}`;
+
+  await db.runAsync(
+    `INSERT INTO chapters (
+      id, book_id, chapter_index, title, url, is_cached, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      id,
+      input.bookId,
+      input.index,
+      input.title,
+      input.url,
+      input.content !== null ? 1 : 0,
+      input.now,
+      input.now,
+    ],
+  );
+
+  if (input.content !== null) {
+    await db.runAsync(
+      `INSERT INTO chapter_contents (chapter_id, content, byte_size, cached_at)
+       VALUES (?, ?, ?, ?)`,
+      [id, input.content, input.content.length, input.now],
+    );
+  }
+}
+
 export function createChapterRepository(db: SqlDatabase): ChapterRepository {
   return {
     async listByBook(bookId: string): Promise<Chapter[]> {
@@ -74,32 +112,52 @@ export function createChapterRepository(db: SqlDatabase): ChapterRepository {
             continue;
           }
 
-          const id = `${bookId}-c${index + 1}`;
-          const content = chapter.content;
+          await insertChapter(db, {
+            bookId,
+            index,
+            title: chapter.title,
+            url: chapter.url ?? null,
+            content: chapter.content,
+            now,
+          });
 
-          await db.runAsync(
-            `INSERT INTO chapters (
-              id, book_id, chapter_index, title, url, is_cached, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-            [
-              id,
-              bookId,
-              index,
-              chapter.title,
-              chapter.url ?? null,
-              content !== null ? 1 : 0,
-              now,
-              now,
-            ],
-          );
+          inserted += 1;
+        }
+      });
 
-          if (content !== null) {
-            await db.runAsync(
-              `INSERT INTO chapter_contents (chapter_id, content, byte_size, cached_at)
-               VALUES (?, ?, ?, ?)`,
-              [id, content, content.length, now],
-            );
+      return inserted;
+    },
+
+    async appendChapters(bookId: string, chapters: readonly ChapterInput[]): Promise<number> {
+      if (chapters.length === 0) {
+        return 0;
+      }
+
+      const now = Date.now();
+      let inserted = 0;
+
+      await db.withTransactionAsync(async () => {
+        const row = await db.getFirstAsync<{ max_index: number | null }>(
+          'SELECT MAX(chapter_index) AS max_index FROM chapters WHERE book_id = ?',
+          [bookId],
+        );
+        const startIndex = (row?.max_index ?? -1) + 1;
+
+        for (let offset = 0; offset < chapters.length; offset += 1) {
+          const chapter = chapters[offset];
+
+          if (!chapter) {
+            continue;
           }
+
+          await insertChapter(db, {
+            bookId,
+            index: startIndex + offset,
+            title: chapter.title,
+            url: chapter.url ?? null,
+            content: chapter.content,
+            now,
+          });
 
           inserted += 1;
         }

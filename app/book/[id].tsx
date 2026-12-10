@@ -1,5 +1,11 @@
 import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
-import { Bookmark as BookmarkIcon, BookOpen, ChevronLeft, LibraryBig } from 'lucide-react-native';
+import {
+  Bookmark as BookmarkIcon,
+  BookOpen,
+  ChevronLeft,
+  LibraryBig,
+  RefreshCw,
+} from 'lucide-react-native';
 import { useCallback, useMemo, useState } from 'react';
 import { ActivityIndicator, Alert, StyleSheet, View } from 'react-native';
 
@@ -14,6 +20,7 @@ import { Screen } from '@/components/ui/Screen';
 import { BookCover } from '@/features/bookshelf/components/BookCover';
 import { coverToneIndex } from '@/features/bookshelf/utils/coverTone';
 import { deleteBook } from '@/services/bookshelf';
+import { refreshOnlineBook } from '@/services/onlineBook';
 import { loadBookDetail, type BookDetailData } from '@/services/reader';
 import { useAppTheme } from '@/theme';
 import type { AsyncStatus } from '@/types';
@@ -32,6 +39,7 @@ export default function BookDetailScreen() {
   const [status, setStatus] = useState<AsyncStatus>('idle');
   const [detail, setDetail] = useState<BookDetailData | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
 
   const load = useCallback(async () => {
     if (!bookId) {
@@ -79,6 +87,30 @@ export default function BookDetailScreen() {
   };
 
   const book = detail?.book;
+
+  const handleCheckUpdate = useCallback(async () => {
+    if (!book || refreshing) {
+      return;
+    }
+
+    setRefreshing(true);
+
+    try {
+      const result = await refreshOnlineBook(book.id);
+      await load();
+
+      Alert.alert(
+        result.addedCount > 0 ? '目录已更新' : '暂无更新',
+        result.addedCount > 0
+          ? `新增 ${result.addedCount} 章，最新章节：${result.latestChapterTitle ?? '未知'}`
+          : '当前目录已是最新',
+      );
+    } catch (refreshError) {
+      Alert.alert('检查更新失败', getErrorMessage(refreshError));
+    } finally {
+      setRefreshing(false);
+    }
+  }, [book, load, refreshing]);
 
   const performDelete = async (bookIdToDelete: string) => {
     try {
@@ -198,6 +230,26 @@ export default function BookDetailScreen() {
               >
                 已读 {formatPercent(progress.percent)} · 第 {progress.chapterIndex + 1} 章
               </AppText>
+            </View>
+          ) : null}
+
+          {book.format === 'online' ? (
+            <View style={{ marginTop: theme.spacing.lg }}>
+              <Card padded={false}>
+                <ListRow
+                  icon={RefreshCw}
+                  title="检查更新"
+                  subtitle={
+                    book.latestChapterTitle
+                      ? `最新章节：${book.latestChapterTitle}`
+                      : '从书源重新同步章节目录'
+                  }
+                  trailing={refreshing ? '同步中' : undefined}
+                  onPress={() => {
+                    void handleCheckUpdate();
+                  }}
+                />
+              </Card>
             </View>
           ) : null}
 

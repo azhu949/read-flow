@@ -1,7 +1,7 @@
 import { createRepositories, getDatabase } from '@/database';
 import type { Book } from '@/domain';
 import { requestText } from '@/engine/network/client';
-import { parseContent } from '@/engine/source/legadoBook';
+import { parseContent, type SourceChapter } from '@/engine/source/legadoBook';
 import { readLegadoSourceConfig } from '@/engine/source/legadoConfig';
 import { loadBookSource } from '@/services/bookSources';
 import { loadSourceCatalog } from '@/services/sourcePreview';
@@ -115,6 +115,95 @@ export async function addOnlineBook(input: AddOnlineBookInput): Promise<AddOnlin
     }
 
     throw toAppError(error, 'UNKNOWN', `加入书架失败：${getErrorMessage(error)}`);
+  }
+}
+
+export interface RefreshOnlineBookResult {
+  /** 本次新增的章节数 */
+  addedCount: number;
+  totalChapters: number;
+  latestChapterTitle: string | null;
+  book: Book;
+}
+
+/**
+ * 检查在线书籍更新。
+ *
+ * 重新抓取详情与目录，只追加目录中尚未出现的章节，
+ * 已有章节（含正文缓存、书签与阅读进度）保持不变。
+ */
+export async function refreshOnlineBook(bookId: string): Promise<RefreshOnlineBookResult> {
+  try {
+    const db = await getDatabase();
+    const repositories = createRepositories(db);
+    const book = await repositories.books.getById(bookId);
+
+    if (!book) {
+      throw new AppError('NOT_FOUND', '书籍不存在或已被删除');
+    }
+
+    if (book.format !== 'online' || !book.sourceId || !book.originUrl) {
+      throw new AppError('VALIDATION_FAILED', '只有在线书籍支持检查更新');
+    }
+
+    const catalog = await loadSourceCatalog(book.sourceId, book.originUrl);
+
+    if (catalog.chapters.length === 0) {
+      throw new AppError('UNKNOWN', '目录解析结果为空，请检查书源的目录规则');
+    }
+
+    const existing = await repositories.chapters.listByBook(bookId);
+    const knownUrls = new Set(
+      existing.map((chapter) => chapter.url).filter((url): url is string => Boolean(url)),
+    );
+    const pending: SourceChapter[] = [];
+
+    for (const chapter of catalog.chapters) {
+      if (!chapter.url || knownUrls.has(chapter.url)) {
+        continue;
+      }
+
+      knownUrls.add(chapter.url);
+      pending.push(chapter);
+    }
+
+    const addedCount = await repositories.chapters.appendChapters(
+      bookId,
+      pending.map((chapter) => ({ title: chapter.name, content: null, url: chapter.url })),
+    );
+
+    const totalChapters = existing.length + addedCount;
+    const latestChapterTitle =
+      catalog.detail.lastChapter ??
+      catalog.chapters[catalog.chapters.length - 1]?.name ??
+      book.latestChapterTitle;
+    const wordCount = parseWordCount(catalog.detail.wordCount);
+
+    if (
+      addedCount > 0 ||
+      totalChapters !== book.totalChapters ||
+      latestChapterTitle !== book.latestChapterTitle ||
+      (wordCount !== null && wordCount !== book.wordCount)
+    ) {
+      await repositories.books.updateCatalogInfo(bookId, {
+        totalChapters,
+        latestChapterTitle,
+        wordCount,
+      });
+    }
+
+    return {
+      addedCount,
+      totalChapters,
+      latestChapterTitle,
+      book: { ...book, totalChapters, latestChapterTitle, wordCount: wordCount ?? book.wordCount },
+    };
+  } catch (error) {
+    if (error instanceof AppError) {
+      throw error;
+    }
+
+    throw toAppError(error, 'UNKNOWN', `检查更新失败：${getErrorMessage(error)}`);
   }
 }
 

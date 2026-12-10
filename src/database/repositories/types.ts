@@ -46,6 +46,8 @@ export interface BookRepository {
   /** 按来源与详情页地址查找在线书籍，用于加入书架去重 */
   getByOrigin(sourceId: string, originUrl: string): Promise<Book | null>;
   save(book: Book): Promise<void>;
+  /** 目录同步后更新章节数量与最新章节，不整条读改写 */
+  updateCatalogInfo(bookId: string, info: BookCatalogInfo): Promise<void>;
   /** 记录一次阅读：更新最近阅读时间，并把未读完的书标记为在读 */
   touchRead(bookId: string, at: number): Promise<void>;
   remove(id: string): Promise<void>;
@@ -104,6 +106,13 @@ export interface BookGroupRepository {
   remove(id: string): Promise<void>;
 }
 
+export interface BookCatalogInfo {
+  totalChapters: number;
+  latestChapterTitle: string | null;
+  /** 传 null 时保留原有字数 */
+  wordCount: number | null;
+}
+
 export interface ChapterInput {
   title: string;
   /** 正文内容；在线书籍只写目录时传 null */
@@ -119,6 +128,8 @@ export interface ChapterRepository {
   getContent(chapterId: string): Promise<string | null>;
   /** 整体替换一本书的章节与正文缓存，返回写入的章节数 */
   replaceChapters(bookId: string, chapters: readonly ChapterInput[]): Promise<number>;
+  /** 在现有目录末尾追加章节（保留已有正文缓存），返回新增章节数 */
+  appendChapters(bookId: string, chapters: readonly ChapterInput[]): Promise<number>;
   /** 写入单章正文并标记已缓存，用于在线阅读按需加载 */
   saveContent(chapterId: string, content: string): Promise<void>;
 }

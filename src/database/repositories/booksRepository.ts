@@ -8,7 +8,7 @@ import {
   type BookRow,
   type BookWithProgressRow,
 } from './mappers';
-import type { BookQuery, BookRepository, BookSortKey } from './types';
+import type { BookCatalogInfo, BookQuery, BookRepository, BookSortKey } from './types';
 
 const DEFAULT_LIMIT = 200;
 
@@ -165,6 +165,18 @@ export function createBookRepository(db: SqlDatabase): BookRepository {
           updated_at = excluded.updated_at,
           last_read_at = excluded.last_read_at`,
         mapBookToParams(book),
+      );
+    },
+
+    async updateCatalogInfo(bookId: string, info: BookCatalogInfo): Promise<void> {
+      await db.runAsync(
+        `UPDATE books
+         SET total_chapters = ?,
+             latest_chapter_title = ?,
+             word_count = COALESCE(?, word_count),
+             updated_at = ?
+         WHERE id = ?`,
+        [info.totalChapters, info.latestChapterTitle, info.wordCount, Date.now(), bookId],
       );
     },
 
