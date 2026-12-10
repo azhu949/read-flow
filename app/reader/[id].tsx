@@ -1,18 +1,21 @@
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import {
+  Bookmark as BookmarkIcon,
   ChevronLeft,
   ChevronRight,
   List,
   Minus,
   Plus,
   RotateCcw,
+  Trash,
   Type,
   X,
 } from 'lucide-react-native';
 import { useCallback, useEffect, useMemo, useRef, useState, type ComponentRef } from 'react';
 import {
   ActivityIndicator,
+  Alert,
   FlatList,
   Modal,
   Pressable,
@@ -25,7 +28,10 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { AppText } from '@/components/ui/AppText';
 import { Chip } from '@/components/ui/Chip';
 import { ProgressBar } from '@/components/ui/ProgressBar';
+import { SegmentedControl } from '@/components/ui/SegmentedControl';
+import type { Bookmark } from '@/domain';
 import { formatChapterContent } from '@/features/reader/utils/formatChapter';
+import { addChapterBookmark, loadBookmarks, removeBookmark } from '@/services/bookmarks';
 import {
   loadChapterContent,
   loadReaderSession,
@@ -40,7 +46,7 @@ import {
 import { getReaderPalette, useAppTheme } from '@/theme';
 import type { AsyncStatus } from '@/types';
 import { getErrorMessage } from '@/utils/errors';
-import { formatPercent } from '@/utils/format';
+import { formatPercent, formatRelativeTime } from '@/utils/format';
 
 const CATALOG_ROW_HEIGHT = 52;
 
@@ -84,7 +90,13 @@ export default function ReaderScreen() {
   const [sessionToken, setSessionToken] = useState(0);
   const [contentToken, setContentToken] = useState(0);
   const [catalogOpen, setCatalogOpen] = useState(false);
+  const [catalogTab, setCatalogTab] = useState<'catalog' | 'bookmarks'>('catalog');
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [bookmarkState, setBookmarkState] = useState<{
+    bookId: string;
+    items: Bookmark[];
+  } | null>(null);
+  const [bookmarkBusy, setBookmarkBusy] = useState(false);
 
   const scrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
   const sessionRef = useRef<ReaderSession | null>(null);
@@ -126,6 +138,28 @@ export default function ReaderScreen() {
     };
   }, [bookId, requestedChapter, sessionToken]);
 
+  useEffect(() => {
+    if (!bookId) {
+      return;
+    }
+
+    let active = true;
+
+    loadBookmarks(bookId)
+      .then((items) => {
+        if (active) {
+          setBookmarkState({ bookId, items });
+        }
+      })
+      .catch(() => {
+        // 书签读取失败不阻塞阅读，后续仍可手动添加
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [bookId]);
+
   const session = sessionState?.bookId === bookId ? sessionState.data : null;
   const sessionErrorMessage = sessionError?.bookId === bookId ? sessionError.message : null;
   const loadErrorMessage = bookId ? sessionErrorMessage : '缺少书籍参数';
@@ -133,6 +167,23 @@ export default function ReaderScreen() {
     !bookId || sessionErrorMessage ? 'error' : session ? 'success' : 'loading';
 
   const currentChapter = session?.chapters[chapterIndex] ?? null;
+
+  const bookmarks = bookmarkState?.bookId === bookId ? bookmarkState.items : [];
+  const currentBookmark =
+    currentChapter === null
+      ? null
+      : (bookmarks.find(
+          (bookmark) =>
+            bookmark.chapterId === currentChapter.id && bookmark.chapterIndex === chapterIndex,
+        ) ?? null);
+
+  const chapterTitles = useMemo(() => {
+    const map = new Map<string, string>();
+
+    session?.chapters.forEach((chapter) => map.set(chapter.id, chapter.title));
+
+    return map;
+  }, [session]);
 
   useEffect(() => {
     if (!currentChapter) {
@@ -223,6 +274,68 @@ export default function ReaderScreen() {
       }).catch(() => undefined);
     }
   }, []);
+
+  const handleToggleBookmark = useCallback(async () => {
+    if (!session || !currentChapter || bookmarkBusy) {
+      return;
+    }
+
+    setBookmarkBusy(true);
+
+    try {
+      if (currentBookmark) {
+        await removeBookmark(currentBookmark.id);
+        setBookmarkState((previous) => ({
+          bookId,
+          items: (previous?.bookId === bookId ? previous.items : []).filter(
+            (item) => item.id !== currentBookmark.id,
+          ),
+        }));
+      } else {
+        const excerpt = contentText ? contentText.replace(/\s+/g, ' ').trim().slice(0, 60) : null;
+        const created = await addChapterBookmark({
+          bookId,
+          chapterId: currentChapter.id,
+          chapterIndex,
+          excerpt,
+        });
+
+        setBookmarkState((previous) => {
+          const base = previous?.bookId === bookId ? previous.items : [];
+          const merged = base.some((item) => item.id === created.id) ? base : [...base, created];
+
+          return {
+            bookId,
+            items: [...merged].sort(
+              (left, right) =>
+                left.chapterIndex - right.chapterIndex || left.createdAt - right.createdAt,
+            ),
+          };
+        });
+      }
+    } catch (bookmarkError) {
+      Alert.alert('书签操作失败', getErrorMessage(bookmarkError));
+    } finally {
+      setBookmarkBusy(false);
+    }
+  }, [bookId, bookmarkBusy, chapterIndex, contentText, currentBookmark, currentChapter, session]);
+
+  const handleRemoveBookmark = useCallback(
+    async (bookmark: Bookmark) => {
+      try {
+        await removeBookmark(bookmark.id);
+        setBookmarkState((previous) => ({
+          bookId,
+          items: (previous?.bookId === bookId ? previous.items : []).filter(
+            (item) => item.id !== bookmark.id,
+          ),
+        }));
+      } catch (bookmarkError) {
+        Alert.alert('删除书签失败', getErrorMessage(bookmarkError));
+      }
+    },
+    [bookId],
+  );
 
   const goBack = () => {
     if (router.canGoBack()) {
@@ -390,7 +503,24 @@ export default function ReaderScreen() {
           </AppText>
         </View>
 
-        <View style={styles.iconButton} />
+        <Pressable
+          onPress={() => {
+            void handleToggleBookmark();
+          }}
+          disabled={bookmarkBusy || !currentChapter}
+          hitSlop={10}
+          style={styles.iconButton}
+          accessibilityRole="button"
+          accessibilityLabel={currentBookmark ? '移除本章书签' : '为本章添加书签'}
+          accessibilityState={{ selected: Boolean(currentBookmark) }}
+        >
+          <BookmarkIcon
+            size={22}
+            color={currentBookmark ? theme.colors.accent : palette.text}
+            fill={currentBookmark ? theme.colors.accent : 'transparent'}
+            strokeWidth={2}
+          />
+        </Pressable>
       </View>
 
       <View
@@ -427,7 +557,10 @@ export default function ReaderScreen() {
           </Pressable>
 
           <Pressable
-            onPress={() => setCatalogOpen(true)}
+            onPress={() => {
+              setCatalogTab('catalog');
+              setCatalogOpen(true);
+            }}
             hitSlop={6}
             style={styles.toolButton}
             accessibilityRole="button"
@@ -489,10 +622,10 @@ export default function ReaderScreen() {
           >
             <View>
               <AppText style={{ color: palette.text, fontSize: 17, fontWeight: '600' }}>
-                目录
+                {catalogTab === 'catalog' ? '目录' : '书签'}
               </AppText>
               <AppText style={{ color: palette.mutedText, fontSize: 12, marginTop: 2 }}>
-                共 {totalChapters} 章
+                {catalogTab === 'catalog' ? `共 ${totalChapters} 章` : `共 ${bookmarks.length} 条`}
               </AppText>
             </View>
 
@@ -506,40 +639,109 @@ export default function ReaderScreen() {
             </Pressable>
           </View>
 
-          <FlatList
-            data={session?.chapters ?? []}
-            keyExtractor={(item) => item.id}
-            initialScrollIndex={Math.max(chapterIndex - 2, 0)}
-            getItemLayout={(_, index) => ({
-              length: CATALOG_ROW_HEIGHT,
-              offset: CATALOG_ROW_HEIGHT * index,
-              index,
-            })}
-            renderItem={({ item, index }) => (
-              <Pressable
-                onPress={() => goToChapter(index)}
-                style={[
-                  styles.catalogRow,
-                  { borderBottomColor: palette.separator, paddingHorizontal: theme.spacing.xl },
-                ]}
-              >
-                <AppText
-                  numberOfLines={1}
-                  style={{
-                    flex: 1,
-                    color: index === chapterIndex ? theme.colors.accent : palette.text,
-                    fontSize: 15,
-                  }}
-                >
-                  {item.title}
-                </AppText>
+          <View style={{ paddingHorizontal: theme.spacing.xl, paddingTop: theme.spacing.md }}>
+            <SegmentedControl
+              options={[
+                { value: 'catalog', label: '目录' },
+                { value: 'bookmarks', label: '书签' },
+              ]}
+              value={catalogTab}
+              onChange={setCatalogTab}
+            />
+          </View>
 
-                {index === chapterIndex ? (
-                  <AppText style={{ color: theme.colors.accent, fontSize: 11 }}>当前</AppText>
-                ) : null}
-              </Pressable>
-            )}
-          />
+          {catalogTab === 'catalog' ? (
+            <FlatList
+              data={session?.chapters ?? []}
+              keyExtractor={(item) => item.id}
+              initialScrollIndex={Math.max(chapterIndex - 2, 0)}
+              getItemLayout={(_, index) => ({
+                length: CATALOG_ROW_HEIGHT,
+                offset: CATALOG_ROW_HEIGHT * index,
+                index,
+              })}
+              renderItem={({ item, index }) => (
+                <Pressable
+                  onPress={() => goToChapter(index)}
+                  style={[
+                    styles.catalogRow,
+                    { borderBottomColor: palette.separator, paddingHorizontal: theme.spacing.xl },
+                  ]}
+                >
+                  <AppText
+                    numberOfLines={1}
+                    style={{
+                      flex: 1,
+                      color: index === chapterIndex ? theme.colors.accent : palette.text,
+                      fontSize: 15,
+                    }}
+                  >
+                    {item.title}
+                  </AppText>
+
+                  {index === chapterIndex ? (
+                    <AppText style={{ color: theme.colors.accent, fontSize: 11 }}>当前</AppText>
+                  ) : null}
+                </Pressable>
+              )}
+            />
+          ) : bookmarks.length === 0 ? (
+            <View style={[styles.bookmarkEmpty, { paddingHorizontal: theme.spacing.xl }]}>
+              <AppText style={{ color: palette.mutedText, fontSize: 14 }}>还没有书签</AppText>
+              <AppText
+                style={{
+                  color: palette.mutedText,
+                  fontSize: 12,
+                  marginTop: 6,
+                  textAlign: 'center',
+                }}
+              >
+                阅读时点右上角的书签图标，即可记住当前章节
+              </AppText>
+            </View>
+          ) : (
+            <FlatList
+              data={bookmarks}
+              keyExtractor={(item) => item.id}
+              renderItem={({ item }) => (
+                <View
+                  style={[
+                    styles.bookmarkRow,
+                    { borderBottomColor: palette.separator, paddingHorizontal: theme.spacing.xl },
+                  ]}
+                >
+                  <Pressable
+                    style={styles.bookmarkInfo}
+                    onPress={() => goToChapter(item.chapterIndex)}
+                    accessibilityRole="button"
+                    accessibilityLabel={`跳转到 ${chapterTitles.get(item.chapterId ?? '') ?? `第 ${item.chapterIndex + 1} 章`}`}
+                  >
+                    <AppText numberOfLines={1} style={{ color: palette.text, fontSize: 15 }}>
+                      {chapterTitles.get(item.chapterId ?? '') ?? `第 ${item.chapterIndex + 1} 章`}
+                    </AppText>
+
+                    <AppText
+                      numberOfLines={1}
+                      style={{ color: palette.mutedText, fontSize: 11, marginTop: 2 }}
+                    >
+                      {formatRelativeTime(item.createdAt)}
+                    </AppText>
+                  </Pressable>
+
+                  <Pressable
+                    onPress={() => {
+                      void handleRemoveBookmark(item);
+                    }}
+                    hitSlop={10}
+                    accessibilityRole="button"
+                    accessibilityLabel="删除书签"
+                  >
+                    <Trash size={18} color={palette.mutedText} strokeWidth={2} />
+                  </Pressable>
+                </View>
+              )}
+            />
+          )}
         </View>
       </Modal>
 
@@ -696,6 +898,23 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  bookmarkRow: {
+    minHeight: CATALOG_ROW_HEIGHT,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    paddingVertical: 10,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  bookmarkInfo: {
+    flex: 1,
+  },
+  bookmarkEmpty: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingVertical: 48,
   },
   settingsOverlay: {
     flex: 1,

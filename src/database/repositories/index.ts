@@ -1,5 +1,6 @@
 import type { SqlDatabase } from '../sqlite';
 import { createBookGroupRepository } from './bookGroupsRepository';
+import { createBookmarkRepository } from './bookmarksRepository';
 import { createBookRepository } from './booksRepository';
 import { createBookSourceRepository } from './bookSourcesRepository';
 import { createChapterRepository } from './chaptersRepository';
@@ -11,6 +12,7 @@ export * from './types';
 export * from './mappers';
 export { createBookRepository } from './booksRepository';
 export { createBookGroupRepository } from './bookGroupsRepository';
+export { createBookmarkRepository } from './bookmarksRepository';
 export { createBookSourceRepository } from './bookSourcesRepository';
 export { createChapterRepository } from './chaptersRepository';
 export { createSettingsRepository } from './settingsRepository';
@@ -27,5 +29,6 @@ export function createRepositories(db: SqlDatabase): Repositories {
     sources: createBookSourceRepository(db),
     settings: createSettingsRepository(db),
     progress: createReadingProgressRepository(db),
+    bookmarks: createBookmarkRepository(db),
   };
 }

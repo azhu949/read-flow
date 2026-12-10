@@ -1,5 +1,5 @@
 import { createRepositories, getDatabase, type Repositories } from '@/database';
-import type { Book, Chapter, ReadingProgress } from '@/domain';
+import type { Book, Bookmark, Chapter, ReadingProgress } from '@/domain';
 import { AppError, toAppError } from '@/utils/errors';
 
 /**
@@ -18,9 +18,10 @@ export interface BookDetailData {
   book: Book;
   chapters: Chapter[];
   progress: ReadingProgress | null;
+  bookmarks: Bookmark[];
 }
 
-/** 书籍详情：基础信息 + 章节目录 + 上次阅读进度 */
+/** 书籍详情：基础信息 + 章节目录 + 上次阅读进度 + 书签 */
 export async function loadBookDetail(bookId: string): Promise<BookDetailData> {
   try {
     return await withRepositories(async (repositories) => {
@@ -30,12 +31,13 @@ export async function loadBookDetail(bookId: string): Promise<BookDetailData> {
         throw new AppError('NOT_FOUND', '书籍不存在或已被删除');
       }
 
-      const [chapters, progress] = await Promise.all([
+      const [chapters, progress, bookmarks] = await Promise.all([
         repositories.chapters.listByBook(bookId),
         repositories.progress.get(bookId),
+        repositories.bookmarks.listByBook(bookId),
       ]);
 
-      return { book, chapters, progress };
+      return { book, chapters, progress, bookmarks };
     });
   } catch (error) {
     throw toAppError(error, 'DATABASE_QUERY_FAILED', '读取书籍详情失败');

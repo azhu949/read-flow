@@ -9,6 +9,7 @@ import type {
   AppSetting,
   Book,
   BookGroup,
+  Bookmark,
   BookSource,
   BookSourceGroup,
   BookWithProgress,
@@ -85,6 +86,14 @@ export interface ReadingProgressRepository {
   remove(bookId: string): Promise<void>;
 }
 
+export interface BookmarkRepository {
+  /** 按章节顺序返回一本书的全部书签 */
+  listByBook(bookId: string): Promise<Bookmark[]>;
+  save(bookmark: Bookmark): Promise<void>;
+  remove(id: string): Promise<void>;
+  countByBook(bookId: string): Promise<number>;
+}
+
 export interface BookGroupRepository {
   list(): Promise<BookGroup[]>;
   getById(id: string): Promise<BookGroup | null>;
@@ -113,6 +122,7 @@ export interface Repositories {
   sources: BookSourceRepository;
   settings: SettingsRepository;
   progress: ReadingProgressRepository;
+  bookmarks: BookmarkRepository;
 }
 
 export type RepositoryFactory<T> = (db: SqlDatabase) => T;

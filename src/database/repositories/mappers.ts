@@ -5,6 +5,7 @@
 import type {
   Book,
   BookGroup,
+  Bookmark,
   BookSource,
   BookSourceGroup,
   BookWithProgress,
@@ -204,6 +205,46 @@ export function mapReadingProgressToParams(progress: ReadingProgress): SqlParams
     progress.characterOffset,
     progress.percent,
     progress.updatedAt,
+  ];
+}
+
+export interface BookmarkRow {
+  id: string;
+  book_id: string;
+  chapter_id: string | null;
+  chapter_index: number;
+  paragraph_index: number;
+  character_offset: number;
+  excerpt: string | null;
+  note: string | null;
+  created_at: number;
+}
+
+export function mapBookmarkRow(row: BookmarkRow): Bookmark {
+  return {
+    id: row.id,
+    bookId: row.book_id,
+    chapterId: row.chapter_id,
+    chapterIndex: row.chapter_index,
+    paragraphIndex: row.paragraph_index,
+    characterOffset: row.character_offset,
+    excerpt: row.excerpt,
+    note: row.note,
+    createdAt: row.created_at,
+  };
+}
+
+export function mapBookmarkToParams(bookmark: Bookmark): SqlParams {
+  return [
+    bookmark.id,
+    bookmark.bookId,
+    bookmark.chapterId,
+    bookmark.chapterIndex,
+    bookmark.paragraphIndex,
+    bookmark.characterOffset,
+    bookmark.excerpt,
+    bookmark.note,
+    bookmark.createdAt,
   ];
 }
 

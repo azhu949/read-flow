@@ -1,6 +1,6 @@
 import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
-import { BookOpen, ChevronLeft, LibraryBig } from 'lucide-react-native';
-import { useCallback, useState } from 'react';
+import { Bookmark as BookmarkIcon, BookOpen, ChevronLeft, LibraryBig } from 'lucide-react-native';
+import { useCallback, useMemo, useState } from 'react';
 import { ActivityIndicator, Alert, StyleSheet, View } from 'react-native';
 
 import { AppButton } from '@/components/ui/AppButton';
@@ -18,7 +18,7 @@ import { loadBookDetail, type BookDetailData } from '@/services/reader';
 import { useAppTheme } from '@/theme';
 import type { AsyncStatus } from '@/types';
 import { getErrorMessage } from '@/utils/errors';
-import { formatCount, formatPercent } from '@/utils/format';
+import { formatCount, formatPercent, formatRelativeTime } from '@/utils/format';
 
 /** 详情页目录最多展示的章节数，其余进入阅读器的目录查看 */
 const CATALOG_PREVIEW_COUNT = 30;
@@ -107,6 +107,16 @@ export default function BookDetailScreen() {
   };
   const chapters = detail?.chapters ?? [];
   const progress = detail?.progress ?? null;
+  const bookmarks = detail?.bookmarks ?? [];
+
+  const chapterTitles = useMemo(() => {
+    const map = new Map<string, string>();
+
+    (detail?.chapters ?? []).forEach((chapter) => map.set(chapter.id, chapter.title));
+
+    return map;
+  }, [detail]);
+
   const visibleChapters = chapters.slice(0, CATALOG_PREVIEW_COUNT);
   const hasMoreChapters = chapters.length > CATALOG_PREVIEW_COUNT;
   const currentChapterIndex = progress?.chapterIndex ?? 0;
@@ -223,11 +233,38 @@ export default function BookDetailScreen() {
             ) : null}
           </View>
 
+          {bookmarks.length > 0 ? (
+            <View style={{ marginTop: theme.layout.sectionGap }}>
+              <View style={styles.sectionHeader}>
+                <AppText variant="headline">书签</AppText>
+                <AppText variant="footnote" color="secondaryLabel">
+                  共 {bookmarks.length} 条
+                </AppText>
+              </View>
+
+              <Card padded={false} style={{ marginTop: theme.spacing.md }}>
+                {bookmarks.map((bookmark, index) => (
+                  <ListRow
+                    key={bookmark.id}
+                    icon={BookmarkIcon}
+                    title={
+                      chapterTitles.get(bookmark.chapterId ?? '') ??
+                      `第 ${bookmark.chapterIndex + 1} 章`
+                    }
+                    subtitle={formatRelativeTime(bookmark.createdAt)}
+                    onPress={() => openChapter(bookmark.chapterIndex)}
+                    showDivider={index < bookmarks.length - 1}
+                  />
+                ))}
+              </Card>
+            </View>
+          ) : null}
+
           <View style={{ marginTop: theme.layout.sectionGap }}>
             <Card padded={false}>
               <ListRow
                 title="删除书籍"
-                subtitle="同时移除章节目录、阅读进度与本地文件"
+                subtitle="同时移除章节目录、书签、阅读进度与本地文件"
                 destructive
                 onPress={confirmDelete}
               />
