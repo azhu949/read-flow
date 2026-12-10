@@ -35,6 +35,88 @@ export interface MultiSourceSearchResult {
   failedSources: number;
 }
 
+/** 同名书籍聚合后的单个书源条目 */
+export interface AggregatedSearchEntry {
+  sourceId: string;
+  sourceName: string;
+  sourceUrl: string;
+  book: SourceSearchBook;
+}
+
+/** 同名书籍聚合结果 */
+export interface AggregatedSearchBook {
+  key: string;
+  name: string;
+  author: string | null;
+  latestChapter: string | null;
+  entries: AggregatedSearchEntry[];
+}
+
+const NORMALIZE_PATTERN = /[\s《》「」『』()（）[\]【】·・,，.。:：;；!！?？'"“”‘’\-—_]+/g;
+
+/** 归一化书名与作者：去掉空白、标点与书名号，统一小写 */
+function normalizeText(value: string | null): string {
+  return value ? value.toLowerCase().replace(NORMALIZE_PATTERN, '') : '';
+}
+
+/**
+ * 把多书源搜索结果按「书名 + 作者」聚合成同一本书。
+ *
+ * 每个聚合项保留来源条目，每条结果只保留同书源同地址的一条，
+ * 结果按来源数量降序排列，来源越多越靠前。
+ */
+export function aggregateSearchResults(
+  groups: readonly SourceSearchGroup[],
+): AggregatedSearchBook[] {
+  const map = new Map<string, AggregatedSearchBook>();
+
+  for (const group of groups) {
+    for (const book of group.books) {
+      const name = normalizeText(book.name);
+
+      if (!name) {
+        continue;
+      }
+
+      const key = `${name}|${normalizeText(book.author)}`;
+      const entry: AggregatedSearchEntry = {
+        sourceId: group.sourceId,
+        sourceName: group.sourceName,
+        sourceUrl: group.sourceUrl,
+        book,
+      };
+      const existing = map.get(key);
+
+      if (!existing) {
+        map.set(key, {
+          key,
+          name: book.name,
+          author: book.author,
+          latestChapter: book.latestChapter,
+          entries: [entry],
+        });
+        continue;
+      }
+
+      const duplicated = existing.entries.some(
+        (item) => item.sourceId === entry.sourceId && item.book.bookUrl === entry.book.bookUrl,
+      );
+
+      if (!duplicated) {
+        existing.entries.push(entry);
+      }
+    }
+  }
+
+  return [...map.values()].sort((left, right) => {
+    if (left.entries.length !== right.entries.length) {
+      return right.entries.length - left.entries.length;
+    }
+
+    return left.name.localeCompare(right.name);
+  });
+}
+
 export async function searchAcrossSources(
   keyword: string,
   onProgress?: (done: number, total: number) => void,
