@@ -1,5 +1,5 @@
 import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
-import { ChevronLeft, Server } from 'lucide-react-native';
+import { ChevronLeft, Pencil, Server } from 'lucide-react-native';
 import { useCallback, useMemo, useState } from 'react';
 import { ActivityIndicator, Alert, Platform, StyleSheet, Switch, View } from 'react-native';
 
@@ -92,6 +92,14 @@ export default function SourceDetailScreen() {
     <Screen scroll>
       <View style={[styles.header, { paddingTop: theme.spacing.sm }]}>
         <IconButton icon={ChevronLeft} label="返回" onPress={goBack} />
+
+        {source ? (
+          <IconButton
+            icon={Pencil}
+            label="编辑书源"
+            onPress={() => router.push({ pathname: '/source/edit/[id]', params: { id: sourceId } })}
+          />
+        ) : null}
       </View>
 
       {status === 'error' ? (
@@ -271,6 +279,7 @@ const styles = StyleSheet.create({
   header: {
     flexDirection: 'row',
     alignItems: 'center',
+    justifyContent: 'space-between',
   },
   loading: {
     alignItems: 'center',

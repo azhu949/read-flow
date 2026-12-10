@@ -211,3 +211,139 @@ export async function updateSourceFlags(id: string, patch: SourceFlagsPatch): Pr
     throw toAppError(error, 'DATABASE_QUERY_FAILED', '更新书源失败');
   }
 }
+
+export async function loadSourceGroups(): Promise<BookSourceGroup[]> {
+  try {
+    return await withRepositories((repositories) => repositories.sources.listGroups());
+  } catch (error) {
+    throw toAppError(error, 'DATABASE_QUERY_FAILED', '读取书源分组失败');
+  }
+}
+
+export interface BookSourceUpdateInput {
+  name: string;
+  url: string;
+  groupId: string | null;
+  weight: number;
+}
+
+/** 合并原始配置中的对应字段，避免导出时仍是旧名称、旧地址与旧分组 */
+function mergeRawConfig(rawConfig: string, updates: Record<string, unknown>): string {
+  try {
+    const parsed: unknown = JSON.parse(rawConfig);
+
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return JSON.stringify({ ...(parsed as Record<string, unknown>), ...updates });
+    }
+  } catch {
+    // 原始配置不是合法 JSON 时保持原样，导出会以数据库字段覆盖
+  }
+
+  return rawConfig;
+}
+
+export async function updateBookSource(
+  id: string,
+  input: BookSourceUpdateInput,
+): Promise<BookSource> {
+  const name = input.name.trim();
+  const url = input.url.trim();
+
+  if (!name) {
+    throw new AppError('VALIDATION_FAILED', '书源名称不能为空');
+  }
+
+  if (!url) {
+    throw new AppError('VALIDATION_FAILED', '书源地址不能为空');
+  }
+
+  try {
+    return await withRepositories(async (repositories) => {
+      const source = await repositories.sources.getById(id);
+
+      if (!source) {
+        throw new AppError('NOT_FOUND', '书源不存在或已被删除');
+      }
+
+      const duplicate = await repositories.sources.getByUrl(url);
+
+      if (duplicate && duplicate.id !== id) {
+        throw new AppError('VALIDATION_FAILED', '已存在相同地址的书源');
+      }
+
+      const groups = await repositories.sources.listGroups();
+      const groupName = input.groupId
+        ? (groups.find((group) => group.id === input.groupId)?.name ?? '')
+        : '';
+
+      const rawUpdates: Record<string, unknown> = {
+        bookSourceName: name,
+        bookSourceUrl: url,
+        customOrder: input.weight,
+      };
+
+      // 只有分组真正变化时才覆盖原始分组字段，避免把多分组压缩成单一分组
+      if (source.groupId !== input.groupId) {
+        rawUpdates.bookSourceGroup = groupName;
+      }
+
+      const next: BookSource = {
+        ...source,
+        name,
+        url,
+        groupId: input.groupId,
+        weight: input.weight,
+        rawConfig: mergeRawConfig(source.rawConfig, rawUpdates),
+        updatedAt: Date.now(),
+      };
+
+      await repositories.sources.save(next);
+
+      return next;
+    });
+  } catch (error) {
+    throw toAppError(error, 'DATABASE_QUERY_FAILED', '更新书源失败');
+  }
+}
+
+export interface LegadoExportResult {
+  json: string;
+  count: number;
+}
+
+/** 构建 Legado 书源数组：以原始配置为基底，用本地字段覆盖可编辑项 */
+export async function buildLegadoExport(): Promise<LegadoExportResult> {
+  const data = await loadSources({ limit: 10000 });
+  const groupNames = new Map<string, string>();
+
+  data.groups.forEach((group) => {
+    groupNames.set(group.id, group.name);
+  });
+
+  const items = data.sources.map((source) => {
+    let base: Record<string, unknown> = {};
+
+    try {
+      const parsed: unknown = JSON.parse(source.rawConfig);
+
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        base = parsed as Record<string, unknown>;
+      }
+    } catch {
+      base = {};
+    }
+
+    return {
+      ...base,
+      bookSourceName: source.name,
+      bookSourceUrl: source.url,
+      bookSourceGroup: source.groupId ? (groupNames.get(source.groupId) ?? '') : '',
+      enabled: source.enabled,
+      enabledSearch: source.enabledSearch,
+      enabledExplore: source.enabledExplore,
+      customOrder: source.weight,
+    };
+  });
+
+  return { json: JSON.stringify(items, null, 2), count: items.length };
+}

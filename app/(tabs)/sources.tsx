@@ -1,7 +1,8 @@
 import * as DocumentPicker from 'expo-document-picker';
-import { File } from 'expo-file-system';
+import { File, Paths } from 'expo-file-system';
 import { useRouter } from 'expo-router';
-import { Server, Upload } from 'lucide-react-native';
+import * as Sharing from 'expo-sharing';
+import { Download, Server, Upload } from 'lucide-react-native';
 import { useCallback, useMemo, useState } from 'react';
 import { ActivityIndicator, Alert, ScrollView, StyleSheet, View } from 'react-native';
 
@@ -16,7 +17,7 @@ import type { BookSource } from '@/domain';
 import { decodeTextFile } from '@/features/local-books/txt/decoding';
 import { SourceListItem } from '@/features/source/components/SourceListItem';
 import { useSourcesData } from '@/features/sources/hooks/useSourcesData';
-import { importLegadoSources, updateSourceFlags } from '@/services/bookSources';
+import { buildLegadoExport, importLegadoSources, updateSourceFlags } from '@/services/bookSources';
 import { useAppTheme } from '@/theme';
 import { getErrorMessage } from '@/utils/errors';
 
@@ -32,6 +33,7 @@ export default function SourcesScreen() {
   const [keyword, setKeyword] = useState('');
   const [activeGroup, setActiveGroup] = useState<string>(SOURCE_GROUP_ALL);
   const [importing, setImporting] = useState(false);
+  const [exporting, setExporting] = useState(false);
 
   const groupFilter =
     activeGroup === SOURCE_GROUP_ALL
@@ -117,6 +119,43 @@ export default function SourcesScreen() {
     }
   }, [importing, reload]);
 
+  const handleExport = useCallback(async () => {
+    if (exporting) {
+      return;
+    }
+
+    setExporting(true);
+
+    try {
+      const available = await Sharing.isAvailableAsync();
+
+      if (!available) {
+        Alert.alert('无法导出', '当前设备不支持系统分享');
+        return;
+      }
+
+      const result = await buildLegadoExport();
+
+      if (result.count === 0) {
+        Alert.alert('没有可导出的书源');
+        return;
+      }
+
+      const file = new File(Paths.cache, `readflow-sources-${Date.now()}.json`);
+      file.create({ overwrite: true });
+      await file.write(result.json);
+
+      await Sharing.shareAsync(file.uri, {
+        mimeType: 'application/json',
+        dialogTitle: '导出书源',
+      });
+    } catch (exportError) {
+      Alert.alert('导出失败', getErrorMessage(exportError));
+    } finally {
+      setExporting(false);
+    }
+  }, [exporting]);
+
   const handleToggle = useCallback(
     async (source: BookSource, enabled: boolean) => {
       try {
@@ -134,7 +173,10 @@ export default function SourcesScreen() {
       <View style={[styles.header, { paddingTop: theme.spacing.md }]}>
         <AppText variant="largeTitle">书源</AppText>
 
-        <IconButton icon={Upload} label="导入书源" onPress={handleImport} />
+        <View style={styles.headerActions}>
+          <IconButton icon={Download} label="导出书源" onPress={handleExport} active={exporting} />
+          <IconButton icon={Upload} label="导入书源" onPress={handleImport} />
+        </View>
       </View>
 
       <Card style={{ marginTop: theme.spacing.lg }}>
@@ -281,6 +323,10 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
+  },
+  headerActions: {
+    flexDirection: 'row',
+    gap: 8,
   },
   stats: {
     flexDirection: 'row',
