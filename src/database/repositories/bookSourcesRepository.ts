@@ -9,7 +9,7 @@ import {
 } from './mappers';
 import type { BookSourceQuery, BookSourceRepository } from './types';
 
-const DEFAULT_LIMIT = 500;
+const DEFAULT_LIMIT = 2000;
 
 export function createBookSourceRepository(db: SqlDatabase): BookSourceRepository {
   return {
@@ -37,7 +37,7 @@ export function createBookSourceRepository(db: SqlDatabase): BookSourceRepositor
       }
 
       const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-      params.push(DEFAULT_LIMIT);
+      params.push(query.limit ?? DEFAULT_LIMIT);
 
       const rows = await db.getAllAsync<BookSourceRow>(
         `SELECT * FROM book_sources ${where} ORDER BY weight DESC, name ASC LIMIT ?`,
@@ -51,6 +51,15 @@ export function createBookSourceRepository(db: SqlDatabase): BookSourceRepositor
       const row = await db.getFirstAsync<BookSourceRow>(
         'SELECT * FROM book_sources WHERE id = ? LIMIT 1',
         [id],
+      );
+
+      return row ? mapBookSourceRow(row) : null;
+    },
+
+    async getByUrl(url: string): Promise<BookSource | null> {
+      const row = await db.getFirstAsync<BookSourceRow>(
+        'SELECT * FROM book_sources WHERE url = ? LIMIT 1',
+        [url],
       );
 
       return row ? mapBookSourceRow(row) : null;
@@ -78,6 +87,14 @@ export function createBookSourceRepository(db: SqlDatabase): BookSourceRepositor
       );
     },
 
+    async updateEnabled(id: string, enabled: boolean, updatedAt: number): Promise<void> {
+      await db.runAsync('UPDATE book_sources SET enabled = ?, updated_at = ? WHERE id = ?', [
+        enabled ? 1 : 0,
+        updatedAt,
+        id,
+      ]);
+    },
+
     async remove(id: string): Promise<void> {
       await db.runAsync('DELETE FROM book_sources WHERE id = ?', [id]);
     },
@@ -102,6 +119,27 @@ export function createBookSourceRepository(db: SqlDatabase): BookSourceRepositor
       );
 
       return rows.map(mapBookSourceGroupRow);
+    },
+
+    async getGroupByName(name: string): Promise<BookSourceGroup | null> {
+      const row = await db.getFirstAsync<BookSourceGroupRow>(
+        'SELECT * FROM book_source_groups WHERE name = ? LIMIT 1',
+        [name],
+      );
+
+      return row ? mapBookSourceGroupRow(row) : null;
+    },
+
+    async saveGroup(group: BookSourceGroup): Promise<void> {
+      await db.runAsync(
+        `INSERT INTO book_source_groups (id, name, sort_order, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           name = excluded.name,
+           sort_order = excluded.sort_order,
+           updated_at = excluded.updated_at`,
+        [group.id, group.name, group.sortOrder, group.createdAt, group.updatedAt],
+      );
     },
   };
 }

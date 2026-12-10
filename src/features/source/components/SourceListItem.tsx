@@ -1,24 +1,39 @@
-import { Pressable, StyleSheet, View } from 'react-native';
+import { Pressable, StyleSheet, Switch, View } from 'react-native';
 
 import { AppText } from '@/components/ui/AppText';
+import type { BookSource } from '@/domain';
 import { useAppTheme } from '@/theme';
-import type { PreviewSource } from '@/features/preview/previewData';
 
 interface SourceListItemProps {
-  source: PreviewSource;
+  source: BookSource;
+  groupName: string | null;
   showDivider?: boolean;
   onPress?: () => void;
+  onToggle?: (enabled: boolean) => void;
 }
 
-export function SourceListItem({ source, showDivider = false, onPress }: SourceListItemProps) {
+function stripScheme(url: string): string {
+  return url.replace(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//, '');
+}
+
+/**
+ * 书源列表项。左侧显示名称与站点，右侧为启用开关。
+ */
+export function SourceListItem({
+  source,
+  groupName,
+  showDivider = false,
+  onPress,
+  onToggle,
+}: SourceListItemProps) {
   const theme = useAppTheme();
-  const statusColor = source.enabled ? theme.colors.success : theme.colors.tertiaryLabel;
+  const subtitle = `${stripScheme(source.url)} · ${groupName ?? '未分组'}`;
 
   return (
     <Pressable
       disabled={!onPress}
       onPress={onPress}
-      accessibilityRole="button"
+      accessibilityRole={onPress ? 'button' : undefined}
       accessibilityLabel={`${source.name}，${source.enabled ? '已启用' : '已停用'}`}
       style={({ pressed }) => [
         styles.container,
@@ -36,16 +51,18 @@ export function SourceListItem({ source, showDivider = false, onPress }: SourceL
         </AppText>
 
         <AppText variant="caption1" color="tertiaryLabel" numberOfLines={1}>
-          {source.url} · {source.group}
+          {subtitle}
         </AppText>
       </View>
 
-      <View style={[styles.status, { backgroundColor: theme.colors.fill }]}>
-        <View style={[styles.dot, { backgroundColor: statusColor }]} />
-        <AppText variant="caption2" color="secondaryLabel">
-          {source.enabled ? '已启用' : '已停用'}
-        </AppText>
-      </View>
+      <Switch
+        value={source.enabled}
+        onValueChange={onToggle}
+        disabled={!onToggle}
+        trackColor={{ false: theme.colors.fill, true: theme.colors.accent }}
+        ios_backgroundColor={theme.colors.fill}
+        accessibilityLabel={`${source.name} 启用开关`}
+      />
     </Pressable>
   );
 }
@@ -54,6 +71,7 @@ const styles = StyleSheet.create({
   container: {
     flexDirection: 'row',
     alignItems: 'center',
+    gap: 12,
   },
   info: {
     flex: 1,
@@ -61,19 +79,5 @@ const styles = StyleSheet.create({
   },
   name: {
     fontWeight: '600',
-  },
-  status: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-    borderRadius: 999,
-    marginLeft: 12,
-  },
-  dot: {
-    width: 6,
-    height: 6,
-    borderRadius: 3,
   },
 });

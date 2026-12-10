@@ -51,17 +51,25 @@ export interface BookRepository {
 export interface BookSourceQuery {
   keyword?: string;
   enabledOnly?: boolean;
+  /** undefined 表示不过滤；null 表示未分组 */
   groupId?: string | null;
+  limit?: number;
 }
 
 export interface BookSourceRepository {
   list(query?: BookSourceQuery): Promise<BookSource[]>;
   getById(id: string): Promise<BookSource | null>;
+  /** 按 Legado 书源地址查询，用于导入去重 */
+  getByUrl(url: string): Promise<BookSource | null>;
   save(source: BookSource): Promise<void>;
+  /** 只更新启用开关，避免整条读改写 */
+  updateEnabled(id: string, enabled: boolean, updatedAt: number): Promise<void>;
   remove(id: string): Promise<void>;
   count(): Promise<number>;
   countEnabled(): Promise<number>;
   listGroups(): Promise<BookSourceGroup[]>;
+  getGroupByName(name: string): Promise<BookSourceGroup | null>;
+  saveGroup(group: BookSourceGroup): Promise<void>;
 }
 
 export interface SettingsRepository {

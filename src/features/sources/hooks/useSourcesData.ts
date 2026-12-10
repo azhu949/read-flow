@@ -1,0 +1,91 @@
+import { useFocusEffect } from 'expo-router';
+import { useCallback, useRef, useState } from 'react';
+
+import type { BookSource, BookSourceGroup } from '@/domain';
+import { loadSources } from '@/services/bookSources';
+import { useAppStore } from '@/stores/appStore';
+import type { AsyncStatus } from '@/types';
+import { getErrorMessage } from '@/utils/errors';
+
+export interface UseSourcesDataInput {
+  keyword: string;
+  /** undefined 表示全部，null 表示未分组 */
+  groupId: string | null | undefined;
+}
+
+export interface SourcesDataState {
+  status: AsyncStatus;
+  sources: BookSource[];
+  groups: BookSourceGroup[];
+  total: number;
+  enabledCount: number;
+  error: string | null;
+}
+
+const initialState: SourcesDataState = {
+  status: 'idle',
+  sources: [],
+  groups: [],
+  total: 0,
+  enabledCount: 0,
+  error: null,
+};
+
+/**
+ * 按筛选条件加载书源。数据库初始化完成后才发起查询，页面聚焦时自动刷新。
+ */
+export function useSourcesData({ keyword, groupId }: UseSourcesDataInput) {
+  const bootstrapStatus = useAppStore((state) => state.bootstrapStatus);
+  const [state, setState] = useState<SourcesDataState>(initialState);
+  const requestRef = useRef(0);
+
+  const load = useCallback(async () => {
+    const requestId = requestRef.current + 1;
+    requestRef.current = requestId;
+
+    setState((previous) => ({ ...previous, status: 'loading', error: null }));
+
+    try {
+      const data = await loadSources({
+        keyword: keyword.trim() || undefined,
+        groupId,
+      });
+
+      if (requestRef.current !== requestId) {
+        return;
+      }
+
+      setState({
+        status: 'success',
+        sources: data.sources,
+        groups: data.groups,
+        total: data.total,
+        enabledCount: data.enabledCount,
+        error: null,
+      });
+    } catch (error) {
+      if (requestRef.current !== requestId) {
+        return;
+      }
+
+      setState((previous) => ({
+        ...previous,
+        status: 'error',
+        sources: [],
+        error: getErrorMessage(error),
+      }));
+    }
+  }, [groupId, keyword]);
+
+  useFocusEffect(
+    useCallback(() => {
+      if (bootstrapStatus !== 'ready') {
+        return;
+      }
+
+      void load();
+    }, [bootstrapStatus, load]),
+  );
+
+  return { ...state, reload: load };
+}
