@@ -60,6 +60,17 @@ export async function loadHomeFeed(): Promise<HomeFeed> {
 }
 
 /**
+ * 设置书籍收藏标记。书架与阅读器共用，不触碰阅读进度与排序时间。
+ */
+export async function setBookFavorite(bookId: string, favorite: boolean): Promise<void> {
+  try {
+    await withRepositories((repositories) => repositories.books.updateFavorite(bookId, favorite));
+  } catch (error) {
+    throw toAppError(error, 'DATABASE_QUERY_FAILED', '更新收藏状态失败');
+  }
+}
+
+/**
  * 删除书籍及其章节目录、正文缓存、阅读进度、书签与历史记录，
  * 并清理导入时复制到文档目录的本地文件。
  */

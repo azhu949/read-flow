@@ -32,10 +32,13 @@ export interface BookshelfState {
   sortKey: BookshelfSortKey;
   activeGroupId: string;
   keyword: string;
+  /** 只看收藏书籍 */
+  favoriteOnly: boolean;
   setViewMode: (mode: BookshelfViewMode) => void;
   setSortKey: (key: BookshelfSortKey) => void;
   setActiveGroup: (groupId: string) => void;
   setKeyword: (keyword: string) => void;
+  setFavoriteOnly: (value: boolean) => void;
   resetFilters: () => void;
 }
 
@@ -44,10 +47,12 @@ export const useBookshelfStore = create<BookshelfState>((set) => ({
   sortKey: 'lastReadAt',
   activeGroupId: BOOKSHELF_GROUP_ALL,
   keyword: '',
+  favoriteOnly: false,
 
   setViewMode: (viewMode) => set({ viewMode }),
   setSortKey: (sortKey) => set({ sortKey }),
   setActiveGroup: (activeGroupId) => set({ activeGroupId }),
   setKeyword: (keyword) => set({ keyword }),
-  resetFilters: () => set({ activeGroupId: BOOKSHELF_GROUP_ALL, keyword: '' }),
+  setFavoriteOnly: (favoriteOnly) => set({ favoriteOnly }),
+  resetFilters: () => set({ activeGroupId: BOOKSHELF_GROUP_ALL, keyword: '', favoriteOnly: false }),
 }));

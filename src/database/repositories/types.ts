@@ -29,6 +29,8 @@ export interface BookQuery {
   groupId?: string | null;
   /** 按阅读状态过滤 */
   status?: BookStatusFilter;
+  /** 只看收藏书籍 */
+  favoriteOnly?: boolean;
   /** 排序方式，只允许白名单内的值 */
   sortKey?: BookSortKey;
   limit?: number;
@@ -48,6 +50,8 @@ export interface BookRepository {
   save(book: Book): Promise<void>;
   /** 目录同步后更新章节数量与最新章节，不整条读改写 */
   updateCatalogInfo(bookId: string, info: BookCatalogInfo): Promise<void>;
+  /** 只更新收藏标记 */
+  updateFavorite(bookId: string, favorite: boolean): Promise<void>;
   /** 记录一次阅读：更新最近阅读时间，并把未读完的书标记为在读 */
   touchRead(bookId: string, at: number): Promise<void>;
   remove(id: string): Promise<void>;

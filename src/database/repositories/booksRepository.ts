@@ -52,6 +52,10 @@ function buildFilters(query: BookQuery): BookFilters {
     params.push(query.status);
   }
 
+  if (query.favoriteOnly) {
+    clauses.push('b.is_favorite = 1');
+  }
+
   return {
     where: clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '',
     params,
@@ -178,6 +182,13 @@ export function createBookRepository(db: SqlDatabase): BookRepository {
          WHERE id = ?`,
         [info.totalChapters, info.latestChapterTitle, info.wordCount, Date.now(), bookId],
       );
+    },
+
+    async updateFavorite(bookId: string, favorite: boolean): Promise<void> {
+      await db.runAsync('UPDATE books SET is_favorite = ? WHERE id = ?', [
+        favorite ? 1 : 0,
+        bookId,
+      ]);
     },
 
     async touchRead(bookId: string, at: number): Promise<void> {

@@ -8,6 +8,7 @@ import {
   Minus,
   Plus,
   RotateCcw,
+  Star,
   Trash,
   Type,
   X,
@@ -32,6 +33,7 @@ import { SegmentedControl } from '@/components/ui/SegmentedControl';
 import type { Bookmark } from '@/domain';
 import { formatChapterContent } from '@/features/reader/utils/formatChapter';
 import { addChapterBookmark, loadBookmarks, removeBookmark } from '@/services/bookmarks';
+import { setBookFavorite } from '@/services/bookshelf';
 import {
   loadChapterContent,
   loadReaderSession,
@@ -97,6 +99,10 @@ export default function ReaderScreen() {
     items: Bookmark[];
   } | null>(null);
   const [bookmarkBusy, setBookmarkBusy] = useState(false);
+  const [favoriteState, setFavoriteState] = useState<{ bookId: string; value: boolean } | null>(
+    null,
+  );
+  const [favoriteBusy, setFavoriteBusy] = useState(false);
 
   const scrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
   const sessionRef = useRef<ReaderSession | null>(null);
@@ -167,6 +173,9 @@ export default function ReaderScreen() {
     !bookId || sessionErrorMessage ? 'error' : session ? 'success' : 'loading';
 
   const currentChapter = session?.chapters[chapterIndex] ?? null;
+
+  const isFavorite =
+    favoriteState?.bookId === bookId ? favoriteState.value : Boolean(session?.book.isFavorite);
 
   const bookmarks = bookmarkState?.bookId === bookId ? bookmarkState.items : [];
   const currentBookmark =
@@ -320,6 +329,25 @@ export default function ReaderScreen() {
       setBookmarkBusy(false);
     }
   }, [bookId, bookmarkBusy, chapterIndex, contentText, currentBookmark, currentChapter, session]);
+
+  const handleToggleFavorite = useCallback(async () => {
+    if (!session || favoriteBusy) {
+      return;
+    }
+
+    const next = !isFavorite;
+    setFavoriteBusy(true);
+    setFavoriteState({ bookId, value: next });
+
+    try {
+      await setBookFavorite(bookId, next);
+    } catch (favoriteError) {
+      setFavoriteState({ bookId, value: !next });
+      Alert.alert('收藏操作失败', getErrorMessage(favoriteError));
+    } finally {
+      setFavoriteBusy(false);
+    }
+  }, [bookId, favoriteBusy, isFavorite, session]);
 
   const handleRemoveBookmark = useCallback(
     async (bookmark: Bookmark) => {
@@ -503,6 +531,25 @@ export default function ReaderScreen() {
             {currentChapter?.title ?? ''}
           </AppText>
         </View>
+
+        <Pressable
+          onPress={() => {
+            void handleToggleFavorite();
+          }}
+          disabled={favoriteBusy || !session}
+          hitSlop={10}
+          style={styles.iconButton}
+          accessibilityRole="button"
+          accessibilityLabel={isFavorite ? '取消收藏本书' : '收藏本书'}
+          accessibilityState={{ selected: isFavorite }}
+        >
+          <Star
+            size={22}
+            color={isFavorite ? theme.colors.accent : palette.text}
+            fill={isFavorite ? theme.colors.accent : 'transparent'}
+            strokeWidth={2}
+          />
+        </Pressable>
 
         <Pressable
           onPress={() => {

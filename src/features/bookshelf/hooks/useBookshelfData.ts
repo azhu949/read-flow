@@ -13,6 +13,7 @@ export interface UseBookshelfDataInput {
   /** undefined 表示全部，null 表示未分组 */
   groupId: string | null | undefined;
   sortKey: BookshelfSortKey;
+  favoriteOnly: boolean;
 }
 
 export interface BookshelfDataState {
@@ -32,7 +33,12 @@ const initialState: BookshelfDataState = {
 /**
  * 按筛选条件加载书架数据。筛选条件变化会重新查询数据库。
  */
-export function useBookshelfData({ keyword, groupId, sortKey }: UseBookshelfDataInput) {
+export function useBookshelfData({
+  keyword,
+  groupId,
+  sortKey,
+  favoriteOnly,
+}: UseBookshelfDataInput) {
   const bootstrapStatus = useAppStore((state) => state.bootstrapStatus);
   const [state, setState] = useState<BookshelfDataState>(initialState);
   const requestRef = useRef(0);
@@ -48,6 +54,7 @@ export function useBookshelfData({ keyword, groupId, sortKey }: UseBookshelfData
         keyword: keyword.trim() || undefined,
         groupId,
         sortKey,
+        favoriteOnly,
       });
 
       if (requestRef.current !== requestId) {
@@ -67,7 +74,7 @@ export function useBookshelfData({ keyword, groupId, sortKey }: UseBookshelfData
         error: getErrorMessage(error),
       }));
     }
-  }, [groupId, keyword, sortKey]);
+  }, [favoriteOnly, groupId, keyword, sortKey]);
 
   useFocusEffect(
     useCallback(() => {

@@ -57,10 +57,12 @@ export default function BookshelfScreen() {
   const sortKey = useBookshelfStore((state) => state.sortKey);
   const activeGroupId = useBookshelfStore((state) => state.activeGroupId);
   const keyword = useBookshelfStore((state) => state.keyword);
+  const favoriteOnly = useBookshelfStore((state) => state.favoriteOnly);
   const setViewMode = useBookshelfStore((state) => state.setViewMode);
   const setSortKey = useBookshelfStore((state) => state.setSortKey);
   const setActiveGroup = useBookshelfStore((state) => state.setActiveGroup);
   const setKeyword = useBookshelfStore((state) => state.setKeyword);
+  const setFavoriteOnly = useBookshelfStore((state) => state.setFavoriteOnly);
 
   const [searchOpen, setSearchOpen] = useState(false);
   const [sortOpen, setSortOpen] = useState(false);
@@ -77,6 +79,7 @@ export default function BookshelfScreen() {
     keyword,
     groupId: groupFilter,
     sortKey,
+    favoriteOnly,
   });
 
   const groupOptions = useMemo(
@@ -88,12 +91,14 @@ export default function BookshelfScreen() {
     [groups],
   );
 
-  const hasFilters = keyword.trim().length > 0 || activeGroupId !== BOOKSHELF_GROUP_ALL;
+  const hasFilters =
+    keyword.trim().length > 0 || activeGroupId !== BOOKSHELF_GROUP_ALL || favoriteOnly;
   const isInitialLoading = status === 'idle' || (status === 'loading' && books.length === 0);
 
   const clearFilters = () => {
     setKeyword('');
     setActiveGroup(BOOKSHELF_GROUP_ALL);
+    setFavoriteOnly(false);
   };
 
   const handleImport = useCallback(async () => {
@@ -150,6 +155,7 @@ export default function BookshelfScreen() {
 
       setKeyword('');
       setActiveGroup(BOOKSHELF_GROUP_ALL);
+      setFavoriteOnly(false);
       await reload();
 
       Alert.alert('导入成功', message);
@@ -158,7 +164,7 @@ export default function BookshelfScreen() {
     } finally {
       setImporting(false);
     }
-  }, [importing, reload, setActiveGroup, setKeyword]);
+  }, [importing, reload, setActiveGroup, setFavoriteOnly, setKeyword]);
 
   const contentWidth =
     Math.min(width, theme.layout.maxContentWidth) - theme.layout.screenPadding * 2;
@@ -237,6 +243,8 @@ export default function BookshelfScreen() {
         contentContainerStyle={{ gap: theme.spacing.sm, paddingVertical: theme.spacing.md }}
         style={{ flexGrow: 0 }}
       >
+        <Chip label="收藏" selected={favoriteOnly} onPress={() => setFavoriteOnly(!favoriteOnly)} />
+
         {groupOptions.map((option) => (
           <Chip
             key={option.value}
@@ -255,6 +263,7 @@ export default function BookshelfScreen() {
         <View style={[styles.summary, { marginBottom: theme.spacing.sm }]}>
           <AppText variant="footnote" color="secondaryLabel">
             共 {books.length} 本 · 按{BOOKSHELF_SORT_LABELS[sortKey]}排序
+            {favoriteOnly ? ' · 仅收藏' : ''}
           </AppText>
 
           {hasFilters ? (
@@ -284,7 +293,7 @@ export default function BookshelfScreen() {
             <EmptyState
               icon={LibraryBig}
               title="没有符合条件的书籍"
-              description="换个关键词或分组再试试"
+              description="换个关键词、分组，或关闭收藏筛选再试试"
               actionLabel="清除筛选"
               onActionPress={clearFilters}
             />
