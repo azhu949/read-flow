@@ -1,7 +1,7 @@
 import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 import { BookOpen, ChevronLeft, LibraryBig } from 'lucide-react-native';
 import { useCallback, useState } from 'react';
-import { ActivityIndicator, StyleSheet, View } from 'react-native';
+import { ActivityIndicator, Alert, StyleSheet, View } from 'react-native';
 
 import { AppButton } from '@/components/ui/AppButton';
 import { AppText } from '@/components/ui/AppText';
@@ -13,6 +13,7 @@ import { ProgressBar } from '@/components/ui/ProgressBar';
 import { Screen } from '@/components/ui/Screen';
 import { BookCover } from '@/features/bookshelf/components/BookCover';
 import { coverToneIndex } from '@/features/bookshelf/utils/coverTone';
+import { deleteBook } from '@/services/bookshelf';
 import { loadBookDetail, type BookDetailData } from '@/services/reader';
 import { useAppTheme } from '@/theme';
 import type { AsyncStatus } from '@/types';
@@ -78,6 +79,32 @@ export default function BookDetailScreen() {
   };
 
   const book = detail?.book;
+
+  const performDelete = async (bookIdToDelete: string) => {
+    try {
+      await deleteBook(bookIdToDelete);
+      router.replace('/(tabs)/bookshelf');
+    } catch (deleteError) {
+      Alert.alert('删除失败', getErrorMessage(deleteError));
+    }
+  };
+
+  const confirmDelete = () => {
+    if (!book) {
+      return;
+    }
+
+    Alert.alert('删除书籍', `确定删除《${book.title}》？章节目录与阅读进度会一并移除。`, [
+      { text: '取消', style: 'cancel' },
+      {
+        text: '删除',
+        style: 'destructive',
+        onPress: () => {
+          void performDelete(book.id);
+        },
+      },
+    ]);
+  };
   const chapters = detail?.chapters ?? [];
   const progress = detail?.progress ?? null;
   const visibleChapters = chapters.slice(0, CATALOG_PREVIEW_COUNT);
@@ -194,6 +221,17 @@ export default function BookDetailScreen() {
                 />
               </View>
             ) : null}
+          </View>
+
+          <View style={{ marginTop: theme.layout.sectionGap }}>
+            <Card padded={false}>
+              <ListRow
+                title="删除书籍"
+                subtitle="同时移除章节目录、阅读进度与本地文件"
+                destructive
+                onPress={confirmDelete}
+              />
+            </Card>
           </View>
         </>
       )}

@@ -1,3 +1,5 @@
+import { File } from 'expo-file-system';
+
 import { createRepositories, getDatabase, type BookQuery, type Repositories } from '@/database';
 import type { Book, BookGroup, BookWithProgress } from '@/domain';
 import { toAppError } from '@/utils/errors';
@@ -54,5 +56,47 @@ export async function loadHomeFeed(): Promise<HomeFeed> {
     });
   } catch (error) {
     throw toAppError(error, 'DATABASE_QUERY_FAILED', '读取首页数据失败');
+  }
+}
+
+/**
+ * 删除书籍及其章节目录、正文缓存、阅读进度、书签与历史记录，
+ * 并清理导入时复制到文档目录的本地文件。
+ */
+export async function deleteBook(bookId: string): Promise<void> {
+  try {
+    const db = await getDatabase();
+    const repositories = createRepositories(db);
+    const book = await repositories.books.getById(bookId);
+
+    if (!book) {
+      return;
+    }
+
+    await db.withTransactionAsync(async () => {
+      await db.runAsync(
+        'DELETE FROM chapter_contents WHERE chapter_id IN (SELECT id FROM chapters WHERE book_id = ?)',
+        [bookId],
+      );
+      await db.runAsync('DELETE FROM chapters WHERE book_id = ?', [bookId]);
+      await db.runAsync('DELETE FROM reading_progress WHERE book_id = ?', [bookId]);
+      await db.runAsync('DELETE FROM bookmarks WHERE book_id = ?', [bookId]);
+      await db.runAsync('DELETE FROM reading_history WHERE book_id = ?', [bookId]);
+      await db.runAsync('DELETE FROM books WHERE id = ?', [bookId]);
+    });
+
+    if (book.localPath) {
+      try {
+        const file = new File(book.localPath);
+
+        if (file.exists) {
+          file.delete();
+        }
+      } catch {
+        // 本地文件可能已被系统清理，忽略
+      }
+    }
+  } catch (error) {
+    throw toAppError(error, 'DATABASE_QUERY_FAILED', '删除书籍失败');
   }
 }

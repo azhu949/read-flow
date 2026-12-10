@@ -1,12 +1,14 @@
 import { AppError } from '@/utils/errors';
 
+import { decodeGbk } from './gbk';
+
 /**
  * TXT 文本解码。
  *
  * 解码顺序：
  * 1. BOM 判定 UTF-8 / UTF-16 LE / UTF-16 BE
  * 2. 无 BOM 时严格校验 UTF-8
- * 3. 失败后尝试 GB18030（依赖运行环境的 TextDecoder，Hermes 不保证支持）
+ * 3. 失败后依次尝试系统 gb18030 解码与内置 GBK 映射表
  */
 
 export interface DecodedText {
@@ -163,6 +165,23 @@ function decodeWithTextDecoder(bytes: Uint8Array, label: string): string | null 
   }
 }
 
+/** 替换字符占比过高说明解码结果不可信 */
+function isReadableText(text: string): boolean {
+  if (text.length === 0) {
+    return false;
+  }
+
+  let invalid = 0;
+
+  for (let index = 0; index < text.length; index += 1) {
+    if (text.charCodeAt(index) === 0xfffd) {
+      invalid += 1;
+    }
+  }
+
+  return invalid / text.length < 0.02;
+}
+
 export function decodeTextFile(bytes: Uint8Array): DecodedText {
   if (bytes.length === 0) {
     throw new AppError('VALIDATION_FAILED', '文件内容为空，无法导入');
@@ -190,11 +209,14 @@ export function decodeTextFile(bytes: Uint8Array): DecodedText {
     return { text: utf8, encoding: 'UTF-8' };
   }
 
-  const gb18030 = decodeWithTextDecoder(bytes, 'gb18030');
+  const gb18030 = decodeWithTextDecoder(bytes, 'gb18030') ?? decodeGbk(bytes);
 
-  if (gb18030 !== null) {
+  if (isReadableText(gb18030)) {
     return { text: gb18030, encoding: 'GB18030' };
   }
 
-  throw new AppError('VALIDATION_FAILED', '无法识别文件编码，请将 TXT 转换为 UTF-8 编码后重试');
+  throw new AppError(
+    'VALIDATION_FAILED',
+    '无法识别文件编码，目前支持 UTF-8、UTF-16 与 GBK/GB18030',
+  );
 }

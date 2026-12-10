@@ -12,7 +12,6 @@ import {
 } from 'react-native';
 
 import { ActionSheet, type ActionSheetOption } from '@/components/ui/ActionSheet';
-import { AppButton } from '@/components/ui/AppButton';
 import { AppText } from '@/components/ui/AppText';
 import { Card } from '@/components/ui/Card';
 import { Chip } from '@/components/ui/Chip';
@@ -24,7 +23,6 @@ import { SegmentedControl } from '@/components/ui/SegmentedControl';
 import { BookGridItem } from '@/features/bookshelf/components/BookGridItem';
 import { BookListItem } from '@/features/bookshelf/components/BookListItem';
 import { useBookshelfData } from '@/features/bookshelf/hooks/useBookshelfData';
-import { seedSampleBooks } from '@/services/devSeed';
 import { importTxtFile } from '@/services/txtImport';
 import {
   BOOKSHELF_GROUP_ALL,
@@ -65,7 +63,6 @@ export default function BookshelfScreen() {
 
   const [searchOpen, setSearchOpen] = useState(false);
   const [sortOpen, setSortOpen] = useState(false);
-  const [seeding, setSeeding] = useState(false);
   const [importing, setImporting] = useState(false);
 
   const groupFilter =
@@ -97,19 +94,6 @@ export default function BookshelfScreen() {
     setKeyword('');
     setActiveGroup(BOOKSHELF_GROUP_ALL);
   };
-
-  const handleSeed = useCallback(async () => {
-    setSeeding(true);
-
-    try {
-      await seedSampleBooks();
-      await reload();
-    } catch (seedError) {
-      Alert.alert('写入示例数据失败', getErrorMessage(seedError));
-    } finally {
-      setSeeding(false);
-    }
-  }, [reload]);
 
   const handleImport = useCallback(async () => {
     if (importing) {
@@ -289,26 +273,13 @@ export default function BookshelfScreen() {
               onActionPress={clearFilters}
             />
           ) : (
-            <>
-              <EmptyState
-                icon={LibraryBig}
-                title="书架还是空的"
-                description="导入 TXT 文件后，书籍与章节目录会出现在这里"
-                actionLabel="导入 TXT 文件"
-                onActionPress={handleImport}
-              />
-
-              {__DEV__ ? (
-                <View style={[styles.devSeed, { marginTop: theme.spacing.md }]}>
-                  <AppButton
-                    label={seeding ? '正在写入' : '写入示例数据（开发）'}
-                    variant="plain"
-                    disabled={seeding}
-                    onPress={handleSeed}
-                  />
-                </View>
-              ) : null}
-            </>
+            <EmptyState
+              icon={LibraryBig}
+              title="书架还是空的"
+              description="导入 TXT 文件后，书籍与章节目录会出现在这里"
+              actionLabel="导入 TXT 文件"
+              onActionPress={handleImport}
+            />
           )
         ) : viewMode === 'grid' ? (
           <View style={[styles.grid, { columnGap: gridGap, rowGap: theme.spacing.xl }]}>
@@ -374,8 +345,5 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
-  },
-  devSeed: {
-    alignItems: 'center',
   },
 });
