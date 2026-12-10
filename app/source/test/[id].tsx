@@ -1,7 +1,7 @@
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { ChevronLeft, Search } from 'lucide-react-native';
 import { useCallback, useState } from 'react';
-import { ActivityIndicator, StyleSheet, View } from 'react-native';
+import { ActivityIndicator, Pressable, StyleSheet, View } from 'react-native';
 
 import { AppButton } from '@/components/ui/AppButton';
 import { AppText } from '@/components/ui/AppText';
@@ -41,6 +41,20 @@ export default function SourceTestScreen() {
 
     router.replace('/(tabs)/sources');
   };
+
+  const openPreview = useCallback(
+    (book: SourceSearchBook) => {
+      if (!book.bookUrl) {
+        return;
+      }
+
+      router.push({
+        pathname: '/source/preview',
+        params: { sourceId, bookUrl: book.bookUrl, title: book.name },
+      });
+    },
+    [router, sourceId],
+  );
 
   const run = useCallback(async () => {
     const value = keyword.trim();
@@ -155,6 +169,7 @@ export default function SourceTestScreen() {
                   key={`${book.name}-${index}`}
                   book={book}
                   showDivider={index < visibleBooks.length - 1}
+                  onPress={book.bookUrl ? () => openPreview(book) : undefined}
                 />
               ))}
             </Card>
@@ -175,21 +190,34 @@ export default function SourceTestScreen() {
   );
 }
 
-function TestResultRow({ book, showDivider }: { book: SourceSearchBook; showDivider: boolean }) {
+function TestResultRow({
+  book,
+  showDivider,
+  onPress,
+}: {
+  book: SourceSearchBook;
+  showDivider: boolean;
+  onPress?: () => void;
+}) {
   const theme = useAppTheme();
   const meta =
     [book.author, book.kind, book.latestChapter].filter((value) => Boolean(value)).join(' · ') ||
     '无附加信息';
 
   return (
-    <View
-      style={[
+    <Pressable
+      disabled={!onPress}
+      onPress={onPress}
+      accessibilityRole={onPress ? 'button' : undefined}
+      accessibilityLabel={onPress ? `预览 ${book.name}` : undefined}
+      style={({ pressed }) => [
         styles.resultRow,
         {
           paddingHorizontal: theme.layout.cardPadding,
           paddingVertical: theme.spacing.md,
           borderBottomWidth: showDivider ? theme.layout.hairline : 0,
           borderBottomColor: theme.colors.separator,
+          opacity: pressed ? 0.6 : 1,
         },
       ]}
     >
@@ -213,7 +241,7 @@ function TestResultRow({ book, showDivider }: { book: SourceSearchBook; showDivi
           {book.wordCount}
         </AppText>
       ) : null}
-    </View>
+    </Pressable>
   );
 }
 

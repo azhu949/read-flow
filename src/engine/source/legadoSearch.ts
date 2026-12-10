@@ -2,6 +2,7 @@ import { AppError } from '@/utils/errors';
 
 import { resolveUrl } from '../network/url';
 import { extractField, selectItems } from '../rule';
+import { parseSourceHeaders, readLegadoSourceConfig } from './legadoConfig';
 
 /**
  * Legado 搜索规则解析。
@@ -35,68 +36,19 @@ export interface SourceSearchBook {
   wordCount: string | null;
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function toStringRecord(value: Record<string, unknown>): Record<string, string> {
-  const result: Record<string, string> = {};
-
-  Object.entries(value).forEach(([key, item]) => {
-    if (typeof item === 'string') {
-      result[key] = item;
-    } else if (typeof item === 'number' || typeof item === 'boolean') {
-      result[key] = String(item);
-    }
-  });
-
-  return result;
-}
-
-function parseHeaders(value: unknown): Record<string, string> {
-  if (typeof value === 'string') {
-    try {
-      const parsed: unknown = JSON.parse(value);
-      return isRecord(parsed) ? toStringRecord(parsed) : {};
-    } catch {
-      return {};
-    }
-  }
-
-  return isRecord(value) ? toStringRecord(value) : {};
-}
-
 export function readLegadoSearchConfig(rawConfig: string): LegadoSearchConfig {
-  let parsed: unknown;
-
-  try {
-    parsed = JSON.parse(rawConfig);
-  } catch {
-    throw new AppError('VALIDATION_FAILED', '书源原始配置不是合法 JSON');
-  }
-
-  if (!isRecord(parsed)) {
-    throw new AppError('VALIDATION_FAILED', '书源原始配置格式不正确');
-  }
-
-  const rulesSource = isRecord(parsed.ruleSearch) ? parsed.ruleSearch : {};
-  const rules: Record<string, string> = {};
-
-  Object.entries(rulesSource).forEach(([key, value]) => {
-    if (typeof value === 'string' && value.trim().length > 0) {
-      rules[key] = value;
-    }
-  });
+  const config = readLegadoSourceConfig(rawConfig);
 
   return {
-    searchUrl: typeof parsed.searchUrl === 'string' ? parsed.searchUrl : '',
-    header: parseHeaders(parsed.header),
-    charset:
-      typeof parsed.charset === 'string' && parsed.charset.trim().length > 0
-        ? parsed.charset.trim()
-        : null,
-    rules,
+    searchUrl: config.searchUrl,
+    header: config.header,
+    charset: config.charset,
+    rules: config.ruleSearch,
   };
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 export function buildSearchRequest(
@@ -143,7 +95,7 @@ export function buildSearchRequest(
     url: resolveUrl(sourceUrl, urlPart),
     method,
     body,
-    headers: { ...config.header, ...parseHeaders(options.headers) },
+    headers: { ...config.header, ...parseSourceHeaders(options.headers) },
   };
 }
 
