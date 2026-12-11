@@ -26,7 +26,8 @@ export const READER_MODE_ORDER: readonly ReaderMode[] = ['scroll', 'slide', 'sim
 
 export const FONT_SIZE_RANGE = { min: 12, max: 32 } as const;
 export const LINE_HEIGHT_RANGE = { min: 1.2, max: 2.4 } as const;
-export const SPEECH_RATE_ORDER = [0.7, 0.85, 1, 1.15, 1.3] as const;
+/** 朗读语速滑块范围 */
+export const SPEECH_RATE_RANGE = { min: 0.5, max: 2, step: 0.05 } as const;
 /** 自动缓存后续章节时可选的数量 */
 export const AUTO_CACHE_COUNT_OPTIONS = [1, 3, 5, 10] as const;
 
@@ -36,6 +37,10 @@ function clamp(value: number, min: number, max: number): number {
 
 function roundOneDecimal(value: number): number {
   return Math.round(value * 10) / 10;
+}
+
+function roundTwoDecimals(value: number): number {
+  return Math.round(value * 100) / 100;
 }
 
 export interface ReaderSettingsState {
@@ -124,7 +129,14 @@ export const useReaderSettingsStore = create<ReaderSettingsState>((set) => ({
 
   setTheme: (theme) => set({ theme }),
 
-  setSpeechRate: (speechRate) => set({ speechRate: clamp(roundOneDecimal(speechRate), 0.5, 2) }),
+  setSpeechRate: (speechRate) =>
+    set({
+      speechRate: clamp(
+        roundTwoDecimals(speechRate),
+        SPEECH_RATE_RANGE.min,
+        SPEECH_RATE_RANGE.max,
+      ),
+    }),
 
   setAutoCacheEnabled: (autoCacheEnabled) => set({ autoCacheEnabled }),
 

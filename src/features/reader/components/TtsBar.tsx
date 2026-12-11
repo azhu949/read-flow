@@ -1,11 +1,15 @@
 import { Pause, Play, SkipBack, SkipForward, X } from 'lucide-react-native';
+import { useState } from 'react';
 import { Pressable, StyleSheet, View } from 'react-native';
 
 import { AppText } from '@/components/ui/AppText';
+import { RateSlider } from '@/features/reader/components/RateSlider';
+import { SPEECH_RATE_RANGE } from '@/stores/readerSettingsStore';
 import type { ReaderPalette } from '@/theme/readerTheme';
 
 interface TtsBarProps {
   palette: ReaderPalette;
+  accent: string;
   visible: boolean;
   paused: boolean;
   index: number;
@@ -14,15 +18,21 @@ interface TtsBarProps {
   onToggle: () => void;
   onPrevious: () => void;
   onNext: () => void;
-  onCycleRate: () => void;
+  onRateChange: (rate: number) => void;
   onClose: () => void;
 }
 
+function formatRate(rate: number): string {
+  return `${rate.toFixed(2).replace(/0+$/, '').replace(/\.$/, '')}x`;
+}
+
 /**
- * 朗读控制条。只在朗读激活时出现，位于底部工具栏上方。
+ * 朗读控制条。只在朗读激活且工具栏显示时出现。
+ * 语速用滑块调整：拖动中只预览数值，松手才提交，避免朗读被打断。
  */
 export function TtsBar({
   palette,
+  accent,
   visible,
   paused,
   index,
@@ -31,16 +41,18 @@ export function TtsBar({
   onToggle,
   onPrevious,
   onNext,
-  onCycleRate,
+  onRateChange,
   onClose,
 }: TtsBarProps) {
+  const [draftRate, setDraftRate] = useState(rate);
+
   if (!visible) {
     return null;
   }
 
   return (
     <View style={[styles.container, { borderBottomColor: palette.separator }]}>
-      <View style={styles.progress}>
+      <View style={styles.progressRow}>
         <AppText numberOfLines={1} style={{ color: palette.text, fontSize: 13 }}>
           朗读中 · 第 {Math.min(index + 1, Math.max(total, 1))} / {Math.max(total, 1)} 段
         </AppText>
@@ -82,17 +94,25 @@ export function TtsBar({
           <SkipForward size={19} color={palette.text} strokeWidth={2} />
         </Pressable>
 
-        <Pressable
-          onPress={onCycleRate}
-          hitSlop={8}
-          style={styles.rateButton}
-          accessibilityRole="button"
-          accessibilityLabel="切换朗读语速"
-        >
-          <AppText style={{ color: palette.text, fontSize: 12, fontWeight: '600' }}>
-            {rate.toFixed(2).replace(/0+$/, '').replace(/\.$/, '')}x
-          </AppText>
-        </Pressable>
+        <View style={styles.slider}>
+          <RateSlider
+            value={draftRate}
+            min={SPEECH_RATE_RANGE.min}
+            max={SPEECH_RATE_RANGE.max}
+            step={SPEECH_RATE_RANGE.step}
+            accent={accent}
+            trackColor={palette.separator}
+            onPreview={setDraftRate}
+            onCommit={(next) => {
+              setDraftRate(next);
+              onRateChange(next);
+            }}
+          />
+        </View>
+
+        <AppText style={[styles.rateValue, { color: palette.text }]}>
+          {formatRate(draftRate)}
+        </AppText>
 
         <Pressable
           onPress={onClose}
@@ -110,31 +130,35 @@ export function TtsBar({
 
 const styles = StyleSheet.create({
   container: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 12,
-    paddingVertical: 8,
+    paddingVertical: 6,
     paddingHorizontal: 16,
+    gap: 6,
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
-  progress: {
-    flex: 1,
+  progressRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 12,
   },
   controls: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 4,
   },
+  slider: {
+    flex: 1,
+    marginHorizontal: 4,
+  },
+  rateValue: {
+    minWidth: 40,
+    textAlign: 'right',
+    fontSize: 12,
+    fontWeight: '600',
+  },
   iconButton: {
     width: 34,
     height: 34,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  rateButton: {
-    height: 30,
-    minWidth: 42,
-    paddingHorizontal: 6,
     alignItems: 'center',
     justifyContent: 'center',
   },

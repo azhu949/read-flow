@@ -107,6 +107,13 @@ body {
   orphans: 2;
   widows: 2;
 }
+.para-indent {
+  text-indent: 2em;
+}
+.para-tts {
+  background-color: rgba(255, 196, 0, 0.28);
+  border-radius: 3px;
+}
 .bubble {
   display: inline-block;
   vertical-align: -0.18em;
@@ -273,11 +280,71 @@ body {
     return Math.min(max, Math.max(min, value));
   }
 
-  function startCharFor(page) {
-    if (state.total <= 1) {
-      return 0;
+  /** 段内二分查找：返回第一个落在指定页的字符偏移 */
+  function firstCharOnPage(textNode, len, page, trackRect) {
+    var range = document.createRange();
+    var low = 0;
+    var high = len;
+
+    while (low < high) {
+      var mid = Math.floor((low + high) / 2);
+      range.setStart(textNode, mid);
+      range.setEnd(textNode, Math.min(len, mid + 1));
+
+      var rect = range.getBoundingClientRect();
+      var column = Math.floor((rect.left - trackRect.left) / state.width);
+
+      if (column >= page) {
+        high = mid;
+      } else {
+        low = mid + 1;
+      }
     }
-    return Math.floor((page / state.total) * state.textLength);
+
+    return low;
+  }
+
+  /**
+   * 页首内容：找到第一个结束位置落在本页或本页之后的段落，
+   * 返回段落下标和段内字符偏移。跨页段落会给出「本页剩余内容」的起点。
+   */
+  function pageStartInfo(page) {
+    var nodes = track.querySelectorAll('.para[data-block-index]');
+    var trackRect = track.getBoundingClientRect();
+    var range = document.createRange();
+
+    for (var i = 0; i < nodes.length; i++) {
+      var node = nodes[i];
+      var textNode = node.querySelector('.para-text');
+      var blockIndex = parseInt(node.getAttribute('data-block-index'), 10);
+
+      if (!textNode || !textNode.firstChild || isNaN(blockIndex)) {
+        continue;
+      }
+
+      var len = textNode.textContent ? textNode.textContent.length : 0;
+
+      if (len === 0) {
+        continue;
+      }
+
+      range.setStart(textNode.firstChild, Math.max(0, len - 1));
+      range.setEnd(textNode.firstChild, len);
+
+      var endRect = range.getBoundingClientRect();
+      var endPage = Math.floor((endRect.left - trackRect.left) / state.width);
+
+      if (endPage < page) {
+        continue;
+      }
+
+      return {
+        block: blockIndex,
+        offset: Math.min(firstCharOnPage(textNode.firstChild, len, page, trackRect), len)
+      };
+    }
+
+    return { block: -1, offset: 0 };
   }
 
   function measure() {
@@ -398,12 +465,15 @@ body {
     setShadow(direction, Math.abs(offset) / state.width);
   }
 
-  function notifyPage() {
+  function notifyPage(user) {
+    var start = pageStartInfo(state.page);
     post({
       type: 'page',
       page: state.page,
       total: state.total,
-      startChar: startCharFor(state.page)
+      startBlock: start.block,
+      startOffset: start.offset,
+      user: user === true
     });
   }
 
@@ -416,7 +486,7 @@ body {
       placeBase(nextPage, true);
       window.setTimeout(function () {
         state.animating = false;
-        notifyPage();
+        notifyPage(true);
       }, SETTLE_MS + 10);
       return;
     }
@@ -438,7 +508,7 @@ body {
           requestAnimationFrame(turnFrame);
         } else {
           settle(turnTarget);
-          notifyPage();
+          notifyPage(true);
         }
       };
 
@@ -466,7 +536,7 @@ body {
 
     window.setTimeout(function () {
       settle(target);
-      notifyPage();
+      notifyPage(true);
     }, SETTLE_MS + 40);
   }
 
@@ -533,11 +603,14 @@ body {
     state.page = keepPage ? clamp(state.page, 0, state.total - 1) : 0;
 
     settle(state.page);
+
+    var pageStart = pageStartInfo(state.page);
     post({
       type: 'layout',
       total: state.total,
       page: state.page,
-      startChar: startCharFor(state.page)
+      startBlock: pageStart.block,
+      startOffset: pageStart.offset
     });
   }
 
@@ -753,6 +826,63 @@ body {
     },
     goToPage: function (page) {
       goToPage(page, false);
+    },
+    /** 跳到指定段落的指定字符位置（跨页段落可定位到本页剩余内容） */
+    goToParagraph: function (blockIndex, offset) {
+      try {
+        var node = track.querySelector(
+          '.para[data-block-index="' + blockIndex + '"] .para-text'
+        );
+
+        if (!node || !node.firstChild) {
+          return;
+        }
+
+        var len = node.textContent ? node.textContent.length : 0;
+
+        if (len === 0) {
+          return;
+        }
+
+        var index = Math.max(0, Math.min(len - 1, Math.round(offset) || 0));
+        var range = document.createRange();
+        range.setStart(node.firstChild, index);
+        range.setEnd(node.firstChild, Math.min(len, index + 1));
+
+        var rect = range.getBoundingClientRect();
+        var trackRect = track.getBoundingClientRect();
+        var page = Math.floor((rect.left - trackRect.left) / state.width);
+
+        goToPage(page, false);
+      } catch (error) {
+        // 定位失败时保持当前页
+      }
+    },
+    /**
+     * 朗读高亮：blockIndex 传 -1 清除。
+     * track / leafTrack / turnTrack 是三份独立 DOM，必须同步标记，
+     * 否则翻页后高亮会丢失。
+     */
+    setTtsParagraph: function (blockIndex) {
+      var roots = [track, leafTrack, turnTrack];
+
+      for (var i = 0; i < roots.length; i++) {
+        var marked = roots[i].querySelectorAll('.para-tts');
+
+        for (var j = 0; j < marked.length; j++) {
+          marked[j].classList.remove('para-tts');
+        }
+
+        if (typeof blockIndex === 'number' && blockIndex >= 0) {
+          var target = roots[i].querySelector(
+            '.para[data-block-index="' + blockIndex + '"] .para-text'
+          );
+
+          if (target) {
+            target.classList.add('para-tts');
+          }
+        }
+      }
     },
     goToChar: function (charIndex) {
       try {

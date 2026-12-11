@@ -33,7 +33,14 @@ export interface FormattedChapterText {
   blocks: ChapterBlock[];
 }
 
-const PARAGRAPH_INDENT = '　　';
+export const PARAGRAPH_INDENT = '　　';
+
+/** 拆出段首缩进：朗读与高亮只处理正文，缩进空白不参与 */
+export function splitParagraphIndent(text: string): { indent: string; body: string } {
+  return text.startsWith(PARAGRAPH_INDENT)
+    ? { indent: PARAGRAPH_INDENT, body: text.slice(PARAGRAPH_INDENT.length) }
+    : { indent: '', body: text };
+}
 
 /** 与 legadoBook.parseContent 里的占位符保持一致 */
 const BUBBLE_MARKER = /\{\{(DP|MS)\|([^|}]*)\|([^}]*)\}\}/g;

@@ -28,7 +28,12 @@ export type WebPageTurnMode = 'slide' | 'cover' | 'simulation';
 export interface ReaderLayoutInfo {
   total: number;
   page: number;
-  startChar: number;
+  /** 页首段落的 block 下标，-1 表示本页没有正文 */
+  startBlock: number;
+  /** 页首字符在该段内的偏移，跨页段落由此从剩余内容开始读 */
+  startOffset: number;
+  /** 用户手动翻页（不是朗读/程序定位） */
+  user: boolean;
 }
 
 interface ReaderWebStyle {
@@ -47,6 +52,12 @@ interface ReaderWebStyle {
 export interface WebReaderHandle {
   goToChar: (charIndex: number) => void;
   goToPage: (page: number) => void;
+  /** 跳到指定段落的指定字符位置 */
+  goToParagraph: (blockIndex: number, offset?: number) => void;
+  /** 高亮正在朗读的段落（block 下标） */
+  highlightParagraph: (blockIndex: number) => void;
+  /** 清除朗读高亮 */
+  clearTtsHighlight: () => void;
 }
 
 interface WebReaderViewProps {
@@ -166,6 +177,29 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
 
         inject(`window.__reader.goToPage(${Math.max(0, Math.round(page))}); true;`);
       },
+      goToParagraph: (blockIndex: number, offset = 0) => {
+        if (!readyRef.current) {
+          return;
+        }
+
+        inject(
+          `window.__reader.goToParagraph(${Math.max(0, Math.round(blockIndex))}, ${Math.max(0, Math.round(offset))}); true;`,
+        );
+      },
+      highlightParagraph: (blockIndex: number) => {
+        if (!readyRef.current) {
+          return;
+        }
+
+        inject(`window.__reader.setTtsParagraph(${Math.max(0, Math.round(blockIndex))}); true;`);
+      },
+      clearTtsHighlight: () => {
+        if (!readyRef.current) {
+          return;
+        }
+
+        inject('window.__reader.setTtsParagraph(-1); true;');
+      },
     }),
     [inject],
   );
@@ -244,7 +278,9 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
         onLayoutInfo({
           total: typeof payload.total === 'number' ? payload.total : 1,
           page: typeof payload.page === 'number' ? payload.page : 0,
-          startChar: typeof payload.startChar === 'number' ? payload.startChar : 0,
+          startBlock: typeof payload.startBlock === 'number' ? payload.startBlock : -1,
+          startOffset: typeof payload.startOffset === 'number' ? payload.startOffset : 0,
+          user: payload.user === true,
         });
         return;
       }

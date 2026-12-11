@@ -7,6 +7,7 @@
  */
 
 import type { ChapterBubble, ChapterBlock } from '@/features/reader/utils/formatChapter';
+import { splitParagraphIndent } from '@/features/reader/utils/formatChapter';
 
 function escapeHtml(text: string): string {
   return text
@@ -41,15 +42,18 @@ export function buildBlocksHtml(title: string, blocks: readonly ChapterBlock[]):
     parts.push(`<h1 class="chapter-title">${escapeHtml(title)}</h1>`);
   }
 
-  blocks.forEach((block) => {
+  blocks.forEach((block, index) => {
     const bubbles = block.bubbles.map(renderBubble).join('');
 
     if (block.text.length === 0 && bubbles.length === 0) {
       return;
     }
 
+    const { body } = splitParagraphIndent(block.text);
+    const className = body.length > 0 ? 'para para-indent' : 'para';
+
     parts.push(
-      `<p class="para"><span class="para-text">${escapeHtml(block.text)}</span>${bubbles}</p>`,
+      `<p class="${className}" data-block-index="${index}"><span class="para-text">${escapeHtml(body)}</span>${bubbles}</p>`,
     );
   });
 

@@ -102,7 +102,7 @@ function RootNavigator() {
         }}
       >
         <Stack.Screen name="(tabs)" />
-        <Stack.Screen name="reader/[id]" />
+        <Stack.Screen name="reader/[id]" options={{ gestureEnabled: false }} />
         <Stack.Screen name="source/[id]" />
         <Stack.Screen name="source/groups" />
         <Stack.Screen name="source/order" />
