@@ -8,7 +8,7 @@
 
 import * as Battery from 'expo-battery';
 import { useEffect, useState } from 'react';
-import { StyleSheet, View } from 'react-native';
+import { AppState, StyleSheet, View } from 'react-native';
 
 import { AppText } from '@/components/ui/AppText';
 import type { ReaderPalette } from '@/theme/readerTheme';
@@ -52,13 +52,20 @@ export function ReaderPageStatus({ chapterTitle, bottomLeft, palette }: ReaderPa
   useEffect(() => {
     let active = true;
 
-    Battery.getBatteryLevelAsync()
-      .then((level) => {
-        if (active && level >= 0) {
-          setBatteryLevel(level);
-        }
-      })
-      .catch(() => undefined);
+    // expo-battery 在 Android 上只在电量过低/恢复这两个事件里回调，
+    // 平时不会推送逐格变化，所以这里主动轮询，避免页脚一直停留在进入阅读页时的数值。
+    const refreshLevel = () => {
+      Battery.getBatteryLevelAsync()
+        .then((level) => {
+          if (active && level >= 0) {
+            setBatteryLevel(level);
+          }
+        })
+        .catch(() => undefined);
+    };
+
+    refreshLevel();
+    const timer = setInterval(refreshLevel, 30_000);
 
     const subscription = (() => {
       try {
@@ -72,9 +79,17 @@ export function ReaderPageStatus({ chapterTitle, bottomLeft, palette }: ReaderPa
       }
     })();
 
+    const appStateSubscription = AppState.addEventListener('change', (state) => {
+      if (state === 'active') {
+        refreshLevel();
+      }
+    });
+
     return () => {
       active = false;
+      clearInterval(timer);
       subscription?.remove();
+      appStateSubscription.remove();
     };
   }, []);
 
