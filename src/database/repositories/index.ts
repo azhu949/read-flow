@@ -16,6 +16,7 @@ export { createBookGroupRepository } from './bookGroupsRepository';
 export { createBookmarkRepository } from './bookmarksRepository';
 export { createBookSourceRepository } from './bookSourcesRepository';
 export { createChapterRepository } from './chaptersRepository';
+export { insertChapter } from './chaptersRepository';
 export { createSettingsRepository } from './settingsRepository';
 export { createReadingProgressRepository } from './readingProgressRepository';
 export { createSourceDebugLogRepository } from './sourceDebugLogsRepository';

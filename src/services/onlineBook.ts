@@ -28,7 +28,7 @@ export interface AddOnlineBookResult {
   existed: boolean;
 }
 
-function parseWordCount(value: string | null): number | null {
+export function parseWordCount(value: string | null): number | null {
   if (!value) {
     return null;
   }

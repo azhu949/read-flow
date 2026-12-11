@@ -30,7 +30,11 @@ function mapChapterRow(row: ChapterRow): Chapter {
   };
 }
 
-async function insertChapter(
+/**
+ * 写入一章目录（可选正文）。导出给换源等需要跨表原子写入的场景复用，
+ * 保证章节 id 生成规则只有一处实现。
+ */
+export async function insertChapter(
   db: SqlDatabase,
   input: {
     bookId: string;
