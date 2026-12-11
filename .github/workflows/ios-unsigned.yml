@@ -78,19 +78,39 @@ jobs:
       - name: Build unsigned app
         run: |
           set -o pipefail
-          WORKSPACE=$(ls ios/*.xcworkspace | head -n 1)
-          SCHEME=$(basename "$WORKSPACE" .xcworkspace)
-          echo "workspace=$WORKSPACE scheme=$SCHEME"
+          cd ios
+          echo "----- ios directory -----"
+          ls -la
+          WORKSPACE=$(ls -d *.xcworkspace 2>/dev/null | head -n 1)
+          echo "workspace=$WORKSPACE"
+          if [ -z "$WORKSPACE" ]; then
+            echo "::error::No .xcworkspace found in ios directory"
+            exit 1
+          fi
+          SCHEME="${WORKSPACE%.xcworkspace}"
+          echo "scheme=$SCHEME"
+          xcodebuild -list -workspace "$WORKSPACE" || true
+          set +e
           xcodebuild \
             -workspace "$WORKSPACE" \
             -scheme "$SCHEME" \
             -configuration Release \
             -sdk iphoneos \
-            -derivedDataPath "$PWD/build" \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath "$PWD/../build" \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
-            build
+            build 2>&1 | tee build.log
+          RC=${PIPESTATUS[0]}
+          set -e
+          if [ "$RC" -ne 0 ]; then
+            echo "::error::xcodebuild exited with code $RC"
+            tail -n 25 build.log | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit "$RC"
+          fi
 
       - name: Package unsigned IPA
         run: |
