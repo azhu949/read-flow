@@ -1,0 +1,112 @@
+name: iOS Unsigned IPA
+
+# 触发规则：
+#   - 向 master 推送且 app.json 有改动时，比较前后 commit 的 expo.version，版本号变化才构建
+#   - 也可以在 Actions 页面手动 Run workflow 强制出一版
+# 产物是未签名 IPA：下载后用 Sideloadly / AltStore 以免费 Apple ID 自签安装（7 天有效）。
+
+on:
+  push:
+    branches:
+      - master
+    paths:
+      - app.json
+  workflow_dispatch:
+
+concurrency:
+  group: ios-unsigned-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  version-check:
+    name: Check app version change
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.check.outputs.changed }}
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Compare expo.version with previous commit
+        id: check
+        run: |
+          CURR=$(node -p "require('./app.json').expo.version")
+          PREV=$(git show HEAD~1:app.json 2>/dev/null | node -p "JSON.parse(require('fs').readFileSync(0,'utf8')).expo.version" 2>/dev/null || echo "")
+          echo "previous=$PREV current=$CURR"
+          echo "version=$CURR" >> "$GITHUB_OUTPUT"
+          if [ "$PREV" != "$CURR" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    name: Build unsigned IPA
+    needs: version-check
+    if: needs.version-check.outputs.changed == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: xcode-27
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Show toolchain versions
+        run: |
+          xcodebuild -version
+          node -v
+          pod --version
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Generate native iOS project
+        run: npx expo prebuild --platform ios --no-install
+
+      - name: Install CocoaPods dependencies
+        run: cd ios && pod install
+
+      - name: Build unsigned app
+        run: |
+          set -o pipefail
+          WORKSPACE=$(ls ios/*.xcworkspace | head -n 1)
+          SCHEME=$(basename "$WORKSPACE" .xcworkspace)
+          echo "workspace=$WORKSPACE scheme=$SCHEME"
+          xcodebuild \
+            -workspace "$WORKSPACE" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath "$PWD/build" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package unsigned IPA
+        run: |
+          VERSION=$(node -p "require('./app.json').expo.version")
+          APP_PATH=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -n 1)
+          echo "app=$APP_PATH version=$VERSION"
+          test -n "$APP_PATH"
+          rm -rf Payload
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          /usr/bin/zip -qry "ReadFlow-${VERSION}-unsigned.ipa" Payload
+          ls -lh "ReadFlow-${VERSION}-unsigned.ipa"
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ReadFlow-unsigned-ipa-v${{ needs.version-check.outputs.version }}
+          path: ReadFlow-*-unsigned.ipa
+          retention-days: 14
