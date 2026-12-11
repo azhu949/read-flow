@@ -180,7 +180,9 @@ export async function parseCatalog(
     }
 
     const isVolume = isVolumeItem(item);
-    const urlRaw = isVolume ? '' : await extractFieldAsync(item, rules.chapterUrl ?? '', itemContext);
+    const urlRaw = isVolume
+      ? ''
+      : await extractFieldAsync(item, rules.chapterUrl ?? '', itemContext);
 
     if (!isVolume && !urlRaw) {
       continue;
@@ -225,7 +227,8 @@ const REVIEW_IMAGE = /<img\b[^>]*src="(https?:\/\/[^"]*)"[^>]*>/gi;
 function extractBubbles(html: string, origin: string): string {
   const base = /^https?:\/\//i.test(origin) ? origin.replace(/\/+$/, '') : '';
 
-  const resolve = (path: string): string => (base && path.startsWith('/') ? `${base}${path}` : path);
+  const resolve = (path: string): string =>
+    base && path.startsWith('/') ? `${base}${path}` : path;
 
   return html
     .replace(BUBBLE_IMAGE, (tag: string, payload: string) => {

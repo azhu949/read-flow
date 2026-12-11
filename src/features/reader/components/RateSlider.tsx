@@ -6,12 +6,7 @@
  */
 
 import { useCallback, useRef, useState } from 'react';
-import {
-  StyleSheet,
-  View,
-  type GestureResponderEvent,
-  type LayoutChangeEvent,
-} from 'react-native';
+import { StyleSheet, View, type GestureResponderEvent, type LayoutChangeEvent } from 'react-native';
 
 const THUMB_SIZE = 14;
 const THUMB_RADIUS = THUMB_SIZE / 2;

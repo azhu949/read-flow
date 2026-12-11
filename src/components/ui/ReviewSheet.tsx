@@ -48,15 +48,13 @@ export function ReviewSheet({ url, title = '段评', onClose }: ReviewSheetProps
   }
 
   return (
-    <Modal
-      transparent
-      animationType="slide"
-      visible
-      statusBarTranslucent
-      onRequestClose={onClose}
-    >
+    <Modal transparent animationType="slide" visible statusBarTranslucent onRequestClose={onClose}>
       <View style={[styles.overlay, { backgroundColor: theme.colors.overlay }]}>
-        <Pressable style={StyleSheet.absoluteFill} onPress={onClose} accessibilityLabel="关闭段评" />
+        <Pressable
+          style={StyleSheet.absoluteFill}
+          onPress={onClose}
+          accessibilityLabel="关闭段评"
+        />
 
         <View
           style={[

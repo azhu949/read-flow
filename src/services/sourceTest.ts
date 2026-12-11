@@ -6,7 +6,12 @@ import {
   type SourceSearchBook,
 } from '@/engine/source/legadoSearch';
 import { loadBookSource, recordSourceError } from '@/services/bookSources';
-import { createRuleRunner, flushSourceRuntime, loadSourceRuntime, type SourceRuntime } from '@/services/sourceScript';
+import {
+  createRuleRunner,
+  flushSourceRuntime,
+  loadSourceRuntime,
+  type SourceRuntime,
+} from '@/services/sourceScript';
 import { appendSourceDebugLog } from '@/services/sourceDebugLogs';
 import { AppError, getErrorMessage } from '@/utils/errors';
 

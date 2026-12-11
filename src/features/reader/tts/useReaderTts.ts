@@ -264,74 +264,65 @@ export function useReaderTts(rate: number, options?: UseReaderTtsOptions) {
     speakAt(indexRef.current);
   }, [guardStart, speakAt]);
 
-  const next = useCallback(
-    async () => {
-      const total = paragraphsRef.current.length;
+  const next = useCallback(async () => {
+    const total = paragraphsRef.current.length;
 
-      if (total === 0) {
-        return;
-      }
+    if (total === 0) {
+      return;
+    }
 
-      const target = Math.min(indexRef.current + 1, total - 1);
-      const generation = generationRef.current + 1;
-      generationRef.current = generation;
-      stoppedRef.current = false;
-      clearStartTimer();
-      await Speech.stop().catch(() => undefined);
+    const target = Math.min(indexRef.current + 1, total - 1);
+    const generation = generationRef.current + 1;
+    generationRef.current = generation;
+    stoppedRef.current = false;
+    clearStartTimer();
+    await Speech.stop().catch(() => undefined);
 
-      if (stoppedRef.current || generation !== generationRef.current) {
-        return;
-      }
+    if (stoppedRef.current || generation !== generationRef.current) {
+      return;
+    }
 
-      speakAt(target);
-    },
-    [clearStartTimer, speakAt],
-  );
+    speakAt(target);
+  }, [clearStartTimer, speakAt]);
 
-  const previous = useCallback(
-    async () => {
-      if (paragraphsRef.current.length === 0) {
-        return;
-      }
+  const previous = useCallback(async () => {
+    if (paragraphsRef.current.length === 0) {
+      return;
+    }
 
-      const target = Math.max(indexRef.current - 1, 0);
-      const generation = generationRef.current + 1;
-      generationRef.current = generation;
-      stoppedRef.current = false;
-      clearStartTimer();
-      await Speech.stop().catch(() => undefined);
+    const target = Math.max(indexRef.current - 1, 0);
+    const generation = generationRef.current + 1;
+    generationRef.current = generation;
+    stoppedRef.current = false;
+    clearStartTimer();
+    await Speech.stop().catch(() => undefined);
 
-      if (stoppedRef.current || generation !== generationRef.current) {
-        return;
-      }
+    if (stoppedRef.current || generation !== generationRef.current) {
+      return;
+    }
 
-      speakAt(target);
-    },
-    [clearStartTimer, speakAt],
-  );
+    speakAt(target);
+  }, [clearStartTimer, speakAt]);
 
   /** 语速变化后重读当前段，让新语速立即生效 */
-  const restart = useCallback(
-    async () => {
-      if (paragraphsRef.current.length === 0) {
-        return;
-      }
+  const restart = useCallback(async () => {
+    if (paragraphsRef.current.length === 0) {
+      return;
+    }
 
-      const target = indexRef.current;
-      const generation = generationRef.current + 1;
-      generationRef.current = generation;
-      stoppedRef.current = false;
-      clearStartTimer();
-      await Speech.stop().catch(() => undefined);
+    const target = indexRef.current;
+    const generation = generationRef.current + 1;
+    generationRef.current = generation;
+    stoppedRef.current = false;
+    clearStartTimer();
+    await Speech.stop().catch(() => undefined);
 
-      if (stoppedRef.current || generation !== generationRef.current) {
-        return;
-      }
+    if (stoppedRef.current || generation !== generationRef.current) {
+      return;
+    }
 
-      speakAt(target);
-    },
-    [clearStartTimer, speakAt],
-  );
+    speakAt(target);
+  }, [clearStartTimer, speakAt]);
 
   useEffect(() => {
     return () => {

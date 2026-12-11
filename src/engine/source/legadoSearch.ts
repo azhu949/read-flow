@@ -1,7 +1,13 @@
 import { AppError } from '@/utils/errors';
 
 import { resolveRuleUrl, resolveUrl } from '../network/url';
-import { parseScriptRule, scriptValueToText, selectItemsAsync, extractFieldAsync, type RuleScriptRunner } from '../rule/script';
+import {
+  parseScriptRule,
+  scriptValueToText,
+  selectItemsAsync,
+  extractFieldAsync,
+  type RuleScriptRunner,
+} from '../rule/script';
 import { parseSourceHeaders, readLegadoSourceConfig } from './legadoConfig';
 
 /**

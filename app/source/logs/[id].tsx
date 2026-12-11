@@ -155,7 +155,8 @@ export default function SourceLogsScreen() {
       </View>
 
       <AppText variant="caption1" color="tertiaryLabel" style={{ marginTop: theme.spacing.sm }}>
-        记录书源脚本发出的请求与响应，最多保留最近 {LOG_LIMIT} 条。Cookie 已脱敏，只保留长度与首尾四位。
+        记录书源脚本发出的请求与响应，最多保留最近 {LOG_LIMIT} 条。Cookie
+        已脱敏，只保留长度与首尾四位。
       </AppText>
 
       {loading ? (
@@ -216,7 +217,10 @@ export default function SourceLogsScreen() {
                 </AppText>
 
                 {log.detail ? (
-                  <AppText selectable style={[styles.detail, { color: theme.colors.secondaryLabel }]}>
+                  <AppText
+                    selectable
+                    style={[styles.detail, { color: theme.colors.secondaryLabel }]}
+                  >
                     {log.detail}
                   </AppText>
                 ) : null}

@@ -183,10 +183,7 @@ export function createChapterRepository(db: SqlDatabase): ChapterRepository {
       return inserted;
     },
 
-    async updateCatalogMeta(
-      bookId: string,
-      metas: readonly ChapterCatalogMeta[],
-    ): Promise<number> {
+    async updateCatalogMeta(bookId: string, metas: readonly ChapterCatalogMeta[]): Promise<number> {
       if (metas.length === 0) {
         return 0;
       }

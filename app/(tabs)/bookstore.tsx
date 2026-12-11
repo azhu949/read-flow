@@ -289,7 +289,6 @@ export default function BookstoreScreen() {
               />
             )}
           </View>
-
         </ScrollView>
       )}
     </Screen>

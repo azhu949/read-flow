@@ -9,7 +9,12 @@ import {
 import { parseBookList, type SourceSearchBook } from '@/engine/source/legadoSearch';
 import { AppError, getErrorMessage } from '@/utils/errors';
 
-import { createRuleRunner, flushSourceRuntime, loadSourceRuntime, runSourceScript } from './sourceScript';
+import {
+  createRuleRunner,
+  flushSourceRuntime,
+  loadSourceRuntime,
+  runSourceScript,
+} from './sourceScript';
 import { appendSourceDebugLog } from './sourceDebugLogs';
 
 /**
@@ -55,13 +60,27 @@ export async function loadExploreBooks(
 
   try {
     const { url, options } = splitUrlOptions(entryUrl.replace(/\{\{page\}\}/g, '1'));
-    const method = typeof options.method === 'string' && options.method.toUpperCase() === 'POST' ? 'POST' : 'GET';
+    const method =
+      typeof options.method === 'string' && options.method.toUpperCase() === 'POST'
+        ? 'POST'
+        : 'GET';
     const response = await requestSourceContent(url, {
       method,
-      headers: { ...config.header, ...(typeof options.headers === 'object' && options.headers ? (options.headers as Record<string, string>) : {}) },
+      headers: {
+        ...config.header,
+        ...(typeof options.headers === 'object' && options.headers
+          ? (options.headers as Record<string, string>)
+          : {}),
+      },
       body: typeof options.body === 'string' ? options.body : null,
     });
-    const books = await parseBookList(response.text, config.rules, response.url, runner, 'ruleExplore');
+    const books = await parseBookList(
+      response.text,
+      config.rules,
+      response.url,
+      runner,
+      'ruleExplore',
+    );
 
     await appendSourceDebugLog({
       sourceId,

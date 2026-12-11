@@ -66,7 +66,9 @@ export function utf8Decode(bytes: Uint8Array): string {
       const second = bytes[index] ?? 0;
       const third = bytes[index + 1] ?? 0;
       index += 2;
-      result += String.fromCharCode(((first & 0x0f) << 12) | ((second & 0x3f) << 6) | (third & 0x3f));
+      result += String.fromCharCode(
+        ((first & 0x0f) << 12) | ((second & 0x3f) << 6) | (third & 0x3f),
+      );
       continue;
     }
 

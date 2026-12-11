@@ -239,7 +239,8 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
     }
 
     const current = contentRef.current;
-    const layoutChanged = sentLayoutRef.current !== null && sentLayoutRef.current !== current.layout;
+    const layoutChanged =
+      sentLayoutRef.current !== null && sentLayoutRef.current !== current.layout;
 
     inject(
       `window.__reader.setContent(${toScriptArgument({
@@ -344,10 +345,7 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
     [onBoundary, onLayoutInfo, onOpenReview, onReady, onScrollInfo, onToggleChrome, sendContent],
   );
 
-  const source = useMemo(
-    () => ({ html: READER_DOCUMENT, baseUrl: 'https://reader.local/' }),
-    [],
-  );
+  const source = useMemo(() => ({ html: READER_DOCUMENT, baseUrl: 'https://reader.local/' }), []);
 
   return (
     <View style={styles.container}>

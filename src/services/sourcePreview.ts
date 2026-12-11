@@ -7,7 +7,12 @@ import {
   type SourceBookDetail,
   type SourceChapter,
 } from '@/engine/source/legadoBook';
-import { createRuleRunner, flushSourceRuntime, loadSourceRuntime, type SourceRuntime } from '@/services/sourceScript';
+import {
+  createRuleRunner,
+  flushSourceRuntime,
+  loadSourceRuntime,
+  type SourceRuntime,
+} from '@/services/sourceScript';
 import { appendSourceDebugLog } from '@/services/sourceDebugLogs';
 import { AppError, getErrorMessage } from '@/utils/errors';
 

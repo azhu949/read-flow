@@ -1,5 +1,13 @@
 import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
-import { ChevronLeft, Compass, LogIn, Pencil, ScrollText, Search, Server } from 'lucide-react-native';
+import {
+  ChevronLeft,
+  Compass,
+  LogIn,
+  Pencil,
+  ScrollText,
+  Search,
+  Server,
+} from 'lucide-react-native';
 import { useCallback, useMemo, useState } from 'react';
 import { ActivityIndicator, Alert, Platform, StyleSheet, Switch, View } from 'react-native';
 

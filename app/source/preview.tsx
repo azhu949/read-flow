@@ -1,6 +1,14 @@
 import { Image } from 'expo-image';
 import { useLocalSearchParams, useRouter } from 'expo-router';
-import { BookOpen, ChevronLeft, ChevronRight, ListTree, Plus, Server, X } from 'lucide-react-native';
+import {
+  BookOpen,
+  ChevronLeft,
+  ChevronRight,
+  ListTree,
+  Plus,
+  Server,
+  X,
+} from 'lucide-react-native';
 import { useCallback, useEffect, useState } from 'react';
 import {
   ActivityIndicator,
@@ -365,7 +373,11 @@ export default function SourcePreviewScreen() {
                         ) : null}
                       </View>
 
-                      <ChevronRight size={16} strokeWidth={2.2} color={theme.colors.tertiaryLabel} />
+                      <ChevronRight
+                        size={16}
+                        strokeWidth={2.2}
+                        color={theme.colors.tertiaryLabel}
+                      />
                     </Pressable>
                   );
                 })}

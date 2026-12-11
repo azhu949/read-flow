@@ -78,7 +78,9 @@ function readOptions(value: unknown): string[] {
   }
 
   return value
-    .map((item) => (typeof item === 'string' ? item : isRecord(item) ? String(item.name ?? '') : ''))
+    .map((item) =>
+      typeof item === 'string' ? item : isRecord(item) ? String(item.name ?? '') : '',
+    )
     .filter((item) => item.length > 0);
 }
 
@@ -119,7 +121,8 @@ export function parseLoginUi(raw: string): LoginUiField[] {
     }
 
     const rawType = typeof item.type === 'string' ? item.type : '';
-    const action = typeof item.action === 'string' && item.action.trim() ? item.action.trim() : null;
+    const action =
+      typeof item.action === 'string' && item.action.trim() ? item.action.trim() : null;
     const defaultValue = toDefaultText(item.default);
 
     if (rawType === 'button') {
@@ -355,7 +358,8 @@ function buildLoginCode(loginUrl: string, jsLib: string): string {
 
 function buildLogoutCode(loginUrl: string, jsLib: string): string | null {
   const source = loginUrl.trim();
-  const hasLogout = /\bfunction\s+logout\s*\(/.test(source) || /\bfunction\s+logout\s*\(/.test(jsLib);
+  const hasLogout =
+    /\bfunction\s+logout\s*\(/.test(source) || /\bfunction\s+logout\s*\(/.test(jsLib);
 
   if (!hasLogout) {
     return null;
@@ -412,7 +416,11 @@ export async function readSourceLoginStatus(sourceId: string): Promise<SourceLog
       const text = scriptValueToText(result.value).trim();
       const normalized = text.toLowerCase();
       const falsy =
-        !text || normalized === 'false' || normalized === '0' || normalized === 'null' || normalized === 'undefined';
+        !text ||
+        normalized === 'false' ||
+        normalized === '0' ||
+        normalized === 'null' ||
+        normalized === 'undefined';
 
       if (falsy) {
         loggedIn = false;

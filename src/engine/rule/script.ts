@@ -197,7 +197,8 @@ export async function extractFieldAsync(
       }
     }
 
-    const cleanedOutput = cleaned.cleans.length > 0 ? applyCleanRules(output, cleaned.cleans) : output;
+    const cleanedOutput =
+      cleaned.cleans.length > 0 ? applyCleanRules(output, cleaned.cleans) : output;
 
     return cleanedOutput || null;
   }

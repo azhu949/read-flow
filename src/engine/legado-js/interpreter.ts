@@ -561,7 +561,8 @@ function buildRequest(
   enabledCookieJar: boolean,
 ): LegadoHttpRequest {
   const { url, options } = splitUrlOptions(raw);
-  const method = typeof options.method === 'string' && options.method.toUpperCase() === 'POST' ? 'POST' : 'GET';
+  const method =
+    typeof options.method === 'string' && options.method.toUpperCase() === 'POST' ? 'POST' : 'GET';
   const headers = toTextMap(options.headers);
 
   let body: string | null = null;
@@ -789,7 +790,8 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
     htmlFormat: (value: unknown) => String(value ?? '').replace(/<[^>]*>/g, ''),
     utf8ToGbk: (value: unknown) => String(value ?? ''),
     timeFormat: (value: unknown) => formatTime(value),
-    getCookie: (tag: unknown, key?: unknown) => readCookie(state, String(tag ?? ''), key ? String(key) : undefined),
+    getCookie: (tag: unknown, key?: unknown) =>
+      readCookie(state, String(tag ?? ''), key ? String(key) : undefined),
     // 对应 Legado 的 java.androidId()，书源用它拼 Cookie 里的 deviceId
     androidId: () => readAndroidId(),
     getWebViewUA: () =>
@@ -832,8 +834,10 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
   };
 
   const cookie = {
-    getCookie: (tag: unknown, key?: unknown) => readCookie(state, String(tag ?? ''), key ? String(key) : undefined),
-    setCookie: (tag: unknown, value: unknown) => writeCookie(state, String(tag ?? ''), String(value ?? '')),
+    getCookie: (tag: unknown, key?: unknown) =>
+      readCookie(state, String(tag ?? ''), key ? String(key) : undefined),
+    setCookie: (tag: unknown, value: unknown) =>
+      writeCookie(state, String(tag ?? ''), String(value ?? '')),
     removeCookie: (tag: unknown, key?: unknown) =>
       removeCookie(state, String(tag ?? ''), key ? String(key) : undefined),
   };
@@ -1213,7 +1217,11 @@ async function runWithReplay(options: LegadoScriptOptions): Promise<LegadoScript
       if (unresolvedBrowsers.length > 0) {
         // 与 Legado 的同步语义一致：一次只等一个网页，
         // 后面的等待要等脚本真正执行到那里再打开。
-        await openPendingBrowsers(unresolvedBrowsers.slice(0, 1), browserCache, options.openBrowser);
+        await openPendingBrowsers(
+          unresolvedBrowsers.slice(0, 1),
+          browserCache,
+          options.openBrowser,
+        );
         continue;
       }
 

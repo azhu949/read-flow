@@ -193,7 +193,11 @@ export default function SourceExploreScreen() {
       {loading ? (
         <View style={{ marginTop: theme.spacing.xl, alignItems: 'center' }}>
           <ActivityIndicator color={theme.colors.accent} />
-          <AppText variant="footnote" color="secondaryLabel" style={{ marginTop: theme.spacing.sm }}>
+          <AppText
+            variant="footnote"
+            color="secondaryLabel"
+            style={{ marginTop: theme.spacing.sm }}
+          >
             正在通过书源脚本加载
           </AppText>
         </View>
@@ -266,7 +270,8 @@ export default function SourceExploreScreen() {
                     {
                       backgroundColor: pressed ? theme.colors.fill : 'transparent',
                       borderBottomColor: theme.colors.separator,
-                      borderBottomWidth: index < bookList.books.length - 1 ? StyleSheet.hairlineWidth : 0,
+                      borderBottomWidth:
+                        index < bookList.books.length - 1 ? StyleSheet.hairlineWidth : 0,
                       opacity: book.bookUrl ? 1 : 0.6,
                     },
                   ]}
@@ -282,8 +287,9 @@ export default function SourceExploreScreen() {
                       numberOfLines={1}
                       style={{ marginTop: 2 }}
                     >
-                      {[book.author, book.latestChapter].filter((value) => Boolean(value)).join(' · ') ||
-                        '无附加信息'}
+                      {[book.author, book.latestChapter]
+                        .filter((value) => Boolean(value))
+                        .join(' · ') || '无附加信息'}
                     </AppText>
                   </View>
                 </Pressable>

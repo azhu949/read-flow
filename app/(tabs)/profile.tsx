@@ -36,13 +36,7 @@ import {
 import { useAppTheme } from '@/theme';
 
 type SheetKey =
-  | 'readerMode'
-  | 'readerTheme'
-  | 'fontSize'
-  | 'appearance'
-  | 'autoCache'
-  | 'cacheCount'
-  | null;
+  'readerMode' | 'readerTheme' | 'fontSize' | 'appearance' | 'autoCache' | 'cacheCount' | null;
 
 const FONT_SIZE_OPTIONS: readonly ActionSheetOption[] = [14, 16, 18, 20, 22, 24].map((size) => ({
   value: `${size}`,

@@ -1,10 +1,7 @@
 import { createRepositories, getDatabase } from '@/database';
 import { AppError, toAppError } from '@/utils/errors';
 
-import {
-  cloneSessionState,
-  createEmptySessionState,
-} from '@/engine/legado-js/interpreter';
+import { cloneSessionState, createEmptySessionState } from '@/engine/legado-js/interpreter';
 import type { LegadoSessionState } from '@/engine/legado-js/types';
 
 /**
@@ -61,7 +58,8 @@ export function parseSessionState(text: string | null): LegadoSessionState {
       loginInfo: toStringMap(parsed.loginInfo),
       cookies: toStringMap(parsed.cookies),
       locals: isRecord(parsed.locals) ? parsed.locals : {},
-      deviceId: typeof parsed.deviceId === 'string' && parsed.deviceId ? parsed.deviceId : base.deviceId,
+      deviceId:
+        typeof parsed.deviceId === 'string' && parsed.deviceId ? parsed.deviceId : base.deviceId,
     };
   } catch {
     return base;

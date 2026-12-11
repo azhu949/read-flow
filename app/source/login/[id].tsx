@@ -295,7 +295,11 @@ export default function SourceLoginScreen() {
 
         await load();
       } catch (actionError) {
-        setDialog({ title: `${label} 执行失败`, message: getErrorMessage(actionError), tone: 'danger' });
+        setDialog({
+          title: `${label} 执行失败`,
+          message: getErrorMessage(actionError),
+          tone: 'danger',
+        });
       } finally {
         setBusy(false);
       }
@@ -441,7 +445,10 @@ export default function SourceLoginScreen() {
                     </AppText>
 
                     <View
-                      style={[styles.chipRow, { gap: theme.spacing.sm, marginTop: theme.spacing.xs }]}
+                      style={[
+                        styles.chipRow,
+                        { gap: theme.spacing.sm, marginTop: theme.spacing.xs },
+                      ]}
                     >
                       {field.options.map((option) => (
                         <Chip
@@ -500,7 +507,9 @@ export default function SourceLoginScreen() {
           </Pressable>
 
           {actionsOpen ? (
-            <View style={[styles.actionGrid, { marginTop: theme.spacing.sm, gap: theme.spacing.sm }]}>
+            <View
+              style={[styles.actionGrid, { marginTop: theme.spacing.sm, gap: theme.spacing.sm }]}
+            >
               {actionFields.map((field) => (
                 <View key={`${field.name}-${field.action ?? ''}`} style={styles.actionCell}>
                   <AppButton
