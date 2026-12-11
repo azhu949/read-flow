@@ -62,3 +62,4 @@ docs/                开发文档
 - `docs/UI_GUIDELINES.md`：设计系统与 UI 规范
 - `docs/DATABASE.md`：数据库结构与迁移说明
 - `docs/READER_ENGINE.md`：阅读器分页、翻页与朗读实现
+- `docs/FEATURE_GAP_ANALYSIS.md`：与 Legado 安卓版、legado-ios 的功能差距清单

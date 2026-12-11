@@ -171,9 +171,13 @@ export default function BookshelfScreen() {
   const gridGap = theme.spacing.md;
   const gridItemWidth = Math.floor((contentWidth - gridGap * 2) / 3);
 
-  /** 书架点击直接进入阅读器，跳过书籍详情页 */
+  /** 点击直接阅读，长按进入书籍详情 */
   const openReader = (bookId: string) => {
     router.push({ pathname: '/reader/[id]', params: { id: bookId } });
+  };
+
+  const openDetail = (bookId: string) => {
+    router.push({ pathname: '/book/[id]', params: { id: bookId } });
   };
 
   return (
@@ -315,6 +319,7 @@ export default function BookshelfScreen() {
                 book={book}
                 width={gridItemWidth}
                 onPress={() => openReader(book.id)}
+                onLongPress={() => openDetail(book.id)}
               />
             ))}
           </View>
@@ -326,6 +331,7 @@ export default function BookshelfScreen() {
                 book={book}
                 showDivider={index < books.length - 1}
                 onPress={() => openReader(book.id)}
+                onLongPress={() => openDetail(book.id)}
               />
             ))}
           </Card>

@@ -1,0 +1,551 @@
+import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
+import { BookOpen, ChevronLeft, CircleDot, Heart, Pencil } from 'lucide-react-native';
+import { useCallback, useState } from 'react';
+import {
+  ActivityIndicator,
+  Alert,
+  Modal,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  View,
+} from 'react-native';
+
+import { ActionSheet, type ActionSheetOption } from '@/components/ui/ActionSheet';
+import { AppText } from '@/components/ui/AppText';
+import { Card } from '@/components/ui/Card';
+import { Chip } from '@/components/ui/Chip';
+import { EmptyState } from '@/components/ui/EmptyState';
+import { FormField } from '@/components/ui/FormField';
+import { IconButton } from '@/components/ui/IconButton';
+import { ListRow } from '@/components/ui/ListRow';
+import { ProgressBar } from '@/components/ui/ProgressBar';
+import { Screen } from '@/components/ui/Screen';
+import type { Book, BookStatus, ReadingProgress } from '@/domain';
+import { BookCover } from '@/features/bookshelf/components/BookCover';
+import { coverToneIndex } from '@/features/bookshelf/utils/coverTone';
+import {
+  loadBookOverview,
+  setBookFavorite,
+  setBookStatus,
+  updateBookInfo,
+} from '@/services/bookshelf';
+import { useAppStore } from '@/stores/appStore';
+import { useAppTheme } from '@/theme';
+import { getErrorMessage } from '@/utils/errors';
+import { formatCount, formatPercent, formatRelativeTime } from '@/utils/format';
+
+const STATUS_LABELS: Record<BookStatus, string> = {
+  unread: '未读',
+  reading: '在读',
+  finished: '完结',
+  abandoned: '弃书',
+};
+
+const STATUS_OPTIONS: readonly ActionSheetOption<BookStatus>[] = [
+  { value: 'reading', label: '在读' },
+  { value: 'unread', label: '未读' },
+  { value: 'finished', label: '完结' },
+  { value: 'abandoned', label: '弃书' },
+];
+
+const FORMAT_LABELS: Record<Book['format'], string> = {
+  online: '在线书源',
+  txt: 'TXT',
+  epub: 'EPUB',
+};
+
+interface BookOverviewState {
+  bookId: string;
+  book: Book;
+  progress: ReadingProgress | null;
+}
+
+/**
+ * 书籍详情页。
+ *
+ * 书架点击书籍后先进入这里，统一提供阅读入口、收藏与状态切换，
+ * 以及书名、作者、封面、简介的编辑能力。
+ */
+export default function BookDetailScreen() {
+  const theme = useAppTheme();
+  const router = useRouter();
+  const params = useLocalSearchParams<{ id?: string }>();
+  const bookId = typeof params.id === 'string' ? params.id : '';
+  const missingParams = bookId.length === 0;
+  const bootstrapStatus = useAppStore((state) => state.bootstrapStatus);
+
+  const [overview, setOverview] = useState<BookOverviewState | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [favoriteBusy, setFavoriteBusy] = useState(false);
+  const [statusBusy, setStatusBusy] = useState(false);
+  const [statusSheetOpen, setStatusSheetOpen] = useState(false);
+  const [editOpen, setEditOpen] = useState(false);
+  const [saving, setSaving] = useState(false);
+
+  const [draftTitle, setDraftTitle] = useState('');
+  const [draftAuthor, setDraftAuthor] = useState('');
+  const [draftCoverUrl, setDraftCoverUrl] = useState('');
+  const [draftIntro, setDraftIntro] = useState('');
+
+  const reload = useCallback(async () => {
+    const data = await loadBookOverview(bookId);
+    setOverview({ bookId, book: data.book, progress: data.progress });
+    setError(null);
+  }, [bookId]);
+
+  useFocusEffect(
+    useCallback(() => {
+      if (missingParams || bootstrapStatus !== 'ready') {
+        return;
+      }
+
+      let active = true;
+      setError(null);
+
+      loadBookOverview(bookId)
+        .then((data) => {
+          if (active) {
+            setOverview({ bookId, book: data.book, progress: data.progress });
+          }
+        })
+        .catch((loadError) => {
+          if (active) {
+            setError(getErrorMessage(loadError));
+          }
+        });
+
+      return () => {
+        active = false;
+      };
+    }, [bookId, bootstrapStatus, missingParams]),
+  );
+
+  const data = overview?.bookId === bookId ? overview : null;
+  const book = data?.book ?? null;
+  const progress = data?.progress ?? null;
+
+  const goBack = () => {
+    if (router.canGoBack()) {
+      router.back();
+      return;
+    }
+
+    router.replace('/(tabs)/bookshelf');
+  };
+
+  const openReader = () => {
+    router.push({ pathname: '/reader/[id]', params: { id: bookId } });
+  };
+
+  const handleToggleFavorite = async () => {
+    if (!book || favoriteBusy) {
+      return;
+    }
+
+    const next = !book.isFavorite;
+    setFavoriteBusy(true);
+    setOverview((previous) =>
+      previous && previous.bookId === bookId
+        ? { ...previous, book: { ...previous.book, isFavorite: next } }
+        : previous,
+    );
+
+    try {
+      await setBookFavorite(bookId, next);
+    } catch (favoriteError) {
+      setOverview((previous) =>
+        previous && previous.bookId === bookId
+          ? { ...previous, book: { ...previous.book, isFavorite: !next } }
+          : previous,
+      );
+      Alert.alert('收藏操作失败', getErrorMessage(favoriteError));
+    } finally {
+      setFavoriteBusy(false);
+    }
+  };
+
+  const handleSelectStatus = async (next: BookStatus) => {
+    if (!book || statusBusy || next === book.status) {
+      return;
+    }
+
+    const previousStatus = book.status;
+    setStatusBusy(true);
+    setOverview((previous) =>
+      previous && previous.bookId === bookId
+        ? { ...previous, book: { ...previous.book, status: next } }
+        : previous,
+    );
+
+    try {
+      await setBookStatus(bookId, next);
+    } catch (statusError) {
+      setOverview((previous) =>
+        previous && previous.bookId === bookId
+          ? { ...previous, book: { ...previous.book, status: previousStatus } }
+          : previous,
+      );
+      Alert.alert('状态更新失败', getErrorMessage(statusError));
+    } finally {
+      setStatusBusy(false);
+    }
+  };
+
+  const openEdit = () => {
+    if (!book) {
+      return;
+    }
+
+    setDraftTitle(book.title);
+    setDraftAuthor(book.author ?? '');
+    setDraftCoverUrl(book.coverUrl ?? '');
+    setDraftIntro(book.intro ?? '');
+    setEditOpen(true);
+  };
+
+  const handleSaveInfo = async () => {
+    if (!book || saving) {
+      return;
+    }
+
+    if (!draftTitle.trim()) {
+      Alert.alert('书名不能为空', '请填写书名后再保存。');
+      return;
+    }
+
+    setSaving(true);
+
+    try {
+      await updateBookInfo(bookId, {
+        title: draftTitle,
+        author: draftAuthor || null,
+        coverUrl: draftCoverUrl || null,
+        intro: draftIntro || null,
+      });
+
+      setEditOpen(false);
+      await reload();
+    } catch (saveError) {
+      Alert.alert('保存失败', getErrorMessage(saveError));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const totalChapters = book ? book.totalChapters : 0;
+  const readChapter = progress
+    ? Math.min(progress.chapterIndex + 1, Math.max(totalChapters, 1))
+    : 0;
+
+  return (
+    <Screen scroll>
+      <View style={styles.header}>
+        <IconButton icon={ChevronLeft} label="返回" onPress={goBack} />
+
+        <AppText variant="headline">书籍详情</AppText>
+
+        {book ? (
+          <IconButton
+            icon={Heart}
+            label={book.isFavorite ? '取消收藏' : '收藏'}
+            active={book.isFavorite}
+            onPress={() => void handleToggleFavorite()}
+          />
+        ) : (
+          <View style={styles.headerSpacer} />
+        )}
+      </View>
+
+      {missingParams ? (
+        <EmptyState icon={BookOpen} title="缺少书籍参数" description="请从书架选择一本书籍" />
+      ) : error && !book ? (
+        <EmptyState
+          icon={BookOpen}
+          title="书籍加载失败"
+          description={error}
+          actionLabel="重试"
+          onActionPress={() => void reload().catch(() => undefined)}
+        />
+      ) : !book ? (
+        <View style={[styles.loading, { paddingVertical: theme.spacing.huge }]}>
+          <ActivityIndicator color={theme.colors.accent} />
+          <AppText variant="footnote" color="secondaryLabel">
+            正在读取书籍信息
+          </AppText>
+        </View>
+      ) : (
+        <>
+          <Card style={{ marginTop: theme.spacing.lg }}>
+            <View style={styles.hero}>
+              <BookCover
+                title={book.title}
+                author={book.author ?? undefined}
+                coverUrl={book.coverUrl}
+                toneIndex={coverToneIndex(book.id, theme.coverTones.length)}
+                width={96}
+                height={132}
+                borderRadius={theme.radius.sm}
+              />
+
+              <View style={styles.heroInfo}>
+                <AppText variant="title2" numberOfLines={3}>
+                  {book.title}
+                </AppText>
+
+                <AppText variant="footnote" color="secondaryLabel" numberOfLines={1}>
+                  {book.author ?? '未知作者'}
+                </AppText>
+
+                <View style={styles.tagRow}>
+                  <Chip label={STATUS_LABELS[book.status]} />
+                  <Chip label={FORMAT_LABELS[book.format]} />
+                </View>
+
+                <AppText variant="caption1" color="tertiaryLabel">
+                  {[
+                    `${totalChapters} 章`,
+                    book.wordCount ? `${formatCount(book.wordCount)} 字` : '',
+                  ]
+                    .filter((value) => Boolean(value))
+                    .join(' · ')}
+                </AppText>
+
+                {book.latestChapterTitle ? (
+                  <AppText variant="caption2" color="tertiaryLabel" numberOfLines={1}>
+                    最新：{book.latestChapterTitle}
+                  </AppText>
+                ) : null}
+              </View>
+            </View>
+          </Card>
+
+          <Card style={{ marginTop: theme.spacing.md }}>
+            <View style={styles.progressHeader}>
+              <AppText variant="footnote" color="secondaryLabel">
+                阅读进度
+              </AppText>
+
+              <AppText variant="footnote" color="accent">
+                {formatPercent(progress?.percent ?? 0)}
+              </AppText>
+            </View>
+
+            <View style={{ marginTop: theme.spacing.sm }}>
+              <ProgressBar ratio={progress?.percent ?? 0} height={5} />
+            </View>
+
+            <AppText
+              variant="caption1"
+              color="tertiaryLabel"
+              style={{ marginTop: theme.spacing.sm }}
+            >
+              {progress
+                ? `读至第 ${readChapter} 章 · ${formatRelativeTime(progress.updatedAt)}`
+                : '还没有阅读记录'}
+            </AppText>
+          </Card>
+
+          <Card padded={false} style={{ marginTop: theme.spacing.md }}>
+            <ListRow
+              icon={BookOpen}
+              title={progress ? '继续阅读' : '开始阅读'}
+              subtitle={progress ? `第 ${readChapter} 章 / 共 ${totalChapters} 章` : '从第一章开始'}
+              onPress={openReader}
+              showDivider
+            />
+
+            <ListRow
+              icon={Heart}
+              title="收藏"
+              subtitle="收藏后可在书架按收藏筛选"
+              trailing={book.isFavorite ? '已收藏' : '未收藏'}
+              onPress={() => void handleToggleFavorite()}
+              showDivider
+            />
+
+            <ListRow
+              icon={CircleDot}
+              title="阅读状态"
+              subtitle="标记未读、在读、完结或弃书"
+              trailing={statusBusy ? '更新中' : STATUS_LABELS[book.status]}
+              onPress={() => setStatusSheetOpen(true)}
+              showDivider
+            />
+
+            <ListRow
+              icon={Pencil}
+              title="编辑书籍信息"
+              subtitle="修改书名、作者、封面与简介"
+              onPress={openEdit}
+            />
+          </Card>
+
+          <View style={{ marginTop: theme.layout.sectionGap }}>
+            <AppText variant="title3">简介</AppText>
+
+            <Card style={{ marginTop: theme.spacing.md }}>
+              <AppText variant="footnote" color={book.intro ? 'secondaryLabel' : 'tertiaryLabel'}>
+                {book.intro ?? '这本书还没有简介。'}
+              </AppText>
+            </Card>
+          </View>
+        </>
+      )}
+
+      <ActionSheet<BookStatus>
+        visible={statusSheetOpen}
+        title="阅读状态"
+        options={STATUS_OPTIONS}
+        value={book?.status}
+        onSelect={(next) => void handleSelectStatus(next)}
+        onClose={() => setStatusSheetOpen(false)}
+      />
+
+      <Modal
+        visible={editOpen}
+        animationType="slide"
+        presentationStyle="pageSheet"
+        onRequestClose={() => {
+          if (!saving) {
+            setEditOpen(false);
+          }
+        }}
+      >
+        <View style={{ flex: 1, backgroundColor: theme.colors.background }}>
+          <View
+            style={[
+              styles.modalHeader,
+              {
+                borderBottomColor: theme.colors.separator,
+                paddingHorizontal: theme.spacing.xl,
+              },
+            ]}
+          >
+            <Pressable
+              onPress={() => setEditOpen(false)}
+              disabled={saving}
+              hitSlop={10}
+              accessibilityRole="button"
+              accessibilityLabel="取消编辑"
+              style={styles.modalAction}
+            >
+              <AppText variant="body" color="accent">
+                取消
+              </AppText>
+            </Pressable>
+
+            <AppText variant="headline" numberOfLines={1} style={styles.modalTitle}>
+              编辑书籍信息
+            </AppText>
+
+            <Pressable
+              onPress={() => void handleSaveInfo()}
+              disabled={saving}
+              hitSlop={10}
+              accessibilityRole="button"
+              accessibilityLabel="保存书籍信息"
+              style={[styles.modalAction, styles.modalActionEnd]}
+            >
+              <AppText variant="body" color="accent" style={styles.modalSave}>
+                {saving ? '保存中' : '保存'}
+              </AppText>
+            </Pressable>
+          </View>
+
+          <ScrollView
+            keyboardShouldPersistTaps="handled"
+            contentContainerStyle={{ padding: theme.spacing.xl, gap: theme.spacing.lg }}
+          >
+            <FormField
+              label="书名"
+              value={draftTitle}
+              onChangeText={setDraftTitle}
+              placeholder="必填"
+              hint="书名会显示在书架与阅读器中"
+            />
+
+            <FormField
+              label="作者"
+              value={draftAuthor}
+              onChangeText={setDraftAuthor}
+              placeholder="未知作者"
+            />
+
+            <FormField
+              label="封面地址"
+              value={draftCoverUrl}
+              onChangeText={setDraftCoverUrl}
+              placeholder="https://"
+              autoCapitalize="none"
+              hint="留空时使用配色封面"
+            />
+
+            <FormField
+              label="简介"
+              value={draftIntro}
+              onChangeText={setDraftIntro}
+              placeholder="这本书讲了什么"
+              multiline
+            />
+          </ScrollView>
+        </View>
+      </Modal>
+    </Screen>
+  );
+}
+
+const styles = StyleSheet.create({
+  header: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  headerSpacer: {
+    width: 36,
+  },
+  loading: {
+    alignItems: 'center',
+    gap: 8,
+  },
+  hero: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 16,
+  },
+  heroInfo: {
+    flex: 1,
+    gap: 6,
+  },
+  tagRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 6,
+  },
+  progressHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  modalHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 12,
+    paddingVertical: 12,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  modalAction: {
+    minWidth: 56,
+  },
+  modalActionEnd: {
+    alignItems: 'flex-end',
+  },
+  modalTitle: {
+    flex: 1,
+    textAlign: 'center',
+  },
+  modalSave: {
+    fontWeight: '600',
+  },
+});

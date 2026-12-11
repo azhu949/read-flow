@@ -12,6 +12,7 @@ import type {
   Bookmark,
   BookSource,
   BookSourceGroup,
+  BookStatus,
   BookWithProgress,
   Chapter,
   ReadingProgress,
@@ -36,6 +37,14 @@ export interface BookQuery {
   limit?: number;
 }
 
+/** 详情页可编辑的书籍信息 */
+export interface BookInfoPatch {
+  title: string;
+  author: string | null;
+  coverUrl: string | null;
+  intro: string | null;
+}
+
 export interface BookRepository {
   list(query?: BookQuery): Promise<Book[]>;
   /** 联查阅读进度，供书架展示进度条 */
@@ -48,7 +57,11 @@ export interface BookRepository {
   updateCatalogInfo(bookId: string, info: BookCatalogInfo): Promise<void>;
   /** 只更新收藏标记 */
   updateFavorite(bookId: string, favorite: boolean): Promise<void>;
-  /** 记录一次阅读：更新最近阅读时间，并把未读完的书标记为在读 */
+  /** 更新书名、作者、封面与简介，不触碰目录与阅读进度 */
+  updateInfo(bookId: string, info: BookInfoPatch, updatedAt: number): Promise<void>;
+  /** 只更新阅读状态，不改变最近阅读时间 */
+  updateStatus(bookId: string, status: BookStatus, updatedAt: number): Promise<void>;
+  /** 记录一次阅读：更新最近阅读时间，未读的书标记为在读 */
   touchRead(bookId: string, at: number): Promise<void>;
   remove(id: string): Promise<void>;
   count(): Promise<number>;

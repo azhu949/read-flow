@@ -1,4 +1,4 @@
-import type { Book, BookWithProgress } from '@/domain';
+import type { Book, BookStatus, BookWithProgress } from '@/domain';
 import type { SqlDatabase, SqlParams } from '../sqlite';
 import {
   BOOK_COLUMNS_ALIASED,
@@ -8,7 +8,13 @@ import {
   type BookRow,
   type BookWithProgressRow,
 } from './mappers';
-import type { BookCatalogInfo, BookQuery, BookRepository, BookSortKey } from './types';
+import type {
+  BookCatalogInfo,
+  BookInfoPatch,
+  BookQuery,
+  BookRepository,
+  BookSortKey,
+} from './types';
 
 const DEFAULT_LIMIT = 200;
 
@@ -166,11 +172,29 @@ export function createBookRepository(db: SqlDatabase): BookRepository {
       ]);
     },
 
+    async updateInfo(bookId: string, info: BookInfoPatch, updatedAt: number): Promise<void> {
+      await db.runAsync(
+        `UPDATE books
+         SET title = ?, author = ?, cover_url = ?, intro = ?, updated_at = ?
+         WHERE id = ?`,
+        [info.title, info.author, info.coverUrl, info.intro, updatedAt, bookId],
+      );
+    },
+
+    async updateStatus(bookId: string, status: BookStatus, updatedAt: number): Promise<void> {
+      await db.runAsync('UPDATE books SET status = ?, updated_at = ? WHERE id = ?', [
+        status,
+        updatedAt,
+        bookId,
+      ]);
+    },
+
     async touchRead(bookId: string, at: number): Promise<void> {
+      // 完结与弃书是用户手动标记，阅读时保留；只有未读状态自动转为在读
       await db.runAsync(
         `UPDATE books
          SET last_read_at = ?,
-             status = CASE WHEN status = 'finished' THEN status ELSE 'reading' END,
+             status = CASE WHEN status IN ('finished', 'abandoned') THEN status ELSE 'reading' END,
              updated_at = ?
          WHERE id = ?`,
         [at, at, bookId],

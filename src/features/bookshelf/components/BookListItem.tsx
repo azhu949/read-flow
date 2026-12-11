@@ -12,9 +12,16 @@ interface BookListItemProps {
   book: BookWithProgress;
   showDivider?: boolean;
   onPress?: () => void;
+  /** 长按入口，用于打开书籍详情 */
+  onLongPress?: () => void;
 }
 
-export function BookListItem({ book, showDivider = false, onPress }: BookListItemProps) {
+export function BookListItem({
+  book,
+  showDivider = false,
+  onPress,
+  onLongPress,
+}: BookListItemProps) {
   const theme = useAppTheme();
   const toneIndex = coverToneIndex(book.id, theme.coverTones.length);
 
@@ -22,8 +29,10 @@ export function BookListItem({ book, showDivider = false, onPress }: BookListIte
     <Pressable
       disabled={!onPress}
       onPress={onPress}
+      onLongPress={onLongPress}
       accessibilityRole="button"
       accessibilityLabel={`${book.title}，${book.author ?? '未知作者'}`}
+      accessibilityHint={onLongPress ? '长按查看书籍详情' : undefined}
       style={({ pressed }) => [
         styles.container,
         {

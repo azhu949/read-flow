@@ -1,8 +1,8 @@
 import { File } from 'expo-file-system';
 
 import { createRepositories, getDatabase, type BookQuery, type Repositories } from '@/database';
-import type { BookGroup, BookWithProgress } from '@/domain';
-import { toAppError } from '@/utils/errors';
+import type { Book, BookGroup, BookStatus, BookWithProgress, ReadingProgress } from '@/domain';
+import { AppError, toAppError } from '@/utils/errors';
 
 /**
  * 书架与阅读器共用的数据服务。
@@ -42,6 +42,87 @@ export async function setBookFavorite(bookId: string, favorite: boolean): Promis
     await withRepositories((repositories) => repositories.books.updateFavorite(bookId, favorite));
   } catch (error) {
     throw toAppError(error, 'DATABASE_QUERY_FAILED', '更新收藏状态失败');
+  }
+}
+
+export interface BookOverview {
+  book: Book;
+  /** 尚未开始阅读时为 null */
+  progress: ReadingProgress | null;
+}
+
+/** 书籍详情页数据：基础信息 + 上次阅读进度，不读取章节目录 */
+export async function loadBookOverview(bookId: string): Promise<BookOverview> {
+  try {
+    return await withRepositories(async (repositories) => {
+      const book = await repositories.books.getById(bookId);
+
+      if (!book) {
+        throw new AppError('NOT_FOUND', '书籍不存在或已被删除');
+      }
+
+      const progress = await repositories.progress.get(bookId);
+      return { book, progress };
+    });
+  } catch (error) {
+    if (error instanceof AppError) {
+      throw error;
+    }
+
+    throw toAppError(error, 'DATABASE_QUERY_FAILED', '读取书籍详情失败');
+  }
+}
+
+export interface BookInfoInput {
+  title: string;
+  author: string | null;
+  coverUrl: string | null;
+  intro: string | null;
+}
+
+function normalizeOptionalText(value: string | null): string | null {
+  const trimmed = value?.trim() ?? '';
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+/** 更新书名、作者、封面与简介；空字符串按清除处理 */
+export async function updateBookInfo(bookId: string, input: BookInfoInput): Promise<void> {
+  const title = input.title.trim();
+
+  if (!title) {
+    throw new AppError('VALIDATION_FAILED', '书名不能为空');
+  }
+
+  try {
+    await withRepositories((repositories) =>
+      repositories.books.updateInfo(
+        bookId,
+        {
+          title,
+          author: normalizeOptionalText(input.author),
+          coverUrl: normalizeOptionalText(input.coverUrl),
+          intro: normalizeOptionalText(input.intro),
+        },
+        Date.now(),
+      ),
+    );
+  } catch (error) {
+    if (error instanceof AppError) {
+      throw error;
+    }
+
+    throw toAppError(error, 'DATABASE_QUERY_FAILED', '更新书籍信息失败');
+  }
+}
+
+/** 切换阅读状态，不改变最近阅读时间 */
+export async function setBookStatus(bookId: string, status: BookStatus): Promise<void> {
+  try {
+    await withRepositories((repositories) =>
+      repositories.books.updateStatus(bookId, status, Date.now()),
+    );
+  } catch (error) {
+    throw toAppError(error, 'DATABASE_QUERY_FAILED', '更新阅读状态失败');
   }
 }
 

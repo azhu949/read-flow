@@ -11,9 +11,11 @@ interface BookGridItemProps {
   book: BookWithProgress;
   width: number;
   onPress?: () => void;
+  /** 长按入口，用于打开书籍详情 */
+  onLongPress?: () => void;
 }
 
-export function BookGridItem({ book, width, onPress }: BookGridItemProps) {
+export function BookGridItem({ book, width, onPress, onLongPress }: BookGridItemProps) {
   const theme = useAppTheme();
   const coverHeight = Math.round(width * 1.42);
   const toneIndex = coverToneIndex(book.id, theme.coverTones.length);
@@ -22,8 +24,10 @@ export function BookGridItem({ book, width, onPress }: BookGridItemProps) {
     <Pressable
       disabled={!onPress}
       onPress={onPress}
+      onLongPress={onLongPress}
       accessibilityRole="button"
       accessibilityLabel={`${book.title}，${book.author ?? '未知作者'}`}
+      accessibilityHint={onLongPress ? '长按查看书籍详情' : undefined}
       style={({ pressed }) => [{ width, opacity: pressed ? 0.7 : 1 }]}
     >
       <BookCover
