@@ -88,6 +88,8 @@ interface CatalogListItem {
 }
 /** 正文与安全区的固定间距；工具栏是浮层，不参与布局 */
 const PAGE_EDGE_GAP = 4;
+/** 页脚允许贴近屏幕底部，按这个值收缩底部安全区 */
+const PAGE_FOOTER_INSET = 12;
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
@@ -1291,22 +1293,15 @@ export default function ReaderScreen() {
   const isFirstChapter = chapterIndex <= 0;
   const isLastChapter = chapterIndex >= totalChapters - 1;
   const totalPages = webLayout.total;
-  const pageLabel =
-    isPaged && totalPages > 0
-      ? ` · 第 ${Math.min(pageIndex + 1, totalPages)} / ${totalPages} 页`
-      : '';
   const bookProgress =
     totalChapters > 0
       ? (chapterIndex + (totalPages > 0 ? (pageIndex + 1) / totalPages : 0)) / totalChapters
       : 0;
-  const chapterLabel = `第 ${chapterIndex + 1} / ${totalChapters} 章`;
   const pagedBottom =
-    totalPages > 0
-      ? `第 ${pageIndex + 1} / ${totalPages} 页 · 全书 ${Math.round(bookProgress * 100)}%`
-      : '正在排版';
+    totalPages > 0 ? `${pageIndex + 1} / ${totalPages} · ${formatPercent(bookProgress)}` : '';
   const scrollBookProgress =
     totalChapters > 0 ? (chapterIndex + scrollPercent / 100) / totalChapters : 0;
-  const scrollBottom = `本章 ${scrollPercent}% · 全书 ${Math.round(scrollBookProgress * 100)}%`;
+  const scrollBottom = `${scrollPercent}% · ${formatPercent(scrollBookProgress)}`;
 
   if (status === 'error') {
     return (
@@ -1374,22 +1369,12 @@ export default function ReaderScreen() {
           styles.pageHost,
           {
             top: insets.top + PAGE_EDGE_GAP,
-            bottom: insets.bottom + PAGE_EDGE_GAP,
+            bottom: Math.max(insets.bottom - PAGE_FOOTER_INSET, 2),
           },
         ]}
       >
         {formatted ? (
           <View style={styles.pagedBody}>
-            <View style={{ paddingHorizontal: paddingHorizontal }}>
-              <ReaderPageStatus
-                position="top"
-                chapterLabel={chapterLabel}
-                chapterTitle={currentChapter?.title ?? ''}
-                bottomLeft={isPaged ? pagedBottom : scrollBottom}
-                palette={palette}
-              />
-            </View>
-
             <WebReaderView
               ref={webReaderRef}
               chapterKey={`${currentChapter?.id ?? ''}#${contentToken}`}
@@ -1438,8 +1423,6 @@ export default function ReaderScreen() {
 
             <View style={{ paddingHorizontal: paddingHorizontal }}>
               <ReaderPageStatus
-                position="bottom"
-                chapterLabel={chapterLabel}
                 chapterTitle={currentChapter?.title ?? ''}
                 bottomLeft={isPaged ? pagedBottom : scrollBottom}
                 palette={palette}
@@ -1587,7 +1570,7 @@ export default function ReaderScreen() {
           style={[
             styles.bottomBar,
             {
-              paddingBottom: insets.bottom + theme.spacing.sm,
+              paddingBottom: Math.max(insets.bottom - PAGE_FOOTER_INSET, theme.spacing.xs),
               backgroundColor: palette.toolbar,
               borderTopColor: palette.separator,
             },
@@ -1724,11 +1707,6 @@ export default function ReaderScreen() {
                   </AppText>
                 </Pressable>
               </View>
-
-              <AppText style={{ color: palette.mutedText, fontSize: 11, textAlign: 'center' }}>
-                第 {chapterIndex + 1} / {totalChapters} 章 · {formatPercent(ratio)}
-                {pageLabel}
-              </AppText>
             </>
           ) : null}
         </View>

@@ -1,8 +1,9 @@
 /**
- * 阅读页页眉与页脚。
+ * 阅读页页脚。
  *
- * 顶部显示章节进度与章节标题，底部显示阅读进度、系统时间与电量。
- * 两条都是普通布局元素，正文区域会为它们让出高度，因此不会遮挡正文。
+ * 左侧显示阅读进度（页码与全书百分比），中间显示章节名称，
+ * 右侧显示系统时间、电量电池与百分比。
+ * 它是普通布局元素，正文区域会为它让出高度，因此不会遮挡正文。
  */
 
 import * as Battery from 'expo-battery';
@@ -13,10 +14,8 @@ import { AppText } from '@/components/ui/AppText';
 import type { ReaderPalette } from '@/theme/readerTheme';
 
 interface ReaderPageStatusProps {
-  position: 'top' | 'bottom';
-  chapterLabel: string;
   chapterTitle: string;
-  /** 底部左侧的进度文案；顶部不使用 */
+  /** 左侧的进度文案 */
   bottomLeft: string;
   palette: ReaderPalette;
 }
@@ -27,13 +26,21 @@ function formatClock(date: Date): string {
   return `${hours}:${minutes}`;
 }
 
-export function ReaderPageStatus({
-  position,
-  chapterLabel,
-  chapterTitle,
-  bottomLeft,
-  palette,
-}: ReaderPageStatusProps) {
+/** 按电量比例填充的电池图形 */
+function BatteryGauge({ level, color }: { level: number; color: string }) {
+  const ratio = Math.max(0, Math.min(1, level));
+
+  return (
+    <View style={styles.batteryWrap}>
+      <View style={[styles.batteryBody, { borderColor: color }]}>
+        <View style={[styles.batteryFill, { backgroundColor: color, width: `${ratio * 100}%` }]} />
+      </View>
+      <View style={[styles.batteryTip, { backgroundColor: color }]} />
+    </View>
+  );
+}
+
+export function ReaderPageStatus({ chapterTitle, bottomLeft, palette }: ReaderPageStatusProps) {
   const [clock, setClock] = useState(() => formatClock(new Date()));
   const [batteryLevel, setBatteryLevel] = useState<number | null>(null);
 
@@ -72,31 +79,29 @@ export function ReaderPageStatus({
   }, []);
 
   const textStyle = [styles.text, { color: palette.mutedText }];
-
-  if (position === 'top') {
-    return (
-      <View style={styles.bar}>
-        <AppText style={textStyle} numberOfLines={1}>
-          {chapterLabel}
-        </AppText>
-        <AppText style={[...textStyle, styles.title]} numberOfLines={1}>
-          {chapterTitle}
-        </AppText>
-      </View>
-    );
-  }
-
   const batteryLabel = batteryLevel === null ? '' : `${Math.round(batteryLevel * 100)}%`;
 
   return (
     <View style={styles.bar}>
-      <AppText style={textStyle} numberOfLines={1}>
+      <AppText style={[...textStyle, styles.cell, styles.left]} numberOfLines={1}>
         {bottomLeft}
       </AppText>
-      <AppText style={[...textStyle, styles.title]} numberOfLines={1}>
-        {clock}
-        {batteryLabel ? `　${batteryLabel}` : ''}
+      <AppText style={[...textStyle, styles.cell, styles.center]} numberOfLines={1}>
+        {chapterTitle}
       </AppText>
+      <View style={[styles.cell, styles.right]}>
+        <AppText style={textStyle} numberOfLines={1}>
+          {clock}
+        </AppText>
+        {batteryLevel === null ? null : (
+          <BatteryGauge level={batteryLevel} color={palette.mutedText} />
+        )}
+        {batteryLabel ? (
+          <AppText style={textStyle} numberOfLines={1}>
+            {batteryLabel}
+          </AppText>
+        ) : null}
+      </View>
     </View>
   );
 }
@@ -105,16 +110,48 @@ const styles = StyleSheet.create({
   bar: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'space-between',
     height: 26,
-    gap: 12,
+    gap: 10,
   },
   text: {
     fontSize: 11,
     lineHeight: 16,
   },
-  title: {
-    flexShrink: 1,
-    textAlign: 'right',
+  cell: {
+    flex: 1,
+  },
+  left: {
+    textAlign: 'left',
+  },
+  center: {
+    textAlign: 'center',
+  },
+  right: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'flex-end',
+    gap: 4,
+  },
+  batteryWrap: {
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  batteryBody: {
+    width: 18,
+    height: 9,
+    borderWidth: 1,
+    borderRadius: 2,
+    padding: 1.5,
+    justifyContent: 'center',
+  },
+  batteryFill: {
+    height: '100%',
+    borderRadius: 0.5,
+  },
+  batteryTip: {
+    width: 2,
+    height: 4,
+    borderRadius: 1,
+    marginLeft: 1,
   },
 });
