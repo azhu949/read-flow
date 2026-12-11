@@ -3,7 +3,9 @@ import {
   BookOpen,
   CircleUserRound,
   Database,
+  Download,
   HardDrive,
+  Layers,
   MoonStar,
   Palette,
   Type,
@@ -18,6 +20,7 @@ import { ListRow } from '@/components/ui/ListRow';
 import { Screen } from '@/components/ui/Screen';
 import { useAppStore } from '@/stores/appStore';
 import {
+  AUTO_CACHE_COUNT_OPTIONS,
   READER_MODE_LABELS,
   READER_MODE_ORDER,
   READER_THEME_LABELS,
@@ -32,7 +35,14 @@ import {
 } from '@/stores/themeStore';
 import { useAppTheme } from '@/theme';
 
-type SheetKey = 'readerMode' | 'readerTheme' | 'fontSize' | 'appearance' | null;
+type SheetKey =
+  | 'readerMode'
+  | 'readerTheme'
+  | 'fontSize'
+  | 'appearance'
+  | 'autoCache'
+  | 'cacheCount'
+  | null;
 
 const FONT_SIZE_OPTIONS: readonly ActionSheetOption[] = [14, 16, 18, 20, 22, 24].map((size) => ({
   value: `${size}`,
@@ -60,6 +70,10 @@ export default function ProfileScreen() {
   const setReaderMode = useReaderSettingsStore((state) => state.setMode);
   const setReaderTheme = useReaderSettingsStore((state) => state.setTheme);
   const setFontSize = useReaderSettingsStore((state) => state.setFontSize);
+  const autoCacheEnabled = useReaderSettingsStore((state) => state.autoCacheEnabled);
+  const autoCacheCount = useReaderSettingsStore((state) => state.autoCacheCount);
+  const setAutoCacheEnabled = useReaderSettingsStore((state) => state.setAutoCacheEnabled);
+  const setAutoCacheCount = useReaderSettingsStore((state) => state.setAutoCacheCount);
 
   const bootstrapStatus = useAppStore((state) => state.bootstrapStatus);
   const databaseInfo = useAppStore((state) => state.databaseInfo);
@@ -147,6 +161,33 @@ export default function ProfileScreen() {
           color="secondaryLabel"
           style={{ marginBottom: theme.spacing.sm, marginLeft: theme.spacing.xs }}
         >
+          缓存
+        </AppText>
+
+        <Card padded={false}>
+          <ListRow
+            icon={Download}
+            title="自动缓存"
+            subtitle="阅读时自动缓存后续章节"
+            trailing={autoCacheEnabled ? '已开启' : '已关闭'}
+            showDivider
+            onPress={() => setSheet('autoCache')}
+          />
+          <ListRow
+            icon={Layers}
+            title="缓存章节数"
+            trailing={`${autoCacheCount} 章`}
+            onPress={() => setSheet('cacheCount')}
+          />
+        </Card>
+      </View>
+
+      <View style={{ marginTop: theme.layout.sectionGap }}>
+        <AppText
+          variant="footnote"
+          color="secondaryLabel"
+          style={{ marginBottom: theme.spacing.sm, marginLeft: theme.spacing.xs }}
+        >
           数据
         </AppText>
 
@@ -210,6 +251,30 @@ export default function ProfileScreen() {
         options={FONT_SIZE_OPTIONS}
         value={`${fontSize}`}
         onSelect={(value) => setFontSize(Number(value))}
+        onClose={() => setSheet(null)}
+      />
+
+      <ActionSheet
+        visible={sheet === 'autoCache'}
+        title="自动缓存"
+        options={[
+          { value: 'on', label: '开启' },
+          { value: 'off', label: '关闭' },
+        ]}
+        value={autoCacheEnabled ? 'on' : 'off'}
+        onSelect={(value) => setAutoCacheEnabled(value === 'on')}
+        onClose={() => setSheet(null)}
+      />
+
+      <ActionSheet
+        visible={sheet === 'cacheCount'}
+        title="自动缓存的章节数"
+        options={AUTO_CACHE_COUNT_OPTIONS.map((count) => ({
+          value: `${count}`,
+          label: `${count} 章`,
+        }))}
+        value={`${autoCacheCount}`}
+        onSelect={(value) => setAutoCacheCount(Number(value))}
         onClose={() => setSheet(null)}
       />
 
