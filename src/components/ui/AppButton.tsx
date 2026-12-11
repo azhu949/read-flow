@@ -4,7 +4,7 @@ import { Pressable, StyleSheet, View } from 'react-native';
 import { useAppTheme } from '@/theme';
 import { AppText } from './AppText';
 
-export type ButtonVariant = 'primary' | 'secondary' | 'plain';
+export type ButtonVariant = 'primary' | 'secondary' | 'plain' | 'danger';
 
 interface AppButtonProps {
   label: string;
@@ -27,15 +27,17 @@ export function AppButton({
   const theme = useAppTheme();
   const Icon = icon;
 
-  const backgroundColor =
-    variant === 'primary'
-      ? theme.colors.accent
-      : variant === 'secondary'
-        ? theme.colors.fill
-        : 'transparent';
+  const filled = variant === 'primary' || variant === 'danger';
 
-  const labelColor =
-    variant === 'primary' ? 'onAccent' : variant === 'secondary' ? 'label' : 'accent';
+  const backgroundColor = filled
+    ? variant === 'danger'
+      ? theme.colors.danger
+      : theme.colors.accent
+    : variant === 'secondary'
+      ? theme.colors.fill
+      : 'transparent';
+
+  const labelColor = filled ? 'onAccent' : variant === 'secondary' ? 'label' : 'accent';
 
   return (
     <Pressable
@@ -60,7 +62,7 @@ export function AppButton({
           <Icon
             size={18}
             strokeWidth={2.2}
-            color={variant === 'primary' ? theme.colors.onAccent : theme.colors.accent}
+            color={filled ? theme.colors.onAccent : theme.colors.accent}
           />
         </View>
       ) : null}

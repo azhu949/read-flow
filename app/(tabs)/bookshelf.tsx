@@ -1,6 +1,14 @@
 import * as DocumentPicker from 'expo-document-picker';
 import { useRouter } from 'expo-router';
-import { LibraryBig, Search, SlidersHorizontal, Upload } from 'lucide-react-native';
+import {
+  LibraryBig,
+  ListChecks,
+  Search,
+  SlidersHorizontal,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react-native';
 import { useCallback, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
@@ -12,6 +20,7 @@ import {
 } from 'react-native';
 
 import { ActionSheet, type ActionSheetOption } from '@/components/ui/ActionSheet';
+import { AppButton } from '@/components/ui/AppButton';
 import { AppText } from '@/components/ui/AppText';
 import { Card } from '@/components/ui/Card';
 import { Chip } from '@/components/ui/Chip';
@@ -23,6 +32,7 @@ import { SegmentedControl } from '@/components/ui/SegmentedControl';
 import { BookGridItem } from '@/features/bookshelf/components/BookGridItem';
 import { BookListItem } from '@/features/bookshelf/components/BookListItem';
 import { useBookshelfData } from '@/features/bookshelf/hooks/useBookshelfData';
+import { deleteBooks } from '@/services/bookshelf';
 import { importEpubFile } from '@/services/epubImport';
 import { importTxtFile } from '@/services/txtImport';
 import {
@@ -67,6 +77,10 @@ export default function BookshelfScreen() {
   const [searchOpen, setSearchOpen] = useState(false);
   const [sortOpen, setSortOpen] = useState(false);
   const [importing, setImporting] = useState(false);
+  /** 批量管理：选择模式下点击书籍切换选中，不再进入阅读 */
+  const [selecting, setSelecting] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [removing, setRemoving] = useState(false);
 
   const groupFilter =
     activeGroupId === BOOKSHELF_GROUP_ALL
@@ -180,30 +194,111 @@ export default function BookshelfScreen() {
     router.push({ pathname: '/book/[id]', params: { id: bookId } });
   };
 
+  /** 选择模式只对当前筛选结果生效，避免误删不可见书籍 */
+  const selectedBooks = selecting ? books.filter((book) => selectedIds.has(book.id)) : [];
+  const selectedCount = selectedBooks.length;
+  const allSelected = books.length > 0 && selectedCount === books.length;
+
+  const enterSelecting = () => {
+    setSelectedIds(new Set());
+    setSelecting(true);
+  };
+
+  const exitSelecting = () => {
+    setSelectedIds(new Set());
+    setSelecting(false);
+  };
+
+  const toggleSelect = (bookId: string) => {
+    setSelectedIds((previous) => {
+      const next = new Set(previous);
+
+      if (next.has(bookId)) {
+        next.delete(bookId);
+      } else {
+        next.add(bookId);
+      }
+
+      return next;
+    });
+  };
+
+  const toggleSelectAll = () => {
+    setSelectedIds(allSelected ? new Set() : new Set(books.map((book) => book.id)));
+  };
+
+  const handleRemoveSelected = () => {
+    if (removing || selectedBooks.length === 0) {
+      return;
+    }
+
+    Alert.alert(
+      '移出书架',
+      `确定将选中的 ${selectedBooks.length} 本书移出书架吗？\n\n章节目录、正文缓存、阅读进度与书签都会删除，无法恢复。`,
+      [
+        { text: '取消', style: 'cancel' },
+        {
+          text: '移出书架',
+          style: 'destructive',
+          onPress: () => {
+            void runRemoveSelected();
+          },
+        },
+      ],
+    );
+  };
+
+  const runRemoveSelected = async () => {
+    setRemoving(true);
+
+    try {
+      await deleteBooks(selectedBooks.map((book) => book.id));
+      setSelecting(false);
+      setSelectedIds(new Set());
+      await reload();
+    } catch (error) {
+      Alert.alert('移出失败', getErrorMessage(error));
+    } finally {
+      setRemoving(false);
+    }
+  };
+
   return (
     <Screen>
       <View style={[styles.header, { paddingTop: theme.spacing.md }]}>
-        <AppText variant="largeTitle">书架</AppText>
+        <AppText variant="largeTitle">{selecting ? `已选 ${selectedCount} 本` : '书架'}</AppText>
 
         <View style={styles.headerActions}>
-          <IconButton icon={Upload} label="导入 TXT" onPress={handleImport} />
-          <IconButton
-            icon={Search}
-            label="搜索书架"
-            active={searchOpen}
-            onPress={() => {
-              setSearchOpen((value) => !value);
-              if (searchOpen) {
-                setKeyword('');
-              }
-            }}
-          />
-          <IconButton
-            icon={SlidersHorizontal}
-            label="排序方式"
-            active={sortOpen}
-            onPress={() => setSortOpen(true)}
-          />
+          {selecting ? (
+            <>
+              <AppText variant="subheadline" color="accent" onPress={toggleSelectAll}>
+                {allSelected ? '取消全选' : '全选'}
+              </AppText>
+              <IconButton icon={X} label="退出批量管理" onPress={exitSelecting} />
+            </>
+          ) : (
+            <>
+              <IconButton icon={Upload} label="导入 TXT" onPress={handleImport} />
+              <IconButton
+                icon={Search}
+                label="搜索书架"
+                active={searchOpen}
+                onPress={() => {
+                  setSearchOpen((value) => !value);
+                  if (searchOpen) {
+                    setKeyword('');
+                  }
+                }}
+              />
+              <IconButton
+                icon={SlidersHorizontal}
+                label="排序方式"
+                active={sortOpen}
+                onPress={() => setSortOpen(true)}
+              />
+              <IconButton icon={ListChecks} label="批量管理书架" onPress={enterSelecting} />
+            </>
+          )}
         </View>
       </View>
 
@@ -318,8 +413,10 @@ export default function BookshelfScreen() {
                 key={book.id}
                 book={book}
                 width={gridItemWidth}
-                onPress={() => openReader(book.id)}
-                onLongPress={() => openDetail(book.id)}
+                selectionMode={selecting}
+                selected={selectedIds.has(book.id)}
+                onPress={() => (selecting ? toggleSelect(book.id) : openReader(book.id))}
+                onLongPress={selecting ? undefined : () => openDetail(book.id)}
               />
             ))}
           </View>
@@ -330,13 +427,36 @@ export default function BookshelfScreen() {
                 key={book.id}
                 book={book}
                 showDivider={index < books.length - 1}
-                onPress={() => openReader(book.id)}
-                onLongPress={() => openDetail(book.id)}
+                selectionMode={selecting}
+                selected={selectedIds.has(book.id)}
+                onPress={() => (selecting ? toggleSelect(book.id) : openReader(book.id))}
+                onLongPress={selecting ? undefined : () => openDetail(book.id)}
               />
             ))}
           </Card>
         )}
       </ScrollView>
+
+      {selecting ? (
+        <View
+          style={[
+            styles.selectionBar,
+            {
+              paddingVertical: theme.spacing.sm,
+              borderTopColor: theme.colors.separator,
+            },
+          ]}
+        >
+          <AppButton
+            label={removing ? '正在移出书架' : `移出选中（${selectedCount}）`}
+            variant="danger"
+            icon={Trash2}
+            disabled={removing || selectedCount === 0}
+            onPress={handleRemoveSelected}
+            fullWidth
+          />
+        </View>
+      ) : null}
 
       <ActionSheet<BookshelfSortKey>
         visible={sortOpen}
@@ -358,6 +478,7 @@ const styles = StyleSheet.create({
   },
   headerActions: {
     flexDirection: 'row',
+    alignItems: 'center',
     gap: 8,
   },
   summary: {
@@ -377,5 +498,8 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
+  },
+  selectionBar: {
+    borderTopWidth: StyleSheet.hairlineWidth,
   },
 });

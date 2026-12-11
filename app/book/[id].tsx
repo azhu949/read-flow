@@ -1,6 +1,14 @@
 import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
-import { BookOpen, ChevronLeft, CircleDot, Heart, Pencil } from 'lucide-react-native';
-import { useCallback, useState } from 'react';
+import {
+  BookOpen,
+  ChevronLeft,
+  CircleDot,
+  Heart,
+  Pencil,
+  RefreshCw,
+  Trash2,
+} from 'lucide-react-native';
+import { useCallback, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -25,6 +33,7 @@ import type { Book, BookStatus, ReadingProgress } from '@/domain';
 import { BookCover } from '@/features/bookshelf/components/BookCover';
 import { coverToneIndex } from '@/features/bookshelf/utils/coverTone';
 import {
+  deleteBook,
   loadBookOverview,
   setBookFavorite,
   setBookStatus,
@@ -82,6 +91,9 @@ export default function BookDetailScreen() {
   const [statusSheetOpen, setStatusSheetOpen] = useState(false);
   const [editOpen, setEditOpen] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [deleteBusy, setDeleteBusy] = useState(false);
+  /** 删除成功后不再重新读取已不存在的书籍 */
+  const removedRef = useRef(false);
 
   const [draftTitle, setDraftTitle] = useState('');
   const [draftAuthor, setDraftAuthor] = useState('');
@@ -96,7 +108,7 @@ export default function BookDetailScreen() {
 
   useFocusEffect(
     useCallback(() => {
-      if (missingParams || bootstrapStatus !== 'ready') {
+      if (missingParams || bootstrapStatus !== 'ready' || removedRef.current) {
         return;
       }
 
@@ -136,6 +148,10 @@ export default function BookDetailScreen() {
 
   const openReader = () => {
     router.push({ pathname: '/reader/[id]', params: { id: bookId } });
+  };
+
+  const openSwitchSource = () => {
+    router.push({ pathname: '/book/switch-source', params: { bookId } });
   };
 
   const handleToggleFavorite = async () => {
@@ -230,6 +246,41 @@ export default function BookDetailScreen() {
       Alert.alert('保存失败', getErrorMessage(saveError));
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleRemove = () => {
+    if (!book || deleteBusy) {
+      return;
+    }
+
+    Alert.alert(
+      '移出书架',
+      `确定将《${book.title}》移出书架吗？\n\n章节目录、正文缓存、阅读进度与书签都会删除，无法恢复。`,
+      [
+        { text: '取消', style: 'cancel' },
+        {
+          text: '移出书架',
+          style: 'destructive',
+          onPress: () => {
+            void runRemove();
+          },
+        },
+      ],
+    );
+  };
+
+  const runRemove = async () => {
+    setDeleteBusy(true);
+
+    try {
+      await deleteBook(bookId);
+      removedRef.current = true;
+      goBack();
+    } catch (deleteError) {
+      Alert.alert('移出失败', getErrorMessage(deleteError));
+    } finally {
+      setDeleteBusy(false);
     }
   };
 
@@ -373,6 +424,16 @@ export default function BookDetailScreen() {
               showDivider
             />
 
+            {book.format === 'online' && book.sourceId ? (
+              <ListRow
+                icon={RefreshCw}
+                title="换源"
+                subtitle="在其它书源中查找同名书籍，保留进度与书签"
+                onPress={openSwitchSource}
+                showDivider
+              />
+            ) : null}
+
             <ListRow
               icon={Pencil}
               title="编辑书籍信息"
@@ -390,6 +451,16 @@ export default function BookDetailScreen() {
               </AppText>
             </Card>
           </View>
+
+          <Card padded={false} style={{ marginTop: theme.layout.sectionGap }}>
+            <ListRow
+              icon={Trash2}
+              title={deleteBusy ? '正在移出书架' : '移出书架'}
+              subtitle="删除目录、缓存、阅读进度与书签"
+              destructive
+              onPress={deleteBusy ? undefined : handleRemove}
+            />
+          </Card>
         </>
       )}
 

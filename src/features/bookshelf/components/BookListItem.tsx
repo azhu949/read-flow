@@ -1,3 +1,4 @@
+import { Check } from 'lucide-react-native';
 import { Pressable, StyleSheet, View } from 'react-native';
 
 import { AppText } from '@/components/ui/AppText';
@@ -14,6 +15,9 @@ interface BookListItemProps {
   onPress?: () => void;
   /** 长按入口，用于打开书籍详情 */
   onLongPress?: () => void;
+  /** 批量选择模式：行尾展示选中标记 */
+  selectionMode?: boolean;
+  selected?: boolean;
 }
 
 export function BookListItem({
@@ -21,6 +25,8 @@ export function BookListItem({
   showDivider = false,
   onPress,
   onLongPress,
+  selectionMode = false,
+  selected = false,
 }: BookListItemProps) {
   const theme = useAppTheme();
   const toneIndex = coverToneIndex(book.id, theme.coverTones.length);
@@ -32,7 +38,10 @@ export function BookListItem({
       onLongPress={onLongPress}
       accessibilityRole="button"
       accessibilityLabel={`${book.title}，${book.author ?? '未知作者'}`}
-      accessibilityHint={onLongPress ? '长按查看书籍详情' : undefined}
+      accessibilityHint={
+        selectionMode ? '点击选择或取消选择' : onLongPress ? '长按查看书籍详情' : undefined
+      }
+      accessibilityState={selectionMode ? { selected } : undefined}
       style={({ pressed }) => [
         styles.container,
         {
@@ -80,6 +89,22 @@ export function BookListItem({
           </AppText>
         </View>
       </View>
+
+      {selectionMode ? (
+        <View
+          style={[
+            styles.check,
+            {
+              marginLeft: theme.spacing.md,
+              marginRight: theme.spacing.md,
+              backgroundColor: selected ? theme.colors.accent : 'transparent',
+              borderColor: selected ? theme.colors.accent : theme.colors.separator,
+            },
+          ]}
+        >
+          {selected ? <Check size={14} color={theme.colors.onAccent} strokeWidth={3} /> : null}
+        </View>
+      ) : null}
     </Pressable>
   );
 }
@@ -103,5 +128,13 @@ const styles = StyleSheet.create({
   },
   progressBar: {
     flex: 1,
+  },
+  check: {
+    width: 22,
+    height: 22,
+    borderRadius: 11,
+    borderWidth: 1.5,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
 });

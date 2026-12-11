@@ -1,4 +1,5 @@
-import { Pressable, View } from 'react-native';
+import { Check } from 'lucide-react-native';
+import { Pressable, StyleSheet, View } from 'react-native';
 
 import { AppText } from '@/components/ui/AppText';
 import { ProgressBar } from '@/components/ui/ProgressBar';
@@ -13,9 +14,19 @@ interface BookGridItemProps {
   onPress?: () => void;
   /** 长按入口，用于打开书籍详情 */
   onLongPress?: () => void;
+  /** 批量选择模式：封面右上角展示选中标记 */
+  selectionMode?: boolean;
+  selected?: boolean;
 }
 
-export function BookGridItem({ book, width, onPress, onLongPress }: BookGridItemProps) {
+export function BookGridItem({
+  book,
+  width,
+  onPress,
+  onLongPress,
+  selectionMode = false,
+  selected = false,
+}: BookGridItemProps) {
   const theme = useAppTheme();
   const coverHeight = Math.round(width * 1.42);
   const toneIndex = coverToneIndex(book.id, theme.coverTones.length);
@@ -27,17 +38,36 @@ export function BookGridItem({ book, width, onPress, onLongPress }: BookGridItem
       onLongPress={onLongPress}
       accessibilityRole="button"
       accessibilityLabel={`${book.title}，${book.author ?? '未知作者'}`}
-      accessibilityHint={onLongPress ? '长按查看书籍详情' : undefined}
+      accessibilityHint={
+        selectionMode ? '点击选择或取消选择' : onLongPress ? '长按查看书籍详情' : undefined
+      }
+      accessibilityState={selectionMode ? { selected } : undefined}
       style={({ pressed }) => [{ width, opacity: pressed ? 0.7 : 1 }]}
     >
-      <BookCover
-        title={book.title}
-        author={book.author ?? undefined}
-        coverUrl={book.coverUrl}
-        toneIndex={toneIndex}
-        width={width}
-        height={coverHeight}
-      />
+      <View>
+        <BookCover
+          title={book.title}
+          author={book.author ?? undefined}
+          coverUrl={book.coverUrl}
+          toneIndex={toneIndex}
+          width={width}
+          height={coverHeight}
+        />
+
+        {selectionMode ? (
+          <View
+            style={[
+              styles.check,
+              {
+                backgroundColor: selected ? theme.colors.accent : theme.colors.background,
+                borderColor: selected ? theme.colors.accent : theme.colors.separator,
+              },
+            ]}
+          >
+            {selected ? <Check size={14} color={theme.colors.onAccent} strokeWidth={3} /> : null}
+          </View>
+        ) : null}
+      </View>
 
       <AppText variant="subheadline" numberOfLines={1} style={{ marginTop: theme.spacing.sm }}>
         {book.title}
@@ -55,3 +85,17 @@ export function BookGridItem({ book, width, onPress, onLongPress }: BookGridItem
     </Pressable>
   );
 }
+
+const styles = StyleSheet.create({
+  check: {
+    position: 'absolute',
+    top: 6,
+    right: 6,
+    width: 22,
+    height: 22,
+    borderRadius: 11,
+    borderWidth: 1.5,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+});

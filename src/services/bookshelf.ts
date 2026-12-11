@@ -126,35 +126,63 @@ export async function setBookStatus(bookId: string, status: BookStatus): Promise
   }
 }
 
+/** IN 查询的单批参数数量，避免超出 SQLite 变量上限 */
+const DELETE_CHUNK_SIZE = 200;
+
+function chunkBookIds(bookIds: string[]): string[][] {
+  const chunks: string[][] = [];
+
+  for (let index = 0; index < bookIds.length; index += DELETE_CHUNK_SIZE) {
+    chunks.push(bookIds.slice(index, index + DELETE_CHUNK_SIZE));
+  }
+
+  return chunks;
+}
+
 /**
- * 删除书籍及其章节目录、正文缓存、阅读进度、书签与历史记录，
- * 并清理导入时复制到文档目录的本地文件。
+ * 批量删除书籍及其章节目录、正文缓存、阅读进度、书签与历史记录，
+ * 并清理导入时复制到文档目录的本地文件。所有数据库写入共用一个事务。
  */
-export async function deleteBook(bookId: string): Promise<void> {
+export async function deleteBooks(bookIds: string[]): Promise<void> {
+  const uniqueIds = Array.from(new Set(bookIds));
+
+  if (uniqueIds.length === 0) {
+    return;
+  }
+
   try {
     const db = await getDatabase();
-    const repositories = createRepositories(db);
-    const book = await repositories.books.getById(bookId);
-
-    if (!book) {
-      return;
-    }
+    const localPaths: string[] = [];
 
     await db.withTransactionAsync(async () => {
-      await db.runAsync(
-        'DELETE FROM chapter_contents WHERE chapter_id IN (SELECT id FROM chapters WHERE book_id = ?)',
-        [bookId],
-      );
-      await db.runAsync('DELETE FROM chapters WHERE book_id = ?', [bookId]);
-      await db.runAsync('DELETE FROM reading_progress WHERE book_id = ?', [bookId]);
-      await db.runAsync('DELETE FROM bookmarks WHERE book_id = ?', [bookId]);
-      await db.runAsync('DELETE FROM reading_history WHERE book_id = ?', [bookId]);
-      await db.runAsync('DELETE FROM books WHERE id = ?', [bookId]);
+      for (const ids of chunkBookIds(uniqueIds)) {
+        const placeholders = ids.map(() => '?').join(', ');
+        const rows = await db.getAllAsync<{ local_path: string | null }>(
+          `SELECT local_path FROM books WHERE id IN (${placeholders})`,
+          ids,
+        );
+
+        for (const row of rows) {
+          if (row.local_path) {
+            localPaths.push(row.local_path);
+          }
+        }
+
+        await db.runAsync(
+          `DELETE FROM chapter_contents WHERE chapter_id IN (SELECT id FROM chapters WHERE book_id IN (${placeholders}))`,
+          ids,
+        );
+        await db.runAsync(`DELETE FROM chapters WHERE book_id IN (${placeholders})`, ids);
+        await db.runAsync(`DELETE FROM reading_progress WHERE book_id IN (${placeholders})`, ids);
+        await db.runAsync(`DELETE FROM bookmarks WHERE book_id IN (${placeholders})`, ids);
+        await db.runAsync(`DELETE FROM reading_history WHERE book_id IN (${placeholders})`, ids);
+        await db.runAsync(`DELETE FROM books WHERE id IN (${placeholders})`, ids);
+      }
     });
 
-    if (book.localPath) {
+    for (const localPath of localPaths) {
       try {
-        const file = new File(book.localPath);
+        const file = new File(localPath);
 
         if (file.exists) {
           file.delete();
@@ -166,4 +194,9 @@ export async function deleteBook(bookId: string): Promise<void> {
   } catch (error) {
     throw toAppError(error, 'DATABASE_QUERY_FAILED', '删除书籍失败');
   }
+}
+
+/** 删除单本书，复用批量删除以保证清理逻辑一致 */
+export async function deleteBook(bookId: string): Promise<void> {
+  await deleteBooks([bookId]);
 }
