@@ -108,6 +108,8 @@ interface ReaderWebStyle {
 export interface WebReaderHandle {
   goToChar: (charIndex: number) => void;
   goToPage: (page: number) => void;
+  /** 滚动模式下按章内比例定位，0~1 */
+  goToRatio: (ratio: number) => void;
   /** 跳到指定段落的指定字符位置 */
   goToParagraph: (blockIndex: number, offset?: number) => void;
   /** 高亮正在朗读的段落（block 下标） */
@@ -281,6 +283,14 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
         }
 
         inject(`window.__reader.goToPage(${Math.max(0, Math.round(page))}); true;`);
+      },
+      goToRatio: (ratio: number) => {
+        if (!readyRef.current) {
+          return;
+        }
+
+        const value = Math.min(1, Math.max(0, ratio));
+        inject(`window.__reader.goToRatio(${value}); true;`);
       },
       goToParagraph: (blockIndex: number, offset = 0) => {
         if (!readyRef.current) {

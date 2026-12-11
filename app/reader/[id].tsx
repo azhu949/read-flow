@@ -33,10 +33,10 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { AppText } from '@/components/ui/AppText';
-import { ProgressBar } from '@/components/ui/ProgressBar';
 import { ReviewSheet } from '@/components/ui/ReviewSheet';
 import { SegmentedControl } from '@/components/ui/SegmentedControl';
 import type { Bookmark, ChapterHighlight } from '@/domain';
+import { ChapterProgressBar } from '@/features/reader/components/ChapterProgressBar';
 import { ReaderPageStatus } from '@/features/reader/components/ReaderPageStatus';
 import { ReaderSettingsPanel } from '@/features/reader/components/ReaderSettingsPanel';
 import { TtsBar } from '@/features/reader/components/TtsBar';
@@ -781,7 +781,8 @@ export default function ReaderScreen() {
       scrollStartBlockRef.current = info.startBlock;
     }
 
-    const percent = Math.min(100, Math.round((info.ratio * 100) / 5) * 5);
+    // 进度条要跟着滚动平滑推进，按 1% 粒度更新即可
+    const percent = Math.min(100, Math.round(info.ratio * 100));
 
     if (percent !== scrollPercentRef.current) {
       scrollPercentRef.current = percent;
@@ -820,6 +821,46 @@ export default function ReaderScreen() {
       void startSpeech(queue, 0);
     },
     [buildSpeechQueue, startSpeech, stopSpeech, tts.active],
+  );
+
+  /** 页脚进度条拖动结束：分页按页数、滚动按章内比例定位 */
+  const handleSeekProgress = useCallback(
+    (target: number) => {
+      const value = clamp(target, 0, 1);
+
+      webReaderRef.current?.clearSearch();
+      setChapterSearch(null);
+
+      if (modeRef.current === 'scroll') {
+        webReaderRef.current?.goToRatio(value);
+        return;
+      }
+
+      if (webLayout.total <= 1) {
+        return;
+      }
+
+      webReaderRef.current?.goToPage(Math.round(value * (webLayout.total - 1)));
+    },
+    [webLayout.total],
+  );
+
+  const formatProgressLabel = useCallback(
+    (value: number) => {
+      const ratioValue = clamp(value, 0, 1);
+
+      if (modeRef.current === 'scroll') {
+        return `${Math.round(ratioValue * 100)}%`;
+      }
+
+      if (webLayout.total <= 0) {
+        return '';
+      }
+
+      const page = Math.round(ratioValue * (webLayout.total - 1)) + 1;
+      return `第 ${page} / ${webLayout.total} 页`;
+    },
+    [webLayout.total],
   );
 
   const handleWebBoundary = useCallback(
@@ -1591,7 +1632,6 @@ export default function ReaderScreen() {
   ]);
 
   const totalChapters = session?.chapters.length ?? 0;
-  const ratio = totalChapters > 0 ? (chapterIndex + 1) / totalChapters : 0;
   const isFirstChapter = chapterIndex <= 0;
   const isLastChapter = chapterIndex >= totalChapters - 1;
   const totalPages = webLayout.total;
@@ -1604,6 +1644,12 @@ export default function ReaderScreen() {
   const scrollBookProgress =
     totalChapters > 0 ? (chapterIndex + scrollPercent / 100) / totalChapters : 0;
   const scrollBottom = `${scrollPercent}% · ${formatPercent(scrollBookProgress)}`;
+  // 页脚进度条：分页模式用页码在首末页之间取比例，滚动模式直接用章内比例
+  const chapterProgressRatio = isPaged
+    ? totalPages > 1
+      ? pageIndex / (totalPages - 1)
+      : 0
+    : scrollPercent / 100;
 
   if (status === 'error') {
     return (
@@ -1980,34 +2026,26 @@ export default function ReaderScreen() {
 
           {chromeVisible ? (
             <>
-              <ProgressBar ratio={ratio} height={2} />
-
-              <View style={styles.toolbarRow}>
-                <Pressable
-                  onPress={() => {
+              <View style={{ paddingHorizontal: paddingHorizontal }}>
+                <ChapterProgressBar
+                  ratio={chapterProgressRatio}
+                  formatLabel={formatProgressLabel}
+                  palette={palette}
+                  accent={theme.colors.accent}
+                  disabled={isPaged && totalPages <= 1}
+                  canPrevious={!isFirstChapter}
+                  canNext={!isLastChapter}
+                  onSeek={handleSeekProgress}
+                  onPrevious={() => {
                     void goToChapter(chapterIndex - 1);
                   }}
-                  disabled={isFirstChapter}
-                  hitSlop={6}
-                  style={styles.toolButton}
-                  accessibilityRole="button"
-                  accessibilityLabel="上一章"
-                >
-                  <ChevronLeft
-                    size={20}
-                    color={isFirstChapter ? palette.mutedText : palette.text}
-                    strokeWidth={2}
-                  />
-                  <AppText
-                    style={{
-                      color: isFirstChapter ? palette.mutedText : palette.text,
-                      fontSize: 12,
-                    }}
-                  >
-                    上一章
-                  </AppText>
-                </Pressable>
+                  onNext={() => {
+                    void goToChapter(chapterIndex + 1);
+                  }}
+                />
+              </View>
 
+              <View style={styles.toolbarRow}>
                 <Pressable
                   onPress={() => {
                     setCatalogTab('catalog');
@@ -2061,31 +2099,6 @@ export default function ReaderScreen() {
                 >
                   <Type size={19} color={palette.text} strokeWidth={2} />
                   <AppText style={{ color: palette.text, fontSize: 12 }}>排版</AppText>
-                </Pressable>
-
-                <Pressable
-                  onPress={() => {
-                    void goToChapter(chapterIndex + 1);
-                  }}
-                  disabled={isLastChapter}
-                  hitSlop={6}
-                  style={styles.toolButton}
-                  accessibilityRole="button"
-                  accessibilityLabel="下一章"
-                >
-                  <ChevronRight
-                    size={20}
-                    color={isLastChapter ? palette.mutedText : palette.text}
-                    strokeWidth={2}
-                  />
-                  <AppText
-                    style={{
-                      color: isLastChapter ? palette.mutedText : palette.text,
-                      fontSize: 12,
-                    }}
-                  >
-                    下一章
-                  </AppText>
                 </Pressable>
               </View>
             </>

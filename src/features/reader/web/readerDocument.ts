@@ -2081,6 +2081,16 @@ body {
     goToPage: function (page) {
       goToPage(page, false);
     },
+    /** 滚动模式下按章内比例定位（0~1） */
+    goToRatio: function (ratio) {
+      if (!isScrollLayout()) {
+        return;
+      }
+
+      scrollToRatio(ratio, false);
+      state.scrollStart = scrollStartInfo();
+      notifyScroll();
+    },
     /** 跳到指定段落的指定字符位置（跨页段落可定位到本页剩余内容） */
     goToParagraph: function (blockIndex, offset) {
       try {
