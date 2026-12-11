@@ -2,7 +2,10 @@ import { useCallback, useEffect, useRef } from 'react';
 import { Platform } from 'react-native';
 
 import { bootstrapDatabase } from '@/services/database';
+import { loadBookshelfPreferences, loadReaderSettings } from '@/services/preferences';
 import { useAppStore } from '@/stores/appStore';
+import { useBookshelfStore } from '@/stores/bookshelfStore';
+import { useReaderSettingsStore } from '@/stores/readerSettingsStore';
 import { getErrorMessage } from '@/utils/errors';
 
 /**
@@ -29,6 +32,19 @@ export function useDatabaseBootstrap() {
 
     try {
       const result = await bootstrapDatabase();
+      const [readerSettings, shelfPreferences] = await Promise.all([
+        loadReaderSettings(),
+        loadBookshelfPreferences(),
+      ]);
+
+      if (readerSettings) {
+        useReaderSettingsStore.setState(readerSettings);
+      }
+
+      if (shelfPreferences) {
+        useBookshelfStore.setState(shelfPreferences);
+      }
+
       setDatabaseInfo({ version: result.toVersion, tableCount: result.tables.length });
       setStatus('ready');
     } catch (unknownError) {

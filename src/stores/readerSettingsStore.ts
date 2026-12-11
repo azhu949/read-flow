@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 
+import { queueReaderSettingsSave } from '@/services/preferences';
 import type { ReaderFontFamily } from '@/theme/readerFonts';
 import type { ReaderThemeKey } from '@/theme/readerTheme';
 
@@ -131,11 +132,7 @@ export const useReaderSettingsStore = create<ReaderSettingsState>((set) => ({
 
   setSpeechRate: (speechRate) =>
     set({
-      speechRate: clamp(
-        roundTwoDecimals(speechRate),
-        SPEECH_RATE_RANGE.min,
-        SPEECH_RATE_RANGE.max,
-      ),
+      speechRate: clamp(roundTwoDecimals(speechRate), SPEECH_RATE_RANGE.min, SPEECH_RATE_RANGE.max),
     }),
 
   setAutoCacheEnabled: (autoCacheEnabled) => set({ autoCacheEnabled }),
@@ -149,6 +146,39 @@ export const useReaderSettingsStore = create<ReaderSettingsState>((set) => ({
       ),
     }),
 
-
   reset: () => set({ ...defaultSettings }),
 }));
+
+/**
+ * 任一可持久化字段变化后合并写入数据库。
+ * 只比较设置字段，避免 actions 引用变化触发无意义写入。
+ */
+useReaderSettingsStore.subscribe((state, previous) => {
+  if (
+    state.mode === previous.mode &&
+    state.fontSize === previous.fontSize &&
+    state.lineHeight === previous.lineHeight &&
+    state.paragraphSpacing === previous.paragraphSpacing &&
+    state.paddingHorizontal === previous.paddingHorizontal &&
+    state.fontFamily === previous.fontFamily &&
+    state.theme === previous.theme &&
+    state.speechRate === previous.speechRate &&
+    state.autoCacheEnabled === previous.autoCacheEnabled &&
+    state.autoCacheCount === previous.autoCacheCount
+  ) {
+    return;
+  }
+
+  queueReaderSettingsSave({
+    mode: state.mode,
+    fontSize: state.fontSize,
+    lineHeight: state.lineHeight,
+    paragraphSpacing: state.paragraphSpacing,
+    paddingHorizontal: state.paddingHorizontal,
+    fontFamily: state.fontFamily,
+    theme: state.theme,
+    speechRate: state.speechRate,
+    autoCacheEnabled: state.autoCacheEnabled,
+    autoCacheCount: state.autoCacheCount,
+  });
+});

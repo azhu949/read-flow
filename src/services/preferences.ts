@@ -1,0 +1,190 @@
+import { createRepositories, getDatabase } from '@/database';
+
+/**
+ * 用户偏好持久化。
+ *
+ * 阅读设置与书架偏好统一以 JSON 写入 app_settings，
+ * 不新增表或字段，避免开发期升级数据库文件导致书架数据丢失。
+ */
+
+export type PersistedReaderMode = 'scroll' | 'slide' | 'simulation' | 'cover';
+export type PersistedReaderFontFamily = 'system' | 'serif' | 'sans' | 'rounded';
+export type PersistedReaderTheme = 'paper' | 'sepia' | 'night' | 'green';
+
+export interface PersistedReaderSettings {
+  mode: PersistedReaderMode;
+  fontSize: number;
+  lineHeight: number;
+  paragraphSpacing: number;
+  paddingHorizontal: number;
+  fontFamily: PersistedReaderFontFamily;
+  theme: PersistedReaderTheme;
+  speechRate: number;
+  autoCacheEnabled: boolean;
+  autoCacheCount: number;
+}
+
+export type PersistedShelfViewMode = 'grid' | 'list';
+export type PersistedShelfSortKey = 'lastReadAt' | 'addedAt' | 'title' | 'author';
+
+export interface PersistedBookshelfPreferences {
+  viewMode: PersistedShelfViewMode;
+  sortKey: PersistedShelfSortKey;
+  favoriteOnly: boolean;
+}
+
+const READER_SETTINGS_KEY = 'preferences.reader';
+const BOOKSHELF_PREFERENCES_KEY = 'preferences.bookshelf';
+const WRITE_DEBOUNCE_MS = 250;
+
+const READER_MODES: readonly PersistedReaderMode[] = ['scroll', 'slide', 'simulation', 'cover'];
+const READER_THEMES: readonly PersistedReaderTheme[] = ['paper', 'sepia', 'night', 'green'];
+const READER_FONTS: readonly PersistedReaderFontFamily[] = ['system', 'serif', 'sans', 'rounded'];
+const SHELF_VIEW_MODES: readonly PersistedShelfViewMode[] = ['grid', 'list'];
+const SHELF_SORT_KEYS: readonly PersistedShelfSortKey[] = [
+  'lastReadAt',
+  'addedAt',
+  'title',
+  'author',
+];
+
+function isOneOf<T extends string>(values: readonly T[], value: unknown): value is T {
+  return typeof value === 'string' && (values as readonly string[]).includes(value);
+}
+
+function clampNumber(value: unknown, min: number, max: number, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value)
+    ? Math.min(max, Math.max(min, value))
+    : fallback;
+}
+
+function parseJson(raw: string | null): Record<string, unknown> | null {
+  if (!raw) {
+    return null;
+  }
+
+  try {
+    const value: unknown = JSON.parse(raw);
+    return value && typeof value === 'object' ? (value as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** 读取阅读设置；没有记录或数据损坏时返回 null，由 store 使用默认值 */
+export async function loadReaderSettings(): Promise<PersistedReaderSettings | null> {
+  try {
+    const db = await getDatabase();
+    const repositories = createRepositories(db);
+    const value = parseJson(await repositories.settings.get(READER_SETTINGS_KEY));
+
+    if (!value) {
+      return null;
+    }
+
+    return {
+      mode: isOneOf(READER_MODES, value.mode) ? value.mode : 'scroll',
+      fontSize: Math.round(clampNumber(value.fontSize, 12, 32, 18)),
+      lineHeight: clampNumber(value.lineHeight, 1.2, 2.4, 1.6),
+      paragraphSpacing: clampNumber(value.paragraphSpacing, 0, 2, 0.6),
+      paddingHorizontal: clampNumber(value.paddingHorizontal, 0, 60, 20),
+      fontFamily: isOneOf(READER_FONTS, value.fontFamily) ? value.fontFamily : 'system',
+      theme: isOneOf(READER_THEMES, value.theme) ? value.theme : 'paper',
+      speechRate: clampNumber(value.speechRate, 0.5, 2, 1),
+      autoCacheEnabled: typeof value.autoCacheEnabled === 'boolean' ? value.autoCacheEnabled : true,
+      autoCacheCount: Math.round(clampNumber(value.autoCacheCount, 1, 10, 5)),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function saveReaderSettings(settings: PersistedReaderSettings): Promise<void> {
+  try {
+    const db = await getDatabase();
+    const repositories = createRepositories(db);
+    await repositories.settings.set(READER_SETTINGS_KEY, JSON.stringify(settings));
+  } catch {
+    // 偏好保存失败不影响当前会话，下次修改会再次尝试
+  }
+}
+
+let readerSaveTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingReaderSettings: PersistedReaderSettings | null = null;
+
+/** 阅读设置改动较频繁（字号、行距、语速），合并成一次写入 */
+export function queueReaderSettingsSave(settings: PersistedReaderSettings): void {
+  pendingReaderSettings = settings;
+
+  if (readerSaveTimer) {
+    return;
+  }
+
+  readerSaveTimer = setTimeout(() => {
+    readerSaveTimer = null;
+    const pending = pendingReaderSettings;
+    pendingReaderSettings = null;
+
+    if (pending) {
+      void saveReaderSettings(pending);
+    }
+  }, WRITE_DEBOUNCE_MS);
+}
+
+async function loadBookshelfPreferencesInternal(): Promise<PersistedBookshelfPreferences | null> {
+  const db = await getDatabase();
+  const repositories = createRepositories(db);
+  const value = parseJson(await repositories.settings.get(BOOKSHELF_PREFERENCES_KEY));
+
+  if (!value) {
+    return null;
+  }
+
+  return {
+    viewMode: isOneOf(SHELF_VIEW_MODES, value.viewMode) ? value.viewMode : 'grid',
+    sortKey: isOneOf(SHELF_SORT_KEYS, value.sortKey) ? value.sortKey : 'lastReadAt',
+    favoriteOnly: typeof value.favoriteOnly === 'boolean' ? value.favoriteOnly : false,
+  };
+}
+
+/** 读取书架偏好；没有记录或数据损坏时返回 null */
+export async function loadBookshelfPreferences(): Promise<PersistedBookshelfPreferences | null> {
+  try {
+    return await loadBookshelfPreferencesInternal();
+  } catch {
+    return null;
+  }
+}
+
+export async function saveBookshelfPreferences(
+  preferences: PersistedBookshelfPreferences,
+): Promise<void> {
+  try {
+    const db = await getDatabase();
+    const repositories = createRepositories(db);
+    await repositories.settings.set(BOOKSHELF_PREFERENCES_KEY, JSON.stringify(preferences));
+  } catch {
+    // 同上，保存失败不阻断用户操作
+  }
+}
+
+let shelfSaveTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingShelfPreferences: PersistedBookshelfPreferences | null = null;
+
+export function queueBookshelfPreferencesSave(preferences: PersistedBookshelfPreferences): void {
+  pendingShelfPreferences = preferences;
+
+  if (shelfSaveTimer) {
+    return;
+  }
+
+  shelfSaveTimer = setTimeout(() => {
+    shelfSaveTimer = null;
+    const pending = pendingShelfPreferences;
+    pendingShelfPreferences = null;
+
+    if (pending) {
+      void saveBookshelfPreferences(pending);
+    }
+  }, WRITE_DEBOUNCE_MS);
+}

@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 
+import { queueBookshelfPreferencesSave } from '@/services/preferences';
 import type { BookSortKey } from '@/types';
 
 /**
@@ -56,3 +57,23 @@ export const useBookshelfStore = create<BookshelfState>((set) => ({
   setFavoriteOnly: (favoriteOnly) => set({ favoriteOnly }),
   resetFilters: () => set({ activeGroupId: BOOKSHELF_GROUP_ALL, keyword: '', favoriteOnly: false }),
 }));
+
+/**
+ * 视图模式、排序与收藏筛选变化后写入数据库。
+ * 分组筛选与搜索关键词只在当前会话有效，不持久化。
+ */
+useBookshelfStore.subscribe((state, previous) => {
+  if (
+    state.viewMode === previous.viewMode &&
+    state.sortKey === previous.sortKey &&
+    state.favoriteOnly === previous.favoriteOnly
+  ) {
+    return;
+  }
+
+  queueBookshelfPreferencesSave({
+    viewMode: state.viewMode,
+    sortKey: state.sortKey,
+    favoriteOnly: state.favoriteOnly,
+  });
+});
