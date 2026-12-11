@@ -1,5 +1,5 @@
 import { createRepositories, getDatabase } from '@/database';
-import type { Book } from '@/domain';
+import type { Book, Chapter } from '@/domain';
 import { requestSourceContent } from '@/engine/legado-js/transport';
 import { parseContent, type SourceChapter } from '@/engine/source/legadoBook';
 import { scriptValueToText } from '@/engine/rule/script';
@@ -107,6 +107,8 @@ export async function addOnlineBook(input: AddOnlineBookInput): Promise<AddOnlin
         title: chapter.name,
         content: null,
         url: chapter.url,
+        volume: chapter.volume ?? null,
+        chapterUpdatedAt: chapter.updateTime ?? null,
       })),
     );
 
@@ -172,7 +174,13 @@ export async function refreshOnlineBook(bookId: string): Promise<RefreshOnlineBo
 
     const addedCount = await repositories.chapters.appendChapters(
       bookId,
-      pending.map((chapter) => ({ title: chapter.name, content: null, url: chapter.url })),
+      pending.map((chapter) => ({
+        title: chapter.name,
+        content: null,
+        url: chapter.url,
+        volume: chapter.volume ?? null,
+        chapterUpdatedAt: chapter.updateTime ?? null,
+      })),
     );
 
     const totalChapters = existing.length + addedCount;
@@ -207,6 +215,260 @@ export async function refreshOnlineBook(bookId: string): Promise<RefreshOnlineBo
     }
 
     throw toAppError(error, 'UNKNOWN', `检查更新失败：${getErrorMessage(error)}`);
+  }
+}
+
+export interface RefreshOnlineCatalogResult {
+  /** 回填了分卷或更新时间的章节数 */
+  updatedCount: number;
+  /** 新追加的章节数 */
+  addedCount: number;
+  totalChapters: number;
+}
+
+/**
+ * 重新抓取目录，回填分卷与更新时间。
+ *
+ * 与 refreshOnlineBook 只追加新章不同，这里会按章节地址匹配已有章节，
+ * 把书源目录里的分卷名与更新时间补写进本地目录；
+ * 正文缓存、阅读进度与书签都不受影响。
+ */
+export async function refreshOnlineCatalog(bookId: string): Promise<RefreshOnlineCatalogResult> {
+  try {
+    const db = await getDatabase();
+    const repositories = createRepositories(db);
+    const book = await repositories.books.getById(bookId);
+
+    if (!book) {
+      throw new AppError('NOT_FOUND', '书籍不存在或已被删除');
+    }
+
+    if (book.format !== 'online' || !book.sourceId || !book.originUrl) {
+      throw new AppError('VALIDATION_FAILED', '只有在线书籍支持重新抓取目录');
+    }
+
+    const catalog = await loadSourceCatalog(book.sourceId, book.originUrl);
+    const chapters = catalog.chapters.filter((chapter) => !chapter.isVolume);
+
+    if (chapters.length === 0) {
+      throw new AppError('UNKNOWN', '目录解析结果为空，请检查书源的目录规则');
+    }
+
+    const existing = await repositories.chapters.listByBook(bookId);
+    const knownUrls = new Set(
+      existing.map((chapter) => chapter.url).filter((url): url is string => Boolean(url)),
+    );
+
+    const metas = chapters
+      .filter((chapter) => chapter.url && knownUrls.has(chapter.url))
+      .filter((chapter) => Boolean(chapter.volume) || Boolean(chapter.updateTime))
+      .map((chapter) => ({
+        url: chapter.url,
+        volume: chapter.volume ?? null,
+        chapterUpdatedAt: chapter.updateTime ?? null,
+      }));
+
+    const updatedCount = await repositories.chapters.updateCatalogMeta(bookId, metas);
+
+    const pending = chapters.filter((chapter) => chapter.url && !knownUrls.has(chapter.url));
+    const addedCount = await repositories.chapters.appendChapters(
+      bookId,
+      pending.map((chapter) => ({
+        title: chapter.name,
+        content: null,
+        url: chapter.url,
+        volume: chapter.volume ?? null,
+        chapterUpdatedAt: chapter.updateTime ?? null,
+      })),
+    );
+
+    const totalChapters = existing.length + addedCount;
+    const latestChapterTitle =
+      catalog.detail.lastChapter ??
+      chapters[chapters.length - 1]?.name ??
+      book.latestChapterTitle;
+    const wordCount = parseWordCount(catalog.detail.wordCount);
+
+    if (
+      totalChapters !== book.totalChapters ||
+      latestChapterTitle !== book.latestChapterTitle ||
+      (wordCount !== null && wordCount !== book.wordCount)
+    ) {
+      await repositories.books.updateCatalogInfo(bookId, {
+        totalChapters,
+        latestChapterTitle,
+        wordCount,
+      });
+    }
+
+    return { updatedCount, addedCount, totalChapters };
+  } catch (error) {
+    if (error instanceof AppError) {
+      throw error;
+    }
+
+    throw toAppError(error, 'UNKNOWN', `重新抓取目录失败：${getErrorMessage(error)}`);
+  }
+}
+
+export interface ClearOnlineBookContentResult {
+  /** 清除的正文条数 */
+  removedCount: number;
+}
+
+/** 清除一本书的全部正文缓存，下次阅读时重新请求 */
+export async function clearOnlineBookContent(
+  bookId: string,
+): Promise<ClearOnlineBookContentResult> {
+  try {
+    const db = await getDatabase();
+    const repositories = createRepositories(db);
+    const book = await repositories.books.getById(bookId);
+
+    if (!book) {
+      throw new AppError('NOT_FOUND', '书籍不存在或已被删除');
+    }
+
+    const removedCount = await repositories.chapters.clearContents(bookId);
+    return { removedCount };
+  } catch (error) {
+    if (error instanceof AppError) {
+      throw error;
+    }
+
+    throw toAppError(error, 'UNKNOWN', `清除缓存失败：${getErrorMessage(error)}`);
+  }
+}
+
+export interface CacheBookContentOptions {
+  /** 只缓存这些章节；省略时缓存全部未缓存章节 */
+  chapterIds?: readonly string[];
+  onProgress?: (done: number, total: number) => void;
+  shouldCancel?: () => boolean;
+}
+
+export interface CacheBookContentResult {
+  cached: number;
+  failed: number;
+  canceled: boolean;
+  /** 请求失败的章节 id，用于避免自动缓存反复重试 */
+  failedChapterIds: string[];
+}
+
+/** 同一时间只跑一个缓存任务，避免并发请求触发站点反爬 */
+let cacheQueue: Promise<unknown> = Promise.resolve();
+
+/** 相邻两章的请求间隔，降低触发站点反爬的概率 */
+const CACHE_REQUEST_INTERVAL_MS = 500;
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+/**
+ * 批量缓存正文。
+ *
+ * 任务通过模块级队列串行执行，且相邻章节之间留有间隔，
+ * 避免同时打满书源；单章失败只计数，不中断整批。
+ * onProgress 每 5 章回调一次，长目录不会因为进度更新频繁重渲染。
+ */
+export async function cacheOnlineBookContent(
+  bookId: string,
+  options: CacheBookContentOptions = {},
+): Promise<CacheBookContentResult> {
+  const task = cacheQueue.then(() => runCacheOnlineBookContent(bookId, options));
+
+  // 队列只关心上一个任务是否结束，失败不阻塞后续任务
+  cacheQueue = task.then(
+    () => undefined,
+    () => undefined,
+  );
+
+  return task;
+}
+
+async function runCacheOnlineBookContent(
+  bookId: string,
+  options: CacheBookContentOptions,
+): Promise<CacheBookContentResult> {
+  try {
+    const db = await getDatabase();
+    const repositories = createRepositories(db);
+    const book = await repositories.books.getById(bookId);
+
+    if (!book) {
+      throw new AppError('NOT_FOUND', '书籍不存在或已被删除');
+    }
+
+    if (book.format !== 'online' || !book.sourceId) {
+      throw new AppError('VALIDATION_FAILED', '只有在线书籍支持缓存正文');
+    }
+
+    const sourceId = book.sourceId;
+    const chapters = await repositories.chapters.listByBook(bookId);
+    const allowed = options.chapterIds ? new Set(options.chapterIds) : null;
+    const pending = chapters.filter(
+      (chapter): chapter is Chapter & { url: string } =>
+        Boolean(chapter.url) &&
+        !chapter.isCached &&
+        (allowed === null || allowed.has(chapter.id)),
+    );
+
+    if (pending.length === 0) {
+      return { cached: 0, failed: 0, canceled: false, failedChapterIds: [] };
+    }
+
+    let cached = 0;
+    let failed = 0;
+    let canceled = false;
+    const failedChapterIds: string[] = [];
+
+    for (let index = 0; index < pending.length; index += 1) {
+      if (options.shouldCancel?.()) {
+        canceled = true;
+        break;
+      }
+
+      const chapter = pending[index];
+
+      if (!chapter) {
+        continue;
+      }
+
+      if (index > 0) {
+        await delay(CACHE_REQUEST_INTERVAL_MS);
+
+        if (options.shouldCancel?.()) {
+          canceled = true;
+          break;
+        }
+      }
+
+      if (index % 5 === 0) {
+        options.onProgress?.(index, pending.length);
+      }
+
+      try {
+        const content = await fetchOnlineChapter(sourceId, chapter.url);
+        await repositories.chapters.saveContent(chapter.id, content);
+        cached += 1;
+      } catch {
+        failed += 1;
+        failedChapterIds.push(chapter.id);
+      }
+    }
+
+    options.onProgress?.(cached + failed, pending.length);
+
+    return { cached, failed, canceled, failedChapterIds };
+  } catch (error) {
+    if (error instanceof AppError) {
+      throw error;
+    }
+
+    throw toAppError(error, 'UNKNOWN', `缓存正文失败：${getErrorMessage(error)}`);
   }
 }
 

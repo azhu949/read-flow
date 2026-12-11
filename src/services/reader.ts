@@ -48,6 +48,8 @@ export async function loadBookDetail(bookId: string): Promise<BookDetailData> {
 export interface ReaderSession extends BookDetailData {
   /** 打开阅读器时应定位到的章节序号 */
   initialChapterIndex: number;
+  /** 分页模式下打开时定位到的页码 */
+  initialParagraphIndex: number;
 }
 
 /** 阅读器启动数据：在书籍详情基础上补齐合法的起始章节 */
@@ -59,6 +61,7 @@ export async function loadReaderSession(bookId: string): Promise<ReaderSession> 
   return {
     ...detail,
     initialChapterIndex: Math.min(Math.max(savedIndex, 0), lastIndex),
+    initialParagraphIndex: detail.progress?.paragraphIndex ?? 0,
   };
 }
 
@@ -66,6 +69,8 @@ export async function loadReaderSession(bookId: string): Promise<ReaderSession> 
 export interface LoadChapterInput {
   book: Book;
   chapter: Chapter;
+  /** 跳过本地缓存重新向书源请求，仅对在线书籍有效 */
+  forceRefresh?: boolean;
 }
 
 export async function loadChapterContent(input: LoadChapterInput): Promise<string | null> {
@@ -74,12 +79,12 @@ export async function loadChapterContent(input: LoadChapterInput): Promise<strin
       repositories.chapters.getContent(input.chapter.id),
     );
 
-    if (cached !== null) {
+    if (cached !== null && !input.forceRefresh) {
       return cached;
     }
 
     if (input.book.format !== 'online' || !input.book.sourceId || !input.chapter.url) {
-      return null;
+      return cached;
     }
 
     const content = await fetchOnlineChapter(input.book.sourceId, input.chapter.url);
@@ -99,6 +104,8 @@ export interface SaveProgressInput {
   chapterId: string;
   chapterIndex: number;
   totalChapters: number;
+  /** 分页模式下的页码，滚动模式为 0 */
+  paragraphIndex?: number;
 }
 
 /** 保存阅读进度，同时更新书籍的最近阅读时间 */
@@ -113,7 +120,7 @@ export async function saveReadingProgress(input: SaveProgressInput): Promise<voi
         bookId: input.bookId,
         chapterId: input.chapterId,
         chapterIndex: input.chapterIndex,
-        paragraphIndex: 0,
+        paragraphIndex: input.paragraphIndex ?? 0,
         characterOffset: 0,
         percent,
         updatedAt: now,
