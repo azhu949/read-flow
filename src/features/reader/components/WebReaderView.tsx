@@ -1,0 +1,302 @@
+/**
+ * WebView 正文视图。
+ *
+ * RN 侧只负责把章节段落、排版参数和翻页模式推给 Web，
+ * 再把 Web 回传的页码、边界与操作转成回调。
+ * 分页、行内段评与翻页动画全部在 Web 内完成。
+ */
+
+import {
+  forwardRef,
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useMemo,
+  useRef,
+  type ComponentRef,
+} from 'react';
+import { StyleSheet, View } from 'react-native';
+import { WebView, type WebViewMessageEvent } from 'react-native-webview';
+
+import type { ChapterBlock } from '@/features/reader/utils/formatChapter';
+import type { ReaderPalette } from '@/theme/readerTheme';
+import { buildBlocksHtml, measureBlocksTextLength } from '../web/buildBlocksHtml';
+import { READER_DOCUMENT } from '../web/readerDocument';
+
+export type WebPageTurnMode = 'slide' | 'cover' | 'simulation';
+
+export interface ReaderLayoutInfo {
+  total: number;
+  page: number;
+  startChar: number;
+}
+
+interface ReaderWebStyle {
+  background: string;
+  text: string;
+  mutedText: string;
+  shadow: string;
+  fontFamily: string;
+  fontSize: number;
+  lineHeight: number;
+  paddingHorizontal: number;
+  paragraphSpacing: number;
+  mode: WebPageTurnMode;
+}
+
+export interface WebReaderHandle {
+  goToChar: (charIndex: number) => void;
+  goToPage: (page: number) => void;
+}
+
+interface WebReaderViewProps {
+  /** 章节标识，变化时重新注入正文 */
+  chapterKey: string;
+  title: string;
+  blocks: readonly ChapterBlock[];
+  /** 打开章节时定位的页；'last' 表示末页 */
+  startPage: number | 'last';
+  /** 从滚动模式切换过来时按比例定位，0~1 */
+  startRatio?: number;
+  fontSize: number;
+  lineHeight: number;
+  paddingHorizontal: number;
+  paragraphSpacing: number;
+  fontFamily: string;
+  palette: ReaderPalette;
+  mode: WebPageTurnMode;
+  onLayoutInfo: (info: ReaderLayoutInfo) => void;
+  onBoundary: (direction: 1 | -1) => void;
+  onToggleChrome: () => void;
+  onOpenReview: (url: string) => void;
+  onReady?: () => void;
+}
+
+function toScriptArgument(value: unknown): string {
+  return JSON.stringify(value)
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
+}
+
+export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(function WebReaderView(
+  {
+    chapterKey,
+    title,
+    blocks,
+    startPage,
+    startRatio = 0,
+    fontSize,
+    lineHeight,
+    paddingHorizontal,
+    paragraphSpacing,
+    fontFamily,
+    palette,
+    mode,
+    onLayoutInfo,
+    onBoundary,
+    onToggleChrome,
+    onOpenReview,
+    onReady,
+  }: WebReaderViewProps,
+  ref,
+) {
+  const webRef = useRef<ComponentRef<typeof WebView>>(null);
+  const readyRef = useRef(false);
+  const sentContentRef = useRef<string | null>(null);
+
+  const html = useMemo(() => buildBlocksHtml(title, blocks), [blocks, title]);
+  const textLength = useMemo(() => measureBlocksTextLength(blocks), [blocks]);
+  const contentKey = `${chapterKey}|${String(startPage)}|${startRatio.toFixed(3)}`;
+
+  const style = useMemo<ReaderWebStyle>(
+    () => ({
+      background: palette.background,
+      text: palette.text,
+      mutedText: palette.mutedText,
+      shadow: palette.shadow,
+      fontFamily,
+      fontSize,
+      lineHeight: Math.ceil(fontSize * lineHeight),
+      paddingHorizontal,
+      paragraphSpacing,
+      mode,
+    }),
+    [
+      fontFamily,
+      fontSize,
+      lineHeight,
+      paddingHorizontal,
+      palette.background,
+      palette.mutedText,
+      palette.shadow,
+      palette.text,
+      paragraphSpacing,
+      mode,
+    ],
+  );
+
+  const contentRef = useRef({ html, textLength, startPage, startRatio, key: contentKey });
+  const styleRef = useRef(style);
+  const modeRef = useRef(mode);
+
+  useEffect(() => {
+    contentRef.current = { html, textLength, startPage, startRatio, key: contentKey };
+    styleRef.current = style;
+    modeRef.current = mode;
+  }, [contentKey, html, mode, startPage, startRatio, style, textLength]);
+
+  const inject = useCallback((script: string) => {
+    webRef.current?.injectJavaScript(script);
+  }, []);
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      goToChar: (charIndex: number) => {
+        if (!readyRef.current) {
+          return;
+        }
+
+        inject(`window.__reader.goToChar(${Math.max(0, Math.round(charIndex))}); true;`);
+      },
+      goToPage: (page: number) => {
+        if (!readyRef.current) {
+          return;
+        }
+
+        inject(`window.__reader.goToPage(${Math.max(0, Math.round(page))}); true;`);
+      },
+    }),
+    [inject],
+  );
+
+  const sendContent = useCallback(() => {
+    if (!readyRef.current) {
+      return;
+    }
+
+    const current = contentRef.current;
+
+    inject(
+      `window.__reader.setContent(${toScriptArgument({
+        html: current.html,
+        textLength: current.textLength,
+        startPage: current.startPage,
+        ratio: current.startRatio,
+        animateIn: true,
+        style: styleRef.current,
+        mode: modeRef.current,
+      })}); true;`,
+    );
+
+    sentContentRef.current = current.key;
+  }, [inject]);
+
+  useEffect(() => {
+    if (sentContentRef.current === contentKey) {
+      return;
+    }
+
+    sendContent();
+  }, [contentKey, sendContent]);
+
+  // 样式与模式只在正文已注入后单独下发，避免重复排版
+  useEffect(() => {
+    if (!readyRef.current || sentContentRef.current === null) {
+      return;
+    }
+
+    inject(`window.__reader.setStyle(${toScriptArgument(style)}); true;`);
+  }, [inject, style]);
+
+  useEffect(() => {
+    if (!readyRef.current || sentContentRef.current === null) {
+      return;
+    }
+
+    inject(`window.__reader.setMode(${toScriptArgument(mode)}); true;`);
+  }, [inject, mode]);
+
+  const handleMessage = useCallback(
+    (event: WebViewMessageEvent) => {
+      let payload: Record<string, unknown>;
+
+      try {
+        payload = JSON.parse(event.nativeEvent.data) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+
+      const type = payload.type;
+
+      if (type === 'boot') {
+        readyRef.current = true;
+        sendContent();
+        return;
+      }
+
+      if (type === 'ready') {
+        onReady?.();
+        return;
+      }
+
+      if (type === 'layout' || type === 'page') {
+        onLayoutInfo({
+          total: typeof payload.total === 'number' ? payload.total : 1,
+          page: typeof payload.page === 'number' ? payload.page : 0,
+          startChar: typeof payload.startChar === 'number' ? payload.startChar : 0,
+        });
+        return;
+      }
+
+      if (type === 'boundary') {
+        onBoundary(payload.direction === -1 ? -1 : 1);
+        return;
+      }
+
+      if (type === 'chrome') {
+        onToggleChrome();
+        return;
+      }
+
+      if (type === 'review' && typeof payload.url === 'string') {
+        onOpenReview(payload.url);
+      }
+    },
+    [onBoundary, onLayoutInfo, onOpenReview, onReady, onToggleChrome, sendContent],
+  );
+
+  const source = useMemo(
+    () => ({ html: READER_DOCUMENT, baseUrl: 'https://reader.local/' }),
+    [],
+  );
+
+  return (
+    <View style={styles.container}>
+      <WebView
+        ref={webRef}
+        source={source}
+        originWhitelist={['*']}
+        onMessage={handleMessage}
+        scrollEnabled={false}
+        bounces={false}
+        overScrollMode="never"
+        showsHorizontalScrollIndicator={false}
+        showsVerticalScrollIndicator={false}
+        javaScriptEnabled
+        setSupportMultipleWindows={false}
+        allowsLinkPreview={false}
+        textZoom={100}
+        mixedContentMode="never"
+        style={{ backgroundColor: palette.background }}
+        containerStyle={{ backgroundColor: palette.background }}
+      />
+    </View>
+  );
+});
+
+const styles = StyleSheet.create({
+  container: {
+    flex: 1,
+  },
+});

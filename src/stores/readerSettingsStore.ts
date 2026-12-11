@@ -1,15 +1,18 @@
 import { create } from 'zustand';
 
+import type { ReaderFontFamily } from '@/theme/readerFonts';
 import type { ReaderThemeKey } from '@/theme/readerTheme';
 
 /**
  * 阅读器设置。字段与架构文档中的 ReaderConfig 保持一致，
- * Phase 2 起接入阅读器渲染层。
+ * Phase 2 起接入阅读器渲染层，Phase 6 增加字体、行距与朗读语速。
  */
 
 export type ReaderMode = 'scroll' | 'slide' | 'simulation' | 'cover';
 
-export type { ReaderThemeKey };
+export type { ReaderFontFamily } from '@/theme/readerFonts';
+export { READER_FONT_LABELS, READER_FONT_ORDER } from '@/theme/readerFonts';
+export type { ReaderThemeKey } from '@/theme/readerTheme';
 export { READER_THEME_LABELS, READER_THEME_ORDER } from '@/theme/readerTheme';
 
 export const READER_MODE_LABELS: Record<ReaderMode, string> = {
@@ -22,9 +25,17 @@ export const READER_MODE_LABELS: Record<ReaderMode, string> = {
 export const READER_MODE_ORDER: readonly ReaderMode[] = ['scroll', 'slide', 'simulation', 'cover'];
 
 export const FONT_SIZE_RANGE = { min: 12, max: 32 } as const;
+export const LINE_HEIGHT_RANGE = { min: 1.2, max: 2.4 } as const;
+export const SPEECH_RATE_ORDER = [0.7, 0.85, 1, 1.15, 1.3] as const;
+/** 自动缓存后续章节时可选的数量 */
+export const AUTO_CACHE_COUNT_OPTIONS = [1, 3, 5, 10] as const;
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
+}
+
+function roundOneDecimal(value: number): number {
+  return Math.round(value * 10) / 10;
 }
 
 export interface ReaderSettingsState {
@@ -33,13 +44,25 @@ export interface ReaderSettingsState {
   lineHeight: number;
   paragraphSpacing: number;
   paddingHorizontal: number;
+  fontFamily: ReaderFontFamily;
   theme: ReaderThemeKey;
+  speechRate: number;
+  /** 阅读时自动缓存后续章节 */
+  autoCacheEnabled: boolean;
+  /** 自动缓存的后文章节数 */
+  autoCacheCount: number;
   setMode: (mode: ReaderMode) => void;
   setFontSize: (size: number) => void;
   increaseFontSize: () => void;
   decreaseFontSize: () => void;
   setLineHeight: (value: number) => void;
+  increaseLineHeight: () => void;
+  decreaseLineHeight: () => void;
+  setFontFamily: (fontFamily: ReaderFontFamily) => void;
   setTheme: (theme: ReaderThemeKey) => void;
+  setSpeechRate: (rate: number) => void;
+  setAutoCacheEnabled: (enabled: boolean) => void;
+  setAutoCacheCount: (count: number) => void;
   reset: () => void;
 }
 
@@ -49,7 +72,11 @@ const defaultSettings = {
   lineHeight: 1.6,
   paragraphSpacing: 0.6,
   paddingHorizontal: 20,
+  fontFamily: 'system' as ReaderFontFamily,
   theme: 'paper' as ReaderThemeKey,
+  speechRate: 1,
+  autoCacheEnabled: true,
+  autoCacheCount: 5,
 };
 
 export const useReaderSettingsStore = create<ReaderSettingsState>((set) => ({
@@ -70,9 +97,46 @@ export const useReaderSettingsStore = create<ReaderSettingsState>((set) => ({
       fontSize: clamp(state.fontSize - 1, FONT_SIZE_RANGE.min, FONT_SIZE_RANGE.max),
     })),
 
-  setLineHeight: (lineHeight) => set({ lineHeight: clamp(lineHeight, 1, 2.4) }),
+  setLineHeight: (lineHeight) =>
+    set({
+      lineHeight: clamp(roundOneDecimal(lineHeight), LINE_HEIGHT_RANGE.min, LINE_HEIGHT_RANGE.max),
+    }),
+
+  increaseLineHeight: () =>
+    set((state) => ({
+      lineHeight: clamp(
+        roundOneDecimal(state.lineHeight + 0.1),
+        LINE_HEIGHT_RANGE.min,
+        LINE_HEIGHT_RANGE.max,
+      ),
+    })),
+
+  decreaseLineHeight: () =>
+    set((state) => ({
+      lineHeight: clamp(
+        roundOneDecimal(state.lineHeight - 0.1),
+        LINE_HEIGHT_RANGE.min,
+        LINE_HEIGHT_RANGE.max,
+      ),
+    })),
+
+  setFontFamily: (fontFamily) => set({ fontFamily }),
 
   setTheme: (theme) => set({ theme }),
+
+  setSpeechRate: (speechRate) => set({ speechRate: clamp(roundOneDecimal(speechRate), 0.5, 2) }),
+
+  setAutoCacheEnabled: (autoCacheEnabled) => set({ autoCacheEnabled }),
+
+  setAutoCacheCount: (autoCacheCount) =>
+    set({
+      autoCacheCount: clamp(
+        Math.round(autoCacheCount),
+        AUTO_CACHE_COUNT_OPTIONS[0],
+        AUTO_CACHE_COUNT_OPTIONS[AUTO_CACHE_COUNT_OPTIONS.length - 1],
+      ),
+    }),
+
 
   reset: () => set({ ...defaultSettings }),
 }));

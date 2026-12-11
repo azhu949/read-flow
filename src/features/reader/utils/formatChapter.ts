@@ -38,13 +38,33 @@ const PARAGRAPH_INDENT = '　　';
 /** 与 legadoBook.parseContent 里的占位符保持一致 */
 const BUBBLE_MARKER = /\{\{(DP|MS)\|([^|}]*)\|([^}]*)\}\}/g;
 
+/**
+ * 书源给出的 SVG 常常带 XML 声明、注释或零散文本，
+ * react-native-svg 的解析器遇到这类内容会直接抛错。
+ * 这里只保留 <svg>...</svg> 本体，并兜底转义裸 &，避免整页阅读崩溃。
+ */
+function normalizeSvg(raw: string): string | null {
+  const text = raw.replace(/^\uFEFF/, '').trim();
+  const start = text.indexOf('<svg');
+  const end = text.lastIndexOf('</svg>');
+
+  if (start < 0 || end <= start) {
+    return null;
+  }
+
+  return text
+    .slice(start, end + 6)
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/&(?!(#\d+|#x[0-9a-fA-F]+|[a-zA-Z]+);)/g, '&amp;');
+}
+
 function decodeSvg(payload: string): string | null {
   if (!payload) {
     return null;
   }
 
   try {
-    return base64Decode(payload);
+    return normalizeSvg(base64Decode(payload));
   } catch {
     return null;
   }

@@ -19,6 +19,10 @@ export interface ReaderPalette {
   toolbar: string;
   /** 工具栏分隔线 */
   separator: string;
+  /** 翻页过程中叠加在纸面上的半透明阴影 */
+  shadow: string;
+  /** 设置面板背后的遮罩 */
+  scrim: string;
 }
 
 export const READER_THEME_LABELS: Record<ReaderThemeKey, string> = {
@@ -37,6 +41,8 @@ export const readerPalettes: Record<ReaderThemeKey, ReaderPalette> = {
     mutedText: '#8A8378',
     toolbar: 'rgba(251, 248, 241, 0.96)',
     separator: 'rgba(42, 39, 35, 0.12)',
+    shadow: 'rgba(0, 0, 0, 0.18)',
+    scrim: 'rgba(0, 0, 0, 0.4)',
   },
   sepia: {
     background: '#F3E7D3',
@@ -44,6 +50,8 @@ export const readerPalettes: Record<ReaderThemeKey, ReaderPalette> = {
     mutedText: '#8C7861',
     toolbar: 'rgba(243, 231, 211, 0.96)',
     separator: 'rgba(74, 58, 40, 0.14)',
+    shadow: 'rgba(0, 0, 0, 0.18)',
+    scrim: 'rgba(0, 0, 0, 0.4)',
   },
   night: {
     background: '#121212',
@@ -51,6 +59,8 @@ export const readerPalettes: Record<ReaderThemeKey, ReaderPalette> = {
     mutedText: '#6E6E6E',
     toolbar: 'rgba(18, 18, 18, 0.96)',
     separator: 'rgba(185, 185, 185, 0.14)',
+    shadow: 'rgba(0, 0, 0, 0.45)',
+    scrim: 'rgba(0, 0, 0, 0.5)',
   },
   green: {
     background: '#DCE8DC',
@@ -58,6 +68,8 @@ export const readerPalettes: Record<ReaderThemeKey, ReaderPalette> = {
     mutedText: '#6B7B6F',
     toolbar: 'rgba(220, 232, 220, 0.96)',
     separator: 'rgba(38, 51, 42, 0.14)',
+    shadow: 'rgba(0, 0, 0, 0.18)',
+    scrim: 'rgba(0, 0, 0, 0.4)',
   },
 };
 
