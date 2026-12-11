@@ -32,7 +32,10 @@ function renderBubble(bubble: ChapterBubble): string {
     inner = `<span class="bubble-label">${escapeHtml(bubble.label)}</span>`;
   }
 
-  return `<span class="bubble" data-url="${escapeAttribute(bubble.url)}">${inner}</span>`;
+  // 本章说是书源标记为 FULL 的横幅，独占整行；段评跟在段落末尾
+  const className = bubble.kind === 'chapter' ? 'bubble bubble-full' : 'bubble';
+
+  return `<span class="${className}" data-url="${escapeAttribute(bubble.url)}">${inner}</span>`;
 }
 
 export function buildBlocksHtml(title: string, blocks: readonly ChapterBlock[]): string {

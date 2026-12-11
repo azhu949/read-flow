@@ -13,20 +13,16 @@ import {
   Type,
   X,
 } from 'lucide-react-native';
-import { useCallback, useEffect, useMemo, useRef, useState, type ComponentRef } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
   FlatList,
   Modal,
   Pressable,
-  ScrollView,
   StatusBar as RNStatusBar,
   StyleSheet,
-  Text,
   View,
-  type NativeScrollEvent,
-  type NativeSyntheticEvent,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
@@ -35,7 +31,6 @@ import { ProgressBar } from '@/components/ui/ProgressBar';
 import { ReviewSheet } from '@/components/ui/ReviewSheet';
 import { SegmentedControl } from '@/components/ui/SegmentedControl';
 import type { Bookmark } from '@/domain';
-import { ReaderBubble } from '@/features/reader/components/ReaderBubble';
 import { ReaderPageStatus } from '@/features/reader/components/ReaderPageStatus';
 import { ReaderSettingsPanel } from '@/features/reader/components/ReaderSettingsPanel';
 import { TtsBar } from '@/features/reader/components/TtsBar';
@@ -44,9 +39,10 @@ import {
   type ReaderLayoutInfo,
   type WebPageTurnMode,
   type WebReaderHandle,
+  type WebScrollInfo,
 } from '@/features/reader/components/WebReaderView';
 import { useReaderTts, type ReaderTtsParagraph } from '@/features/reader/tts/useReaderTts';
-import { formatChapterContent, splitParagraphIndent } from '@/features/reader/utils/formatChapter';
+import { formatChapterContent } from '@/features/reader/utils/formatChapter';
 import { addChapterBookmark, loadBookmarks, removeBookmark } from '@/services/bookmarks';
 import { setBookFavorite } from '@/services/bookshelf';
 import { clearOnlineBookContent, cacheOnlineBookContent, refreshOnlineCatalog } from '@/services/onlineBook';
@@ -78,8 +74,6 @@ interface CatalogListItem {
 }
 /** 正文与安全区的固定间距；工具栏是浮层，不参与布局 */
 const PAGE_EDGE_GAP = 4;
-/** 朗读中段落的底色，浅色与深色阅读主题下都能分辨 */
-const TTS_HIGHLIGHT = 'rgba(255, 196, 0, 0.28)';
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
@@ -157,24 +151,16 @@ export default function ReaderScreen() {
   );
   const [favoriteBusy, setFavoriteBusy] = useState(false);
 
-  const scrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
   const webReaderRef = useRef<WebReaderHandle>(null);
   const sessionRef = useRef<ReaderSession | null>(null);
   const chapterIndexRef = useRef(0);
   const pageIndexRef = useRef(0);
   const scrollRatioRef = useRef(0);
-  const scrollOffsetRef = useRef(0);
-  /** 滚动模式下每个段落相对内容顶部的偏移，用于朗读定位 */
-  const paragraphOffsetsRef = useRef<Record<number, number>>({});
-  /** 段落容器相对滚动内容顶部的偏移（标题区域高度） */
-  const paragraphBaseOffsetRef = useRef(0);
+  /** 滚动模式视口顶部所在段落，用于朗读起点 */
+  const scrollStartBlockRef = useRef(0);
   const scrollPercentRef = useRef(0);
   const chapterLoadingRef = useRef(false);
   const chapterCacheRef = useRef(new Map<string, string | null>());
-  /** 重新加载后待恢复的滚动比例，等新正文排版完成再滚动 */
-  const pendingScrollRatioRef = useRef<number | null>(null);
-  const scrollRestoreTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const previousModeRef = useRef(mode);
   const modeRef = useRef(mode);
   const catalogListRef = useRef<FlatList<CatalogListItem>>(null);
   /** 自动缓存已经尝试过的章节，避免失败章节被反复重试 */
@@ -185,17 +171,6 @@ export default function ReaderScreen() {
   useEffect(() => {
     modeRef.current = mode;
   }, [mode]);
-
-  // 卸载时清掉恢复滚动的定时器，避免回调落到已经销毁的页面上
-  useEffect(
-    () => () => {
-      if (scrollRestoreTimerRef.current !== null) {
-        clearTimeout(scrollRestoreTimerRef.current);
-        scrollRestoreTimerRef.current = null;
-      }
-    },
-    [],
-  );
 
   // 进入阅读页隐藏系统状态栏，离开时恢复。
   // 用 useFocusEffect 而不是 useEffect：栈切换或返回时页面可能重新获得焦点，
@@ -274,20 +249,6 @@ export default function ReaderScreen() {
     pageIndexRef.current = pageIndex;
   }, [pageIndex]);
 
-  useEffect(() => {
-    const previous = previousModeRef.current;
-    previousModeRef.current = mode;
-
-    if (previous === mode) {
-      return;
-    }
-
-    if (mode !== 'scroll' && previous === 'scroll') {
-      setWebStartRatio(scrollRatioRef.current);
-      setWebStartPage(0);
-    }
-  }, [mode]);
-
   const session = sessionState?.bookId === bookId ? sessionState.data : null;
   const sessionErrorMessage = sessionError?.bookId === bookId ? sessionError.message : null;
   const loadErrorMessage = bookId ? sessionErrorMessage : '缺少书籍参数';
@@ -328,7 +289,6 @@ export default function ReaderScreen() {
 
     const book = session.book;
     let active = true;
-    scrollRef.current?.scrollTo({ y: 0, animated: false });
 
     loadChapterContent({ book, chapter: currentChapter })
       .then((text) => {
@@ -420,6 +380,7 @@ export default function ReaderScreen() {
 
   const pageTurnMode: WebPageTurnMode =
     mode === 'cover' ? 'cover' : mode === 'simulation' ? 'simulation' : 'slide';
+  const readerMode: WebPageTurnMode = isPaged ? pageTurnMode : 'scroll';
 
   const ttsParagraphs = useMemo<ReaderTtsParagraph[]>(() => {
     if (!formatted) {
@@ -442,19 +403,12 @@ export default function ReaderScreen() {
     return paragraphs;
   }, [formatted]);
 
-  const handleTtsParagraph = useCallback(
-    (paragraph: ReaderTtsParagraph) => {
-      if (!isPaged) {
-        return;
-      }
-
-      if (typeof paragraph.blockIndex === 'number') {
-        webReaderRef.current?.highlightParagraph(paragraph.blockIndex);
-        webReaderRef.current?.goToParagraph(paragraph.blockIndex, paragraph.startOffset ?? 0);
-      }
-    },
-    [isPaged],
-  );
+  const handleTtsParagraph = useCallback((paragraph: ReaderTtsParagraph) => {
+    if (typeof paragraph.blockIndex === 'number') {
+      webReaderRef.current?.highlightParagraph(paragraph.blockIndex);
+      webReaderRef.current?.goToParagraph(paragraph.blockIndex, paragraph.startOffset ?? 0);
+    }
+  }, []);
 
   /** 从页首段落（含段内偏移）开始，拼出本次朗读的队列 */
   const buildSpeechQueue = useCallback(
@@ -513,50 +467,14 @@ export default function ReaderScreen() {
     void restartSpeech();
   }, [restartSpeech, speechRate, tts.active]);
 
-  const activeTtsBlockIndex =
-    tts.active && typeof ttsParagraphs[tts.index]?.blockIndex === 'number'
-      ? (ttsParagraphs[tts.index]?.blockIndex as number)
-      : -1;
-
   // 停止朗读后清掉 Web 正文里的高亮
   useEffect(() => {
-    if (!isPaged || tts.active) {
+    if (tts.active) {
       return;
     }
 
     webReaderRef.current?.clearTtsHighlight();
-  }, [isPaged, tts.active]);
-
-  // 滚动模式：朗读段落切换时把该段滚到可视区域
-  useEffect(() => {
-    if (isPaged || !tts.active) {
-      return;
-    }
-
-    const blockIndex = ttsParagraphs[tts.index]?.blockIndex;
-
-    if (typeof blockIndex !== 'number') {
-      return;
-    }
-
-    const offset = paragraphOffsetsRef.current[blockIndex];
-
-    if (typeof offset !== 'number') {
-      return;
-    }
-
-    scrollRef.current?.scrollTo({
-      y: Math.max(0, paragraphBaseOffsetRef.current + offset - 72),
-      animated: true,
-    });
-  }, [isPaged, tts.active, tts.index, ttsParagraphs]);
-
-  // 换章或重新排版后旧的段落位置失效
-  useEffect(() => {
-    paragraphOffsetsRef.current = {};
-    paragraphBaseOffsetRef.current = 0;
-    scrollOffsetRef.current = 0;
-  }, [formatted]);
+  }, [tts.active]);
 
   const goToChapter = useCallback(
     async (index: number, targetPage?: number | 'last') => {
@@ -572,7 +490,9 @@ export default function ReaderScreen() {
       setCatalogOpen(false);
 
       if (next === chapterIndexRef.current) {
-        if (typeof targetPage === 'number') {
+        if (modeRef.current === 'scroll') {
+          webReaderRef.current?.goToParagraph(0);
+        } else if (typeof targetPage === 'number') {
           webReaderRef.current?.goToPage(targetPage);
         }
         return;
@@ -610,8 +530,11 @@ export default function ReaderScreen() {
       }
 
       setChapterContent({ chapterId: chapter.id, text, error });
-      setWebStartPage(targetPage ?? 0);
-      setWebStartRatio(0);
+      // 滚动模式用比例定位：下一章从章首开始，上一章停在章末
+      setWebStartPage(
+        targetPage === 'last' ? 'last' : typeof targetPage === 'number' ? targetPage : 0,
+      );
+      setWebStartRatio(targetPage === 'last' ? 1 : 0);
       scrollPercentRef.current = 0;
       setScrollPercent(0);
       chapterIndexRef.current = next;
@@ -636,33 +559,22 @@ export default function ReaderScreen() {
     ],
   );
 
-  /** 滚动模式：到底后继续上拉切下一章，到顶后继续下拉切上一章 */
-  const handleScrollEndDrag = useCallback(
-    (event: NativeSyntheticEvent<NativeScrollEvent>) => {
-      const { contentOffset, contentSize, layoutMeasurement, velocity } = event.nativeEvent;
-      const max = contentSize.height - layoutMeasurement.height;
-      const current = sessionRef.current;
-      const index = chapterIndexRef.current;
+  /** 滚动模式：Web 回传的进度与视口顶部段落 */
+  const handleWebScroll = useCallback((info: WebScrollInfo) => {
+    scrollRatioRef.current = info.ratio;
 
-      if (!current || max <= 0) {
-        return;
-      }
+    if (info.startBlock >= 0) {
+      scrollStartBlockRef.current = info.startBlock;
+    }
 
-      const atBottom = contentOffset.y >= max - 2;
-      const atTop = contentOffset.y <= 2;
-      const velocityY = velocity?.y ?? 0;
+    const percent = Math.min(100, Math.round((info.ratio * 100) / 5) * 5);
 
-      if (atBottom && velocityY > 0.15 && index < current.chapters.length - 1) {
-        void goToChapter(index + 1, 0);
-        return;
-      }
+    if (percent !== scrollPercentRef.current) {
+      scrollPercentRef.current = percent;
+      setScrollPercent(percent);
+    }
+  }, []);
 
-      if (atTop && velocityY < -0.15 && index > 0) {
-        void goToChapter(index - 1, 0);
-      }
-    },
-    [goToChapter],
-  );
   const handleWebLayout = useCallback(
     (info: ReaderLayoutInfo) => {
       setWebLayout(info);
@@ -846,18 +758,7 @@ export default function ReaderScreen() {
         setWebStartRatio(0);
       } else {
         setWebStartPage(0);
-        setWebStartRatio(0);
-        pendingScrollRatioRef.current = restoreRatio;
-
-        if (scrollRestoreTimerRef.current !== null) {
-          clearTimeout(scrollRestoreTimerRef.current);
-        }
-
-        // 新正文高度恰好没变时不会触发尺寸回调，超时后清掉待恢复位置
-        scrollRestoreTimerRef.current = setTimeout(() => {
-          pendingScrollRatioRef.current = null;
-          scrollRestoreTimerRef.current = null;
-        }, 1500);
+        setWebStartRatio(restoreRatio);
       }
 
       setChapterContent({ chapterId: chapter.id, text, error: null });
@@ -980,39 +881,6 @@ export default function ReaderScreen() {
     setChromeVisible((visible) => !visible);
   }, []);
 
-  const handleScroll = useCallback((event: NativeSyntheticEvent<NativeScrollEvent>) => {
-    const { contentOffset, contentSize, layoutMeasurement } = event.nativeEvent;
-    const max = contentSize.height - layoutMeasurement.height;
-    const ratio = max > 0 ? clamp(contentOffset.y / max, 0, 1) : 0;
-
-    scrollRatioRef.current = ratio;
-    scrollOffsetRef.current = contentOffset.y;
-
-    const percent = Math.min(100, Math.round((ratio * 100) / 5) * 5);
-
-    if (percent !== scrollPercentRef.current) {
-      scrollPercentRef.current = percent;
-      setScrollPercent(percent);
-    }
-  }, []);
-
-  /** 刷新后新正文排版完成时，把滚动位置恢复到刷新前的比例 */
-  const handleContentSizeChange = useCallback((_width: number, height: number) => {
-    if (scrollRestoreTimerRef.current !== null) {
-      clearTimeout(scrollRestoreTimerRef.current);
-      scrollRestoreTimerRef.current = null;
-    }
-
-    const ratio = pendingScrollRatioRef.current;
-
-    if (ratio === null) {
-      return;
-    }
-
-    pendingScrollRatioRef.current = null;
-    scrollRef.current?.scrollTo({ y: ratio * height, animated: false });
-  }, []);
-
   const startTts = useCallback(() => {
     if (ttsParagraphs.length === 0) {
       return;
@@ -1020,38 +888,16 @@ export default function ReaderScreen() {
 
     setChromeVisible(true);
 
-    if (isPaged) {
-      const queue = buildSpeechQueue(webLayout.startBlock, webLayout.startOffset);
+    const queue = isPaged
+      ? buildSpeechQueue(webLayout.startBlock, webLayout.startOffset)
+      : buildSpeechQueue(scrollStartBlockRef.current, 0);
 
-      if (queue && queue.length > 0) {
-        void startSpeech(queue, 0);
-        return;
-      }
+    if (queue && queue.length > 0) {
+      void startSpeech(queue, 0);
+      return;
     }
 
-    let fromIndex = 0;
-
-    if (!isPaged) {
-      // 滚动模式从视口顶部所在的段落开始
-      const offsetY = scrollOffsetRef.current;
-
-      ttsParagraphs.forEach((paragraph, index) => {
-        if (typeof paragraph.blockIndex !== 'number') {
-          return;
-        }
-
-        const paragraphOffset = paragraphOffsetsRef.current[paragraph.blockIndex];
-
-        if (
-          typeof paragraphOffset === 'number' &&
-          paragraphBaseOffsetRef.current + paragraphOffset <= offsetY + 24
-        ) {
-          fromIndex = index;
-        }
-      });
-    }
-
-    void startSpeech(ttsParagraphs, fromIndex);
+    void startSpeech(ttsParagraphs, 0);
   }, [
     buildSpeechQueue,
     isPaged,
@@ -1296,16 +1142,15 @@ export default function ReaderScreen() {
     <View style={[styles.root, { backgroundColor: palette.background }]}>
       <StatusBar hidden />
 
-      {isPaged ? (
-        <View
-          style={[
-            styles.pageHost,
-            {
-              top: insets.top + PAGE_EDGE_GAP,
-              bottom: insets.bottom + PAGE_EDGE_GAP,
-            },
-          ]}
-        >
+      <View
+        style={[
+          styles.pageHost,
+          {
+            top: insets.top + PAGE_EDGE_GAP,
+            bottom: insets.bottom + PAGE_EDGE_GAP,
+          },
+        ]}
+      >
           {formatted ? (
             <View style={styles.pagedBody}>
               <View style={{ paddingHorizontal: paddingHorizontal }}>
@@ -1313,7 +1158,7 @@ export default function ReaderScreen() {
                   position="top"
                   chapterLabel={chapterLabel}
                   chapterTitle={currentChapter?.title ?? ''}
-                  bottomLeft={pagedBottom}
+                  bottomLeft={isPaged ? pagedBottom : scrollBottom}
                   palette={palette}
                 />
               </View>
@@ -1331,8 +1176,9 @@ export default function ReaderScreen() {
                 paragraphSpacing={Math.round(fontSize * paragraphSpacing)}
                 fontFamily={fontFamilyValue ?? 'sans-serif'}
                 palette={palette}
-                mode={pageTurnMode}
+                mode={readerMode}
                 onLayoutInfo={handleWebLayout}
+                onScrollInfo={handleWebScroll}
                 onBoundary={handleWebBoundary}
                 onToggleChrome={toggleChrome}
                 onOpenReview={setReviewUrl}
@@ -1360,7 +1206,7 @@ export default function ReaderScreen() {
                   position="bottom"
                   chapterLabel={chapterLabel}
                   chapterTitle={currentChapter?.title ?? ''}
-                  bottomLeft={pagedBottom}
+                  bottomLeft={isPaged ? pagedBottom : scrollBottom}
                   palette={palette}
                 />
               </View>
@@ -1384,204 +1230,6 @@ export default function ReaderScreen() {
             </View>
           )}
         </View>
-      ) : (
-        <View
-          style={[
-            styles.scrollBody,
-            {
-              paddingTop: insets.top + PAGE_EDGE_GAP,
-              paddingBottom: insets.bottom + PAGE_EDGE_GAP,
-            },
-          ]}
-        >
-          <View style={{ paddingHorizontal: paddingHorizontal }}>
-            <ReaderPageStatus
-              position="top"
-              chapterLabel={chapterLabel}
-              chapterTitle={currentChapter?.title ?? ''}
-              bottomLeft={scrollBottom}
-              palette={palette}
-            />
-          </View>
-
-          <ScrollView
-            ref={scrollRef}
-            style={styles.scroll}
-            contentContainerStyle={{ paddingHorizontal }}
-            showsVerticalScrollIndicator={false}
-            scrollEventThrottle={64}
-            onScroll={handleScroll}
-            onScrollEndDrag={handleScrollEndDrag}
-            onContentSizeChange={handleContentSizeChange}
-          >
-            <Pressable onPress={toggleChrome}>
-            {formatted ? (
-              <View>
-                <AppText
-                  style={{
-                    color: palette.text,
-                    fontSize: fontSize + 4,
-                    lineHeight: (fontSize + 4) * lineHeight,
-                    fontWeight: '600',
-                    fontFamily: fontFamilyValue,
-                  }}
-                >
-                  {formatted.title}
-                </AppText>
-
-                {formatted.blocks.some((block) => block.bubbles.length > 0) ? (
-                  <View
-                    style={{ marginTop: theme.spacing.lg }}
-                    onLayout={(event) => {
-                      paragraphBaseOffsetRef.current = event.nativeEvent.layout.y;
-                    }}
-                  >
-                    {formatted.blocks.map((block, blockIndex) => {
-                      const highlighted = activeTtsBlockIndex === blockIndex;
-                      const { indent, body } = splitParagraphIndent(block.text);
-
-                      return (
-                        <View
-                          key={`${blockIndex}-${block.bubbles.length}`}
-                          onLayout={(event) => {
-                            paragraphOffsetsRef.current[blockIndex] =
-                              event.nativeEvent.layout.y;
-                          }}
-                          style={
-                            blockIndex === 0 ? undefined : { marginTop: theme.spacing.xs }
-                          }
-                        >
-                          <View
-                            style={{
-                              flexDirection: 'row',
-                              flexWrap: 'wrap',
-                              alignItems: 'flex-end',
-                            }}
-                          >
-                            {block.text ? (
-                              <AppText
-                                style={{
-                                  color: palette.text,
-                                  fontSize,
-                                  lineHeight: fontSize * lineHeight,
-                                  fontFamily: fontFamilyValue,
-                                  flexShrink: 1,
-                                }}
-                              >
-                                {indent}
-                                <Text
-                                  style={
-                                    highlighted
-                                      ? {
-                                          color: theme.colors.accent,
-                                          backgroundColor: TTS_HIGHLIGHT,
-                                          borderRadius: 3,
-                                        }
-                                      : undefined
-                                  }
-                                >
-                                  {body}
-                                </Text>
-                              </AppText>
-                            ) : null}
-
-                            {block.bubbles.map((bubble, bubbleIndex) => (
-                              <ReaderBubble
-                                key={`${bubbleIndex}-${bubble.url}`}
-                                bubble={bubble}
-                                fontSize={fontSize}
-                                lineHeight={fontSize * lineHeight}
-                                palette={palette}
-                                onOpen={setReviewUrl}
-                              />
-                            ))}
-                          </View>
-                        </View>
-                      );
-                    })}
-                  </View>
-                ) : (
-                  <View
-                    style={{ marginTop: theme.spacing.lg }}
-                    onLayout={(event) => {
-                      paragraphBaseOffsetRef.current = event.nativeEvent.layout.y;
-                    }}
-                  >
-                    {formatted.blocks.map((block, blockIndex) => {
-                      const highlighted = activeTtsBlockIndex === blockIndex;
-                      const { indent, body } = splitParagraphIndent(block.text);
-
-                      return (
-                        <View
-                          key={`${blockIndex}`}
-                          onLayout={(event) => {
-                            paragraphOffsetsRef.current[blockIndex] =
-                              event.nativeEvent.layout.y;
-                          }}
-                        >
-                          <AppText
-                            style={{
-                              color: palette.text,
-                              fontSize,
-                              lineHeight: fontSize * lineHeight,
-                              fontFamily: fontFamilyValue,
-                              alignSelf: 'flex-start',
-                              maxWidth: '100%',
-                            }}
-                          >
-                            {indent}
-                            <Text
-                              style={
-                                highlighted
-                                  ? {
-                                      color: theme.colors.accent,
-                                      backgroundColor: TTS_HIGHLIGHT,
-                                      borderRadius: 3,
-                                    }
-                                  : undefined
-                              }
-                            >
-                              {body}
-                            </Text>
-                          </AppText>
-                        </View>
-                      );
-                    })}
-                  </View>
-                )}
-              </View>
-            ) : contentError ? (
-              <View style={[styles.centered, { paddingVertical: theme.spacing.huge }]}>
-                <AppText style={{ color: palette.mutedText, textAlign: 'center' }}>
-                  {contentError}
-                </AppText>
-                <Pressable
-                  onPress={reloadContent}
-                  hitSlop={8}
-                  style={{ marginTop: theme.spacing.lg }}
-                >
-                  <RotateCcw size={20} color={palette.mutedText} />
-                </Pressable>
-              </View>
-            ) : (
-              <View style={[styles.centered, { paddingVertical: theme.spacing.huge }]}>
-                <ActivityIndicator color={palette.mutedText} />
-              </View>
-            )}
-            </Pressable>
-          </ScrollView>
-
-          <View style={{ paddingHorizontal: paddingHorizontal }}>
-            <ReaderPageStatus
-              position="bottom"
-              chapterLabel={chapterLabel}
-              chapterTitle={currentChapter?.title ?? ''}
-              bottomLeft={scrollBottom}
-              palette={palette}
-            />
-          </View>
-        </View>
-      )}
 
       <ReviewSheet url={reviewUrl} onClose={() => setReviewUrl(null)} />
 
@@ -2100,18 +1748,12 @@ const styles = StyleSheet.create({
   root: {
     flex: 1,
   },
-  scroll: {
-    flex: 1,
-  },
   pageHost: {
     position: 'absolute',
     left: 0,
     right: 0,
   },
   pagedBody: {
-    flex: 1,
-  },
-  scrollBody: {
     flex: 1,
   },
   centered: {

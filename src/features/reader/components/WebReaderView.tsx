@@ -23,7 +23,7 @@ import type { ReaderPalette } from '@/theme/readerTheme';
 import { buildBlocksHtml, measureBlocksTextLength } from '../web/buildBlocksHtml';
 import { READER_DOCUMENT } from '../web/readerDocument';
 
-export type WebPageTurnMode = 'slide' | 'cover' | 'simulation';
+export type WebPageTurnMode = 'slide' | 'cover' | 'simulation' | 'scroll';
 
 export interface ReaderLayoutInfo {
   total: number;
@@ -34,6 +34,15 @@ export interface ReaderLayoutInfo {
   startOffset: number;
   /** 用户手动翻页（不是朗读/程序定位） */
   user: boolean;
+}
+
+export interface WebScrollInfo {
+  /** 本章滚动比例，0~1 */
+  ratio: number;
+  /** 视口顶部所在段落的 block 下标，-1 表示没有正文 */
+  startBlock: number;
+  atTop: boolean;
+  atBottom: boolean;
 }
 
 interface ReaderWebStyle {
@@ -78,6 +87,8 @@ interface WebReaderViewProps {
   mode: WebPageTurnMode;
   onLayoutInfo: (info: ReaderLayoutInfo) => void;
   onBoundary: (direction: 1 | -1) => void;
+  /** 滚动模式下的进度与视口位置 */
+  onScrollInfo?: (info: WebScrollInfo) => void;
   onToggleChrome: () => void;
   onOpenReview: (url: string) => void;
   onReady?: () => void;
@@ -105,6 +116,7 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
     mode,
     onLayoutInfo,
     onBoundary,
+    onScrollInfo,
     onToggleChrome,
     onOpenReview,
     onReady,
@@ -117,7 +129,9 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
 
   const html = useMemo(() => buildBlocksHtml(title, blocks), [blocks, title]);
   const textLength = useMemo(() => measureBlocksTextLength(blocks), [blocks]);
-  const contentKey = `${chapterKey}|${String(startPage)}|${startRatio.toFixed(3)}`;
+  // 分页内部切换翻页动画不需要重新注入正文，只有分页/滚动切换才算换布局
+  const layoutMode = mode === 'scroll' ? 'scroll' : 'paged';
+  const contentKey = `${chapterKey}|${String(startPage)}|${startRatio.toFixed(3)}|${layoutMode}`;
 
   const style = useMemo<ReaderWebStyle>(
     () => ({
@@ -146,15 +160,30 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
     ],
   );
 
-  const contentRef = useRef({ html, textLength, startPage, startRatio, key: contentKey });
+  const contentRef = useRef({
+    html,
+    textLength,
+    startPage,
+    startRatio,
+    key: contentKey,
+    mode,
+    layout: layoutMode,
+  });
   const styleRef = useRef(style);
-  const modeRef = useRef(mode);
+  const sentLayoutRef = useRef<string | null>(null);
 
   useEffect(() => {
-    contentRef.current = { html, textLength, startPage, startRatio, key: contentKey };
+    contentRef.current = {
+      html,
+      textLength,
+      startPage,
+      startRatio,
+      key: contentKey,
+      mode,
+      layout: layoutMode,
+    };
     styleRef.current = style;
-    modeRef.current = mode;
-  }, [contentKey, html, mode, startPage, startRatio, style, textLength]);
+  }, [contentKey, html, layoutMode, mode, startPage, startRatio, style, textLength]);
 
   const inject = useCallback((script: string) => {
     webRef.current?.injectJavaScript(script);
@@ -210,6 +239,7 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
     }
 
     const current = contentRef.current;
+    const layoutChanged = sentLayoutRef.current !== null && sentLayoutRef.current !== current.layout;
 
     inject(
       `window.__reader.setContent(${toScriptArgument({
@@ -219,10 +249,12 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
         ratio: current.startRatio,
         animateIn: true,
         style: styleRef.current,
-        mode: modeRef.current,
+        mode: current.mode,
+        layoutChanged: layoutChanged,
       })}); true;`,
     );
 
+    sentLayoutRef.current = current.layout;
     sentContentRef.current = current.key;
   }, [inject]);
 
@@ -290,6 +322,16 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
         return;
       }
 
+      if (type === 'scroll') {
+        onScrollInfo?.({
+          ratio: typeof payload.ratio === 'number' ? payload.ratio : 0,
+          startBlock: typeof payload.startBlock === 'number' ? payload.startBlock : -1,
+          atTop: payload.atTop === true,
+          atBottom: payload.atBottom === true,
+        });
+        return;
+      }
+
       if (type === 'chrome') {
         onToggleChrome();
         return;
@@ -299,7 +341,7 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
         onOpenReview(payload.url);
       }
     },
-    [onBoundary, onLayoutInfo, onOpenReview, onReady, onToggleChrome, sendContent],
+    [onBoundary, onLayoutInfo, onOpenReview, onReady, onScrollInfo, onToggleChrome, sendContent],
   );
 
   const source = useMemo(
@@ -314,7 +356,7 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
         source={source}
         originWhitelist={['*']}
         onMessage={handleMessage}
-        scrollEnabled={false}
+        scrollEnabled={mode === 'scroll'}
         bounces={false}
         overScrollMode="never"
         showsHorizontalScrollIndicator={false}

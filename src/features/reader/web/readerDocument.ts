@@ -143,6 +143,49 @@ body {
   border-radius: 3px;
   color: var(--muted);
 }
+/* 本章说：书源标记为 FULL，独占整行、按正文宽度等比铺满 */
+.bubble-full {
+  display: block;
+  width: 100%;
+  height: auto;
+  margin: 4px 0 0;
+}
+.bubble-full svg,
+.bubble-full img {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+/* 滚动模式：整章单列纵向滚动，由 #stage 作为滚动容器 */
+#stage.scroll-mode {
+  overflow-x: hidden;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+  touch-action: pan-y;
+}
+#stage.scroll-mode #base {
+  position: static;
+  height: auto;
+  overflow: visible;
+}
+#stage.scroll-mode #track {
+  height: auto;
+  column-width: auto;
+  -webkit-column-width: auto;
+  column-count: 1;
+  column-gap: 0;
+  -webkit-column-gap: 0;
+  column-fill: auto;
+  -webkit-column-fill: auto;
+  transform: none;
+  padding-bottom: 36px;
+  will-change: auto;
+}
+#stage.scroll-mode #leaf,
+#stage.scroll-mode #turn {
+  display: none;
+}
 .track-end {
   width: 1px;
   height: 1px;
@@ -254,7 +297,17 @@ body {
     horizontal: false,
     moved: false,
     animating: false,
-    ignoreTouch: false
+    ignoreTouch: false,
+    layout: 'paged',
+    scrollRatio: 0,
+    pendingRatio: null,
+    scrollScheduled: false,
+    boundaryFired: false,
+    edgeY: null,
+    scrollStart: -1,
+    ignoreScrollTouch: false,
+    pinRatio: null,
+    pinUntil: 0
   };
 
   function post(payload) {
@@ -369,6 +422,127 @@ body {
     }
 
     return Math.max(1, Math.ceil(track.scrollWidth / state.width - 0.0005));
+  }
+
+  function isScrollLayout() {
+    return state.layout === 'scroll';
+  }
+
+  function scrollMetrics() {
+    var max = Math.max(0, stage.scrollHeight - stage.clientHeight);
+    var top = stage.scrollTop;
+
+    return {
+      max: max,
+      top: top,
+      ratio: max > 0 ? clamp(top / max, 0, 1) : 0
+    };
+  }
+
+  /** 滚动模式下视口顶部所在的段落，用于朗读起点 */
+  function scrollStartInfo() {
+    if (!isScrollLayout()) {
+      return -1;
+    }
+
+    var nodes = track.querySelectorAll('.para[data-block-index]');
+    var stageTop = stage.getBoundingClientRect().top;
+
+    for (var i = 0; i < nodes.length; i++) {
+      var rect = nodes[i].getBoundingClientRect();
+
+      if (rect.bottom > stageTop + 1) {
+        return parseInt(nodes[i].getAttribute('data-block-index'), 10);
+      }
+    }
+
+    return -1;
+  }
+
+  function notifyScroll() {
+    var metrics = scrollMetrics();
+    state.scrollRatio = metrics.ratio;
+
+    post({
+      type: 'scroll',
+      ratio: metrics.ratio,
+      startBlock: state.scrollStart,
+      atTop: metrics.top <= 1,
+      atBottom: metrics.max > 0 && metrics.top >= metrics.max - 1
+    });
+  }
+
+  var scrollStartTimer = null;
+
+  /**
+   * 视口顶部段落的计算要遍历所有段落，
+   * 滚动结束后再算一次，避免长章节每一帧都做 DOM 测量。
+   */
+  function scheduleScrollStartInfo() {
+    if (scrollStartTimer) {
+      clearTimeout(scrollStartTimer);
+    }
+
+    scrollStartTimer = setTimeout(function () {
+      scrollStartTimer = null;
+
+      if (!isScrollLayout()) {
+        return;
+      }
+
+      state.scrollStart = scrollStartInfo();
+      notifyScroll();
+    }, 160);
+  }
+
+  function scheduleScrollNotify() {
+    if (state.scrollScheduled) {
+      return;
+    }
+
+    state.scrollScheduled = true;
+    requestAnimationFrame(function () {
+      state.scrollScheduled = false;
+
+      if (isScrollLayout()) {
+        notifyScroll();
+      }
+    });
+  }
+
+  function scrollToRatio(ratio, animate) {
+    var metrics = scrollMetrics();
+    var top = clamp(ratio, 0, 1) * metrics.max;
+    state.scrollRatio = clamp(ratio, 0, 1);
+
+    if (animate && stage.scrollTo) {
+      stage.scrollTo({ top: top, behavior: 'smooth' });
+      return;
+    }
+
+    stage.scrollTop = top;
+  }
+
+  /** 切换分页 / 滚动两套布局，DOM 结构不变，只换 CSS 与滚动容器 */
+  function applyLayout(layout) {
+    state.layout = layout;
+    state.pinRatio = null;
+    stage.style.overflowY = '';
+    stage.classList.toggle('scroll-mode', layout === 'scroll');
+
+    if (layout === 'scroll') {
+      track.style.transition = 'none';
+      track.style.transform = 'none';
+      leaf.style.display = 'none';
+      hideTurn();
+      state.page = 0;
+      state.ignoreTouch = false;
+      state.boundaryFired = false;
+      return;
+    }
+
+    stage.scrollTop = 0;
+    state.scrollRatio = 0;
   }
 
   function setShadow(direction, progress) {
@@ -598,6 +772,49 @@ body {
   function layout(keepPage) {
     measure();
 
+    if (isScrollLayout()) {
+      state.total = 1;
+      state.page = 0;
+      state.animating = false;
+
+      var targetRatio =
+        typeof state.pendingRatio === 'number'
+          ? state.pendingRatio
+          : keepPage
+            ? state.scrollRatio
+            : 0;
+
+      state.pendingRatio = null;
+
+      if (keepPage) {
+        scrollToRatio(targetRatio, false);
+      } else {
+        // 新正文刚注入：上一章的惯性滚动还在原生滚动层里，
+        // 先隐藏滚动一帧停住它，恢复后再定位；
+        // 之后几百毫秒内由 scroll 监听把位置钉在目标上，直到用户触摸
+        state.pinRatio = targetRatio;
+        state.pinUntil = Date.now() + 600;
+        stage.style.overflowY = 'hidden';
+
+        requestAnimationFrame(function () {
+          stage.style.overflowY = '';
+          scrollToRatio(targetRatio, false);
+        });
+      }
+
+      state.scrollStart = scrollStartInfo();
+      notifyScroll();
+
+      post({
+        type: 'layout',
+        total: 1,
+        page: 0,
+        startBlock: state.scrollStart,
+        startOffset: 0
+      });
+      return;
+    }
+
     var width = Math.max(measureColumns() * state.width, track.scrollWidth, state.width);
     state.total = Math.max(1, Math.round(width / state.width));
     state.page = keepPage ? clamp(state.page, 0, state.total - 1) : 0;
@@ -619,12 +836,6 @@ body {
       return;
     }
 
-    if (state.animating) {
-      state.ignoreTouch = true;
-      return;
-    }
-
-    state.ignoreTouch = false;
     state.startX = event.touches[0].clientX;
     state.startY = event.touches[0].clientY;
     state.startTime = Date.now();
@@ -632,6 +843,22 @@ body {
     state.moved = false;
     state.drag = 0;
     state.rawDrag = 0;
+
+    if (isScrollLayout()) {
+      state.boundaryFired = false;
+      state.edgeY = null;
+      state.ignoreScrollTouch = false;
+      // 用户主动开始滚动后不再钉住换章时的位置
+      state.pinRatio = null;
+      return;
+    }
+
+    if (state.animating) {
+      state.ignoreTouch = true;
+      return;
+    }
+
+    state.ignoreTouch = false;
   }
 
   function onTouchMove(event) {
@@ -644,6 +871,42 @@ body {
 
     if (Math.abs(dx) > 10 || Math.abs(dy) > 10) {
       state.moved = true;
+    }
+
+    // 滚动模式：原生滚动交给浏览器，只在顶/底继续拖动时切章
+    if (isScrollLayout()) {
+      // 切章后手指还没抬起时忽略后续拖动，避免连续触发边界
+      if (state.ignoreScrollTouch || state.boundaryFired) {
+        return;
+      }
+
+      var point = event.touches[0];
+      var metrics = scrollMetrics();
+
+      if (metrics.top <= 1) {
+        if (state.edgeY === null) {
+          state.edgeY = point.clientY;
+        } else if (point.clientY - state.edgeY > 60) {
+          state.boundaryFired = true;
+          event.preventDefault();
+          post({ type: 'boundary', direction: -1 });
+        }
+        return;
+      }
+
+      if (metrics.max > 0 && metrics.top >= metrics.max - 1) {
+        if (state.edgeY === null) {
+          state.edgeY = point.clientY;
+        } else if (state.edgeY - point.clientY > 60) {
+          state.boundaryFired = true;
+          event.preventDefault();
+          post({ type: 'boundary', direction: 1 });
+        }
+        return;
+      }
+
+      state.edgeY = null;
+      return;
     }
 
     if (!state.horizontal) {
@@ -696,6 +959,15 @@ body {
       return;
     }
 
+    if (isScrollLayout()) {
+      if (state.moved || Date.now() - state.startTime >= 360) {
+        return;
+      }
+
+      post({ type: 'chrome' });
+      return;
+    }
+
     var dx = state.rawDrag;
     var elapsed = Math.max(1, Date.now() - state.startTime);
     var velocity = dx / elapsed;
@@ -743,6 +1015,31 @@ body {
     }
   }
 
+  stage.addEventListener(
+    'scroll',
+    function () {
+      if (!isScrollLayout()) {
+        return;
+      }
+
+      // 换章后几百毫秒内把滚动位置钉在目标比例，抵消残留惯性
+      if (state.pinRatio !== null) {
+        var metrics = scrollMetrics();
+        var target = clamp(state.pinRatio, 0, 1) * metrics.max;
+
+        if (Date.now() > state.pinUntil) {
+          state.pinRatio = null;
+        } else if (Math.abs(metrics.top - target) > 1) {
+          stage.scrollTop = target;
+        }
+      }
+
+      scheduleScrollNotify();
+      scheduleScrollStartInfo();
+    },
+    { passive: true }
+  );
+
   stage.addEventListener('touchstart', onTouchStart, { passive: true });
   stage.addEventListener('touchmove', onTouchMove, { passive: false });
   stage.addEventListener('touchend', onTouchEnd, { passive: true });
@@ -779,20 +1076,55 @@ body {
       if (payload.mode) {
         state.mode = payload.mode;
       }
-    state.textLength = Math.max(1, payload.textLength || 0);
-    track.innerHTML = payload.html + '<div class="track-end"></div>';
-    leafTrack.innerHTML = track.innerHTML;
-    turnTrack.innerHTML = track.innerHTML;
+
+      var nextLayout = payload.mode === 'scroll' ? 'scroll' : 'paged';
+      var layoutChanged = payload.layoutChanged === true && state.layout !== nextLayout;
+      var previousLayout = state.layout;
+      var previousPage = state.page;
+      var previousTotal = state.total;
+      var previousRatio = state.scrollRatio;
+
+      applyLayout(nextLayout);
+
+      state.textLength = Math.max(1, payload.textLength || 0);
+      track.innerHTML = payload.html + '<div class="track-end"></div>';
+      leafTrack.innerHTML = track.innerHTML;
+      turnTrack.innerHTML = track.innerHTML;
       state.page = 0;
+
+      if (nextLayout === 'scroll') {
+        var initialRatio = 0;
+
+        if (layoutChanged && previousLayout !== 'scroll') {
+          // 从分页切到滚动：按当前页起始位置换算
+          initialRatio = previousTotal > 1 ? previousPage / previousTotal : 0;
+        } else if (payload.startPage === 'last') {
+          initialRatio = 1;
+        } else if (typeof payload.ratio === 'number' && payload.ratio > 0) {
+          initialRatio = clamp(payload.ratio, 0, 1);
+        }
+
+        // 切章后手指可能还按在屏幕上，忽略这一次触摸直到重新开始
+        state.ignoreScrollTouch = true;
+        state.edgeY = null;
+        state.pendingRatio = initialRatio;
+        layout(false);
+        post({ type: 'ready' });
+        return;
+      }
+
       measure();
       layout(false);
 
-      if (typeof payload.startPage === 'number') {
+      if (layoutChanged && previousLayout === 'scroll') {
+        // 从滚动切到分页：按滚动比例定位到相近页
+        goToPage(Math.round(previousRatio * (state.total - 1)), false);
+      } else if (typeof payload.ratio === 'number' && payload.ratio > 0) {
+        goToPage(Math.round(payload.ratio * (state.total - 1)), false);
+      } else if (typeof payload.startPage === 'number') {
         goToPage(payload.startPage, false);
       } else if (payload.startPage === 'last') {
         goToPage(state.total - 1, false);
-      } else if (typeof payload.ratio === 'number' && payload.ratio > 0) {
-        goToPage(Math.round(payload.ratio * (state.total - 1)), false);
       }
 
       if (payload.animateIn) {
@@ -822,6 +1154,19 @@ body {
     },
     setMode: function (mode) {
       state.mode = mode;
+
+      if (mode === 'scroll') {
+        applyLayout('scroll');
+        layout(true);
+        return;
+      }
+
+      if (isScrollLayout()) {
+        applyLayout('paged');
+        layout(true);
+        return;
+      }
+
       settle(state.page);
     },
     goToPage: function (page) {
@@ -830,9 +1175,22 @@ body {
     /** 跳到指定段落的指定字符位置（跨页段落可定位到本页剩余内容） */
     goToParagraph: function (blockIndex, offset) {
       try {
-        var node = track.querySelector(
-          '.para[data-block-index="' + blockIndex + '"] .para-text'
-        );
+        var block = track.querySelector('.para[data-block-index="' + blockIndex + '"]');
+
+        if (!block) {
+          return;
+        }
+
+        if (isScrollLayout()) {
+          var stageRect = stage.getBoundingClientRect();
+          var blockRect = block.getBoundingClientRect();
+          stage.scrollTop = Math.max(0, stage.scrollTop + blockRect.top - stageRect.top - 24);
+          state.scrollStart = blockIndex;
+          scheduleScrollNotify();
+          return;
+        }
+
+        var node = block.querySelector('.para-text');
 
         if (!node || !node.firstChild) {
           return;
@@ -855,7 +1213,7 @@ body {
 
         goToPage(page, false);
       } catch (error) {
-        // 定位失败时保持当前页
+        // 定位失败时保持当前位置
       }
     },
     /**
@@ -894,6 +1252,15 @@ body {
           var len = node.textContent ? node.textContent.length : 0;
 
           if (charIndex < acc + len && node.firstChild) {
+            if (isScrollLayout()) {
+              var block = node.parentNode;
+              var stageRect = stage.getBoundingClientRect();
+              var blockRect = block.getBoundingClientRect();
+              stage.scrollTop = Math.max(0, stage.scrollTop + blockRect.top - stageRect.top - 24);
+              scheduleScrollNotify();
+              return;
+            }
+
             var offset = Math.max(0, Math.min(len - 1, charIndex - acc));
             var range = document.createRange();
             range.setStart(node.firstChild, offset);
@@ -910,7 +1277,7 @@ body {
           acc += len;
         }
       } catch (error) {
-        // 定位失败时保持当前页
+        // 定位失败时保持当前位置
       }
     }
   };
