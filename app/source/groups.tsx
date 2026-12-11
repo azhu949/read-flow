@@ -82,9 +82,21 @@ export default function SourceGroupsScreen() {
   };
 
   const handleCreate = () => {
-    Alert.prompt('新建分组', '输入分组名称', (value) => {
-      void submitCreate(value);
-    });
+    Alert.prompt(
+      '新建分组',
+      '输入分组名称',
+      [
+        { text: '取消', style: 'cancel' },
+        {
+          text: '确定',
+          onPress: (value) => {
+            void submitCreate(value ?? '');
+          },
+        },
+      ],
+      'plain-text',
+      '',
+    );
   };
 
   const submitRename = async (group: BookSourceGroup, value: string) => {
@@ -106,9 +118,15 @@ export default function SourceGroupsScreen() {
     Alert.prompt(
       '重命名分组',
       '输入新的分组名称',
-      (value) => {
-        void submitRename(group, value);
-      },
+      [
+        { text: '取消', style: 'cancel' },
+        {
+          text: '确定',
+          onPress: (value) => {
+            void submitRename(group, value ?? '');
+          },
+        },
+      ],
       'plain-text',
       group.name,
     );

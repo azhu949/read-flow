@@ -202,6 +202,32 @@ export function createBookRepository(db: SqlDatabase): BookRepository {
       ]);
     },
 
+    async updateGroup(
+      bookIds: string[],
+      groupId: string | null,
+      updatedAt: number,
+    ): Promise<number> {
+      if (bookIds.length === 0) {
+        return 0;
+      }
+
+      const ids = Array.from(new Set(bookIds));
+      let changes = 0;
+
+      for (let index = 0; index < ids.length; index += 200) {
+        const chunk = ids.slice(index, index + 200);
+        const placeholders = chunk.map(() => '?').join(', ');
+        const result = await db.runAsync(
+          `UPDATE books SET group_id = ?, updated_at = ? WHERE id IN (${placeholders})`,
+          [groupId, updatedAt, ...chunk],
+        );
+
+        changes += result.changes;
+      }
+
+      return changes;
+    },
+
     async touchRead(bookId: string, at: number): Promise<void> {
       // 完结与弃书是用户手动标记，阅读时保留；只有未读状态自动转为在读
       await db.runAsync(

@@ -63,6 +63,8 @@ export interface BookRepository {
   updateInfo(bookId: string, info: BookInfoPatch, updatedAt: number): Promise<void>;
   /** 只更新阅读状态，不改变最近阅读时间 */
   updateStatus(bookId: string, status: BookStatus, updatedAt: number): Promise<void>;
+  /** 批量把书籍移动到分组，groupId 传 null 表示移回未分组 */
+  updateGroup(bookIds: string[], groupId: string | null, updatedAt: number): Promise<number>;
   /** 记录一次阅读：更新最近阅读时间，未读的书标记为在读 */
   touchRead(bookId: string, at: number): Promise<void>;
   remove(id: string): Promise<void>;

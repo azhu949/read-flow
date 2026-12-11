@@ -1,6 +1,7 @@
 import * as DocumentPicker from 'expo-document-picker';
 import { useRouter } from 'expo-router';
 import {
+  FolderInput,
   LibraryBig,
   ListChecks,
   RefreshCw,
@@ -33,6 +34,7 @@ import { SegmentedControl } from '@/components/ui/SegmentedControl';
 import { BookGridItem } from '@/features/bookshelf/components/BookGridItem';
 import { BookListItem } from '@/features/bookshelf/components/BookListItem';
 import { useBookshelfData } from '@/features/bookshelf/hooks/useBookshelfData';
+import { moveBooksToGroup } from '@/services/bookGroups';
 import { deleteBooks } from '@/services/bookshelf';
 import { importEpubFile } from '@/services/epubImport';
 import { checkBookshelfUpdates } from '@/services/onlineBook';
@@ -83,6 +85,8 @@ export default function BookshelfScreen() {
   const [selecting, setSelecting] = useState(false);
   const [selectedIds, setSelectedIds] = useState<ReadonlySet<string>>(() => new Set());
   const [removing, setRemoving] = useState(false);
+  const [moving, setMoving] = useState(false);
+  const [moveSheetOpen, setMoveSheetOpen] = useState(false);
   const [checkingUpdates, setCheckingUpdates] = useState(false);
   const [updateProgress, setUpdateProgress] = useState({ done: 0, total: 0 });
 
@@ -103,6 +107,14 @@ export default function BookshelfScreen() {
   const groupOptions = useMemo(
     () => [
       { value: BOOKSHELF_GROUP_ALL, label: '全部' },
+      ...groups.map((group) => ({ value: group.id, label: group.name })),
+    ],
+    [groups],
+  );
+
+  /** 批量移动分组的选择项，未分组排在最前 */
+  const groupSelectOptions = useMemo(
+    () => [
       { value: BOOKSHELF_GROUP_UNGROUPED, label: '未分组' },
       ...groups.map((group) => ({ value: group.id, label: group.name })),
     ],
@@ -309,6 +321,29 @@ export default function BookshelfScreen() {
     }
   };
 
+  const handleMoveSelected = async (target: string) => {
+    if (moving || selectedBooks.length === 0) {
+      return;
+    }
+
+    const groupId = target === BOOKSHELF_GROUP_UNGROUPED ? null : target;
+    setMoving(true);
+
+    try {
+      await moveBooksToGroup(
+        selectedBooks.map((book) => book.id),
+        groupId,
+      );
+      setSelecting(false);
+      setSelectedIds(new Set());
+      await reload();
+    } catch (error) {
+      Alert.alert('移动失败', getErrorMessage(error));
+    } finally {
+      setMoving(false);
+    }
+  };
+
   return (
     <Screen>
       <View style={[styles.header, { paddingTop: theme.spacing.md }]}>
@@ -395,16 +430,33 @@ export default function BookshelfScreen() {
         contentContainerStyle={{ gap: theme.spacing.sm, paddingVertical: theme.spacing.md }}
         style={{ flexGrow: 0 }}
       >
-        <Chip label="收藏" selected={favoriteOnly} onPress={() => setFavoriteOnly(!favoriteOnly)} />
+        <Chip
+          label="收藏"
+          selected={favoriteOnly}
+          onPress={() => {
+            const next = !favoriteOnly;
+            setFavoriteOnly(next);
+
+            // 收藏与分组共用一组筛选，开启收藏时回到「全部」
+            if (next) {
+              setActiveGroup(BOOKSHELF_GROUP_ALL);
+            }
+          }}
+        />
 
         {groupOptions.map((option) => (
           <Chip
             key={option.value}
             label={option.label}
-            selected={activeGroupId === option.value}
-            onPress={() => setActiveGroup(option.value)}
+            selected={!favoriteOnly && activeGroupId === option.value}
+            onPress={() => {
+              setFavoriteOnly(false);
+              setActiveGroup(option.value);
+            }}
           />
         ))}
+
+        <Chip label="管理分组" onPress={() => router.push('/group/manage')} />
       </ScrollView>
 
       <ScrollView
@@ -519,14 +571,29 @@ export default function BookshelfScreen() {
             },
           ]}
         >
-          <AppButton
-            label={removing ? '正在移出书架' : `移出选中（${selectedCount}）`}
-            variant="danger"
-            icon={Trash2}
-            disabled={removing || selectedCount === 0}
-            onPress={handleRemoveSelected}
-            fullWidth
-          />
+          <View style={[styles.selectionActions, { gap: theme.spacing.sm }]}>
+            <View style={styles.selectionAction}>
+              <AppButton
+                label={moving ? '正在移动' : '移动到分组'}
+                variant="secondary"
+                icon={FolderInput}
+                disabled={removing || moving || selectedCount === 0}
+                onPress={() => setMoveSheetOpen(true)}
+                fullWidth
+              />
+            </View>
+
+            <View style={styles.selectionAction}>
+              <AppButton
+                label={removing ? '正在移出书架' : `移出选中（${selectedCount}）`}
+                variant="danger"
+                icon={Trash2}
+                disabled={removing || moving || selectedCount === 0}
+                onPress={handleRemoveSelected}
+                fullWidth
+              />
+            </View>
+          </View>
         </View>
       ) : null}
 
@@ -537,6 +604,14 @@ export default function BookshelfScreen() {
         value={sortKey}
         onSelect={setSortKey}
         onClose={() => setSortOpen(false)}
+      />
+
+      <ActionSheet<string>
+        visible={moveSheetOpen}
+        title="移动到分组"
+        options={groupSelectOptions}
+        onSelect={(value) => void handleMoveSelected(value)}
+        onClose={() => setMoveSheetOpen(false)}
       />
     </Screen>
   );
@@ -573,5 +648,11 @@ const styles = StyleSheet.create({
   },
   selectionBar: {
     borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  selectionActions: {
+    flexDirection: 'row',
+  },
+  selectionAction: {
+    flex: 1,
   },
 });
