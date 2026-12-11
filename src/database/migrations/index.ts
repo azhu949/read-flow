@@ -1,11 +1,13 @@
-import { initialSchemaMigration } from './001-initial-schema';
-import { bookOriginUrlMigration } from './002-book-origin-url';
+import { initialSchemaMigration } from './initial-schema';
 import type { Migration } from './types';
 
 /**
- * 迁移注册表。新增迁移时按版本号追加到末尾，禁止修改已发布的迁移。
+ * 迁移注册表。
+ *
+ * 开发阶段只保留一条初始迁移；表结构变更时递增 `client.ts` 里的
+ * `DEV_SCHEMA_VERSION`，不追加历史迁移。发布前需要改回逐版本追加的方式。
  */
-export const MIGRATIONS: readonly Migration[] = [initialSchemaMigration, bookOriginUrlMigration];
+export const MIGRATIONS: readonly Migration[] = [initialSchemaMigration];
 
 export function getLatestSchemaVersion(migrations: readonly Migration[] = MIGRATIONS): number {
   return migrations.reduce((latest, migration) => Math.max(latest, migration.version), 0);

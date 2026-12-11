@@ -4,7 +4,15 @@ import { toAppError } from '@/utils/errors';
 import { runMigrations, type MigrationResult } from './migrations/runner';
 import { createExpoSqlDatabase, type SqlDatabase } from './sqlite';
 
-export const DATABASE_NAME = 'readflow.db';
+/**
+ * 开发期数据库结构版本。
+ *
+ * 表结构有破坏性变更时递增：会换用新的数据库文件，旧数据不再加载。
+ * 发布前需要固定该值并改回逐版本追加的迁移方式，否则用户升级会丢失数据。
+ */
+const DEV_SCHEMA_VERSION = 2;
+
+export const DATABASE_NAME = `readflow-v${DEV_SCHEMA_VERSION}.db`;
 
 let databasePromise: Promise<SqlDatabase> | null = null;
 let lastInitResult: DatabaseInitResult | null = null;

@@ -119,6 +119,17 @@ export interface ChapterInput {
   content: string | null;
   /** 在线章节地址，本地书籍为 null */
   url?: string | null;
+  /** 书源目录里的分卷名 */
+  volume?: string | null;
+  /** 书源目录给出的更新时间文本 */
+  chapterUpdatedAt?: string | null;
+}
+
+export interface ChapterCatalogMeta {
+  /** 按章节地址匹配已有章节 */
+  url: string;
+  volume: string | null;
+  chapterUpdatedAt: string | null;
 }
 
 export interface ChapterRepository {
@@ -130,6 +141,10 @@ export interface ChapterRepository {
   replaceChapters(bookId: string, chapters: readonly ChapterInput[]): Promise<number>;
   /** 在现有目录末尾追加章节（保留已有正文缓存），返回新增章节数 */
   appendChapters(bookId: string, chapters: readonly ChapterInput[]): Promise<number>;
+  /** 按章节地址回填分卷与更新时间，返回更新的章节数 */
+  updateCatalogMeta(bookId: string, metas: readonly ChapterCatalogMeta[]): Promise<number>;
+  /** 清除一本书的全部正文缓存，返回清除的章节数 */
+  clearContents(bookId: string): Promise<number>;
   /** 写入单章正文并标记已缓存，用于在线阅读按需加载 */
   saveContent(chapterId: string, content: string): Promise<void>;
 }

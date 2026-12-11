@@ -1,6 +1,6 @@
 import type { Chapter } from '@/domain';
 import type { SqlDatabase } from '../sqlite';
-import type { ChapterInput, ChapterRepository } from './types';
+import type { ChapterInput, ChapterCatalogMeta, ChapterRepository } from './types';
 
 interface ChapterRow {
   id: string;
@@ -8,6 +8,8 @@ interface ChapterRow {
   chapter_index: number;
   title: string;
   url: string | null;
+  volume: string | null;
+  chapter_updated_at: string | null;
   is_cached: number;
   created_at: number;
   updated_at: number;
@@ -20,6 +22,8 @@ function mapChapterRow(row: ChapterRow): Chapter {
     index: row.chapter_index,
     title: row.title,
     url: row.url,
+    volume: row.volume,
+    chapterUpdatedAt: row.chapter_updated_at,
     isCached: row.is_cached === 1,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -33,6 +37,8 @@ async function insertChapter(
     index: number;
     title: string;
     url: string | null;
+    volume: string | null;
+    chapterUpdatedAt: string | null;
     content: string | null;
     now: number;
   },
@@ -41,14 +47,17 @@ async function insertChapter(
 
   await db.runAsync(
     `INSERT INTO chapters (
-      id, book_id, chapter_index, title, url, is_cached, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      id, book_id, chapter_index, title, url, volume, chapter_updated_at,
+      is_cached, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       id,
       input.bookId,
       input.index,
       input.title,
       input.url,
+      input.volume,
+      input.chapterUpdatedAt,
       input.content !== null ? 1 : 0,
       input.now,
       input.now,
@@ -117,6 +126,8 @@ export function createChapterRepository(db: SqlDatabase): ChapterRepository {
             index,
             title: chapter.title,
             url: chapter.url ?? null,
+            volume: chapter.volume ?? null,
+            chapterUpdatedAt: chapter.chapterUpdatedAt ?? null,
             content: chapter.content,
             now,
           });
@@ -155,6 +166,8 @@ export function createChapterRepository(db: SqlDatabase): ChapterRepository {
             index: startIndex + offset,
             title: chapter.title,
             url: chapter.url ?? null,
+            volume: chapter.volume ?? null,
+            chapterUpdatedAt: chapter.chapterUpdatedAt ?? null,
             content: chapter.content,
             now,
           });
@@ -164,6 +177,55 @@ export function createChapterRepository(db: SqlDatabase): ChapterRepository {
       });
 
       return inserted;
+    },
+
+    async updateCatalogMeta(
+      bookId: string,
+      metas: readonly ChapterCatalogMeta[],
+    ): Promise<number> {
+      if (metas.length === 0) {
+        return 0;
+      }
+
+      const now = Date.now();
+      let updated = 0;
+
+      await db.withTransactionAsync(async () => {
+        for (const meta of metas) {
+          const result = await db.runAsync(
+            `UPDATE chapters SET volume = ?, chapter_updated_at = ?, updated_at = ?
+             WHERE book_id = ? AND url = ?`,
+            [meta.volume, meta.chapterUpdatedAt, now, bookId, meta.url],
+          );
+
+          updated += result.changes;
+        }
+      });
+
+      return updated;
+    },
+
+    async clearContents(bookId: string): Promise<number> {
+      let removed = 0;
+
+      await db.withTransactionAsync(async () => {
+        const row = await db.getFirstAsync<{ count: number }>(
+          `SELECT COUNT(*) AS count FROM chapter_contents
+           WHERE chapter_id IN (SELECT id FROM chapters WHERE book_id = ?)`,
+          [bookId],
+        );
+
+        removed = row?.count ?? 0;
+
+        await db.runAsync(
+          `DELETE FROM chapter_contents
+           WHERE chapter_id IN (SELECT id FROM chapters WHERE book_id = ?)`,
+          [bookId],
+        );
+        await db.runAsync('UPDATE chapters SET is_cached = 0 WHERE book_id = ?', [bookId]);
+      });
+
+      return removed;
     },
 
     async saveContent(chapterId: string, content: string): Promise<void> {

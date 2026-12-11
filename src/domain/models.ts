@@ -55,6 +55,10 @@ export const chapterSchema = z.object({
   index: z.number().int().nonnegative(),
   title: z.string().min(1),
   url: z.string().nullable(),
+  /** 书源目录里的分卷名，只用于目录分组 */
+  volume: z.string().nullable(),
+  /** 书源目录给出的更新时间文本，保留原始格式 */
+  chapterUpdatedAt: z.string().nullable(),
   isCached: z.boolean(),
   createdAt: z.number().int().nonnegative(),
   updatedAt: z.number().int().nonnegative(),
