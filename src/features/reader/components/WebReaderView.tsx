@@ -45,6 +45,24 @@ export interface WebScrollInfo {
   atBottom: boolean;
 }
 
+export interface ReaderSearchMatch {
+  block: number;
+  offset: number;
+  excerpt: string;
+}
+
+export interface ReaderSearchInfo {
+  query: string;
+  total: number;
+  /** 当前命中下标，-1 表示没有命中 */
+  index: number;
+  /** 当前命中所在段落，-1 表示没有命中 */
+  block: number;
+  offset: number;
+  /** 命中摘要，最多 100 条，用于本章搜索结果列表 */
+  items: ReaderSearchMatch[];
+}
+
 interface ReaderWebStyle {
   background: string;
   text: string;
@@ -67,6 +85,14 @@ export interface WebReaderHandle {
   highlightParagraph: (blockIndex: number) => void;
   /** 清除朗读高亮 */
   clearTtsHighlight: () => void;
+  /** 在已渲染的本章正文中搜索并定位到第一处命中 */
+  search: (query: string) => void;
+  /** 在当前命中前后切换 */
+  searchNext: (direction: 1 | -1) => void;
+  /** 跳到指定下标的命中 */
+  searchTo: (index: number) => void;
+  /** 清除搜索高亮与命中状态 */
+  clearSearch: () => void;
 }
 
 interface WebReaderViewProps {
@@ -89,6 +115,8 @@ interface WebReaderViewProps {
   onBoundary: (direction: 1 | -1) => void;
   /** 滚动模式下的进度与视口位置 */
   onScrollInfo?: (info: WebScrollInfo) => void;
+  /** 本章搜索的命中数量与当前位置 */
+  onSearchResult?: (info: ReaderSearchInfo) => void;
   onToggleChrome: () => void;
   onOpenReview: (url: string) => void;
   onReady?: () => void;
@@ -117,6 +145,7 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
     onLayoutInfo,
     onBoundary,
     onScrollInfo,
+    onSearchResult,
     onToggleChrome,
     onOpenReview,
     onReady,
@@ -229,6 +258,34 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
 
         inject('window.__reader.setTtsParagraph(-1); true;');
       },
+      search: (query: string) => {
+        if (!readyRef.current) {
+          return;
+        }
+
+        inject(`window.__reader.search(${toScriptArgument(query)}); true;`);
+      },
+      searchNext: (direction: 1 | -1) => {
+        if (!readyRef.current) {
+          return;
+        }
+
+        inject(`window.__reader.searchNext(${direction < 0 ? -1 : 1}); true;`);
+      },
+      searchTo: (index: number) => {
+        if (!readyRef.current) {
+          return;
+        }
+
+        inject(`window.__reader.searchTo(${Math.max(0, Math.round(index))}); true;`);
+      },
+      clearSearch: () => {
+        if (!readyRef.current) {
+          return;
+        }
+
+        inject('window.__reader.clearSearch(); true;');
+      },
     }),
     [inject],
   );
@@ -333,6 +390,30 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
         return;
       }
 
+      if (type === 'search') {
+        const items: ReaderSearchMatch[] = Array.isArray(payload.items)
+          ? payload.items.map((item) => {
+              const record = (item ?? {}) as Record<string, unknown>;
+
+              return {
+                block: typeof record.block === 'number' ? record.block : -1,
+                offset: typeof record.offset === 'number' ? record.offset : 0,
+                excerpt: typeof record.excerpt === 'string' ? record.excerpt : '',
+              };
+            })
+          : [];
+
+        onSearchResult?.({
+          query: typeof payload.query === 'string' ? payload.query : '',
+          total: typeof payload.total === 'number' ? payload.total : 0,
+          index: typeof payload.index === 'number' ? payload.index : -1,
+          block: typeof payload.block === 'number' ? payload.block : -1,
+          offset: typeof payload.offset === 'number' ? payload.offset : 0,
+          items,
+        });
+        return;
+      }
+
       if (type === 'chrome') {
         onToggleChrome();
         return;
@@ -342,7 +423,16 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
         onOpenReview(payload.url);
       }
     },
-    [onBoundary, onLayoutInfo, onOpenReview, onReady, onScrollInfo, onToggleChrome, sendContent],
+    [
+      onBoundary,
+      onLayoutInfo,
+      onOpenReview,
+      onReady,
+      onScrollInfo,
+      onSearchResult,
+      onToggleChrome,
+      sendContent,
+    ],
   );
 
   const source = useMemo(() => ({ html: READER_DOCUMENT, baseUrl: 'https://reader.local/' }), []);

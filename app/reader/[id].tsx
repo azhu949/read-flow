@@ -9,6 +9,7 @@ import {
   Headphones,
   List,
   RotateCcw,
+  Search,
   Star,
   Trash,
   Type,
@@ -23,6 +24,7 @@ import {
   Pressable,
   StatusBar as RNStatusBar,
   StyleSheet,
+  TextInput,
   View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -38,6 +40,7 @@ import { TtsBar } from '@/features/reader/components/TtsBar';
 import {
   WebReaderView,
   type ReaderLayoutInfo,
+  type ReaderSearchInfo,
   type WebPageTurnMode,
   type WebReaderHandle,
   type WebScrollInfo,
@@ -58,6 +61,11 @@ import {
   saveReadingProgress,
   type ReaderSession,
 } from '@/services/reader';
+import {
+  searchCachedChapterContents,
+  type BookSearchResult,
+  type ChapterSearchHit,
+} from '@/services/readerSearch';
 import { useReaderSettingsStore } from '@/stores/readerSettingsStore';
 import { getReaderFontFamily, getReaderPalette, useAppTheme } from '@/theme';
 import type { AsyncStatus } from '@/types';
@@ -156,6 +164,13 @@ export default function ReaderScreen() {
     null,
   );
   const [favoriteBusy, setFavoriteBusy] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchScope, setSearchScope] = useState<'chapter' | 'book'>('chapter');
+  const [searchKeyword, setSearchKeyword] = useState('');
+  const [chapterSearch, setChapterSearch] = useState<ReaderSearchInfo | null>(null);
+  const [bookSearch, setBookSearch] = useState<BookSearchResult | null>(null);
+  const [bookSearching, setBookSearching] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
 
   const webReaderRef = useRef<WebReaderHandle>(null);
   const sessionRef = useRef<ReaderSession | null>(null);
@@ -175,6 +190,10 @@ export default function ReaderScreen() {
   const autoCacheAttemptedRef = useRef<Set<string>>(new Set());
   /** 自动缓存同一时间只跑一个任务 */
   const autoCacheRunningRef = useRef(false);
+  /** 跳章后等待正文注入完成再执行的本章搜索关键词 */
+  const pendingChapterSearchRef = useRef<string | null>(null);
+  /** 全书搜索请求序号，切换关键词时丢弃过期结果 */
+  const bookSearchRequestRef = useRef(0);
 
   useEffect(() => {
     modeRef.current = mode;
@@ -518,6 +537,7 @@ export default function ReaderScreen() {
       const chapter = current.chapters[next];
 
       setCatalogOpen(false);
+      setChapterSearch(null);
 
       if (next === chapterIndexRef.current) {
         if (modeRef.current === 'scroll') {
@@ -632,6 +652,12 @@ export default function ReaderScreen() {
       setWebLayout(info);
       setPageIndex(info.page);
       pageIndexRef.current = info.page;
+
+      // 用户手动翻页时清除点击命中留下的高亮
+      if (info.user) {
+        webReaderRef.current?.clearSearch();
+        setChapterSearch(null);
+      }
 
       if (!info.user || !tts.active) {
         return;
@@ -926,9 +952,159 @@ export default function ReaderScreen() {
     }
   }, [bookId, cacheBusy, catalogBusy, refreshSessionFromDatabase]);
 
+  /** 清除搜索高亮并重置本章搜索状态 */
+  const clearSearchHighlight = useCallback(() => {
+    webReaderRef.current?.clearSearch();
+    setChapterSearch(null);
+  }, []);
+
   const toggleChrome = useCallback(() => {
     setChromeVisible((visible) => !visible);
+    clearSearchHighlight();
+  }, [clearSearchHighlight]);
+
+  /** 本章搜索交给 Web 正文：高亮命中段落并定位到段内偏移 */
+  const runChapterSearch = useCallback((keyword: string) => {
+    const text = keyword.trim();
+
+    if (!text) {
+      setChapterSearch(null);
+      webReaderRef.current?.clearSearch();
+      return;
+    }
+
+    webReaderRef.current?.search(text);
   }, []);
+
+  /** 全书搜索只查已缓存正文，不主动向书源请求 */
+  const runBookSearch = useCallback(
+    async (keyword: string) => {
+      const text = keyword.trim();
+      const requestId = bookSearchRequestRef.current + 1;
+      bookSearchRequestRef.current = requestId;
+
+      if (!text) {
+        setBookSearch(null);
+        setSearchError(null);
+        setBookSearching(false);
+        return;
+      }
+
+      setBookSearching(true);
+      setSearchError(null);
+
+      try {
+        const result = await searchCachedChapterContents(bookId, text);
+
+        if (bookSearchRequestRef.current !== requestId) {
+          return;
+        }
+
+        setBookSearch(result);
+      } catch (error) {
+        if (bookSearchRequestRef.current !== requestId) {
+          return;
+        }
+
+        setBookSearch(null);
+        setSearchError(getErrorMessage(error));
+      } finally {
+        if (bookSearchRequestRef.current === requestId) {
+          setBookSearching(false);
+        }
+      }
+    },
+    [bookId],
+  );
+
+  // 打开搜索面板后按关键词防抖：已有同关键词结果时保留当前定位，避免重新打开面板又跳回第一处
+  useEffect(() => {
+    if (!searchOpen) {
+      return;
+    }
+
+    const keyword = searchKeyword.trim();
+
+    if (searchScope === 'chapter' && chapterSearch?.query === keyword) {
+      return;
+    }
+
+    if (searchScope === 'book' && bookSearch?.keyword === keyword) {
+      return;
+    }
+
+    const timer = setTimeout(
+      () => {
+        if (searchScope === 'chapter') {
+          runChapterSearch(keyword);
+          return;
+        }
+
+        void runBookSearch(keyword);
+      },
+      searchScope === 'chapter' ? 250 : 400,
+    );
+
+    return () => clearTimeout(timer);
+  }, [
+    bookSearch,
+    chapterSearch,
+    runBookSearch,
+    runChapterSearch,
+    searchKeyword,
+    searchOpen,
+    searchScope,
+  ]);
+
+  const handleWebSearch = useCallback((info: ReaderSearchInfo) => {
+    setChapterSearch(info);
+  }, []);
+
+  const openSearch = useCallback(() => {
+    setChromeVisible(false);
+    setSearchError(null);
+    setSearchOpen(true);
+  }, []);
+
+  const closeSearch = useCallback(() => {
+    setSearchOpen(false);
+    setSearchError(null);
+    clearSearchHighlight();
+  }, [clearSearchHighlight]);
+
+  const handleSearchStep = useCallback((direction: 1 | -1) => {
+    webReaderRef.current?.searchNext(direction);
+  }, []);
+
+  const handleSelectChapterHit = useCallback((index: number) => {
+    webReaderRef.current?.searchTo(index);
+    setSearchOpen(false);
+  }, []);
+
+  /** 全书结果：跳到对应章节，等正文注入后在本章定位第一处命中 */
+  const handleSelectBookHit = useCallback(
+    (hit: ChapterSearchHit) => {
+      const keyword = searchKeyword.trim();
+
+      setSearchOpen(false);
+
+      if (!keyword) {
+        void goToChapter(hit.chapterIndex, 0);
+        return;
+      }
+
+      if (hit.chapterIndex === chapterIndexRef.current) {
+        setChapterSearch(null);
+        webReaderRef.current?.search(keyword);
+        return;
+      }
+
+      pendingChapterSearchRef.current = keyword;
+      setChapterSearch(null);
+      void goToChapter(hit.chapterIndex, 0);
+    },
+    [goToChapter, searchKeyword],
+  );
 
   const startTts = useCallback(() => {
     if (ttsParagraphs.length === 0) {
@@ -1230,10 +1406,18 @@ export default function ReaderScreen() {
               mode={readerMode}
               onLayoutInfo={handleWebLayout}
               onScrollInfo={handleWebScroll}
+              onSearchResult={handleWebSearch}
               onBoundary={handleWebBoundary}
               onToggleChrome={toggleChrome}
               onOpenReview={setReviewUrl}
               onReady={() => {
+                const pendingSearch = pendingChapterSearchRef.current;
+
+                if (pendingSearch) {
+                  pendingChapterSearchRef.current = null;
+                  webReaderRef.current?.search(pendingSearch);
+                }
+
                 if (!tts.active || !tts.current) {
                   return;
                 }
@@ -1277,6 +1461,26 @@ export default function ReaderScreen() {
           </View>
         )}
       </View>
+
+      {/* 搜索入口：固定在正文右下角，仅工具栏显示时出现 */}
+      {chromeVisible && formatted ? (
+        <Pressable
+          onPress={openSearch}
+          hitSlop={8}
+          accessibilityRole="button"
+          accessibilityLabel="搜索正文"
+          style={[
+            styles.readerSearchFab,
+            {
+              bottom: insets.bottom + 170,
+              backgroundColor: palette.toolbar,
+              borderColor: palette.separator,
+            },
+          ]}
+        >
+          <Search size={30} color={palette.text} strokeWidth={2} />
+        </Pressable>
+      ) : null}
 
       <ReviewSheet url={reviewUrl} onClose={() => setReviewUrl(null)} />
 
@@ -1793,6 +1997,286 @@ export default function ReaderScreen() {
         </View>
       </Modal>
 
+      <Modal
+        visible={searchOpen}
+        animationType="slide"
+        presentationStyle="pageSheet"
+        onRequestClose={closeSearch}
+      >
+        <View style={{ flex: 1, backgroundColor: palette.background }}>
+          <View
+            style={[
+              styles.modalHeader,
+              { borderBottomColor: palette.separator, paddingHorizontal: theme.spacing.xl },
+            ]}
+          >
+            <View>
+              <AppText style={{ color: palette.text, fontSize: 17, fontWeight: '600' }}>
+                搜索正文
+              </AppText>
+              <AppText style={{ color: palette.mutedText, fontSize: 12, marginTop: 2 }}>
+                本章直接查找，全书只搜索已缓存章节
+              </AppText>
+            </View>
+
+            <Pressable
+              onPress={closeSearch}
+              hitSlop={10}
+              accessibilityRole="button"
+              accessibilityLabel="关闭搜索"
+            >
+              <X size={20} color={palette.text} strokeWidth={2} />
+            </Pressable>
+          </View>
+
+          <View
+            style={{
+              flexDirection: 'row',
+              paddingHorizontal: theme.spacing.lg,
+              paddingTop: theme.spacing.md,
+            }}
+          >
+            <View
+              style={[
+                styles.searchInputWrap,
+                { backgroundColor: palette.toolbar, borderColor: palette.separator },
+              ]}
+            >
+              <Search size={16} color={palette.mutedText} strokeWidth={2} />
+
+              <TextInput
+                value={searchKeyword}
+                onChangeText={setSearchKeyword}
+                autoFocus
+                placeholder="搜索本章或全书正文"
+                placeholderTextColor={palette.mutedText}
+                returnKeyType="search"
+                style={[styles.searchInput, { color: palette.text }]}
+              />
+
+              {searchKeyword.length > 0 ? (
+                <Pressable
+                  onPress={() => setSearchKeyword('')}
+                  hitSlop={8}
+                  accessibilityRole="button"
+                  accessibilityLabel="清空关键词"
+                >
+                  <X size={16} color={palette.mutedText} strokeWidth={2} />
+                </Pressable>
+              ) : null}
+            </View>
+          </View>
+
+          <View
+            style={{
+              paddingHorizontal: theme.spacing.lg,
+              paddingTop: theme.spacing.md,
+              paddingBottom: theme.spacing.sm,
+            }}
+          >
+            <SegmentedControl
+              options={[
+                { value: 'chapter', label: '本章' },
+                { value: 'book', label: '全书' },
+              ]}
+              value={searchScope}
+              onChange={setSearchScope}
+            />
+          </View>
+
+          {searchScope === 'chapter' ? (
+            <View style={{ flex: 1 }}>
+              <View
+                style={{
+                  paddingHorizontal: theme.spacing.lg,
+                  paddingBottom: theme.spacing.sm,
+                }}
+              >
+                {chapterSearch &&
+                chapterSearch.query === searchKeyword.trim() &&
+                chapterSearch.total > 0 ? (
+                  <View style={styles.searchNavRow}>
+                    <AppText style={{ color: palette.text, fontSize: 13 }}>
+                      第 {chapterSearch.index + 1} / {chapterSearch.total} 处
+                    </AppText>
+
+                    <View style={{ flexDirection: 'row', gap: theme.spacing.md }}>
+                      <Pressable
+                        onPress={() => handleSearchStep(-1)}
+                        hitSlop={8}
+                        accessibilityRole="button"
+                        accessibilityLabel="上一处命中"
+                      >
+                        <ChevronLeft size={20} color={palette.text} strokeWidth={2} />
+                      </Pressable>
+
+                      <Pressable
+                        onPress={() => handleSearchStep(1)}
+                        hitSlop={8}
+                        accessibilityRole="button"
+                        accessibilityLabel="下一处命中"
+                      >
+                        <ChevronRight size={20} color={palette.text} strokeWidth={2} />
+                      </Pressable>
+                    </View>
+                  </View>
+                ) : (
+                  <AppText style={{ color: palette.mutedText, fontSize: 13 }}>
+                    {searchKeyword.trim().length === 0
+                      ? '输入关键词后自动搜索本章正文'
+                      : chapterSearch
+                        ? '本章没有找到匹配内容'
+                        : '正在搜索本章'}
+                  </AppText>
+                )}
+              </View>
+
+              {chapterSearch &&
+              chapterSearch.query === searchKeyword.trim() &&
+              chapterSearch.items.length > 0 ? (
+                <FlatList
+                  data={chapterSearch.items}
+                  keyExtractor={(item, index) => `${item.block}-${item.offset}-${index}`}
+                  style={{ flex: 1 }}
+                  keyboardShouldPersistTaps="handled"
+                  contentContainerStyle={{ paddingBottom: insets.bottom + theme.spacing.lg }}
+                  renderItem={({ item, index }) => {
+                    const active = index === chapterSearch.index;
+
+                    return (
+                      <Pressable
+                        onPress={() => handleSelectChapterHit(index)}
+                        accessibilityRole="button"
+                        accessibilityLabel={`定位到第 ${index + 1} 处命中`}
+                        style={({ pressed }) => [
+                          styles.searchResultRow,
+                          {
+                            borderBottomColor: palette.separator,
+                            backgroundColor: pressed ? palette.separator : 'transparent',
+                            paddingHorizontal: theme.spacing.lg,
+                          },
+                        ]}
+                      >
+                        <AppText
+                          numberOfLines={2}
+                          style={{
+                            color: active ? theme.colors.accent : palette.text,
+                            fontSize: 13,
+                          }}
+                        >
+                          {item.excerpt}
+                        </AppText>
+                      </Pressable>
+                    );
+                  }}
+                />
+              ) : null}
+            </View>
+          ) : bookSearching ? (
+            <View style={[styles.searchLoading, { paddingHorizontal: theme.spacing.lg }]}>
+              <ActivityIndicator size="small" color={palette.mutedText} />
+              <AppText style={{ color: palette.mutedText, fontSize: 13 }}>
+                正在搜索已缓存章节
+              </AppText>
+            </View>
+          ) : searchError ? (
+            <AppText
+              style={{
+                color: theme.colors.danger,
+                fontSize: 13,
+                paddingHorizontal: theme.spacing.lg,
+                paddingBottom: theme.spacing.lg,
+              }}
+            >
+              {searchError}
+            </AppText>
+          ) : !bookSearch ? (
+            <AppText
+              style={{
+                color: palette.mutedText,
+                fontSize: 13,
+                paddingHorizontal: theme.spacing.lg,
+                paddingBottom: theme.spacing.lg,
+              }}
+            >
+              输入关键词后自动搜索本书已缓存的章节正文
+            </AppText>
+          ) : bookSearch.totalHits === 0 ? (
+            <AppText
+              style={{
+                color: palette.mutedText,
+                fontSize: 13,
+                paddingHorizontal: theme.spacing.lg,
+                paddingBottom: theme.spacing.lg,
+              }}
+            >
+              {bookSearch.searchedChapters === 0
+                ? '本书还没有缓存正文，可先在目录里缓存章节'
+                : `已搜索 ${bookSearch.searchedChapters} 个缓存章节，没有找到匹配内容`}
+            </AppText>
+          ) : (
+            <>
+              <AppText
+                style={{
+                  color: palette.mutedText,
+                  fontSize: 12,
+                  paddingHorizontal: theme.spacing.lg,
+                  paddingBottom: theme.spacing.xs,
+                }}
+              >
+                已搜索 {bookSearch.searchedChapters} 个缓存章节 · {bookSearch.totalHits} 处命中
+              </AppText>
+
+              <FlatList
+                data={bookSearch.chapters}
+                keyExtractor={(item, index) => `${item.chapterId}-${index}`}
+                style={{ flex: 1 }}
+                keyboardShouldPersistTaps="handled"
+                contentContainerStyle={{ paddingBottom: insets.bottom + theme.spacing.lg }}
+                renderItem={({ item }) => (
+                  <Pressable
+                    onPress={() => handleSelectBookHit(item)}
+                    accessibilityRole="button"
+                    accessibilityLabel={`跳转到 ${item.title}`}
+                    style={({ pressed }) => [
+                      styles.searchResultRow,
+                      {
+                        borderBottomColor: palette.separator,
+                        backgroundColor: pressed ? palette.separator : 'transparent',
+                        paddingHorizontal: theme.spacing.lg,
+                      },
+                    ]}
+                  >
+                    <View style={styles.searchResultHead}>
+                      <AppText
+                        numberOfLines={1}
+                        style={{ color: palette.text, fontSize: 14, flex: 1 }}
+                      >
+                        {item.title}
+                      </AppText>
+
+                      <AppText style={{ color: palette.mutedText, fontSize: 11 }}>
+                        本章 {item.total} 处
+                      </AppText>
+                    </View>
+
+                    {item.snippets.map((snippet, index) => (
+                      <AppText
+                        key={`${item.chapterId}-${index}`}
+                        numberOfLines={2}
+                        style={{ color: palette.mutedText, fontSize: 12, marginTop: 3 }}
+                      >
+                        {snippet.excerpt}
+                      </AppText>
+                    ))}
+                  </Pressable>
+                )}
+              />
+            </>
+          )}
+        </View>
+      </Modal>
+
       <ReaderSettingsPanel
         visible={settingsOpen}
         palette={palette}
@@ -1898,5 +2382,56 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     paddingVertical: 48,
+  },
+  searchInputWrap: {
+    flex: 1,
+    height: 38,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 10,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderRadius: 10,
+  },
+  searchInput: {
+    flex: 1,
+    fontSize: 15,
+    paddingVertical: 0,
+  },
+  searchNavRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  searchLoading: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingBottom: 20,
+  },
+  searchResultRow: {
+    paddingVertical: 10,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  searchResultHead: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  readerSearchFab: {
+    position: 'absolute',
+    right: 18,
+    width: 56,
+    height: 56,
+    borderRadius: 28,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: StyleSheet.hairlineWidth,
+    zIndex: 4,
+    shadowColor: '#000000',
+    shadowOpacity: 0.14,
+    shadowRadius: 7,
+    shadowOffset: { width: 0, height: 2 },
+    elevation: 4,
   },
 });

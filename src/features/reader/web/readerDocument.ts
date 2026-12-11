@@ -114,6 +114,11 @@ body {
   background-color: rgba(255, 196, 0, 0.28);
   border-radius: 3px;
 }
+/* 正文搜索：当前命中段落整体高亮，不改动文本节点，避免影响字符定位 */
+.para-search {
+  background-color: rgba(64, 156, 255, 0.24);
+  border-radius: 3px;
+}
 .bubble {
   display: inline-block;
   vertical-align: -0.18em;
@@ -309,6 +314,23 @@ body {
     pinRatio: null,
     pinUntil: 0
   };
+
+  // 本章搜索状态：matches 记录段落与段内偏移，index 指向当前命中
+  var searchState = {
+    query: '',
+    matches: [],
+    index: -1
+  };
+  var SEARCH_MAX_MATCHES = 600;
+  var SEARCH_MAX_ITEMS = 100;
+  var SEARCH_EXCERPT_RADIUS = 24;
+
+  function buildSearchExcerpt(text, offset, length) {
+    var start = Math.max(0, offset - SEARCH_EXCERPT_RADIUS);
+    var end = Math.min(text.length, offset + length + SEARCH_EXCERPT_RADIUS);
+
+    return (start > 0 ? '…' : '') + text.slice(start, end) + (end < text.length ? '…' : '');
+  }
 
   function post(payload) {
     if (window.ReactNativeWebView) {
@@ -769,6 +791,133 @@ body {
     notifyPage();
   }
 
+  function clearSearchMarks() {
+    var roots = [track, leafTrack, turnTrack];
+
+    for (var i = 0; i < roots.length; i++) {
+      var marked = roots[i].querySelectorAll('.para-search');
+
+      for (var j = 0; j < marked.length; j++) {
+        marked[j].classList.remove('para-search');
+      }
+    }
+  }
+
+  function applySearchMark(blockIndex) {
+    clearSearchMarks();
+
+    if (typeof blockIndex !== 'number' || blockIndex < 0) {
+      return;
+    }
+
+    var roots = [track, leafTrack, turnTrack];
+
+    for (var i = 0; i < roots.length; i++) {
+      var target = roots[i].querySelector(
+        '.para[data-block-index="' + blockIndex + '"] .para-text'
+      );
+
+      if (target) {
+        target.classList.add('para-search');
+      }
+    }
+  }
+
+  /** 在正文中收集所有命中：记录段落、段内偏移与摘要，最多 SEARCH_MAX_MATCHES 条 */
+  function collectSearchMatches(query) {
+    var needle = query.toLowerCase();
+    var matches = [];
+
+    if (!needle) {
+      return matches;
+    }
+
+    var nodes = track.querySelectorAll('.para[data-block-index] .para-text');
+
+    for (var i = 0; i < nodes.length; i++) {
+      var node = nodes[i];
+      var blockNode = node.parentNode;
+      var blockIndex = parseInt(blockNode.getAttribute('data-block-index'), 10);
+
+      if (isNaN(blockIndex)) {
+        continue;
+      }
+
+      var text = node.textContent ? node.textContent : '';
+      var haystack = text.toLowerCase();
+      var from = 0;
+
+      while (matches.length < SEARCH_MAX_MATCHES) {
+        var position = haystack.indexOf(needle, from);
+
+        if (position < 0) {
+          break;
+        }
+
+        matches.push({
+          block: blockIndex,
+          offset: position,
+          excerpt: buildSearchExcerpt(text, position, needle.length)
+        });
+        from = position + Math.max(1, needle.length);
+      }
+
+      if (matches.length >= SEARCH_MAX_MATCHES) {
+        break;
+      }
+    }
+
+    return matches;
+  }
+
+  function postSearchResult() {
+    var current = searchState.index >= 0 ? searchState.matches[searchState.index] : null;
+    var items = [];
+
+    for (var i = 0; i < searchState.matches.length && i < SEARCH_MAX_ITEMS; i++) {
+      var match = searchState.matches[i];
+
+      items.push({
+        block: match.block,
+        offset: match.offset,
+        excerpt: match.excerpt
+      });
+    }
+
+    post({
+      type: 'search',
+      query: searchState.query,
+      total: searchState.matches.length,
+      index: searchState.index,
+      block: current ? current.block : -1,
+      offset: current ? current.offset : 0,
+      items: items
+    });
+  }
+
+  function goToSearchIndex(index) {
+    var total = searchState.matches.length;
+
+    if (total === 0) {
+      searchState.index = -1;
+      applySearchMark(-1);
+      postSearchResult();
+      return;
+    }
+
+    searchState.index = ((index % total) + total) % total;
+
+    var match = searchState.matches[searchState.index];
+
+    applySearchMark(match.block);
+
+    if (window.__reader && window.__reader.goToParagraph) {
+      window.__reader.goToParagraph(match.block, match.offset);
+    }
+
+    postSearchResult();
+  }
+
   function layout(keepPage) {
     measure();
 
@@ -1087,6 +1236,10 @@ body {
       applyLayout(nextLayout);
 
       state.textLength = Math.max(1, payload.textLength || 0);
+      // 新正文注入后旧的命中位置全部失效
+      searchState.query = '';
+      searchState.matches = [];
+      searchState.index = -1;
       track.innerHTML = payload.html + '<div class="track-end"></div>';
       leafTrack.innerHTML = track.innerHTML;
       turnTrack.innerHTML = track.innerHTML;
@@ -1279,6 +1432,46 @@ body {
       } catch (error) {
         // 定位失败时保持当前位置
       }
+    },
+    /** 在已渲染的本章正文中搜索并定位到第一处命中 */
+    search: function (query) {
+      var text = String(query || '').trim();
+
+      searchState.query = text;
+      searchState.matches = text ? collectSearchMatches(text) : [];
+      searchState.index = searchState.matches.length > 0 ? 0 : -1;
+
+      if (searchState.index >= 0) {
+        goToSearchIndex(0);
+        return;
+      }
+
+      applySearchMark(-1);
+      postSearchResult();
+    },
+    /** 在当前命中前后切换，direction 为 1 或 -1 */
+    searchNext: function (direction) {
+      if (searchState.matches.length === 0) {
+        postSearchResult();
+        return;
+      }
+
+      goToSearchIndex(searchState.index + (direction < 0 ? -1 : 1));
+    },
+    /** 跳到指定下标的命中 */
+    searchTo: function (index) {
+      if (searchState.matches.length === 0) {
+        return;
+      }
+
+      goToSearchIndex(index);
+    },
+    clearSearch: function () {
+      searchState.query = '';
+      searchState.matches = [];
+      searchState.index = -1;
+      applySearchMark(-1);
+      postSearchResult();
     }
   };
 
