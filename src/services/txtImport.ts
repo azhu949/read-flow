@@ -57,6 +57,7 @@ export async function importTxtFile(asset: TxtImportAsset): Promise<TxtImportRes
       status: 'unread',
       totalChapters: chapters.length,
       latestChapterTitle: chapters[0]?.title ?? null,
+      newChapterCount: 0,
       wordCount: characterCount,
       isFavorite: false,
       createdAt: now,

@@ -129,9 +129,9 @@ export function createBookRepository(db: SqlDatabase): BookRepository {
       await db.runAsync(
         `INSERT INTO books (
           id, title, author, cover_url, intro, source_id, group_id, local_path, origin_url,
-          format, status, total_chapters, latest_chapter_title, word_count, is_favorite,
-          created_at, updated_at, last_read_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          format, status, total_chapters, latest_chapter_title, new_chapter_count, word_count,
+          is_favorite, created_at, updated_at, last_read_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           title = excluded.title,
           author = excluded.author,
@@ -145,6 +145,7 @@ export function createBookRepository(db: SqlDatabase): BookRepository {
           status = excluded.status,
           total_chapters = excluded.total_chapters,
           latest_chapter_title = excluded.latest_chapter_title,
+          new_chapter_count = excluded.new_chapter_count,
           word_count = excluded.word_count,
           is_favorite = excluded.is_favorite,
           updated_at = excluded.updated_at,
@@ -158,11 +159,23 @@ export function createBookRepository(db: SqlDatabase): BookRepository {
         `UPDATE books
          SET total_chapters = ?,
              latest_chapter_title = ?,
+             new_chapter_count = ?,
              word_count = COALESCE(?, word_count),
              updated_at = ?
          WHERE id = ?`,
-        [info.totalChapters, info.latestChapterTitle, info.wordCount, Date.now(), bookId],
+        [
+          info.totalChapters,
+          info.latestChapterTitle,
+          info.newChapterCount,
+          info.wordCount,
+          Date.now(),
+          bookId,
+        ],
       );
+    },
+
+    async clearNewChapterCount(bookId: string): Promise<void> {
+      await db.runAsync('UPDATE books SET new_chapter_count = 0 WHERE id = ?', [bookId]);
     },
 
     async updateFavorite(bookId: string, favorite: boolean): Promise<void> {

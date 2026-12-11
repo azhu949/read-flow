@@ -3,6 +3,7 @@ import {
   BookOpen,
   ChevronLeft,
   CircleDot,
+  Download,
   Heart,
   Pencil,
   RefreshCw,
@@ -39,6 +40,7 @@ import {
   setBookStatus,
   updateBookInfo,
 } from '@/services/bookshelf';
+import { refreshOnlineBook } from '@/services/onlineBook';
 import { useAppStore } from '@/stores/appStore';
 import { useAppTheme } from '@/theme';
 import { getErrorMessage } from '@/utils/errors';
@@ -91,6 +93,7 @@ export default function BookDetailScreen() {
   const [statusSheetOpen, setStatusSheetOpen] = useState(false);
   const [editOpen, setEditOpen] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [updateBusy, setUpdateBusy] = useState(false);
   const [deleteBusy, setDeleteBusy] = useState(false);
   /** 删除成功后不再重新读取已不存在的书籍 */
   const removedRef = useRef(false);
@@ -152,6 +155,32 @@ export default function BookDetailScreen() {
 
   const openSwitchSource = () => {
     router.push({ pathname: '/book/switch-source', params: { bookId } });
+  };
+
+  const handleCheckUpdates = async () => {
+    if (!book || updateBusy || book.format !== 'online') {
+      return;
+    }
+
+    setUpdateBusy(true);
+
+    try {
+      const result = await refreshOnlineBook(bookId);
+      await reload();
+
+      if (result.addedCount > 0) {
+        Alert.alert(
+          '更新完成',
+          `新增 ${result.addedCount} 章，当前共 ${result.totalChapters} 章。`,
+        );
+      } else {
+        Alert.alert('已是最新', `当前共 ${result.totalChapters} 章，没有发现新章节。`);
+      }
+    } catch (updateError) {
+      Alert.alert('检查更新失败', getErrorMessage(updateError));
+    } finally {
+      setUpdateBusy(false);
+    }
   };
 
   const handleToggleFavorite = async () => {
@@ -367,6 +396,12 @@ export default function BookDetailScreen() {
                     最新：{book.latestChapterTitle}
                   </AppText>
                 ) : null}
+
+                {book.newChapterCount > 0 ? (
+                  <AppText variant="caption2" color="accent">
+                    有新 {book.newChapterCount} 章
+                  </AppText>
+                ) : null}
               </View>
             </View>
           </Card>
@@ -425,13 +460,28 @@ export default function BookDetailScreen() {
             />
 
             {book.format === 'online' && book.sourceId ? (
-              <ListRow
-                icon={RefreshCw}
-                title="换源"
-                subtitle="在其它书源中查找同名书籍，保留进度与书签"
-                onPress={openSwitchSource}
-                showDivider
-              />
+              <>
+                <ListRow
+                  icon={RefreshCw}
+                  title="换源"
+                  subtitle="在其它书源中查找同名书籍，保留进度与书签"
+                  onPress={openSwitchSource}
+                  showDivider
+                />
+
+                <ListRow
+                  icon={Download}
+                  title={updateBusy ? '正在检查更新' : '更新目录'}
+                  subtitle={
+                    book.newChapterCount > 0
+                      ? `发现 ${book.newChapterCount} 个新章节，可继续阅读`
+                      : '重新抓取目录并补全新章节'
+                  }
+                  trailing={updateBusy ? '检查中' : book.newChapterCount > 0 ? '有更新' : undefined}
+                  onPress={updateBusy ? undefined : () => void handleCheckUpdates()}
+                  showDivider
+                />
+              </>
             ) : null}
 
             <ListRow

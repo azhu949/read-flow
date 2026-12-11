@@ -3,6 +3,7 @@ import { useRouter } from 'expo-router';
 import {
   LibraryBig,
   ListChecks,
+  RefreshCw,
   Search,
   SlidersHorizontal,
   Trash2,
@@ -34,6 +35,7 @@ import { BookListItem } from '@/features/bookshelf/components/BookListItem';
 import { useBookshelfData } from '@/features/bookshelf/hooks/useBookshelfData';
 import { deleteBooks } from '@/services/bookshelf';
 import { importEpubFile } from '@/services/epubImport';
+import { checkBookshelfUpdates } from '@/services/onlineBook';
 import { importTxtFile } from '@/services/txtImport';
 import {
   BOOKSHELF_GROUP_ALL,
@@ -81,6 +83,8 @@ export default function BookshelfScreen() {
   const [selecting, setSelecting] = useState(false);
   const [selectedIds, setSelectedIds] = useState<ReadonlySet<string>>(() => new Set());
   const [removing, setRemoving] = useState(false);
+  const [checkingUpdates, setCheckingUpdates] = useState(false);
+  const [updateProgress, setUpdateProgress] = useState({ done: 0, total: 0 });
 
   const groupFilter =
     activeGroupId === BOOKSHELF_GROUP_ALL
@@ -263,6 +267,48 @@ export default function BookshelfScreen() {
     }
   };
 
+  const handleCheckUpdates = async () => {
+    if (checkingUpdates) {
+      return;
+    }
+
+    setCheckingUpdates(true);
+    setUpdateProgress({ done: 0, total: 0 });
+
+    try {
+      const summary = await checkBookshelfUpdates({
+        onProgress: (done, total) => setUpdateProgress({ done, total }),
+      });
+
+      await reload();
+
+      if (summary.checked === 0) {
+        Alert.alert('检查更新', '书架里还没有在线书籍。');
+        return;
+      }
+
+      if (summary.updated > 0) {
+        Alert.alert(
+          '检查完成',
+          `${summary.updated} 本有更新，共新增 ${summary.addedChapters} 章。${
+            summary.failed > 0 ? `\n${summary.failed} 本检查失败。` : ''
+          }`,
+        );
+      } else {
+        Alert.alert(
+          '检查完成',
+          summary.failed > 0
+            ? `没有发现新章节，${summary.failed} 本检查失败。`
+            : '所有在线书籍都是最新目录。',
+        );
+      }
+    } catch (error) {
+      Alert.alert('检查更新失败', getErrorMessage(error));
+    } finally {
+      setCheckingUpdates(false);
+    }
+  };
+
   return (
     <Screen>
       <View style={[styles.header, { paddingTop: theme.spacing.md }]}>
@@ -279,6 +325,12 @@ export default function BookshelfScreen() {
           ) : (
             <>
               <IconButton icon={Upload} label="导入 TXT" onPress={handleImport} />
+              <IconButton
+                icon={RefreshCw}
+                label="检查更新"
+                active={checkingUpdates}
+                onPress={() => void handleCheckUpdates()}
+              />
               <IconButton
                 icon={Search}
                 label="搜索书架"
@@ -360,6 +412,26 @@ export default function BookshelfScreen() {
         style={{ flex: 1 }}
         contentContainerStyle={{ paddingBottom: theme.spacing.huge }}
       >
+        {checkingUpdates ? (
+          <View
+            style={[
+              styles.importing,
+              {
+                backgroundColor: theme.colors.accentSoft,
+                borderRadius: theme.radius.sm,
+                paddingHorizontal: theme.spacing.md,
+                paddingVertical: theme.spacing.sm,
+                marginBottom: theme.spacing.sm,
+              },
+            ]}
+          >
+            <ActivityIndicator size="small" color={theme.colors.accent} />
+            <AppText variant="footnote" color="accent">
+              正在检查更新 {updateProgress.done}/{updateProgress.total || '…'}
+            </AppText>
+          </View>
+        ) : null}
+
         <View style={[styles.summary, { marginBottom: theme.spacing.sm }]}>
           <AppText variant="footnote" color="secondaryLabel">
             共 {books.length} 本 · 按{BOOKSHELF_SORT_LABELS[sortKey]}排序

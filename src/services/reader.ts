@@ -127,6 +127,11 @@ export async function saveReadingProgress(input: SaveProgressInput): Promise<voi
       });
 
       await repositories.books.touchRead(input.bookId, now);
+
+      // 读到最后一章即视为追平更新，清掉书架上的新章提示
+      if (input.totalChapters > 0 && input.chapterIndex + 1 >= input.totalChapters) {
+        await repositories.books.clearNewChapterCount(input.bookId);
+      }
     });
   } catch (error) {
     throw toAppError(error, 'DATABASE_QUERY_FAILED', '保存阅读进度失败');

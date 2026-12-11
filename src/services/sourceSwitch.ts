@@ -289,6 +289,7 @@ export async function switchBookSource(
       originUrl: target.bookUrl,
       totalChapters: chapterCount,
       latestChapterTitle,
+      newChapterCount: 0,
       wordCount: parseWordCount(catalog.detail.wordCount) ?? book.wordCount,
       updatedAt: now,
     };

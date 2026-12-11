@@ -76,8 +76,7 @@ export async function addOnlineBook(input: AddOnlineBookInput): Promise<AddOnlin
     const chapters = catalog.chapters.filter((chapter) => !chapter.isVolume);
     const now = Date.now();
     const bookId = createId('book');
-    const lastChapter =
-      catalog.detail.lastChapter ?? chapters[chapters.length - 1]?.name ?? null;
+    const lastChapter = catalog.detail.lastChapter ?? chapters[chapters.length - 1]?.name ?? null;
 
     const book: Book = {
       id: bookId,
@@ -93,6 +92,7 @@ export async function addOnlineBook(input: AddOnlineBookInput): Promise<AddOnlin
       status: 'unread',
       totalChapters: chapters.length,
       latestChapterTitle: lastChapter,
+      newChapterCount: 0,
       wordCount: parseWordCount(catalog.detail.wordCount),
       isFavorite: false,
       createdAt: now,
@@ -185,9 +185,7 @@ export async function refreshOnlineBook(bookId: string): Promise<RefreshOnlineBo
 
     const totalChapters = existing.length + addedCount;
     const latestChapterTitle =
-      catalog.detail.lastChapter ??
-      chapters[chapters.length - 1]?.name ??
-      book.latestChapterTitle;
+      catalog.detail.lastChapter ?? chapters[chapters.length - 1]?.name ?? book.latestChapterTitle;
     const wordCount = parseWordCount(catalog.detail.wordCount);
 
     if (
@@ -199,6 +197,8 @@ export async function refreshOnlineBook(bookId: string): Promise<RefreshOnlineBo
       await repositories.books.updateCatalogInfo(bookId, {
         totalChapters,
         latestChapterTitle,
+        // 没有新章时保留原有提示，直到用户读到最后一章
+        newChapterCount: addedCount > 0 ? addedCount : book.newChapterCount,
         wordCount,
       });
     }
@@ -207,7 +207,13 @@ export async function refreshOnlineBook(bookId: string): Promise<RefreshOnlineBo
       addedCount,
       totalChapters,
       latestChapterTitle,
-      book: { ...book, totalChapters, latestChapterTitle, wordCount: wordCount ?? book.wordCount },
+      book: {
+        ...book,
+        totalChapters,
+        latestChapterTitle,
+        newChapterCount: addedCount > 0 ? addedCount : book.newChapterCount,
+        wordCount: wordCount ?? book.wordCount,
+      },
     };
   } catch (error) {
     if (error instanceof AppError) {
@@ -284,12 +290,11 @@ export async function refreshOnlineCatalog(bookId: string): Promise<RefreshOnlin
 
     const totalChapters = existing.length + addedCount;
     const latestChapterTitle =
-      catalog.detail.lastChapter ??
-      chapters[chapters.length - 1]?.name ??
-      book.latestChapterTitle;
+      catalog.detail.lastChapter ?? chapters[chapters.length - 1]?.name ?? book.latestChapterTitle;
     const wordCount = parseWordCount(catalog.detail.wordCount);
 
     if (
+      addedCount > 0 ||
       totalChapters !== book.totalChapters ||
       latestChapterTitle !== book.latestChapterTitle ||
       (wordCount !== null && wordCount !== book.wordCount)
@@ -297,6 +302,7 @@ export async function refreshOnlineCatalog(bookId: string): Promise<RefreshOnlin
       await repositories.books.updateCatalogInfo(bookId, {
         totalChapters,
         latestChapterTitle,
+        newChapterCount: addedCount > 0 ? addedCount : book.newChapterCount,
         wordCount,
       });
     }
@@ -308,6 +314,88 @@ export async function refreshOnlineCatalog(bookId: string): Promise<RefreshOnlin
     }
 
     throw toAppError(error, 'UNKNOWN', `重新抓取目录失败：${getErrorMessage(error)}`);
+  }
+}
+
+export interface BookshelfUpdateSummary {
+  /** 参与检查的在线书籍数 */
+  checked: number;
+  /** 发现新章节的书籍数 */
+  updated: number;
+  /** 新增章节总数 */
+  addedChapters: number;
+  /** 检查失败的书籍数 */
+  failed: number;
+}
+
+export interface CheckBookshelfUpdatesOptions {
+  /** 每本书开始检查前回调，便于页面展示进度 */
+  onProgress?: (done: number, total: number) => void;
+  shouldCancel?: () => boolean;
+}
+
+/** 书架批量检查更新时相邻两本的间隔，避免集中请求触发站点反爬 */
+const UPDATE_CHECK_INTERVAL_MS = 400;
+
+/**
+ * 书架批量检查更新。
+ *
+ * 逐本刷新在线书籍的详情与目录，只追加新章节；单本失败不中断整批，
+ * 结果汇总供书架页提示使用。
+ */
+export async function checkBookshelfUpdates(
+  options: CheckBookshelfUpdatesOptions = {},
+): Promise<BookshelfUpdateSummary> {
+  const summary: BookshelfUpdateSummary = {
+    checked: 0,
+    updated: 0,
+    addedChapters: 0,
+    failed: 0,
+  };
+
+  try {
+    const db = await getDatabase();
+    const repositories = createRepositories(db);
+    const books = (await repositories.books.list({ limit: 500 })).filter(
+      (book) => book.format === 'online' && Boolean(book.sourceId) && Boolean(book.originUrl),
+    );
+
+    for (let index = 0; index < books.length; index += 1) {
+      if (options.shouldCancel?.()) {
+        break;
+      }
+
+      if (index > 0) {
+        await delay(UPDATE_CHECK_INTERVAL_MS);
+      }
+
+      options.onProgress?.(index, books.length);
+
+      const book = books[index];
+
+      if (!book) {
+        continue;
+      }
+
+      summary.checked += 1;
+
+      try {
+        const result = await refreshOnlineBook(book.id);
+
+        if (result.addedCount > 0) {
+          summary.updated += 1;
+          summary.addedChapters += result.addedCount;
+        }
+      } catch {
+        summary.failed += 1;
+      }
+    }
+
+    options.onProgress?.(summary.checked, books.length);
+
+    return summary;
+  } catch (error) {
+    throw toAppError(error, 'UNKNOWN', `检查书架更新失败：${getErrorMessage(error)}`);
   }
 }
 
@@ -411,9 +499,7 @@ async function runCacheOnlineBookContent(
     const allowed = options.chapterIds ? new Set(options.chapterIds) : null;
     const pending = chapters.filter(
       (chapter): chapter is Chapter & { url: string } =>
-        Boolean(chapter.url) &&
-        !chapter.isCached &&
-        (allowed === null || allowed.has(chapter.id)),
+        Boolean(chapter.url) && !chapter.isCached && (allowed === null || allowed.has(chapter.id)),
     );
 
     if (pending.length === 0) {

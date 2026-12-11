@@ -50,6 +50,7 @@ export async function importEpubFile(asset: EpubImportAsset): Promise<EpubImport
       status: 'unread',
       totalChapters: parsed.chapters.length,
       latestChapterTitle: parsed.chapters[0]?.title ?? null,
+      newChapterCount: 0,
       wordCount: parsed.characterCount,
       isFavorite: false,
       createdAt: now,

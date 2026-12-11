@@ -55,6 +55,8 @@ export interface BookRepository {
   save(book: Book): Promise<void>;
   /** 目录同步后更新章节数量与最新章节，不整条读改写 */
   updateCatalogInfo(bookId: string, info: BookCatalogInfo): Promise<void>;
+  /** 清除更新提示：读到最新章节或用户确认后调用 */
+  clearNewChapterCount(bookId: string): Promise<void>;
   /** 只更新收藏标记 */
   updateFavorite(bookId: string, favorite: boolean): Promise<void>;
   /** 更新书名、作者、封面与简介，不触碰目录与阅读进度 */
@@ -122,6 +124,8 @@ export interface BookGroupRepository {
 export interface BookCatalogInfo {
   totalChapters: number;
   latestChapterTitle: string | null;
+  /** 最近一次检查更新新增的章节数，无新增时传 0 */
+  newChapterCount: number;
   /** 传 null 时保留原有字数 */
   wordCount: number | null;
 }

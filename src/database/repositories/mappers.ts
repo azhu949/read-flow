@@ -28,6 +28,7 @@ export interface BookRow {
   status: string;
   total_chapters: number;
   latest_chapter_title: string | null;
+  new_chapter_count: number;
   word_count: number | null;
   is_favorite: number;
   created_at: number;
@@ -71,7 +72,8 @@ export interface ReadingProgressRow {
 
 const bookSelectColumns = `
   id, title, author, cover_url, intro, source_id, group_id, local_path, origin_url, format, status,
-  total_chapters, latest_chapter_title, word_count, is_favorite, created_at, updated_at, last_read_at
+  total_chapters, latest_chapter_title, new_chapter_count, word_count, is_favorite, created_at, updated_at,
+  last_read_at
 `;
 
 export const BOOK_COLUMNS = bookSelectColumns;
@@ -79,8 +81,8 @@ export const BOOK_COLUMNS = bookSelectColumns;
 /** 联表查询使用的带别名列，字段名仍与 BookRow 保持一致 */
 export const BOOK_COLUMNS_ALIASED = `
   b.id, b.title, b.author, b.cover_url, b.intro, b.source_id, b.group_id, b.local_path,
-  b.origin_url, b.format, b.status, b.total_chapters, b.latest_chapter_title, b.word_count,
-  b.is_favorite, b.created_at, b.updated_at, b.last_read_at
+  b.origin_url, b.format, b.status, b.total_chapters, b.latest_chapter_title, b.new_chapter_count,
+  b.word_count, b.is_favorite, b.created_at, b.updated_at, b.last_read_at
 `;
 
 export interface BookWithProgressRow extends BookRow {
@@ -103,6 +105,7 @@ export function mapBookRow(row: BookRow): Book {
     status: row.status as Book['status'],
     totalChapters: row.total_chapters,
     latestChapterTitle: row.latest_chapter_title,
+    newChapterCount: row.new_chapter_count,
     wordCount: row.word_count,
     isFavorite: row.is_favorite === 1,
     createdAt: row.created_at,
@@ -126,6 +129,7 @@ export function mapBookToParams(book: Book): SqlParams {
     book.status,
     book.totalChapters,
     book.latestChapterTitle,
+    book.newChapterCount,
     book.wordCount,
     book.isFavorite ? 1 : 0,
     book.createdAt,

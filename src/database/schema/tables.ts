@@ -62,6 +62,7 @@ CREATE TABLE IF NOT EXISTS books (
   status TEXT NOT NULL DEFAULT 'unread',
   total_chapters INTEGER NOT NULL DEFAULT 0,
   latest_chapter_title TEXT,
+  new_chapter_count INTEGER NOT NULL DEFAULT 0,
   word_count INTEGER,
   is_favorite INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL,

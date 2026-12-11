@@ -31,6 +31,8 @@ export const bookSchema = z.object({
   status: bookStatusSchema,
   totalChapters: z.number().int().nonnegative(),
   latestChapterTitle: z.string().nullable(),
+  /** 最近一次检查更新发现的新增章节数，读到最新章节或再次检查后更新 */
+  newChapterCount: z.number().int().nonnegative(),
   wordCount: z.number().int().nonnegative().nullable(),
   isFavorite: z.boolean(),
   createdAt: z.number().int().nonnegative(),

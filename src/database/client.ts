@@ -10,7 +10,7 @@ import { createExpoSqlDatabase, type SqlDatabase } from './sqlite';
  * 表结构有破坏性变更时递增：会换用新的数据库文件，旧数据不再加载。
  * 发布前需要固定该值并改回逐版本追加的迁移方式，否则用户升级会丢失数据。
  */
-const DEV_SCHEMA_VERSION = 2;
+const DEV_SCHEMA_VERSION = 3;
 
 export const DATABASE_NAME = `readflow-v${DEV_SCHEMA_VERSION}.db`;
 

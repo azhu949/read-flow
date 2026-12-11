@@ -104,6 +104,21 @@ export function BookListItem({
         >
           {selected ? <Check size={14} color={theme.colors.onAccent} strokeWidth={3} /> : null}
         </View>
+      ) : book.newChapterCount > 0 ? (
+        <View
+          style={[
+            styles.updateBadge,
+            {
+              marginLeft: theme.spacing.md,
+              marginRight: theme.spacing.md,
+              backgroundColor: theme.colors.accent,
+            },
+          ]}
+        >
+          <AppText variant="caption2" color="onAccent">
+            +{book.newChapterCount}
+          </AppText>
+        </View>
       ) : null}
     </Pressable>
   );
@@ -134,6 +149,14 @@ const styles = StyleSheet.create({
     height: 22,
     borderRadius: 11,
     borderWidth: 1.5,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  updateBadge: {
+    minWidth: 22,
+    paddingHorizontal: 5,
+    paddingVertical: 1,
+    borderRadius: 9,
     alignItems: 'center',
     justifyContent: 'center',
   },
