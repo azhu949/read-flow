@@ -2,6 +2,7 @@ node_modules
 .expo
 dist
 coverage
+.snow
 package-lock.json
 assets
 PROJECT_ARCHITECTURE.md

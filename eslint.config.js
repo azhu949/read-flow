@@ -4,6 +4,12 @@ const expoConfig = require('eslint-config-expo/flat');
 module.exports = defineConfig([
   expoConfig,
   {
-    ignores: ['dist/**', 'coverage/**', 'node_modules/**', '.expo/**'],
+    ignores: [
+      'dist/**',
+      'coverage/**',
+      'node_modules/**',
+      '.expo/**',
+      '.snow/**',
+    ],
   },
 ]);

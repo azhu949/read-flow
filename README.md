@@ -2,7 +2,7 @@
 
 面向 iPhone 的阅读应用，核心目标是尽可能兼容 Legado 书源生态，并提供 iOS 原生风格的阅读体验。
 
-当前进度：**Phase 1 基础工程**。
+当前进度：**Phase 6 高级阅读器**。
 
 ## 技术栈
 
@@ -61,3 +61,4 @@ docs/                开发文档
 - `docs/DEVELOPMENT.md`：开发与调试指南
 - `docs/UI_GUIDELINES.md`：设计系统与 UI 规范
 - `docs/DATABASE.md`：数据库结构与迁移说明
+- `docs/READER_ENGINE.md`：阅读器分页、翻页与朗读实现
