@@ -103,7 +103,15 @@ function RootNavigator() {
       >
         <Stack.Screen name="(tabs)" />
         <Stack.Screen name="book/[id]" />
-        <Stack.Screen name="reader/[id]" options={{ gestureEnabled: false }} />
+        {/*
+          阅读页保留系统侧滑返回：正文中间的横滑归 WebView 翻页，左边缘由系统手势接管。
+          iOS 26 起系统返回手势默认全屏响应，会把工具栏里拖动语速滑块的横滑误判成返回，
+          这里限定只有屏幕左边缘 40pt 内起手才触发返回。
+        */}
+        <Stack.Screen
+          name="reader/[id]"
+          options={{ gestureResponseDistance: { start: 0, end: 40 } }}
+        />
         <Stack.Screen name="source/[id]" />
         <Stack.Screen name="source/groups" />
         <Stack.Screen name="source/order" />
