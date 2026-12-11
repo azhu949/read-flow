@@ -47,3 +47,6 @@ docs/
 
 # Snow 工作区配置
 .snow/
+
+# 编辑器配置
+.vscode/
