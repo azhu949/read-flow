@@ -145,6 +145,30 @@ export const bookmarkSchema = z.object({
 });
 export type Bookmark = z.infer<typeof bookmarkSchema>;
 
+export const highlightColorSchema = z.enum(['yellow', 'green', 'blue']);
+export type HighlightColor = z.infer<typeof highlightColorSchema>;
+
+/**
+ * 正文划线。
+ *
+ * blockIndex 对应格式化后的段落下标，startOffset / endOffset 是该段
+ * 纯文本内的字符区间（左闭右开），text 保存划线原文用于校验锚点。
+ */
+export const chapterHighlightSchema = z.object({
+  id: z.string().min(1),
+  bookId: z.string().min(1),
+  chapterId: z.string().min(1),
+  chapterIndex: z.number().int().nonnegative(),
+  blockIndex: z.number().int().nonnegative(),
+  startOffset: z.number().int().nonnegative(),
+  endOffset: z.number().int().nonnegative(),
+  text: z.string(),
+  color: highlightColorSchema,
+  createdAt: z.number().int().nonnegative(),
+  updatedAt: z.number().int().nonnegative(),
+});
+export type ChapterHighlight = z.infer<typeof chapterHighlightSchema>;
+
 export const readerSettingsSchema = z.object({
   id: z.string().min(1),
   mode: readerModeSchema,

@@ -46,6 +46,7 @@ html, body {
 body {
   -webkit-user-select: none;
   user-select: none;
+  -webkit-touch-callout: none;
   -webkit-text-size-adjust: 100%;
 }
 #stage {
@@ -256,6 +257,54 @@ body {
   pointer-events: none;
   z-index: 3;
 }
+/*
+ * 划线高亮与选区绘制层。
+ *
+ * 固定在视口上方，坐标直接取 Range.getClientRects() 的视口坐标，
+ * 不改动正文文本节点，避免破坏分页时按字符二分测量页首的逻辑。
+ */
+#marks {
+  position: fixed;
+  left: 0;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 6;
+}
+/* 只在 rects 变化时重绘线条；手柄常驻，避免拖动过程中被重建导致触摸中断 */
+#mark-lines {
+  position: absolute;
+  left: 0;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  pointer-events: none;
+}
+.mark-line {
+  position: absolute;
+  border-radius: 2px;
+  pointer-events: none;
+}
+.sel-handle {
+  position: absolute;
+  display: none;
+  width: 30px;
+  height: 30px;
+  border-radius: 15px;
+  border: 2px solid rgba(255, 255, 255, 0.92);
+  background: #2f7ee0;
+  box-shadow: 0 1px 5px rgba(0, 0, 0, 0.32);
+  pointer-events: auto;
+  touch-action: none;
+}
+.sel-handle.visible {
+  display: block;
+}
+.sel-handle.dragging {
+  transform: scale(1.14);
+}
 </style>
 </head>
 <body>
@@ -270,6 +319,7 @@ body {
     <div id="turnShade"></div>
   </div>
 </div>
+<div id="marks"><div id="mark-lines"></div></div>
 <script>
 (function () {
   'use strict';
@@ -287,6 +337,7 @@ body {
   var turnPage = document.getElementById('turnPage');
   var turnTrack = document.getElementById('turnTrack');
   var turnShade = document.getElementById('turnShade');
+  var markLayer = document.getElementById('marks');
 
   var state = {
     page: 0,
@@ -324,6 +375,42 @@ body {
   var SEARCH_MAX_MATCHES = 600;
   var SEARCH_MAX_ITEMS = 100;
   var SEARCH_EXCERPT_RADIUS = 24;
+
+  /*
+   * 划线高亮与自绘选区。
+   *
+   * 位置统一记录为「段落下标 + 段内字符区间」，与搜索命中同一套坐标；
+   * 绘制使用独立的 #marks 图层，正文 DOM 始终保持一个纯文本节点。
+   */
+  var HIGHLIGHT_COLORS = {
+    yellow: 'rgba(240, 196, 70, 0.30)',
+    green: 'rgba(96, 190, 132, 0.26)',
+    blue: 'rgba(96, 156, 232, 0.26)'
+  };
+  var SELECTION_COLOR = 'rgba(64, 140, 224, 0.20)';
+  var MARK_LINE_LIMIT = 400;
+  var WORD_MAX_LENGTH = 80;
+  var LONG_PRESS_MS = 420;
+  var CJK_BOUNDARY = '，。！？；：、“”‘’（）《》〈〉【】『』「」…—·';
+
+  var highlightState = { items: [] };
+  var selectionState = {
+    active: false,
+    startBlock: -1,
+    startOffset: 0,
+    endBlock: -1,
+    endOffset: 0,
+    text: ''
+  };
+  var longPressTimer = null;
+  var dragHandle = null;
+  var handleMovePoint = null;
+  var handleMoveFrame = 0;
+  var marksHidden = false;
+  var marksScheduled = false;
+  var lineLayer = document.getElementById('mark-lines');
+  var startHandle = createHandle('start');
+  var endHandle = createHandle('end');
 
   function buildSearchExcerpt(text, offset, length) {
     var start = Math.max(0, offset - SEARCH_EXCERPT_RADIUS);
@@ -625,6 +712,8 @@ body {
     leaf.style.display = 'none';
     leafShadow.style.opacity = '0';
     hideTurn();
+    showMarks();
+    scheduleMarks();
   }
 
   function renderDuringDrag(offset) {
@@ -674,6 +763,9 @@ body {
   }
 
   function animateTurn(direction) {
+    // 翻页后选区坐标失效，先收起并通知 RN
+    clearSelection(true);
+    hideMarks();
     state.animating = true;
 
     if (state.mode === 'slide') {
@@ -918,6 +1010,621 @@ body {
     postSearchResult();
   }
 
+  function textNodeOf(blockIndex) {
+    var block = track.querySelector('.para[data-block-index="' + blockIndex + '"]');
+    var node = block ? block.querySelector('.para-text') : null;
+
+    return node && node.firstChild ? node : null;
+  }
+
+  function isWordBoundary(character) {
+    if (!character) {
+      return true;
+    }
+
+    var code = character.charCodeAt(0);
+
+    // 空白、控制字符与 ASCII 标点
+    if (code <= 32) {
+      return true;
+    }
+
+    if (
+      (code >= 33 && code <= 47) ||
+      (code >= 58 && code <= 64) ||
+      (code >= 91 && code <= 96) ||
+      (code >= 123 && code <= 126)
+    ) {
+      return true;
+    }
+
+    return CJK_BOUNDARY.indexOf(character) >= 0;
+  }
+
+  /** 以落点字符为中心，向两侧扩展到标点或空白，作为长按选中的初始范围 */
+  function wordRangeAt(text, offset) {
+    var len = text.length;
+
+    if (len === 0) {
+      return { start: 0, end: 0 };
+    }
+
+    var index = clamp(offset, 0, len - 1);
+
+    if (isWordBoundary(text.charAt(index))) {
+      return { start: index, end: Math.min(len, index + 1) };
+    }
+
+    var start = index;
+    var end = index + 1;
+
+    while (start > 0 && !isWordBoundary(text.charAt(start - 1)) && index - start < WORD_MAX_LENGTH) {
+      start--;
+    }
+
+    while (end < len && !isWordBoundary(text.charAt(end)) && end - index < WORD_MAX_LENGTH) {
+      end++;
+    }
+
+    return { start: start, end: end };
+  }
+
+  /** 把触摸点换算成正文段落与段内字符偏移 */
+  function caretAtExact(x, y) {
+    var range = null;
+
+    if (document.caretRangeFromPoint) {
+      range = document.caretRangeFromPoint(x, y);
+    } else if (document.caretPositionFromPoint) {
+      var position = document.caretPositionFromPoint(x, y);
+
+      if (position) {
+        range = document.createRange();
+        range.setStart(position.offsetNode, position.offset);
+      }
+    }
+
+    if (!range || !range.startContainer) {
+      return null;
+    }
+
+    var container = range.startContainer;
+    var element = container.nodeType === 3 ? container.parentNode : container;
+
+    while (element && element !== stage) {
+      if (element.classList && element.classList.contains('para-text')) {
+        var block = parseInt(element.parentNode.getAttribute('data-block-index'), 10);
+
+        if (!isNaN(block)) {
+          return {
+            block: block,
+            offset:
+              container === element.firstChild ? range.startOffset : element.textContent.length
+          };
+        }
+      }
+
+      if (element.classList && element.classList.contains('para')) {
+        var paraBlock = parseInt(element.getAttribute('data-block-index'), 10);
+        var paraText = element.querySelector('.para-text');
+
+        if (!isNaN(paraBlock) && paraText) {
+          // 落在段尾空白或段间距时，贴到该段末尾
+          return { block: paraBlock, offset: paraText.textContent.length };
+        }
+      }
+
+      element = element.parentNode;
+    }
+
+    return null;
+  }
+
+  /**
+   * 手柄停在行首/行尾，手指落点常在正文外侧，直接取点会拿不到字符偏移；
+   * 以原点为准，失败后沿正文方向逐级扫描，再上下各偏一行覆盖行距。
+   */
+  function caretAtPoint(x, y, which) {
+    var toward = which === 'start' ? 1 : -1;
+    var dxs = [20, 40, 60, 80, 120, 160];
+    var dys = [0, -14, 14, -28, 28];
+    var probes = [[0, 0]];
+
+    for (var i = 0; i < dys.length; i++) {
+      for (var j = 0; j < dxs.length; j++) {
+        probes.push([dxs[j] * toward, dys[i]]);
+      }
+    }
+
+    for (var k = 0; k < probes.length; k++) {
+      var caret = caretAtExact(x + probes[k][0], y + probes[k][1]);
+
+      if (caret) {
+        return caret;
+      }
+    }
+
+    return null;
+  }
+
+  function rectsOfRange(node, start, end) {
+    var len = node.textContent ? node.textContent.length : 0;
+    var from = clamp(start, 0, len);
+    var to = clamp(end, 0, len);
+
+    if (to <= from) {
+      return [];
+    }
+
+    var range = document.createRange();
+
+    try {
+      range.setStart(node.firstChild, from);
+      range.setEnd(node.firstChild, to);
+    } catch (error) {
+      return [];
+    }
+
+    return range.getClientRects();
+  }
+
+  function appendMarkLine(rect, color) {
+    if (!rect || rect.height < 1 || rect.width < 1) {
+      return false;
+    }
+
+    if (lineLayer.childElementCount >= MARK_LINE_LIMIT) {
+      return false;
+    }
+
+    var line = document.createElement('div');
+    line.className = 'mark-line';
+    line.style.left = Math.round(rect.left) + 'px';
+    line.style.top = Math.round(rect.top) + 'px';
+    line.style.width = Math.ceil(rect.width) + 'px';
+    line.style.height = Math.ceil(rect.height) + 'px';
+    line.style.backgroundColor = color;
+    lineLayer.appendChild(line);
+
+    return true;
+  }
+
+  function createHandle(which) {
+    var handle = document.createElement('div');
+    handle.className = 'sel-handle';
+    handle.setAttribute('data-handle', which);
+    handle.addEventListener('touchstart', onHandleStart, { passive: false });
+    markLayer.appendChild(handle);
+
+    return handle;
+  }
+
+  function placeHandle(handle, left, top) {
+    if (!handle) {
+      return;
+    }
+
+    handle.style.left = Math.round(left) + 'px';
+    handle.style.top = Math.round(top) + 'px';
+    handle.classList.add('visible');
+  }
+
+  function hideHandle(handle) {
+    if (handle) {
+      handle.classList.remove('visible');
+      handle.classList.remove('dragging');
+    }
+  }
+
+  /** 拖动中的手柄直接跟手，避免按字符边界定位时来回跳 */
+  function moveHandleToPointer(handle, point) {
+    if (!handle) {
+      return;
+    }
+
+    handle.style.left = Math.round(clamp(point.x - 15, 2, state.width - 32)) + 'px';
+    handle.style.top = Math.round(clamp(point.y - 15, 2, window.innerHeight - 32)) + 'px';
+  }
+
+  /**
+   * 翻页动画平移的是正文长卷，高亮层固定在视口上无法跟随，
+   * 动画期间先整体隐藏，落页后再按新页面位置重绘，避免色块残留在旧位置。
+   */
+  function hideMarks() {
+    if (marksHidden) {
+      return;
+    }
+
+    marksHidden = true;
+    lineLayer.style.visibility = 'hidden';
+    hideHandle(startHandle);
+    hideHandle(endHandle);
+  }
+
+  function showMarks() {
+    marksHidden = false;
+    lineLayer.style.visibility = '';
+  }
+
+  function redrawMarks() {
+    if (!markLayer) {
+      return;
+    }
+
+    lineLayer.innerHTML = '';
+
+    var items = highlightState.items;
+
+    for (var i = 0; i < items.length; i++) {
+      var item = items[i];
+      var node = item ? textNodeOf(item.block) : null;
+
+      if (!node) {
+        continue;
+      }
+
+      var color = HIGHLIGHT_COLORS[item.color] || HIGHLIGHT_COLORS.yellow;
+      var rects = rectsOfRange(node, item.start, item.end);
+
+      for (var j = 0; j < rects.length; j++) {
+        if (!appendMarkLine(rects[j], color)) {
+          break;
+        }
+      }
+    }
+
+    if (!selectionState.active) {
+      hideHandle(startHandle);
+      hideHandle(endHandle);
+      return;
+    }
+
+    var segments = selectionSegments();
+
+    if (segments.length === 0) {
+      hideHandle(startHandle);
+      hideHandle(endHandle);
+      return;
+    }
+
+    var firstRect = null;
+    var lastRect = null;
+
+    for (var s = 0; s < segments.length; s++) {
+      var segment = segments[s];
+      var segmentNode = textNodeOf(segment.block);
+
+      if (!segmentNode) {
+        continue;
+      }
+
+      var segmentRects = rectsOfRange(segmentNode, segment.start, segment.end);
+
+      for (var r = 0; r < segmentRects.length; r++) {
+        if (!appendMarkLine(segmentRects[r], SELECTION_COLOR)) {
+          break;
+        }
+
+        if (!firstRect) {
+          firstRect = segmentRects[r];
+        }
+
+        lastRect = segmentRects[r];
+      }
+    }
+
+    if (!firstRect || !lastRect) {
+      hideHandle(startHandle);
+      hideHandle(endHandle);
+      return;
+    }
+
+    var pad = 15;
+
+    placeHandle(
+      startHandle,
+      clamp(firstRect.left - pad, 2, state.width - 32),
+      clamp(firstRect.top - pad, 2, window.innerHeight - 32)
+    );
+    placeHandle(
+      endHandle,
+      clamp(lastRect.right - pad, 2, state.width - 32),
+      clamp(lastRect.bottom - pad, 2, window.innerHeight - 32)
+    );
+  }
+
+  function scheduleMarks() {
+    if (marksScheduled) {
+      return;
+    }
+
+    marksScheduled = true;
+    requestAnimationFrame(function () {
+      marksScheduled = false;
+      redrawMarks();
+    });
+  }
+
+  /** 按文档顺序比较两个位置：负数表示前者在前 */
+  function comparePosition(aBlock, aOffset, bBlock, bOffset) {
+    if (aBlock !== bBlock) {
+      return aBlock < bBlock ? -1 : 1;
+    }
+
+    if (aOffset !== bOffset) {
+      return aOffset < bOffset ? -1 : 1;
+    }
+
+    return 0;
+  }
+
+  function blockLength(blockIndex) {
+    var node = textNodeOf(blockIndex);
+    return node && node.textContent ? node.textContent.length : 0;
+  }
+
+  /**
+   * 把跨段选区拆成逐段片段。
+   * 起始段从起点到段末，中间段整段，结束段从段首到终点。
+   */
+  function selectionSegments() {
+    var segments = [];
+
+    if (!selectionState.active) {
+      return segments;
+    }
+
+    for (var block = selectionState.startBlock; block <= selectionState.endBlock; block++) {
+      var node = textNodeOf(block);
+
+      if (!node) {
+        continue;
+      }
+
+      var len = node.textContent ? node.textContent.length : 0;
+      var from = block === selectionState.startBlock ? selectionState.startOffset : 0;
+      var to = block === selectionState.endBlock ? selectionState.endOffset : len;
+
+      if (to > from) {
+        segments.push({
+          block: block,
+          start: from,
+          end: to,
+          text: node.textContent.slice(from, to)
+        });
+      }
+    }
+
+    return segments;
+  }
+
+  function refreshSelectionText() {
+    var segments = selectionSegments();
+    var parts = [];
+
+    for (var i = 0; i < segments.length; i++) {
+      parts.push(segments[i].text);
+    }
+
+    selectionState.text = parts.join('\\n');
+  }
+
+  function postSelection() {
+    if (!selectionState.active) {
+      post({ type: 'selection', active: false });
+      return;
+    }
+
+    post({
+      type: 'selection',
+      active: true,
+      startBlock: selectionState.startBlock,
+      startOffset: selectionState.startOffset,
+      endBlock: selectionState.endBlock,
+      endOffset: selectionState.endOffset,
+      text: selectionState.text,
+      parts: selectionSegments()
+    });
+  }
+
+  function removeHandleListeners() {
+    window.removeEventListener('touchmove', onHandleMove);
+    window.removeEventListener('touchend', onHandleEnd);
+    window.removeEventListener('touchcancel', onHandleEnd);
+  }
+
+  function clearSelection(notify) {
+    if (!selectionState.active) {
+      return;
+    }
+
+    selectionState.active = false;
+    selectionState.startBlock = -1;
+    selectionState.startOffset = 0;
+    selectionState.endBlock = -1;
+    selectionState.endOffset = 0;
+    selectionState.text = '';
+    dragHandle = null;
+    removeHandleListeners();
+    redrawMarks();
+
+    if (notify !== false) {
+      postSelection();
+    }
+  }
+
+  function beginSelection(x, y) {
+    var caret = caretAtPoint(x, y);
+
+    if (!caret) {
+      return;
+    }
+
+    var node = textNodeOf(caret.block);
+
+    if (!node) {
+      return;
+    }
+
+    var text = node.textContent ? node.textContent : '';
+    var range = wordRangeAt(text, caret.offset);
+
+    if (range.end <= range.start) {
+      return;
+    }
+
+    selectionState.active = true;
+    selectionState.startBlock = caret.block;
+    selectionState.startOffset = range.start;
+    selectionState.endBlock = caret.block;
+    selectionState.endOffset = range.end;
+    refreshSelectionText();
+    state.ignoreTouch = true;
+    redrawMarks();
+    postSelection();
+  }
+
+  function onHandleStart(event) {
+    dragHandle = this.getAttribute('data-handle');
+    handleMovePoint = null;
+    handleMoveFrame = 0;
+    this.classList.add('dragging');
+
+    // 手柄压在正文上，拖动期间退出命中测试，取词才能落到下面的文字
+    startHandle.style.pointerEvents = 'none';
+    endHandle.style.pointerEvents = 'none';
+    event.preventDefault();
+    event.stopPropagation();
+
+    window.addEventListener('touchmove', onHandleMove, { passive: false });
+    window.addEventListener('touchend', onHandleEnd, { passive: true });
+    window.addEventListener('touchcancel', onHandleEnd, { passive: true });
+  }
+
+  /** 按最新的手指位置更新选区；一帧最多算一次，避免相邻字符之间来回跳 */
+  function applyHandleMove() {
+    if (!dragHandle || !handleMovePoint) {
+      return;
+    }
+
+    var point = handleMovePoint;
+    var caret = caretAtPoint(point.x, point.y, dragHandle);
+
+    if (!caret) {
+      return;
+    }
+
+    var offset = clamp(caret.offset, 0, blockLength(caret.block));
+    var changed = false;
+
+    if (dragHandle === 'start') {
+      if (
+        comparePosition(caret.block, offset, selectionState.endBlock, selectionState.endOffset) < 0
+      ) {
+        changed =
+          caret.block !== selectionState.startBlock || offset !== selectionState.startOffset;
+        selectionState.startBlock = caret.block;
+        selectionState.startOffset = offset;
+      } else {
+        // 越过终点时贴到终点的前一个字符，保持起点在终点之前
+        var limitBlock = selectionState.endBlock;
+        var limitOffset = selectionState.endOffset;
+
+        if (limitOffset > 0) {
+          changed =
+            limitBlock !== selectionState.startBlock ||
+            limitOffset - 1 !== selectionState.startOffset;
+          selectionState.startBlock = limitBlock;
+          selectionState.startOffset = limitOffset - 1;
+        } else if (limitBlock > 0) {
+          var previousLength = Math.max(1, blockLength(limitBlock - 1));
+          changed =
+            limitBlock - 1 !== selectionState.startBlock ||
+            previousLength - 1 !== selectionState.startOffset;
+          selectionState.startBlock = limitBlock - 1;
+          selectionState.startOffset = previousLength - 1;
+        }
+      }
+    } else if (
+      comparePosition(caret.block, offset, selectionState.startBlock, selectionState.startOffset) > 0
+    ) {
+      changed = caret.block !== selectionState.endBlock || offset !== selectionState.endOffset;
+      selectionState.endBlock = caret.block;
+      selectionState.endOffset = offset;
+    } else {
+      // 早于起点时贴到起点的后一个字符
+      var startLength = blockLength(selectionState.startBlock);
+
+      if (selectionState.startOffset + 1 <= startLength) {
+        changed =
+          selectionState.endBlock !== selectionState.startBlock ||
+          selectionState.startOffset + 1 !== selectionState.endOffset;
+        selectionState.endBlock = selectionState.startBlock;
+        selectionState.endOffset = selectionState.startOffset + 1;
+      } else {
+        var nextBlock = selectionState.startBlock + 1;
+        var nextLength = blockLength(nextBlock);
+
+        if (nextLength > 0) {
+          changed = nextBlock !== selectionState.endBlock || 1 !== selectionState.endOffset;
+          selectionState.endBlock = nextBlock;
+          selectionState.endOffset = 1;
+        }
+      }
+    }
+
+    if (changed) {
+      refreshSelectionText();
+      redrawMarks();
+    }
+
+    // 手柄贴着手指走，松手后再落到精确的字符边界
+    moveHandleToPointer(dragHandle === 'start' ? startHandle : endHandle, point);
+  }
+
+  function onHandleMove(event) {
+    if (!dragHandle || event.touches.length !== 1) {
+      return;
+    }
+
+    event.preventDefault();
+    event.stopPropagation();
+
+    handleMovePoint = {
+      x: event.touches[0].clientX,
+      y: event.touches[0].clientY
+    };
+
+    if (handleMoveFrame) {
+      return;
+    }
+
+    handleMoveFrame = requestAnimationFrame(function () {
+      handleMoveFrame = 0;
+      applyHandleMove();
+    });
+  }
+
+  function onHandleEnd() {
+    if (handleMoveFrame) {
+      cancelAnimationFrame(handleMoveFrame);
+      handleMoveFrame = 0;
+    }
+
+    // 收尾时再按最后一个点算一次，避免最后一小段移动丢失
+    applyHandleMove();
+
+    dragHandle = null;
+    handleMovePoint = null;
+    startHandle.style.pointerEvents = '';
+    endHandle.style.pointerEvents = '';
+    startHandle.classList.remove('dragging');
+    endHandle.classList.remove('dragging');
+    removeHandleListeners();
+    postSelection();
+    redrawMarks();
+  }
+
   function layout(keepPage) {
     measure();
 
@@ -961,6 +1668,8 @@ body {
         startBlock: state.scrollStart,
         startOffset: 0
       });
+      showMarks();
+      scheduleMarks();
       return;
     }
 
@@ -978,6 +1687,7 @@ body {
       startBlock: pageStart.block,
       startOffset: pageStart.offset
     });
+    scheduleMarks();
   }
 
   function onTouchStart(event) {
@@ -985,8 +1695,30 @@ body {
       return;
     }
 
-    state.startX = event.touches[0].clientX;
-    state.startY = event.touches[0].clientY;
+    // 点击正文任意位置先收起选区，长按会重新选中
+    if (selectionState.active) {
+      clearSelection(true);
+    }
+
+    if (longPressTimer) {
+      clearTimeout(longPressTimer);
+      longPressTimer = null;
+    }
+
+    var touch = event.touches[0];
+
+    longPressTimer = window.setTimeout(function () {
+      longPressTimer = null;
+
+      if (state.moved || state.animating) {
+        return;
+      }
+
+      beginSelection(touch.clientX, touch.clientY);
+    }, LONG_PRESS_MS);
+
+    state.startX = touch.clientX;
+    state.startY = touch.clientY;
     state.startTime = Date.now();
     state.horizontal = false;
     state.moved = false;
@@ -1003,6 +1735,11 @@ body {
     }
 
     if (state.animating) {
+      if (longPressTimer) {
+        clearTimeout(longPressTimer);
+        longPressTimer = null;
+      }
+
       state.ignoreTouch = true;
       return;
     }
@@ -1020,6 +1757,16 @@ body {
 
     if (Math.abs(dx) > 10 || Math.abs(dy) > 10) {
       state.moved = true;
+
+      if (longPressTimer) {
+        clearTimeout(longPressTimer);
+        longPressTimer = null;
+      }
+    }
+
+    // 选区激活时忽略翻页手势，避免拖动手柄以外的滑动误触
+    if (selectionState.active) {
+      return;
     }
 
     // 滚动模式：原生滚动交给浏览器，只在顶/底继续拖动时切章
@@ -1063,6 +1810,7 @@ body {
         return;
       }
       state.horizontal = true;
+      hideMarks();
     }
 
     event.preventDefault();
@@ -1098,6 +1846,11 @@ body {
   }
 
   function onTouchEnd(event) {
+    if (longPressTimer) {
+      clearTimeout(longPressTimer);
+      longPressTimer = null;
+    }
+
     if (state.ignoreTouch) {
       state.ignoreTouch = false;
       return;
@@ -1185,6 +1938,7 @@ body {
 
       scheduleScrollNotify();
       scheduleScrollStartInfo();
+      scheduleMarks();
     },
     { passive: true }
   );
@@ -1240,6 +1994,8 @@ body {
       searchState.query = '';
       searchState.matches = [];
       searchState.index = -1;
+      clearSelection(false);
+      showMarks();
       track.innerHTML = payload.html + '<div class="track-end"></div>';
       leafTrack.innerHTML = track.innerHTML;
       turnTrack.innerHTML = track.innerHTML;
@@ -1472,6 +2228,34 @@ body {
       searchState.index = -1;
       applySearchMark(-1);
       postSearchResult();
+    },
+    /** 下发本章的划线列表，重新排版后由 RN 再次调用即可恢复 */
+    setHighlights: function (items) {
+      var list = [];
+
+      if (items && items.length) {
+        for (var i = 0; i < items.length; i++) {
+          var item = items[i];
+
+          if (!item || typeof item.block !== 'number') {
+            continue;
+          }
+
+          list.push({
+            block: item.block,
+            start: Math.max(0, item.start || 0),
+            end: Math.max(0, item.end || 0),
+            color: item.color || 'yellow'
+          });
+        }
+      }
+
+      highlightState.items = list;
+      redrawMarks();
+    },
+    /** 收起当前选区，不改变已保存的划线 */
+    clearSelection: function () {
+      clearSelection(true);
     }
   };
 

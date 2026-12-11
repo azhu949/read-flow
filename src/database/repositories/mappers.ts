@@ -9,6 +9,7 @@ import type {
   BookSource,
   BookSourceGroup,
   BookWithProgress,
+  ChapterHighlight,
   ReadingProgress,
   SourceDebugLog,
 } from '@/domain';
@@ -253,6 +254,52 @@ export function mapBookmarkToParams(bookmark: Bookmark): SqlParams {
     bookmark.excerpt,
     bookmark.note,
     bookmark.createdAt,
+  ];
+}
+
+export interface ChapterHighlightRow {
+  id: string;
+  book_id: string;
+  chapter_id: string;
+  chapter_index: number;
+  block_index: number;
+  start_offset: number;
+  end_offset: number;
+  text: string;
+  color: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export function mapChapterHighlightRow(row: ChapterHighlightRow): ChapterHighlight {
+  return {
+    id: row.id,
+    bookId: row.book_id,
+    chapterId: row.chapter_id,
+    chapterIndex: row.chapter_index,
+    blockIndex: row.block_index,
+    startOffset: row.start_offset,
+    endOffset: row.end_offset,
+    text: row.text,
+    color: row.color as ChapterHighlight['color'],
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+export function mapChapterHighlightToParams(highlight: ChapterHighlight): SqlParams {
+  return [
+    highlight.id,
+    highlight.bookId,
+    highlight.chapterId,
+    highlight.chapterIndex,
+    highlight.blockIndex,
+    highlight.startOffset,
+    highlight.endOffset,
+    highlight.text,
+    highlight.color,
+    highlight.createdAt,
+    highlight.updatedAt,
   ];
 }
 

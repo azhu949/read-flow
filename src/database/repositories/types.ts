@@ -15,6 +15,7 @@ import type {
   BookStatus,
   BookWithProgress,
   Chapter,
+  ChapterHighlight,
   ReadingProgress,
   SourceDebugLog,
 } from '@/domain';
@@ -116,6 +117,15 @@ export interface BookmarkRepository {
   countByBook(bookId: string): Promise<number>;
 }
 
+export interface ChapterHighlightRepository {
+  /** 返回一章的全部划线，按段落与字符顺序排列 */
+  listByChapter(chapterId: string): Promise<ChapterHighlight[]>;
+  /** 返回一本书的全部划线，按章节顺序排列 */
+  listByBook(bookId: string): Promise<ChapterHighlight[]>;
+  save(highlight: ChapterHighlight): Promise<void>;
+  remove(id: string): Promise<void>;
+}
+
 export interface BookGroupRepository {
   list(): Promise<BookGroup[]>;
   getById(id: string): Promise<BookGroup | null>;
@@ -183,6 +193,7 @@ export interface Repositories {
   settings: SettingsRepository;
   progress: ReadingProgressRepository;
   bookmarks: BookmarkRepository;
+  highlights: ChapterHighlightRepository;
   sourceLogs: SourceDebugLogRepository;
 }
 

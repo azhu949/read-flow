@@ -3,6 +3,7 @@ import { createBookGroupRepository } from './bookGroupsRepository';
 import { createBookmarkRepository } from './bookmarksRepository';
 import { createBookRepository } from './booksRepository';
 import { createBookSourceRepository } from './bookSourcesRepository';
+import { createChapterHighlightRepository } from './chapterHighlightsRepository';
 import { createChapterRepository } from './chaptersRepository';
 import { createReadingProgressRepository } from './readingProgressRepository';
 import { createSettingsRepository } from './settingsRepository';
@@ -15,6 +16,7 @@ export { createBookRepository } from './booksRepository';
 export { createBookGroupRepository } from './bookGroupsRepository';
 export { createBookmarkRepository } from './bookmarksRepository';
 export { createBookSourceRepository } from './bookSourcesRepository';
+export { createChapterHighlightRepository } from './chapterHighlightsRepository';
 export { createChapterRepository } from './chaptersRepository';
 export { insertChapter } from './chaptersRepository';
 export { createSettingsRepository } from './settingsRepository';
@@ -33,6 +35,7 @@ export function createRepositories(db: SqlDatabase): Repositories {
     settings: createSettingsRepository(db),
     progress: createReadingProgressRepository(db),
     bookmarks: createBookmarkRepository(db),
+    highlights: createChapterHighlightRepository(db),
     sourceLogs: createSourceDebugLogRepository(db),
   };
 }

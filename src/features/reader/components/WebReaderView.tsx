@@ -63,6 +63,35 @@ export interface ReaderSearchInfo {
   items: ReaderSearchMatch[];
 }
 
+export type ReaderHighlightColor = 'yellow' | 'green' | 'blue';
+
+/** 交给 Web 绘制的一条划线，字符区间左闭右开 */
+export interface ReaderHighlightMark {
+  block: number;
+  start: number;
+  end: number;
+  color: ReaderHighlightColor;
+}
+
+/** 选区按段拆出的片段，用于按段保存划线 */
+export interface ReaderSelectionPart {
+  block: number;
+  start: number;
+  end: number;
+  text: string;
+}
+
+/** 长按正文产生的选区，起点与终点可以跨段 */
+export interface ReaderSelectionInfo {
+  startBlock: number;
+  startOffset: number;
+  endBlock: number;
+  endOffset: number;
+  /** 各段文本按顺序用换行拼接，可直接用于复制 */
+  text: string;
+  parts: ReaderSelectionPart[];
+}
+
 interface ReaderWebStyle {
   background: string;
   text: string;
@@ -93,6 +122,10 @@ export interface WebReaderHandle {
   searchTo: (index: number) => void;
   /** 清除搜索高亮与命中状态 */
   clearSearch: () => void;
+  /** 下发本章划线，重新排版或换章后再次调用即可恢复 */
+  setHighlights: (items: readonly ReaderHighlightMark[]) => void;
+  /** 收起当前选区 */
+  clearSelection: () => void;
 }
 
 interface WebReaderViewProps {
@@ -117,6 +150,8 @@ interface WebReaderViewProps {
   onScrollInfo?: (info: WebScrollInfo) => void;
   /** 本章搜索的命中数量与当前位置 */
   onSearchResult?: (info: ReaderSearchInfo) => void;
+  /** 长按选中正文时的选区，null 表示已收起 */
+  onSelectionChange?: (selection: ReaderSelectionInfo | null) => void;
   onToggleChrome: () => void;
   onOpenReview: (url: string) => void;
   onReady?: () => void;
@@ -146,6 +181,7 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
     onBoundary,
     onScrollInfo,
     onSearchResult,
+    onSelectionChange,
     onToggleChrome,
     onOpenReview,
     onReady,
@@ -218,6 +254,17 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
     webRef.current?.injectJavaScript(script);
   }, []);
 
+  // 划线在 Web 端随正文重建而清空，这里保留一份最近下发的数据用于重发
+  const highlightsRef = useRef<ReaderHighlightMark[]>([]);
+
+  const sendHighlights = useCallback(() => {
+    if (!readyRef.current) {
+      return;
+    }
+
+    inject(`window.__reader.setHighlights(${toScriptArgument(highlightsRef.current)}); true;`);
+  }, [inject]);
+
   useImperativeHandle(
     ref,
     () => ({
@@ -286,8 +333,24 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
 
         inject('window.__reader.clearSearch(); true;');
       },
+      setHighlights: (items: readonly ReaderHighlightMark[]) => {
+        highlightsRef.current = items.map((item) => ({
+          block: item.block,
+          start: item.start,
+          end: item.end,
+          color: item.color,
+        }));
+        sendHighlights();
+      },
+      clearSelection: () => {
+        if (!readyRef.current) {
+          return;
+        }
+
+        inject('window.__reader.clearSelection(); true;');
+      },
     }),
-    [inject],
+    [inject, sendHighlights],
   );
 
   const sendContent = useCallback(() => {
@@ -360,6 +423,8 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
       }
 
       if (type === 'ready') {
+        // 正文注入会重建 DOM 并清空 Web 端状态，重新下发本章划线
+        sendHighlights();
         onReady?.();
         return;
       }
@@ -414,6 +479,35 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
         return;
       }
 
+      if (type === 'selection') {
+        if (payload.active === true) {
+          const parts: ReaderSelectionPart[] = Array.isArray(payload.parts)
+            ? payload.parts.map((item) => {
+                const record = (item ?? {}) as Record<string, unknown>;
+
+                return {
+                  block: typeof record.block === 'number' ? record.block : -1,
+                  start: typeof record.start === 'number' ? record.start : 0,
+                  end: typeof record.end === 'number' ? record.end : 0,
+                  text: typeof record.text === 'string' ? record.text : '',
+                };
+              })
+            : [];
+
+          onSelectionChange?.({
+            startBlock: typeof payload.startBlock === 'number' ? payload.startBlock : -1,
+            startOffset: typeof payload.startOffset === 'number' ? payload.startOffset : 0,
+            endBlock: typeof payload.endBlock === 'number' ? payload.endBlock : -1,
+            endOffset: typeof payload.endOffset === 'number' ? payload.endOffset : 0,
+            text: typeof payload.text === 'string' ? payload.text : '',
+            parts,
+          });
+        } else {
+          onSelectionChange?.(null);
+        }
+        return;
+      }
+
       if (type === 'chrome') {
         onToggleChrome();
         return;
@@ -430,8 +524,10 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
       onReady,
       onScrollInfo,
       onSearchResult,
+      onSelectionChange,
       onToggleChrome,
       sendContent,
+      sendHighlights,
     ],
   );
 

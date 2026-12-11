@@ -142,6 +142,32 @@ CREATE TABLE IF NOT EXISTS bookmarks (
 const bookmarksIndex = `
 CREATE INDEX IF NOT EXISTS idx_bookmarks_book ON bookmarks(book_id, chapter_index);`;
 
+/**
+ * 正文划线高亮。
+ *
+ * 位置以「段落下标 + 段内字符区间」记录，段评与本章说不会进入 para-text，
+ * 所以字符偏移只对应正文本身。chapter_id 不做外键：重抓目录替换章节时
+ * 不应连带清空读者的划线记录。
+ */
+const chapterHighlights = `
+CREATE TABLE IF NOT EXISTS chapter_highlights (
+  id TEXT PRIMARY KEY NOT NULL,
+  book_id TEXT NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+  chapter_id TEXT NOT NULL,
+  chapter_index INTEGER NOT NULL DEFAULT 0,
+  block_index INTEGER NOT NULL,
+  start_offset INTEGER NOT NULL,
+  end_offset INTEGER NOT NULL,
+  text TEXT NOT NULL,
+  color TEXT NOT NULL DEFAULT 'yellow',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);`;
+
+const chapterHighlightsIndex = `
+CREATE INDEX IF NOT EXISTS idx_chapter_highlights_chapter ON chapter_highlights(chapter_id, block_index);
+CREATE INDEX IF NOT EXISTS idx_chapter_highlights_book ON chapter_highlights(book_id, chapter_index);`;
+
 const readerSettings = `
 CREATE TABLE IF NOT EXISTS reader_settings (
   id TEXT PRIMARY KEY NOT NULL,
@@ -190,6 +216,8 @@ export const CREATE_TABLE_STATEMENTS: readonly string[] = [
   readingHistoryIndex,
   bookmarks,
   bookmarksIndex,
+  chapterHighlights,
+  chapterHighlightsIndex,
   readerSettings,
   appSettings,
   sourceDebugLogs,
