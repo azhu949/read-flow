@@ -55,7 +55,10 @@ import {
   type WebScrollInfo,
 } from '@/features/reader/components/WebReaderView';
 import { useReaderTts, type ReaderTtsParagraph } from '@/features/reader/tts/useReaderTts';
-import { formatChapterContent } from '@/features/reader/utils/formatChapter';
+import {
+  formatChapterContent,
+  type FormattedChapterText,
+} from '@/features/reader/utils/formatChapter';
 import { addChapterBookmark, loadBookmarks, removeBookmark } from '@/services/bookmarks';
 import { setBookFavorite } from '@/services/bookshelf';
 import {
@@ -83,7 +86,12 @@ import {
 } from '@/services/readerHighlights';
 import { readReaderFontDataUrl } from '@/services/readerFonts';
 import { useReaderSettingsStore, type AutoReadMode } from '@/stores/readerSettingsStore';
-import { getReaderFontStack, resolveReaderPalette, useAppTheme } from '@/theme';
+import {
+  getReaderFontStack,
+  resolveReadingHighlightColor,
+  resolveReaderPalette,
+  useAppTheme,
+} from '@/theme';
 import type { AsyncStatus } from '@/types';
 import { getErrorMessage } from '@/utils/errors';
 import { formatPercent, formatRelativeTime } from '@/utils/format';
@@ -145,6 +153,24 @@ function highlightOverlapsSelection(
       selection.startOffset,
     ) > 0
   );
+}
+
+/** 从格式化后的章节生成朗读队列：只读正文，段首缩进不参与 */
+function buildTtsParagraphs(formatted: FormattedChapterText): ReaderTtsParagraph[] {
+  let cursor = 0;
+  const paragraphs: ReaderTtsParagraph[] = [];
+
+  formatted.blocks.forEach((block, blockIndex) => {
+    const startChar = cursor;
+    cursor += block.text.length;
+    const text = block.text.trim();
+
+    if (text.length > 0) {
+      paragraphs.push({ text, startChar, blockIndex });
+    }
+  });
+
+  return paragraphs;
 }
 
 export default function ReaderScreen() {
@@ -297,6 +323,8 @@ export default function ReaderScreen() {
   const scrollRatioRef = useRef(0);
   /** 滚动模式视口顶部所在段落，用于朗读起点 */
   const scrollStartBlockRef = useRef(0);
+  /** 跨章续读时新章正文尚未注入，首段定位交给 onReady */
+  const skipSpeechLocateRef = useRef(false);
   const scrollPercentRef = useRef(0);
   const chapterLoadingRef = useRef(false);
   const chapterCacheRef = useRef(new Map<string, string | null>());
@@ -682,32 +710,30 @@ export default function ReaderScreen() {
     );
   }, [currentChapter?.id, highlightState]);
 
-  const ttsParagraphs = useMemo<ReaderTtsParagraph[]>(() => {
-    if (!formatted) {
-      return [];
-    }
+  const ttsParagraphs = useMemo<ReaderTtsParagraph[]>(
+    () => (formatted ? buildTtsParagraphs(formatted) : []),
+    [formatted],
+  );
 
-    let cursor = 0;
-    const paragraphs: ReaderTtsParagraph[] = [];
-
-    formatted.blocks.forEach((block, blockIndex) => {
-      const startChar = cursor;
-      cursor += block.text.length;
-      const text = block.text.trim();
-
-      if (text.length > 0) {
-        paragraphs.push({ text, startChar, blockIndex });
-      }
-    });
-
-    return paragraphs;
-  }, [formatted]);
+  /** 朗读高亮只染文字，颜色跟随当前配色 */
+  const ttsColor = useMemo(
+    () => resolveReadingHighlightColor(palette.background),
+    [palette.background],
+  );
 
   const handleTtsParagraph = useCallback((paragraph: ReaderTtsParagraph) => {
-    if (typeof paragraph.blockIndex === 'number') {
-      webReaderRef.current?.highlightParagraph(paragraph.blockIndex);
-      webReaderRef.current?.goToParagraph(paragraph.blockIndex, paragraph.startOffset ?? 0);
+    if (typeof paragraph.blockIndex !== 'number') {
+      return;
     }
+
+    // 跨章续读的第一段：新章正文还没注入，定位与高亮等 onReady 补发
+    if (skipSpeechLocateRef.current) {
+      skipSpeechLocateRef.current = false;
+      return;
+    }
+
+    webReaderRef.current?.highlightParagraph(paragraph.blockIndex);
+    webReaderRef.current?.goToParagraph(paragraph.blockIndex, paragraph.startOffset ?? 0);
   }, []);
 
   /** 从页首段落（含段内偏移）开始，拼出本次朗读的队列 */
@@ -732,8 +758,83 @@ export default function ReaderScreen() {
     [ttsParagraphs],
   );
 
+  /**
+   * 朗读读完本章后自动续读下一章：
+   * 直接取下一章正文并更新章节状态，再把新队列交给 useReaderTts 接着播，
+   * 不走 goToChapter 的停止逻辑，滚动与分页两种模式都适用。
+   */
+  const handleTtsQueueEnd = useCallback(async (): Promise<ReaderTtsParagraph[] | null> => {
+    const current = sessionRef.current;
+
+    if (!current) {
+      return null;
+    }
+
+    let baselineIndex = chapterIndexRef.current;
+    let nextIndex = baselineIndex + 1;
+
+    while (nextIndex < current.chapters.length) {
+      const chapter = current.chapters[nextIndex];
+
+      if (!chapter) {
+        return null;
+      }
+
+      let text: string | null = null;
+
+      try {
+        const cached = chapterCacheRef.current.get(chapter.id);
+        text =
+          cached === undefined ? await loadChapterContent({ book: current.book, chapter }) : cached;
+        chapterCacheRef.current.set(chapter.id, text);
+      } catch {
+        return null;
+      }
+
+      // 加载期间用户自己换了章：放弃续读，避免覆盖当前正文
+      if (chapterIndexRef.current !== baselineIndex) {
+        return null;
+      }
+
+      if (text === null) {
+        return null;
+      }
+
+      const nextFormatted = formatChapterContent(chapter.title, text);
+      const paragraphs = buildTtsParagraphs(nextFormatted);
+
+      setChapterContent({ chapterId: chapter.id, text, error: null });
+      setWebStartPage(0);
+      setWebStartRatio(0);
+      scrollPercentRef.current = 0;
+      setScrollPercent(0);
+      chapterIndexRef.current = nextIndex;
+      setChapterIndex(nextIndex);
+
+      void saveReadingProgress({
+        bookId: current.book.id,
+        chapterId: chapter.id,
+        chapterIndex: nextIndex,
+        totalChapters: current.chapters.length,
+        paragraphIndex: 0,
+      }).catch(() => undefined);
+
+      if (paragraphs.length > 0) {
+        skipSpeechLocateRef.current = true;
+        return paragraphs;
+      }
+
+      // 空章（只有图片或分隔线）继续往后找
+      baselineIndex = nextIndex;
+      nextIndex += 1;
+    }
+
+    return null;
+  }, []);
+
   const tts = useReaderTts(speechRate, {
     onParagraph: handleTtsParagraph,
+    onQueueEnd: handleTtsQueueEnd,
     onError: (message) => {
       Alert.alert('朗读不可用', message);
     },
@@ -768,6 +869,7 @@ export default function ReaderScreen() {
       return;
     }
 
+    skipSpeechLocateRef.current = false;
     webReaderRef.current?.clearTtsHighlight();
   }, [tts.active]);
 
@@ -1372,6 +1474,28 @@ export default function ReaderScreen() {
     }
   }, []);
 
+  /** 长按选区：从选区起点开始朗读 */
+  const handleSpeakSelection = useCallback(() => {
+    const target = selection;
+
+    if (!target) {
+      return;
+    }
+
+    const queue = buildSpeechQueue(target.startBlock, target.startOffset);
+
+    webReaderRef.current?.clearSelection();
+    setSelection(null);
+
+    if (!queue || queue.length === 0) {
+      return;
+    }
+
+    setChromeVisible(true);
+    setAutoReading(false);
+    void startSpeech(queue, 0);
+  }, [buildSpeechQueue, selection, startSpeech]);
+
   const handleCopySelection = useCallback(async () => {
     const target = selection;
 
@@ -1576,6 +1700,7 @@ export default function ReaderScreen() {
 
     setChromeVisible(true);
     setAutoReading(false);
+    skipSpeechLocateRef.current = false;
 
     const queue = isPaged
       ? buildSpeechQueue(webLayout.startBlock, webLayout.startOffset)
@@ -1986,6 +2111,7 @@ export default function ReaderScreen() {
               customFontData={customFontData}
               palette={palette}
               mode={readerMode}
+              ttsColor={ttsColor}
               onLayoutInfo={handleWebLayout}
               onScrollInfo={handleWebScroll}
               onSearchResult={handleWebSearch}
@@ -2122,6 +2248,17 @@ export default function ReaderScreen() {
             >
               <Copy size={18} color={palette.text} strokeWidth={2} />
               <AppText style={{ color: palette.text, fontSize: 12 }}>复制</AppText>
+            </Pressable>
+
+            <Pressable
+              onPress={handleSpeakSelection}
+              hitSlop={6}
+              style={styles.selectionAction}
+              accessibilityRole="button"
+              accessibilityLabel="从选中位置开始朗读"
+            >
+              <Headphones size={18} color={palette.text} strokeWidth={2} />
+              <AppText style={{ color: palette.text, fontSize: 12 }}>朗读</AppText>
             </Pressable>
 
             {selectionHighlight ? (

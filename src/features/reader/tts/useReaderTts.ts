@@ -33,6 +33,8 @@ interface UseReaderTtsOptions {
   onParagraph?: (paragraph: ReaderTtsParagraph, index: number) => void;
   /** 朗读无法开始或中途失败时通知调用方（用于给用户可见提示） */
   onError?: (message: string) => void;
+  /** 本章队列读完后取下一章的段落，返回空表示没有更多内容 */
+  onQueueEnd?: () => Promise<ReaderTtsParagraph[] | null> | ReaderTtsParagraph[] | null;
 }
 
 const initialState: TtsState = {
@@ -87,6 +89,8 @@ export function useReaderTts(rate: number, options?: UseReaderTtsOptions) {
   const speakRef = useRef<(index: number) => void>(() => undefined);
   const onParagraphRef = useRef(options?.onParagraph);
   const onErrorRef = useRef(options?.onError);
+  const onQueueEndRef = useRef(options?.onQueueEnd);
+  const continueQueueRef = useRef<() => Promise<void>>(async () => undefined);
   const voiceRef = useRef<{ language: string; voice?: string }>({ language: defaultLanguage() });
   const startedRef = useRef(false);
   const startTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -100,7 +104,8 @@ export function useReaderTts(rate: number, options?: UseReaderTtsOptions) {
   useEffect(() => {
     onParagraphRef.current = options?.onParagraph;
     onErrorRef.current = options?.onError;
-  }, [options?.onParagraph, options?.onError]);
+    onQueueEndRef.current = options?.onQueueEnd;
+  }, [options?.onParagraph, options?.onError, options?.onQueueEnd]);
 
   const clearStartTimer = useCallback(() => {
     if (startTimerRef.current !== null) {
@@ -149,6 +154,12 @@ export function useReaderTts(rate: number, options?: UseReaderTtsOptions) {
       const paragraph = paragraphs[index];
 
       if (!paragraph) {
+        // 读完本章队列：交给调用方决定是否续读下一章
+        if (!stoppedRef.current && onQueueEndRef.current) {
+          void continueQueueRef.current();
+          return;
+        }
+
         finish();
         return;
       }
@@ -186,6 +197,45 @@ export function useReaderTts(rate: number, options?: UseReaderTtsOptions) {
     },
     [clearStartTimer, finish, reportError],
   );
+
+  /** 队列读完后请求下一章，拿到新段落就接着读，否则收尾 */
+  const continueQueue = useCallback(async () => {
+    const provider = onQueueEndRef.current;
+
+    if (!provider) {
+      finish();
+      return;
+    }
+
+    const generation = generationRef.current;
+    let next: ReaderTtsParagraph[] | null = null;
+
+    try {
+      next = await provider();
+    } catch {
+      next = null;
+    }
+
+    // 等待期间被停止、暂停或换了队列：丢弃这次续读
+    if (stoppedRef.current || generation !== generationRef.current) {
+      return;
+    }
+
+    if (!next || next.length === 0) {
+      finish();
+      return;
+    }
+
+    paragraphsRef.current = next;
+    indexRef.current = 0;
+    setState({ active: true, paused: false, index: 0, total: next.length });
+    guardStart();
+    speakAt(0);
+  }, [finish, guardStart, speakAt]);
+
+  useEffect(() => {
+    continueQueueRef.current = continueQueue;
+  }, [continueQueue]);
 
   useEffect(() => {
     speakRef.current = speakAt;

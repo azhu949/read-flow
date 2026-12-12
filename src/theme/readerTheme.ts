@@ -176,6 +176,21 @@ export function buildCustomReaderPalette(colors: ReaderCustomColors): ReaderPale
   };
 }
 
+/**
+ * 朗读高亮只染文字，颜色按背景明暗二选一：
+ * 浅色背景用深琥珀，深色背景用浅琥珀，保证在预设与自定义配色下都有对比。
+ */
+export function resolveReadingHighlightColor(background: string): string {
+  const rgb = parseHexColor(background);
+
+  if (!rgb) {
+    return '#B45309';
+  }
+
+  const luminance = (rgb.r * 0.299 + rgb.g * 0.587 + rgb.b * 0.114) / 255;
+  return luminance < 0.5 ? '#F0B85A' : '#B45309';
+}
+
 /** 读取主题配色；自定义主题按当前配色实时派生 */
 export function resolveReaderPalette(
   theme: ReaderThemeKey,

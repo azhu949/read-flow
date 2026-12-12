@@ -102,6 +102,8 @@ interface ReaderWebStyle {
   lineHeight: number;
   paddingHorizontal: number;
   paragraphSpacing: number;
+  /** 朗读高亮的文字颜色 */
+  ttsText: string;
   mode: WebPageTurnMode;
 }
 
@@ -154,6 +156,8 @@ interface WebReaderViewProps {
   customFontData?: string | null;
   palette: ReaderPalette;
   mode: WebPageTurnMode;
+  /** 朗读高亮只染文字，颜色按当前配色亮度选择 */
+  ttsColor?: string;
   onLayoutInfo: (info: ReaderLayoutInfo) => void;
   onBoundary: (direction: 1 | -1) => void;
   /** 滚动模式下的进度与视口位置 */
@@ -190,6 +194,7 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
     customFontData = null,
     palette,
     mode,
+    ttsColor = '#B45309',
     onLayoutInfo,
     onBoundary,
     onScrollInfo,
@@ -223,6 +228,7 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
       lineHeight: Math.ceil(fontSize * lineHeight),
       paddingHorizontal,
       paragraphSpacing,
+      ttsText: ttsColor,
       mode,
     }),
     [
@@ -235,6 +241,7 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
       palette.shadow,
       palette.text,
       paragraphSpacing,
+      ttsColor,
       mode,
     ],
   );

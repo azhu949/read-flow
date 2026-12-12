@@ -31,6 +31,7 @@ export const READER_DOCUMENT = `<!doctype html>
   --pad-x: 20px;
   --para-gap: 12px;
   --page-width: 100vw;
+  --tts-text: #b45309;
 }
 * {
   box-sizing: border-box;
@@ -180,9 +181,9 @@ body {
   border: 0;
   border-top: 1px solid var(--separator);
 }
+/* 朗读高亮只改变文字颜色，不铺背景，避免打断阅读 */
 .para-tts {
-  background-color: rgba(255, 196, 0, 0.28);
-  border-radius: 3px;
+  color: var(--tts-text);
 }
 /* 正文搜索：当前命中段落整体高亮，不改动文本节点，避免影响字符定位 */
 .para-search {
@@ -512,6 +513,7 @@ body {
     root.style.setProperty('--line-height', style.lineHeight + 'px');
     root.style.setProperty('--pad-x', style.paddingHorizontal + 'px');
     root.style.setProperty('--para-gap', style.paragraphSpacing + 'px');
+    root.style.setProperty('--tts-text', style.ttsText || '#b45309');
   }
 
   /**
