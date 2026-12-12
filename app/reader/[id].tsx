@@ -81,8 +81,9 @@ import {
   loadChapterHighlights,
   removeHighlight,
 } from '@/services/readerHighlights';
+import { readReaderFontDataUrl } from '@/services/readerFonts';
 import { useReaderSettingsStore, type AutoReadMode } from '@/stores/readerSettingsStore';
-import { getReaderFontFamily, getReaderPalette, useAppTheme } from '@/theme';
+import { getReaderFontStack, resolveReaderPalette, useAppTheme } from '@/theme';
 import type { AsyncStatus } from '@/types';
 import { getErrorMessage } from '@/utils/errors';
 import { formatPercent, formatRelativeTime } from '@/utils/format';
@@ -166,6 +167,8 @@ export default function ReaderScreen() {
   const paragraphSpacing = useReaderSettingsStore((state) => state.paragraphSpacing);
   const readerTheme = useReaderSettingsStore((state) => state.theme);
   const fontFamily = useReaderSettingsStore((state) => state.fontFamily);
+  const customBackground = useReaderSettingsStore((state) => state.customBackground);
+  const customFonts = useReaderSettingsStore((state) => state.customFonts);
   const speechRate = useReaderSettingsStore((state) => state.speechRate);
   const setSpeechRate = useReaderSettingsStore((state) => state.setSpeechRate);
   const autoCacheEnabled = useReaderSettingsStore((state) => state.autoCacheEnabled);
@@ -180,8 +183,14 @@ export default function ReaderScreen() {
   const eyeCareStrength = useReaderSettingsStore((state) => state.eyeCareStrength);
   const setEyeCareStrength = useReaderSettingsStore((state) => state.setEyeCareStrength);
 
-  const palette = getReaderPalette(readerTheme);
-  const fontFamilyValue = getReaderFontFamily(fontFamily);
+  const activeFont = customFonts.find((font) => font.id === fontFamily) ?? null;
+  const customFontUri = activeFont?.uri ?? '';
+
+  const palette = useMemo(
+    () => resolveReaderPalette(readerTheme, { background: customBackground }),
+    [customBackground, readerTheme],
+  );
+  const fontFamilyStack = getReaderFontStack(Boolean(activeFont));
   const isPaged = mode !== 'scroll';
 
   const [sessionState, setSessionState] = useState<{ bookId: string; data: ReaderSession } | null>(
@@ -198,7 +207,35 @@ export default function ReaderScreen() {
   } | null>(null);
   const [sessionToken, setSessionToken] = useState(0);
   const [contentToken, setContentToken] = useState(0);
+  const [customFontState, setCustomFontState] = useState<{ uri: string; data: string } | null>(
+    null,
+  );
   const [reviewUrl, setReviewUrl] = useState<string | null>(null);
+
+  // 字体数据与文件地址绑定，地址一变旧数据自动失效，无需在 effect 里同步清空
+  const customFontData =
+    customFontState && customFontState.uri === customFontUri ? customFontState.data : null;
+
+  // 导入字体读成 data URL，交给 WebView 注册 @font-face
+  useEffect(() => {
+    if (!customFontUri) {
+      return;
+    }
+
+    let active = true;
+
+    void readReaderFontDataUrl(customFontUri)
+      .then((data) => {
+        if (active) {
+          setCustomFontState({ uri: customFontUri, data });
+        }
+      })
+      .catch(() => undefined);
+
+    return () => {
+      active = false;
+    };
+  }, [customFontUri]);
   const [catalogOpen, setCatalogOpen] = useState(false);
   const [catalogTab, setCatalogTab] = useState<'catalog' | 'bookmarks' | 'highlights'>('catalog');
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -1945,7 +1982,8 @@ export default function ReaderScreen() {
               lineHeight={lineHeight}
               paddingHorizontal={paddingHorizontal}
               paragraphSpacing={Math.round(fontSize * paragraphSpacing)}
-              fontFamily={fontFamilyValue ?? 'sans-serif'}
+              fontFamily={fontFamilyStack}
+              customFontData={customFontData}
               palette={palette}
               mode={readerMode}
               onLayoutInfo={handleWebLayout}

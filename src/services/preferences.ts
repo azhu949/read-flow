@@ -1,4 +1,10 @@
 import { createRepositories, getDatabase } from '@/database';
+import {
+  READER_FONT_LIMIT,
+  READER_SYSTEM_FONT_ID,
+  type ReaderFontRecord,
+} from '@/theme/readerFonts';
+import { READER_CUSTOM_COLORS_DEFAULT } from '@/theme/readerTheme';
 
 /**
  * 用户偏好持久化。
@@ -8,8 +14,7 @@ import { createRepositories, getDatabase } from '@/database';
  */
 
 export type PersistedReaderMode = 'scroll' | 'slide' | 'simulation' | 'cover';
-export type PersistedReaderFontFamily = 'system' | 'serif' | 'sans' | 'rounded';
-export type PersistedReaderTheme = 'paper' | 'sepia' | 'night' | 'green';
+export type PersistedReaderTheme = 'paper' | 'sepia' | 'night' | 'green' | 'custom';
 export type PersistedAutoReadMode = 'scroll' | 'cover' | 'direct';
 
 export interface PersistedReaderSettings {
@@ -18,8 +23,13 @@ export interface PersistedReaderSettings {
   lineHeight: number;
   paragraphSpacing: number;
   paddingHorizontal: number;
-  fontFamily: PersistedReaderFontFamily;
+  /** 当前字体：'system' 或导入字体的 id */
+  fontFamily: string;
+  /** 用户导入的字体列表 */
+  customFonts: ReaderFontRecord[];
   theme: PersistedReaderTheme;
+  /** 自定义主题的正文背景色，文字色按背景明暗自动适配 */
+  customBackground: string;
   speechRate: number;
   autoCacheEnabled: boolean;
   autoCacheCount: number;
@@ -44,8 +54,14 @@ const BOOKSHELF_PREFERENCES_KEY = 'preferences.bookshelf';
 const WRITE_DEBOUNCE_MS = 250;
 
 const READER_MODES: readonly PersistedReaderMode[] = ['scroll', 'slide', 'simulation', 'cover'];
-const READER_THEMES: readonly PersistedReaderTheme[] = ['paper', 'sepia', 'night', 'green'];
-const READER_FONTS: readonly PersistedReaderFontFamily[] = ['system', 'serif', 'sans', 'rounded'];
+const READER_THEMES: readonly PersistedReaderTheme[] = [
+  'paper',
+  'sepia',
+  'night',
+  'green',
+  'custom',
+];
+const HEX_COLOR_PATTERN = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
 const READER_AUTO_READ_MODES: readonly PersistedAutoReadMode[] = ['scroll', 'cover', 'direct'];
 const SHELF_VIEW_MODES: readonly PersistedShelfViewMode[] = ['grid', 'list'];
 const SHELF_SORT_KEYS: readonly PersistedShelfSortKey[] = [
@@ -63,6 +79,50 @@ function clampNumber(value: unknown, min: number, max: number, fallback: number)
   return typeof value === 'number' && Number.isFinite(value)
     ? Math.min(max, Math.max(min, value))
     : fallback;
+}
+
+function isHexColor(value: unknown): value is string {
+  return typeof value === 'string' && HEX_COLOR_PATTERN.test(value);
+}
+
+/**
+ * 解析导入字体列表。
+ * 旧版本只保存单款字体（customFontName / customFontUri），这里迁移为列表中的一条。
+ */
+function parseCustomFonts(value: Record<string, unknown>): ReaderFontRecord[] {
+  if (Array.isArray(value.customFonts)) {
+    return value.customFonts
+      .flatMap((item): ReaderFontRecord[] => {
+        const record = (item ?? {}) as Record<string, unknown>;
+
+        if (
+          typeof record.id !== 'string' ||
+          typeof record.name !== 'string' ||
+          typeof record.uri !== 'string' ||
+          record.uri.length === 0
+        ) {
+          return [];
+        }
+
+        return [{ id: record.id, name: record.name, uri: record.uri }];
+      })
+      .slice(0, READER_FONT_LIMIT);
+  }
+
+  if (typeof value.customFontUri === 'string' && value.customFontUri.length > 0) {
+    return [
+      {
+        id: 'font-migrated',
+        name:
+          typeof value.customFontName === 'string' && value.customFontName.length > 0
+            ? value.customFontName
+            : '自定义字体',
+        uri: value.customFontUri,
+      },
+    ];
+  }
+
+  return [];
 }
 
 function parseJson(raw: string | null): Record<string, unknown> | null {
@@ -95,8 +155,12 @@ export async function loadReaderSettings(): Promise<PersistedReaderSettings | nu
       lineHeight: clampNumber(value.lineHeight, 1.2, 2.4, 1.6),
       paragraphSpacing: clampNumber(value.paragraphSpacing, 0, 2, 0.6),
       paddingHorizontal: clampNumber(value.paddingHorizontal, 0, 60, 20),
-      fontFamily: isOneOf(READER_FONTS, value.fontFamily) ? value.fontFamily : 'system',
+      fontFamily: typeof value.fontFamily === 'string' ? value.fontFamily : READER_SYSTEM_FONT_ID,
+      customFonts: parseCustomFonts(value),
       theme: isOneOf(READER_THEMES, value.theme) ? value.theme : 'paper',
+      customBackground: isHexColor(value.customBackground)
+        ? value.customBackground
+        : READER_CUSTOM_COLORS_DEFAULT.background,
       speechRate: clampNumber(value.speechRate, 0.5, 2, 1),
       autoCacheEnabled: typeof value.autoCacheEnabled === 'boolean' ? value.autoCacheEnabled : true,
       autoCacheCount: Math.round(clampNumber(value.autoCacheCount, 1, 10, 5)),

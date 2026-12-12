@@ -1,24 +1,28 @@
 import { Minus, Plus, X } from 'lucide-react-native';
-import { Modal, Pressable, ScrollView, StyleSheet, View } from 'react-native';
+import { useState } from 'react';
+import { Alert, Modal, Pressable, ScrollView, StyleSheet, View } from 'react-native';
 
 import { AppText } from '@/components/ui/AppText';
 import { RateSlider } from '@/features/reader/components/RateSlider';
+import { deleteReaderFontFile, pickReaderFontFile } from '@/services/readerFonts';
 import {
   BRIGHTNESS_RANGE,
   EYE_CARE_RANGE,
-  READER_FONT_LABELS,
-  READER_FONT_ORDER,
   READER_MODE_LABELS,
   READER_MODE_ORDER,
   READER_THEME_LABELS,
   READER_THEME_ORDER,
   useReaderSettingsStore,
-  type ReaderFontFamily,
   type ReaderMode,
   type ReaderThemeKey,
 } from '@/stores/readerSettingsStore';
 import { useAppTheme } from '@/theme';
-import type { ReaderPalette } from '@/theme/readerTheme';
+import {
+  READER_FONT_LIMIT,
+  READER_SYSTEM_FONT_ID,
+  type ReaderFontRecord,
+} from '@/theme/readerFonts';
+import { READER_BACKGROUND_SWATCHES, type ReaderPalette } from '@/theme/readerTheme';
 
 interface ReaderSettingsPanelProps {
   visible: boolean;
@@ -66,6 +70,46 @@ function OptionChip({ label, selected, palette, onPress }: OptionChipProps) {
   );
 }
 
+interface SwatchRowProps {
+  label: string;
+  colors: readonly string[];
+  value: string;
+  palette: ReaderPalette;
+  onSelect: (color: string) => void;
+}
+
+function SwatchRow({ label, colors, value, palette, onSelect }: SwatchRowProps) {
+  return (
+    <View style={styles.swatchRow}>
+      <AppText style={{ color: palette.mutedText, fontSize: 12, width: 52 }}>{label}</AppText>
+
+      <View style={styles.swatchList}>
+        {colors.map((color) => {
+          const selected = value.toLowerCase() === color.toLowerCase();
+
+          return (
+            <Pressable
+              key={color}
+              onPress={() => onSelect(color)}
+              accessibilityRole="button"
+              accessibilityLabel={`${label} ${color}`}
+              accessibilityState={{ selected }}
+              style={[
+                styles.swatch,
+                {
+                  backgroundColor: color,
+                  borderColor: selected ? palette.text : palette.separator,
+                  borderWidth: selected ? 2 : StyleSheet.hairlineWidth,
+                },
+              ]}
+            />
+          );
+        })}
+      </View>
+    </View>
+  );
+}
+
 /**
  * 阅读设置面板：翻页模式、字号、行距、字体与背景。
  * 所有修改即时写入 readerSettingsStore，阅读页直接响应。
@@ -94,7 +138,54 @@ export function ReaderSettingsPanel({
   const increaseLineHeight = useReaderSettingsStore((state) => state.increaseLineHeight);
   const decreaseLineHeight = useReaderSettingsStore((state) => state.decreaseLineHeight);
 
+  const customBackground = useReaderSettingsStore((state) => state.customBackground);
+  const customFonts = useReaderSettingsStore((state) => state.customFonts);
+  const setCustomColors = useReaderSettingsStore((state) => state.setCustomColors);
+  const addCustomFont = useReaderSettingsStore((state) => state.addCustomFont);
+  const removeCustomFont = useReaderSettingsStore((state) => state.removeCustomFont);
+  const [fontBusy, setFontBusy] = useState(false);
+
+  const activeFont = customFonts.find((font) => font.id === fontFamily) ?? null;
   const labelStyle = { color: palette.mutedText, fontSize: 13 };
+
+  const handlePickFont = async () => {
+    if (fontBusy || customFonts.length >= READER_FONT_LIMIT) {
+      return;
+    }
+
+    setFontBusy(true);
+
+    try {
+      const result = await pickReaderFontFile();
+
+      if (result.status === 'error') {
+        Alert.alert('字体导入失败', result.message);
+        return;
+      }
+
+      if (result.status === 'cancelled') {
+        return;
+      }
+
+      addCustomFont(result.font);
+    } finally {
+      setFontBusy(false);
+    }
+  };
+
+  const handleRemoveFont = (font: ReaderFontRecord) => {
+    Alert.alert('删除字体', `删除「${font.name}」后需要重新导入字体文件。`, [
+      { text: '取消', style: 'cancel' },
+      {
+        text: '删除',
+        style: 'destructive',
+        onPress: () => {
+          void deleteReaderFontFile(font.uri);
+          removeCustomFont(font.id);
+        },
+      },
+    ]);
+  };
 
   return (
     <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
@@ -208,16 +299,57 @@ export function ReaderSettingsPanel({
             <AppText style={[styles.sectionLabel, labelStyle]}>字体</AppText>
 
             <View style={styles.chipRow}>
-              {READER_FONT_ORDER.map((key) => (
+              <OptionChip
+                label="系统"
+                selected={fontFamily === READER_SYSTEM_FONT_ID}
+                palette={palette}
+                onPress={() => setFontFamily(READER_SYSTEM_FONT_ID)}
+              />
+
+              {customFonts.map((font) => (
                 <OptionChip
-                  key={key}
-                  label={READER_FONT_LABELS[key]}
-                  selected={fontFamily === key}
+                  key={font.id}
+                  label={font.name}
+                  selected={fontFamily === font.id}
                   palette={palette}
-                  onPress={() => setFontFamily(key as ReaderFontFamily)}
+                  onPress={() => setFontFamily(font.id)}
                 />
               ))}
+
+              <Pressable
+                onPress={() => {
+                  void handlePickFont();
+                }}
+                disabled={fontBusy || customFonts.length >= READER_FONT_LIMIT}
+                accessibilityRole="button"
+                accessibilityLabel="导入字体"
+                style={[styles.chip, { borderColor: palette.separator, borderStyle: 'dashed' }]}
+              >
+                <AppText style={{ color: palette.mutedText, fontSize: 13 }}>
+                  {fontBusy ? '导入中' : '导入字体'}
+                </AppText>
+              </Pressable>
             </View>
+
+            {activeFont ? (
+              <View style={styles.fontRow}>
+                <AppText
+                  numberOfLines={1}
+                  style={{ color: palette.mutedText, fontSize: 12, flex: 1 }}
+                >
+                  {`当前：${activeFont.name}`}
+                </AppText>
+
+                <Pressable
+                  onPress={() => handleRemoveFont(activeFont)}
+                  hitSlop={8}
+                  accessibilityRole="button"
+                  accessibilityLabel="删除当前字体"
+                >
+                  <AppText style={{ color: palette.mutedText, fontSize: 12 }}>删除</AppText>
+                </Pressable>
+              </View>
+            ) : null}
 
             <AppText style={[styles.sectionLabel, labelStyle]}>背景</AppText>
 
@@ -232,6 +364,18 @@ export function ReaderSettingsPanel({
                 />
               ))}
             </View>
+
+            {readerTheme === 'custom' ? (
+              <View style={styles.swatchGroup}>
+                <SwatchRow
+                  label="背景色"
+                  colors={READER_BACKGROUND_SWATCHES}
+                  value={customBackground}
+                  palette={palette}
+                  onSelect={(color) => setCustomColors({ background: color })}
+                />
+              </View>
+            ) : null}
 
             <AppText style={[styles.sectionLabel, labelStyle]}>亮度</AppText>
 
@@ -338,5 +482,31 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     borderRadius: 17,
+  },
+  fontRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    marginTop: 10,
+  },
+  swatchGroup: {
+    marginTop: 12,
+    gap: 10,
+  },
+  swatchRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+  },
+  swatchList: {
+    flex: 1,
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+  },
+  swatch: {
+    width: 28,
+    height: 28,
+    borderRadius: 8,
   },
 });

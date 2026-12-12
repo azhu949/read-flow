@@ -1,12 +1,12 @@
 /**
  * 阅读器配色。
  *
- * 阅读页与系统浅色/深色主题解耦，使用独立的四套配色，
+ * 阅读页与系统浅色/深色主题解耦，使用四套预设配色外加一套用户自定义配色，
  * 由 readerSettingsStore 记录用户选择。所有色值集中在此文件，
- * 页面只能通过 getReaderPalette 读取。
+ * 页面只能通过 resolveReaderPalette 读取。
  */
 
-export type ReaderThemeKey = 'paper' | 'sepia' | 'night' | 'green';
+export type ReaderThemeKey = 'paper' | 'sepia' | 'night' | 'green' | 'custom';
 
 export interface ReaderPalette {
   /** 正文区域背景 */
@@ -25,16 +25,49 @@ export interface ReaderPalette {
   scrim: string;
 }
 
+/** 自定义主题只让用户选择背景色，正文颜色按背景明暗自动适配 */
+export interface ReaderCustomColors {
+  /** 正文区域背景色，十六进制 */
+  background: string;
+}
+
+export const READER_CUSTOM_COLORS_DEFAULT: ReaderCustomColors = {
+  background: '#EFE5D3',
+};
+
+/** 自定义主题的背景候选色 */
+export const READER_BACKGROUND_SWATCHES: readonly string[] = [
+  '#FBF8F1',
+  '#F5EFE2',
+  '#EFE5D3',
+  '#E8DFC9',
+  '#E3E7DA',
+  '#DCE8DC',
+  '#DEE3EA',
+  '#E7E4EE',
+  '#22252A',
+  '#2C2620',
+  '#1C1C1C',
+  '#000000',
+];
+
 export const READER_THEME_LABELS: Record<ReaderThemeKey, string> = {
   paper: '纸张',
   sepia: '护眼',
   night: '夜间',
   green: '青绿',
+  custom: '自定义',
 };
 
-export const READER_THEME_ORDER: readonly ReaderThemeKey[] = ['paper', 'sepia', 'night', 'green'];
+export const READER_THEME_ORDER: readonly ReaderThemeKey[] = [
+  'paper',
+  'sepia',
+  'night',
+  'green',
+  'custom',
+];
 
-export const readerPalettes: Record<ReaderThemeKey, ReaderPalette> = {
+export const readerPalettes: Record<Exclude<ReaderThemeKey, 'custom'>, ReaderPalette> = {
   paper: {
     background: '#FBF8F1',
     text: '#2A2723',
@@ -73,6 +106,84 @@ export const readerPalettes: Record<ReaderThemeKey, ReaderPalette> = {
   },
 };
 
-export function getReaderPalette(theme: ReaderThemeKey): ReaderPalette {
-  return readerPalettes[theme];
+interface RgbColor {
+  r: number;
+  g: number;
+  b: number;
+}
+
+const FALLBACK_BACKGROUND: RgbColor = { r: 0xef, g: 0xe5, b: 0xd3 };
+
+/** 浅色背景固定用深色正文，深色背景固定用浅色正文，避免人工选色造成低对比 */
+const TEXT_ON_LIGHT_BACKGROUND: RgbColor = { r: 0x2a, g: 0x27, b: 0x23 };
+const TEXT_ON_DARK_BACKGROUND: RgbColor = { r: 0xe4, g: 0xe1, b: 0xdb };
+
+/** 解析 #rgb / #rrggbb，失败返回 null */
+function parseHexColor(value: string): RgbColor | null {
+  const hex = value.trim().replace(/^#/, '');
+
+  if (!/^[0-9a-fA-F]{3}$/.test(hex) && !/^[0-9a-fA-F]{6}$/.test(hex)) {
+    return null;
+  }
+
+  const full = hex.length === 3 ? hex.replace(/./g, (part) => part + part) : hex;
+
+  return {
+    r: Number.parseInt(full.slice(0, 2), 16),
+    g: Number.parseInt(full.slice(2, 4), 16),
+    b: Number.parseInt(full.slice(4, 6), 16),
+  };
+}
+
+function toRgba(color: RgbColor, alpha: number): string {
+  return `rgba(${color.r}, ${color.g}, ${color.b}, ${alpha})`;
+}
+
+/** 以底色为底混入覆盖色，ratio 为覆盖色占比 */
+function mixColor(base: RgbColor, overlay: RgbColor, ratio: number): RgbColor {
+  const weight = Math.min(1, Math.max(0, ratio));
+
+  return {
+    r: Math.round(base.r * (1 - weight) + overlay.r * weight),
+    g: Math.round(base.g * (1 - weight) + overlay.g * weight),
+    b: Math.round(base.b * (1 - weight) + overlay.b * weight),
+  };
+}
+
+function normalizeHex(value: string, fallback: string): string {
+  return parseHexColor(value) ? value.trim() : fallback;
+}
+
+/**
+ * 由背景色派生完整配色：
+ * 背景偏暗时正文切换为浅色字，次要文字按对比度混合，
+ * 工具栏沿用背景色，分隔线与正文同色但降低透明度。
+ */
+export function buildCustomReaderPalette(colors: ReaderCustomColors): ReaderPalette {
+  const background = parseHexColor(colors.background) ?? FALLBACK_BACKGROUND;
+  const backgroundIsDark = background.r * 0.299 + background.g * 0.587 + background.b * 0.114 < 128;
+  const text = backgroundIsDark ? TEXT_ON_DARK_BACKGROUND : TEXT_ON_LIGHT_BACKGROUND;
+  const muted = mixColor(background, text, backgroundIsDark ? 0.6 : 0.45);
+
+  return {
+    background: normalizeHex(colors.background, READER_CUSTOM_COLORS_DEFAULT.background),
+    text: toRgba(text, 1),
+    mutedText: toRgba(muted, 1),
+    toolbar: toRgba(background, 0.96),
+    separator: toRgba(text, 0.14),
+    shadow: 'rgba(0, 0, 0, 0.18)',
+    scrim: 'rgba(0, 0, 0, 0.4)',
+  };
+}
+
+/** 读取主题配色；自定义主题按当前配色实时派生 */
+export function resolveReaderPalette(
+  theme: ReaderThemeKey,
+  customColors: ReaderCustomColors = READER_CUSTOM_COLORS_DEFAULT,
+): ReaderPalette {
+  if (theme === 'custom') {
+    return buildCustomReaderPalette(customColors);
+  }
+
+  return readerPalettes[theme] ?? readerPalettes.paper;
 }

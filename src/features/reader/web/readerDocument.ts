@@ -396,6 +396,9 @@ body {
   var CJK_BOUNDARY = '，。！？；：、“”‘’（）《》〈〉【】『』「」…—·';
 
   var highlightState = { items: [] };
+  var CUSTOM_FONT_FAMILY = 'ReadFlowCustomFont';
+  var customFontData = null;
+  var customFontFace = null;
   var selectionState = {
     active: false,
     startBlock: -1,
@@ -438,6 +441,52 @@ body {
     root.style.setProperty('--line-height', style.lineHeight + 'px');
     root.style.setProperty('--pad-x', style.paddingHorizontal + 'px');
     root.style.setProperty('--para-gap', style.paragraphSpacing + 'px');
+  }
+
+  /**
+   * 注册用户导入的字体。
+   * data 为完整 data URL；注册完成后重新排版一次，让正文用上新字体。
+   * 加载失败时保持回退字体，不影响阅读。
+   */
+  function applyCustomFont(data) {
+    if (!data) {
+      customFontData = null;
+
+      if (customFontFace) {
+        document.fonts.delete(customFontFace);
+        customFontFace = null;
+        layout(true);
+      }
+
+      return;
+    }
+
+    if (data === customFontData) {
+      return;
+    }
+
+    customFontData = data;
+
+    if (typeof FontFace !== 'function' || !document.fonts) {
+      return;
+    }
+
+    var face = new FontFace(CUSTOM_FONT_FAMILY, 'url("' + data + '")');
+
+    face
+      .load()
+      .then(function (loaded) {
+        if (customFontFace) {
+          document.fonts.delete(customFontFace);
+        }
+
+        customFontFace = loaded;
+        document.fonts.add(loaded);
+        layout(true);
+      })
+      .catch(function () {
+        // 字体文件损坏或格式不支持，保持回退字体
+      });
   }
 
   function clamp(value, min, max) {
@@ -2138,6 +2187,10 @@ body {
         state.mode = style.mode;
       }
       layout(true);
+    },
+    /** 下发导入字体：完整 data URL，null 表示清除 */
+    setCustomFont: function (data) {
+      applyCustomFont(data);
     },
     setMode: function (mode) {
       state.mode = mode;

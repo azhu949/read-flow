@@ -1,46 +1,43 @@
-import { Platform } from 'react-native';
-
 /**
- * 阅读字体族。
+ * 阅读字体。
  *
- * 不内置字体文件，直接使用系统自带中文字体：
- * 宋体对应 Songti SC，黑体对应 PingFang SC，圆体对应 Yuanti SC。
- * system 表示不指定 fontFamily，由系统按语言自动选择。
+ * 不再提供系统预设字体（iOS 上「黑体」与系统同为苹方，差异不可控），
+ * 只保留「系统」与用户导入的字体列表：
+ * 导入的 TTF/OTF 由 WebView 以 @font-face 注册，族名固定为 READER_CUSTOM_FONT_FAMILY，
+ * 切换字体时用新文件替换同一个族名。
  */
 
-export type ReaderFontFamily = 'system' | 'serif' | 'sans' | 'rounded';
+/** 导入字体在 WebView 里注册使用的字体族名 */
+export const READER_CUSTOM_FONT_FAMILY = 'ReadFlowCustomFont';
 
-export const READER_FONT_LABELS: Record<ReaderFontFamily, string> = {
-  system: '系统',
-  serif: '宋体',
-  sans: '黑体',
-  rounded: '圆体',
-};
+/** 未导入字体时 WebView 使用的默认字体链（iOS 上即苹方） */
+export const READER_DEFAULT_FONT_STACK =
+  '-apple-system, "PingFang SC", "Noto Sans CJK SC", sans-serif';
 
-export const READER_FONT_ORDER: readonly ReaderFontFamily[] = [
-  'system',
-  'serif',
-  'sans',
-  'rounded',
-];
+/** 系统默认字体的标识 */
+export const READER_SYSTEM_FONT_ID = 'system';
 
-export function getReaderFontFamily(fontFamily: ReaderFontFamily): string | undefined {
-  switch (fontFamily) {
-    case 'serif':
-      return Platform.select({ ios: 'Songti SC', android: 'serif', default: 'Georgia' });
-    case 'sans':
-      return Platform.select({
-        ios: 'PingFang SC',
-        android: 'sans-serif',
-        default: 'Helvetica Neue',
-      });
-    case 'rounded':
-      return Platform.select({
-        ios: 'Yuanti SC',
-        android: 'sans-serif-medium',
-        default: 'Verdana',
-      });
-    default:
-      return undefined;
+/** 可保存的导入字体数量上限 */
+export const READER_FONT_LIMIT = 20;
+
+/** 一条用户导入的字体记录 */
+export interface ReaderFontRecord {
+  /** 应用内唯一标识，同时作为选中值 */
+  id: string;
+  /** 展示名称，默认取文件名 */
+  name: string;
+  /** 应用内字体文件地址 */
+  uri: string;
+}
+
+/**
+ * 传给 CSS 的字体栈。
+ * 使用导入字体时带上默认链，字体加载失败时仍能正常阅读。
+ */
+export function getReaderFontStack(imported: boolean): string {
+  if (!imported) {
+    return READER_DEFAULT_FONT_STACK;
   }
+
+  return `"${READER_CUSTOM_FONT_FAMILY}", ${READER_DEFAULT_FONT_STACK}`;
 }

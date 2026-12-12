@@ -1,8 +1,16 @@
 import { create } from 'zustand';
 
 import { queueReaderSettingsSave } from '@/services/preferences';
-import type { ReaderFontFamily } from '@/theme/readerFonts';
-import type { ReaderThemeKey } from '@/theme/readerTheme';
+import {
+  READER_FONT_LIMIT,
+  READER_SYSTEM_FONT_ID,
+  type ReaderFontRecord,
+} from '@/theme/readerFonts';
+import {
+  READER_CUSTOM_COLORS_DEFAULT,
+  type ReaderCustomColors,
+  type ReaderThemeKey,
+} from '@/theme/readerTheme';
 
 /**
  * 阅读器设置。字段与架构文档中的 ReaderConfig 保持一致，
@@ -11,8 +19,7 @@ import type { ReaderThemeKey } from '@/theme/readerTheme';
 
 export type ReaderMode = 'scroll' | 'slide' | 'simulation' | 'cover';
 
-export type { ReaderFontFamily } from '@/theme/readerFonts';
-export { READER_FONT_LABELS, READER_FONT_ORDER } from '@/theme/readerFonts';
+export type { ReaderFontRecord } from '@/theme/readerFonts';
 export type { ReaderThemeKey } from '@/theme/readerTheme';
 export { READER_THEME_LABELS, READER_THEME_ORDER } from '@/theme/readerTheme';
 
@@ -74,8 +81,13 @@ export interface ReaderSettingsState {
   lineHeight: number;
   paragraphSpacing: number;
   paddingHorizontal: number;
-  fontFamily: ReaderFontFamily;
+  /** 当前字体：'system' 或导入字体的 id */
+  fontFamily: string;
+  /** 用户导入的字体列表 */
+  customFonts: ReaderFontRecord[];
   theme: ReaderThemeKey;
+  /** 自定义主题的正文背景色，文字色按背景明暗自动适配 */
+  customBackground: string;
   speechRate: number;
   /** 阅读时自动缓存后续章节 */
   autoCacheEnabled: boolean;
@@ -94,8 +106,14 @@ export interface ReaderSettingsState {
   setLineHeight: (value: number) => void;
   increaseLineHeight: () => void;
   decreaseLineHeight: () => void;
-  setFontFamily: (fontFamily: ReaderFontFamily) => void;
+  setFontFamily: (fontFamily: string) => void;
+  /** 追加导入字体并立即选中 */
+  addCustomFont: (font: ReaderFontRecord) => void;
+  /** 移除导入字体；若正在使用则回到系统字体 */
+  removeCustomFont: (id: string) => void;
   setTheme: (theme: ReaderThemeKey) => void;
+  /** 只更新背景色，正文颜色由配色派生 */
+  setCustomColors: (colors: Partial<ReaderCustomColors>) => void;
   setSpeechRate: (rate: number) => void;
   setAutoCacheEnabled: (enabled: boolean) => void;
   setAutoCacheCount: (count: number) => void;
@@ -112,8 +130,10 @@ const defaultSettings = {
   lineHeight: 1.6,
   paragraphSpacing: 0.6,
   paddingHorizontal: 20,
-  fontFamily: 'system' as ReaderFontFamily,
+  fontFamily: READER_SYSTEM_FONT_ID,
+  customFonts: [] as ReaderFontRecord[],
   theme: 'paper' as ReaderThemeKey,
+  customBackground: READER_CUSTOM_COLORS_DEFAULT.background,
   speechRate: 1,
   autoCacheEnabled: true,
   autoCacheCount: 5,
@@ -166,7 +186,26 @@ export const useReaderSettingsStore = create<ReaderSettingsState>((set) => ({
 
   setFontFamily: (fontFamily) => set({ fontFamily }),
 
+  addCustomFont: (font) =>
+    set((state) => ({
+      customFonts: [...state.customFonts.filter((item) => item.id !== font.id), font].slice(
+        -READER_FONT_LIMIT,
+      ),
+      fontFamily: font.id,
+    })),
+
+  removeCustomFont: (id) =>
+    set((state) => ({
+      customFonts: state.customFonts.filter((item) => item.id !== id),
+      fontFamily: state.fontFamily === id ? READER_SYSTEM_FONT_ID : state.fontFamily,
+    })),
+
   setTheme: (theme) => set({ theme }),
+
+  setCustomColors: (colors) =>
+    set((state) => ({
+      customBackground: colors.background ?? state.customBackground,
+    })),
 
   setSpeechRate: (speechRate) =>
     set({
@@ -229,6 +268,8 @@ useReaderSettingsStore.subscribe((state, previous) => {
     state.paddingHorizontal === previous.paddingHorizontal &&
     state.fontFamily === previous.fontFamily &&
     state.theme === previous.theme &&
+    state.customBackground === previous.customBackground &&
+    state.customFonts === previous.customFonts &&
     state.speechRate === previous.speechRate &&
     state.autoCacheEnabled === previous.autoCacheEnabled &&
     state.autoCacheCount === previous.autoCacheCount &&
@@ -248,6 +289,8 @@ useReaderSettingsStore.subscribe((state, previous) => {
     paddingHorizontal: state.paddingHorizontal,
     fontFamily: state.fontFamily,
     theme: state.theme,
+    customBackground: state.customBackground,
+    customFonts: state.customFonts,
     speechRate: state.speechRate,
     autoCacheEnabled: state.autoCacheEnabled,
     autoCacheCount: state.autoCacheCount,

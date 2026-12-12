@@ -150,6 +150,8 @@ interface WebReaderViewProps {
   paddingHorizontal: number;
   paragraphSpacing: number;
   fontFamily: string;
+  /** 导入字体的 data URL；null 表示没有导入 */
+  customFontData?: string | null;
   palette: ReaderPalette;
   mode: WebPageTurnMode;
   onLayoutInfo: (info: ReaderLayoutInfo) => void;
@@ -185,6 +187,7 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
     paddingHorizontal,
     paragraphSpacing,
     fontFamily,
+    customFontData = null,
     palette,
     mode,
     onLayoutInfo,
@@ -264,6 +267,29 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
   const inject = useCallback((script: string) => {
     webRef.current?.injectJavaScript(script);
   }, []);
+
+  // 导入字体只在变化或重新注入正文后下发，避免把大段 base64 反复送进 Web
+  const customFontRef = useRef<string | null>(customFontData);
+
+  const sendCustomFont = useCallback(() => {
+    if (!readyRef.current) {
+      return;
+    }
+
+    inject(`window.__reader.setCustomFont(${toScriptArgument(customFontRef.current)}); true;`);
+  }, [inject]);
+
+  useEffect(() => {
+    customFontRef.current = customFontData;
+  }, [customFontData]);
+
+  useEffect(() => {
+    if (!readyRef.current) {
+      return;
+    }
+
+    sendCustomFont();
+  }, [customFontData, sendCustomFont]);
 
   // 划线在 Web 端随正文重建而清空，这里保留一份最近下发的数据用于重发
   const highlightsRef = useRef<ReaderHighlightMark[]>([]);
@@ -459,6 +485,7 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
 
       if (type === 'boot') {
         readyRef.current = true;
+        sendCustomFont();
         sendContent();
         return;
       }
@@ -466,6 +493,7 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
       if (type === 'ready') {
         // 正文注入会重建 DOM 并清空 Web 端状态，重新下发本章划线
         sendHighlights();
+        sendCustomFont();
         onReady?.();
         return;
       }
@@ -574,6 +602,7 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
       onAutoScrollStop,
       onToggleChrome,
       sendContent,
+      sendCustomFont,
       sendHighlights,
     ],
   );
