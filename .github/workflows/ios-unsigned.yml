@@ -49,6 +49,8 @@ jobs:
     if: needs.version-check.outputs.changed == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: xcode-27
     timeout-minutes: 120
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout
@@ -130,3 +132,14 @@ jobs:
           name: ReadFlow-unsigned-ipa-v${{ needs.version-check.outputs.version }}
           path: ReadFlow-*-unsigned.ipa
           retention-days: 14
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ needs.version-check.outputs.version }}
+          name: ReadFlow v${{ needs.version-check.outputs.version }}
+          files: ReadFlow-*-unsigned.ipa
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          overwrite_files: true
+          make_latest: true
