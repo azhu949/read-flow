@@ -157,14 +157,19 @@ export async function deleteBooks(bookIds: string[]): Promise<void> {
     await db.withTransactionAsync(async () => {
       for (const ids of chunkBookIds(uniqueIds)) {
         const placeholders = ids.map(() => '?').join(', ');
-        const rows = await db.getAllAsync<{ local_path: string | null }>(
-          `SELECT local_path FROM books WHERE id IN (${placeholders})`,
-          ids,
-        );
+        const rows = await db.getAllAsync<{
+          local_path: string | null;
+          cover_url: string | null;
+        }>(`SELECT local_path, cover_url FROM books WHERE id IN (${placeholders})`, ids);
 
         for (const row of rows) {
           if (row.local_path) {
             localPaths.push(row.local_path);
+          }
+
+          // 只清理应用内的封面文件，在线书封面是远程地址
+          if (row.cover_url && !/^https?:\/\//i.test(row.cover_url)) {
+            localPaths.push(row.cover_url);
           }
         }
 

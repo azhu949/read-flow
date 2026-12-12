@@ -24,6 +24,8 @@ export interface EpubPackage {
   spine: string[];
   /** EPUB2 的 NCX 目录 id */
   tocId: string | null;
+  /** EPUB2 的封面图片 id（meta name="cover"） */
+  coverId: string | null;
   /** OPF 所在目录，带尾部斜杠 */
   baseDir: string;
 }
@@ -154,6 +156,8 @@ export function parseOpf(xml: string, opfPath: string): EpubPackage {
     itemrefMatch = itemrefPattern.exec(spineBody);
   }
 
+  const coverMeta = /<meta\b[^>]*name\s*=\s*["']cover["'][^>]*>/i.exec(xml);
+
   return {
     title: readElementText(xml, 'title'),
     author: readElementText(xml, 'creator'),
@@ -161,6 +165,7 @@ export function parseOpf(xml: string, opfPath: string): EpubPackage {
     manifestById,
     spine,
     tocId: spineMatch ? readAttribute(spineMatch[1] ?? '', 'toc') : null,
+    coverId: coverMeta ? readAttribute(coverMeta[0], 'content') : null,
     baseDir: dirname(opfPath),
   };
 }

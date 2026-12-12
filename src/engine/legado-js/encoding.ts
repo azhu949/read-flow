@@ -86,8 +86,7 @@ export function utf8Decode(bytes: Uint8Array): string {
   return result;
 }
 
-export function base64Encode(text: string): string {
-  const bytes = utf8Encode(text);
+export function base64EncodeBytes(bytes: Uint8Array): string {
   let output = '';
 
   for (let index = 0; index < bytes.length; index += 3) {
@@ -103,6 +102,10 @@ export function base64Encode(text: string): string {
   }
 
   return output;
+}
+
+export function base64Encode(text: string): string {
+  return base64EncodeBytes(utf8Encode(text));
 }
 
 export function base64DecodeToBytes(value: string): Uint8Array {

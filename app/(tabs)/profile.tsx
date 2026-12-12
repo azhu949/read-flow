@@ -1,4 +1,5 @@
 import Constants from 'expo-constants';
+import { useRouter } from 'expo-router';
 import {
   BookOpen,
   CircleUserRound,
@@ -6,6 +7,7 @@ import {
   Download,
   HardDrive,
   Layers,
+  LibraryBig,
   MoonStar,
   Palette,
   Type,
@@ -50,6 +52,7 @@ const THEME_OPTIONS: readonly ActionSheetOption<ThemeMode>[] = THEME_MODE_ORDER.
 
 export default function ProfileScreen() {
   const theme = useAppTheme();
+  const router = useRouter();
 
   const [sheet, setSheet] = useState<SheetKey>(null);
 
@@ -144,7 +147,14 @@ export default function ProfileScreen() {
             icon={MoonStar}
             title="外观"
             trailing={THEME_MODE_LABELS[themeMode]}
+            showDivider
             onPress={() => setSheet('appearance')}
+          />
+          <ListRow
+            icon={LibraryBig}
+            title="本地书籍"
+            subtitle="TXT / EPUB 导入的书籍"
+            onPress={() => router.push('/local-books')}
           />
         </Card>
       </View>

@@ -1,5 +1,7 @@
+import { base64EncodeBytes } from '@/engine/legado-js/encoding';
 import { AppError } from '@/utils/errors';
 
+import { parseEpubChapterContent } from './content';
 import { extractHtmlTitle, htmlToText } from './html';
 import {
   findOpfPath,
@@ -9,7 +11,9 @@ import {
   parseOpf,
   resolveZipPath,
   type EpubManifestItem,
+  type EpubPackage,
 } from './opf';
+import { serializeEpubContent } from './storage';
 import { openEpubArchive, type EpubArchive } from './zip';
 
 /**
@@ -17,6 +21,9 @@ import { openEpubArchive, type EpubArchive } from './zip';
  *
  * 阅读顺序以 OPF 的 spine 为准，章节标题优先取 nav / NCX 目录，
  * 其次取正文中的 h1~h3 或 title 标签。
+ *
+ * 章节正文按结构化块保存（标题、段落、图片、表格、列表等），
+ * 阅读器渲染时无需再解析 HTML；解析失败或没有结构时回退为纯文本。
  */
 
 export interface EpubChapter {
@@ -24,12 +31,25 @@ export interface EpubChapter {
   content: string;
 }
 
+export interface ParsedEpubCover {
+  bytes: Uint8Array;
+  mediaType: string;
+  extension: string;
+}
+
 export interface ParsedEpubBook {
   title: string;
   author: string | null;
   chapters: EpubChapter[];
   characterCount: number;
+  cover: ParsedEpubCover | null;
 }
+
+/** 封面体积上限，超过则忽略，避免把超清图写进书库 */
+const MAX_COVER_BYTES = 5 * 1024 * 1024;
+
+/** 全书正文图片 data URL 总预算，约 4.5MB 原图，防止图册类书籍导入时内存暴涨 */
+const BOOK_IMAGE_CHARS = 6_000_000;
 
 function isHtmlItem(item: EpubManifestItem): boolean {
   return /x?html/i.test(item.mediaType) || /\.x?html?$/i.test(item.href);
@@ -39,7 +59,78 @@ function isNavigationItem(item: EpubManifestItem): boolean {
   return item.properties.split(/\s+/).includes('nav');
 }
 
-function buildToc(archive: EpubArchive, pkg: ReturnType<typeof parseOpf>): Map<string, string> {
+function imageMimeType(path: string): string | null {
+  const lower = path.toLowerCase();
+
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) {
+    return 'image/jpeg';
+  }
+
+  if (lower.endsWith('.png')) {
+    return 'image/png';
+  }
+
+  if (lower.endsWith('.gif')) {
+    return 'image/gif';
+  }
+
+  if (lower.endsWith('.webp')) {
+    return 'image/webp';
+  }
+
+  if (lower.endsWith('.svg')) {
+    return 'image/svg+xml';
+  }
+
+  return null;
+}
+
+function imageExtension(path: string, mediaType: string): string {
+  const lower = path.toLowerCase();
+
+  if (lower.endsWith('.png') || mediaType === 'image/png') {
+    return 'png';
+  }
+
+  if (lower.endsWith('.gif') || mediaType === 'image/gif') {
+    return 'gif';
+  }
+
+  if (lower.endsWith('.webp') || mediaType === 'image/webp') {
+    return 'webp';
+  }
+
+  if (lower.endsWith('.svg') || mediaType === 'image/svg+xml') {
+    return 'svg';
+  }
+
+  return 'jpg';
+}
+
+function findCover(archive: EpubArchive, pkg: EpubPackage): ParsedEpubCover | null {
+  const coverItem =
+    pkg.manifest.find((item) => item.properties.split(/\s+/).includes('cover-image')) ??
+    (pkg.coverId ? pkg.manifestById.get(pkg.coverId) : undefined);
+
+  if (!coverItem) {
+    return null;
+  }
+
+  const path = resolveZipPath(pkg.baseDir, coverItem.href);
+  const bytes = archive.readBytes(path);
+
+  if (!bytes || bytes.length > MAX_COVER_BYTES) {
+    return null;
+  }
+
+  return {
+    bytes,
+    mediaType: coverItem.mediaType,
+    extension: imageExtension(coverItem.href, coverItem.mediaType),
+  };
+}
+
+function buildToc(archive: EpubArchive, pkg: EpubPackage): Map<string, string> {
   const toc = new Map<string, string>();
   const navItem = pkg.manifest.find(isNavigationItem);
 
@@ -97,6 +188,8 @@ export function parseEpub(bytes: Uint8Array, fallbackTitle: string): ParsedEpubB
       : pkg.manifest.filter((item) => isHtmlItem(item) && !isNavigationItem(item)).map((i) => i.id);
   const chapters: EpubChapter[] = [];
   const visited = new Set<string>();
+  const imageBudget = { remaining: BOOK_IMAGE_CHARS };
+  let characterCount = 0;
 
   spineIds.forEach((idref) => {
     const item = pkg.manifestById.get(idref);
@@ -119,30 +212,50 @@ export function parseEpub(bytes: Uint8Array, fallbackTitle: string): ParsedEpubB
       return;
     }
 
-    const content = htmlToText(html);
+    const title = toc.get(path) ?? extractHtmlTitle(html) ?? `第 ${chapters.length + 1} 章`;
+    const structured = parseEpubChapterContent(html, {
+      chapterPath: path,
+      title,
+      resolveImage: (imagePath) => {
+        const mime = imageMimeType(imagePath);
 
-    if (content.length === 0) {
+        if (!mime) {
+          return null;
+        }
+
+        const image = archive.readBytes(imagePath);
+
+        return image ? `data:${mime};base64,${base64EncodeBytes(image)}` : null;
+      },
+      imageBudget,
+    });
+
+    // 有结构化块时不再解析一遍 HTML 纯文本，避免重复解析同一章
+    const hasBlocks = structured.blocks.length > 0;
+    const fallbackText = hasBlocks ? null : htmlToText(html);
+    const plain = hasBlocks ? structured.plainText : (fallbackText ?? '');
+
+    if (plain.length === 0 && !hasBlocks) {
       return;
     }
 
-    const title = toc.get(path) ?? extractHtmlTitle(html) ?? `第 ${chapters.length + 1} 章`;
+    chapters.push({
+      title,
+      content: hasBlocks ? serializeEpubContent(structured) : (fallbackText ?? ''),
+    });
 
-    chapters.push({ title, content });
+    characterCount += plain.replace(/\s/g, '').length;
   });
 
   if (chapters.length === 0) {
     throw new AppError('VALIDATION_FAILED', 'EPUB 中没有可读取的正文内容');
   }
 
-  const characterCount = chapters.reduce(
-    (total, chapter) => total + chapter.content.replace(/\s/g, '').length,
-    0,
-  );
-
   return {
     title: pkg.title ?? fallbackTitle,
     author: pkg.author,
     chapters,
     characterCount,
+    cover: findCover(archive, pkg),
   };
 }

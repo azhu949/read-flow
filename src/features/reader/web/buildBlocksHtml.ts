@@ -46,9 +46,86 @@ export function buildBlocksHtml(title: string, blocks: readonly ChapterBlock[]):
   }
 
   blocks.forEach((block, index) => {
+    const kind = block.kind ?? 'text';
+
+    if (kind === 'divider') {
+      parts.push(`<hr class="block-divider" data-block-index="${index}">`);
+      return;
+    }
+
+    if (kind === 'image') {
+      if (!block.imageSrc) {
+        return;
+      }
+
+      parts.push(
+        `<figure class="block-image" data-block-index="${index}"><img src="${escapeAttribute(
+          block.imageSrc,
+        )}" alt="${escapeAttribute(block.imageAlt ?? '')}"></figure>`,
+      );
+      return;
+    }
+
+    if (kind === 'table') {
+      const header = block.tableHeader ?? [];
+      const rows = block.tableRows ?? [];
+
+      if (header.length === 0 && rows.length === 0) {
+        return;
+      }
+
+      const headHtml =
+        header.length > 0
+          ? `<thead><tr>${header.map((cell) => `<th>${escapeHtml(cell)}</th>`).join('')}</tr></thead>`
+          : '';
+      const bodyHtml = rows
+        .map((row) => `<tr>${row.map((cell) => `<td>${escapeHtml(cell)}</td>`).join('')}</tr>`)
+        .join('');
+
+      parts.push(
+        `<div class="block-table" data-block-index="${index}"><table>${headHtml}<tbody>${bodyHtml}</tbody></table></div>`,
+      );
+      return;
+    }
+
+    if (kind === 'list') {
+      const items = block.listItems ?? [];
+
+      if (items.length === 0) {
+        return;
+      }
+
+      const tag = block.listOrdered ? 'ol' : 'ul';
+      const listHtml = items.map((item) => `<li>${escapeHtml(item)}</li>`).join('');
+
+      parts.push(`<${tag} class="block-list" data-block-index="${index}">${listHtml}</${tag}>`);
+      return;
+    }
+
     const bubbles = block.bubbles.map(renderBubble).join('');
 
     if (block.text.length === 0 && bubbles.length === 0) {
+      return;
+    }
+
+    if (kind === 'heading') {
+      const level = Math.min(6, Math.max(2, block.headingLevel ?? 2));
+      const headingClass = `para block-heading block-heading-${level}`;
+
+      parts.push(
+        `<h${level} class="${headingClass}" data-block-index="${index}"><span class="para-text">${escapeHtml(
+          block.text,
+        )}</span>${bubbles}</h${level}>`,
+      );
+      return;
+    }
+
+    if (kind === 'quote') {
+      parts.push(
+        `<blockquote class="para block-quote" data-block-index="${index}"><span class="para-text">${escapeHtml(
+          block.text,
+        )}</span>${bubbles}</blockquote>`,
+      );
       return;
     }
 

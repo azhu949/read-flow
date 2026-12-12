@@ -8,6 +8,8 @@
  */
 
 import { base64Decode } from '@/engine/legado-js/encoding';
+import type { EpubContentKind } from '@/features/local-books/epub/content';
+import { parseStoredEpubContent } from '@/features/local-books/epub/storage';
 
 export interface ChapterBubble {
   /** 段评气泡，或章节末尾的本章说入口 */
@@ -22,9 +24,24 @@ export interface ChapterBubble {
   label: string;
 }
 
+/** 正文块类型；纯文本章节只有 text */
+export type ChapterBlockKind = EpubContentKind;
+
 export interface ChapterBlock {
   text: string;
   bubbles: ChapterBubble[];
+  kind?: ChapterBlockKind;
+  /** 标题级别 1-6 */
+  headingLevel?: number;
+  /** 图片 data URL */
+  imageSrc?: string;
+  imageAlt?: string;
+  /** 表格表头与数据行 */
+  tableHeader?: string[];
+  tableRows?: string[][];
+  /** 列表项与是否有序 */
+  listItems?: string[];
+  listOrdered?: boolean;
 }
 
 export interface FormattedChapterText {
@@ -110,6 +127,28 @@ function splitBubbles(line: string): ChapterBlock {
 }
 
 export function formatChapterContent(title: string, rawContent: string): FormattedChapterText {
+  // EPUB 章节以结构化块存储，直接还原为渲染块
+  const stored = parseStoredEpubContent(rawContent);
+
+  if (stored) {
+    return {
+      title,
+      body: stored.plainText,
+      blocks: stored.blocks.map((block) => ({
+        text: block.text,
+        bubbles: [],
+        kind: block.kind,
+        headingLevel: block.level,
+        imageSrc: block.imageSrc,
+        imageAlt: block.imageAlt,
+        tableHeader: block.tableHeader,
+        tableRows: block.tableRows,
+        listItems: block.listItems,
+        listOrdered: block.listOrdered,
+      })),
+    };
+  }
+
   const normalized = rawContent.replace(/\r\n?/g, '\n').trim();
   const lines = normalized.split('\n');
   const firstLine = lines[0]?.trim() ?? '';

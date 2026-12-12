@@ -111,6 +111,75 @@ body {
 .para-indent {
   text-indent: 2em;
 }
+/* 结构化 EPUB 块：标题、引用、图片、表格、列表与分隔线 */
+.block-heading {
+  margin: 0 var(--pad-x) calc(var(--para-gap) * 1.3);
+  font-size: calc(var(--font-size) * 1.16);
+  line-height: 1.5;
+  font-weight: 600;
+  text-align: left;
+  text-indent: 0;
+}
+.block-heading-3,
+.block-heading-4,
+.block-heading-5,
+.block-heading-6 {
+  font-size: calc(var(--font-size) * 1.06);
+}
+.block-quote {
+  margin: 0 var(--pad-x) var(--para-gap);
+  padding-left: 12px;
+  border-left: 3px solid var(--separator);
+  color: var(--muted);
+  text-align: left;
+}
+.block-image {
+  margin: 0 var(--pad-x) var(--para-gap);
+  text-align: center;
+  break-inside: avoid;
+  page-break-inside: avoid;
+}
+.block-image img {
+  max-width: 100%;
+  max-height: 62vh;
+  height: auto;
+  border-radius: 4px;
+}
+.block-table {
+  margin: 0 var(--pad-x) var(--para-gap);
+  break-inside: avoid;
+  page-break-inside: avoid;
+}
+.block-table table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: calc(var(--font-size) * 0.9);
+  line-height: 1.55;
+}
+.block-table th,
+.block-table td {
+  border: 1px solid var(--separator);
+  padding: 4px 6px;
+  text-align: left;
+  vertical-align: top;
+  word-break: break-word;
+}
+.block-table th {
+  font-weight: 600;
+  background: var(--separator);
+}
+.block-list {
+  margin: 0 var(--pad-x) var(--para-gap);
+  padding-left: 1.5em;
+}
+.block-list li {
+  margin: 2px 0;
+}
+.block-divider {
+  margin: calc(var(--para-gap) * 1.2) var(--pad-x);
+  border: 0;
+  border-top: 1px solid var(--separator);
+}
 .para-tts {
   background-color: rgba(255, 196, 0, 0.28);
   border-radius: 3px;
@@ -399,6 +468,8 @@ body {
   var CUSTOM_FONT_FAMILY = 'ReadFlowCustomFont';
   var customFontData = null;
   var customFontFace = null;
+  var imageWatchToken = 0;
+  var imageLayoutTimer = null;
   var selectionState = {
     active: false,
     startBlock: -1,
@@ -487,6 +558,56 @@ body {
       .catch(function () {
         // 字体文件损坏或格式不支持，保持回退字体
       });
+  }
+
+  /**
+   * 图片用 data URL 内联，解码完成前测量出的列数会偏少。
+   * 等本章图片全部加载或失败后重排一次，避免后续页留白。
+   */
+  function watchImages() {
+    var images = track.querySelectorAll('img');
+
+    if (images.length === 0) {
+      return;
+    }
+
+    var token = ++imageWatchToken;
+    var pending = 0;
+
+    function settle() {
+      pending -= 1;
+
+      if (pending === 0 && token === imageWatchToken) {
+        scheduleImageLayout();
+      }
+    }
+
+    for (var index = 0; index < images.length; index += 1) {
+      var image = images[index];
+
+      if (image.complete) {
+        continue;
+      }
+
+      pending += 1;
+      image.addEventListener('load', settle, { once: true });
+      image.addEventListener('error', settle, { once: true });
+    }
+
+    if (pending === 0) {
+      scheduleImageLayout();
+    }
+  }
+
+  function scheduleImageLayout() {
+    if (imageLayoutTimer) {
+      clearTimeout(imageLayoutTimer);
+    }
+
+    imageLayoutTimer = window.setTimeout(function () {
+      imageLayoutTimer = null;
+      layout(true);
+    }, 140);
   }
 
   function clamp(value, min, max) {
@@ -2126,6 +2247,7 @@ body {
       track.innerHTML = payload.html + '<div class="track-end"></div>';
       leafTrack.innerHTML = track.innerHTML;
       turnTrack.innerHTML = track.innerHTML;
+      watchImages();
       state.page = 0;
 
       if (nextLayout === 'scroll') {
