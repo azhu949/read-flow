@@ -363,7 +363,9 @@ body {
     scrollStart: -1,
     ignoreScrollTouch: false,
     pinRatio: null,
-    pinUntil: 0
+    pinUntil: 0,
+    autoScrollSpeed: 0,
+    suppressUser: false
   };
 
   // 本章搜索状态：matches 记录段落与段内偏移，index 指向当前命中
@@ -619,6 +621,75 @@ body {
     });
   }
 
+  var autoScrollFrame = 0;
+  var autoScrollLastTs = 0;
+
+  /** 停掉平滑自动滚动；notify 为 true 时通知 RN 自动阅读已结束 */
+  function endAutoScroll(notify) {
+    if (autoScrollFrame) {
+      cancelAnimationFrame(autoScrollFrame);
+      autoScrollFrame = 0;
+    }
+
+    autoScrollLastTs = 0;
+
+    if (state.autoScrollSpeed > 0) {
+      state.autoScrollSpeed = 0;
+
+      if (notify) {
+        post({ type: 'autoScrollStop' });
+      }
+    }
+
+    scheduleScrollStartInfo();
+  }
+
+  function autoScrollTick(now) {
+    if (state.autoScrollSpeed <= 0 || !isScrollLayout()) {
+      autoScrollFrame = 0;
+      return;
+    }
+
+    if (!autoScrollLastTs) {
+      autoScrollLastTs = now;
+    }
+
+    // 后台恢复或掉帧时限制单帧位移，避免一次滚过一大段
+    var dt = Math.min(64, Math.max(0, now - autoScrollLastTs));
+    autoScrollLastTs = now;
+
+    var metrics = scrollMetrics();
+    var next = Math.min(metrics.max, stage.scrollTop + (state.autoScrollSpeed * dt) / 1000);
+
+    stage.scrollTop = next;
+    scheduleScrollNotify();
+
+    // 本章不足一屏或已到底：结束滚动并交给 RN 切下一章
+    if (metrics.max <= 0 || next >= metrics.max - 1) {
+      state.autoScrollSpeed = 0;
+      autoScrollFrame = 0;
+      post({ type: 'boundary', direction: 1 });
+      return;
+    }
+
+    autoScrollFrame = requestAnimationFrame(autoScrollTick);
+  }
+
+  /** 平滑自动滚动，screensPerSecond 表示每秒滚过几屏 */
+  function beginAutoScroll(screensPerSecond) {
+    if (!isScrollLayout()) {
+      return;
+    }
+
+    endAutoScroll(false);
+
+    var screens =
+      typeof screensPerSecond === 'number' && screensPerSecond > 0 ? screensPerSecond : 0.1;
+    state.autoScrollSpeed = Math.max(4, stage.clientHeight * screens);
+    autoScrollLastTs = 0;
+    autoScrollFrame = requestAnimationFrame(autoScrollTick);
+  }
+
   function scrollToRatio(ratio, animate) {
     var metrics = scrollMetrics();
     var top = clamp(ratio, 0, 1) * metrics.max;
@@ -634,6 +705,11 @@ body {
 
   /** 切换分页 / 滚动两套布局，DOM 结构不变，只换 CSS 与滚动容器 */
   function applyLayout(layout) {
+    // 只有布局类型变化才需要停下自动滚动；同布局换章时让它继续
+    if (state.layout !== layout) {
+      endAutoScroll(false);
+    }
+
     state.layout = layout;
     state.pinRatio = null;
     stage.style.overflowY = '';
@@ -758,7 +834,7 @@ body {
       total: state.total,
       startBlock: start.block,
       startOffset: start.offset,
-      user: user === true
+      user: user === true && state.suppressUser !== true
     });
   }
 
@@ -1731,6 +1807,8 @@ body {
       state.ignoreScrollTouch = false;
       // 用户主动开始滚动后不再钉住换章时的位置
       state.pinRatio = null;
+      // 用户接管滚动：停止自动阅读
+      endAutoScroll(true);
       return;
     }
 
@@ -2081,6 +2159,38 @@ body {
     goToPage: function (page) {
       goToPage(page, false);
     },
+    /**
+     * 自动阅读：按指定动画翻到下一页。
+     * animation 为 'cover' 时使用覆盖动画，'none' 时直接切换；
+     * 已在本章最后一页则不动作，交给 RN 决定是否切章。
+     */
+    turnPage: function (animation) {
+      if (isScrollLayout()) {
+        return;
+      }
+
+      var next = state.page + 1;
+
+      if (next >= state.total) {
+        return;
+      }
+
+      if (animation === 'none') {
+        goToPage(next, false);
+        return;
+      }
+
+      // 自动翻页不算用户手动翻页，避免 RN 侧误停自动阅读
+      state.suppressUser = true;
+      window.setTimeout(function () {
+        state.suppressUser = false;
+      }, SETTLE_MS + 120);
+
+      var previous = state.mode;
+      state.mode = animation === 'cover' ? 'cover' : previous;
+      goToPage(next, true);
+      state.mode = previous;
+    },
     /** 滚动模式下按章内比例定位（0~1） */
     goToRatio: function (ratio) {
       if (!isScrollLayout()) {
@@ -2090,6 +2200,16 @@ body {
       scrollToRatio(ratio, false);
       state.scrollStart = scrollStartInfo();
       notifyScroll();
+    },
+    /**
+     * 自动阅读：滚动模式下启动平滑滚动。
+     * screensPerSecond 表示每秒滚过几屏，0.1 即 10 秒一屏。
+     */
+    startAutoScroll: function (screensPerSecond) {
+      beginAutoScroll(screensPerSecond);
+    },
+    stopAutoScroll: function () {
+      endAutoScroll(false);
     },
     /** 跳到指定段落的指定字符位置（跨页段落可定位到本页剩余内容） */
     goToParagraph: function (blockIndex, offset) {

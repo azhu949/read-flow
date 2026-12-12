@@ -110,6 +110,12 @@ export interface WebReaderHandle {
   goToPage: (page: number) => void;
   /** 滚动模式下按章内比例定位，0~1 */
   goToRatio: (ratio: number) => void;
+  /** 滚动模式下启动平滑自动滚动，参数为每秒滚过几屏 */
+  startAutoScroll: (screensPerSecond: number) => void;
+  /** 停止平滑自动滚动 */
+  stopAutoScroll: () => void;
+  /** 自动阅读按指定动画翻到下一页：cover 覆盖动画，none 直接切换 */
+  turnPage: (animation: 'cover' | 'none') => void;
   /** 跳到指定段落的指定字符位置 */
   goToParagraph: (blockIndex: number, offset?: number) => void;
   /** 高亮正在朗读的段落（block 下标） */
@@ -154,6 +160,8 @@ interface WebReaderViewProps {
   onSearchResult?: (info: ReaderSearchInfo) => void;
   /** 长按选中正文时的选区，null 表示已收起 */
   onSelectionChange?: (selection: ReaderSelectionInfo | null) => void;
+  /** 用户在滚动模式下接管滚动，自动阅读需要停止 */
+  onAutoScrollStop?: () => void;
   onToggleChrome: () => void;
   onOpenReview: (url: string) => void;
   onReady?: () => void;
@@ -184,6 +192,7 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
     onScrollInfo,
     onSearchResult,
     onSelectionChange,
+    onAutoScrollStop,
     onToggleChrome,
     onOpenReview,
     onReady,
@@ -291,6 +300,28 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
 
         const value = Math.min(1, Math.max(0, ratio));
         inject(`window.__reader.goToRatio(${value}); true;`);
+      },
+      startAutoScroll: (screensPerSecond: number) => {
+        if (!readyRef.current) {
+          return;
+        }
+
+        const value = Math.min(1, Math.max(0.005, screensPerSecond));
+        inject(`window.__reader.startAutoScroll(${value.toFixed(4)}); true;`);
+      },
+      stopAutoScroll: () => {
+        if (!readyRef.current) {
+          return;
+        }
+
+        inject('window.__reader.stopAutoScroll(); true;');
+      },
+      turnPage: (animation: 'cover' | 'none') => {
+        if (!readyRef.current) {
+          return;
+        }
+
+        inject(`window.__reader.turnPage(${toScriptArgument(animation)}); true;`);
       },
       goToParagraph: (blockIndex: number, offset = 0) => {
         if (!readyRef.current) {
@@ -518,6 +549,11 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
         return;
       }
 
+      if (type === 'autoScrollStop') {
+        onAutoScrollStop?.();
+        return;
+      }
+
       if (type === 'chrome') {
         onToggleChrome();
         return;
@@ -535,6 +571,7 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
       onScrollInfo,
       onSearchResult,
       onSelectionChange,
+      onAutoScrollStop,
       onToggleChrome,
       sendContent,
       sendHighlights,

@@ -32,6 +32,30 @@ export const SPEECH_RATE_RANGE = { min: 0.5, max: 2, step: 0.05 } as const;
 /** 自动缓存后续章节时可选的数量 */
 export const AUTO_CACHE_COUNT_OPTIONS = [1, 3, 5, 10] as const;
 
+export type AutoReadMode = 'scroll' | 'cover' | 'direct';
+
+export const AUTO_READ_MODE_ORDER: readonly AutoReadMode[] = ['scroll', 'cover', 'direct'];
+
+export const AUTO_READ_MODE_LABELS: Record<AutoReadMode, string> = {
+  scroll: '滚动',
+  cover: '覆盖',
+  direct: '直接翻页',
+};
+
+/** 自动翻页间隔（秒），也是滚动方式下滚完一屏所需的秒数 */
+export const AUTO_READ_SECONDS_RANGE = { min: 1, max: 60, step: 1 } as const;
+
+export const AUTO_READ_DEFAULT_SECONDS = 10;
+
+/** 亮度调节范围；store 里 0 表示跟随系统 */
+export const BRIGHTNESS_RANGE = { min: 0.2, max: 1, step: 0.05 } as const;
+
+/** 护眼遮罩强度上限，0 表示关闭 */
+export const EYE_CARE_RANGE = { min: 0, max: 0.6, step: 0.05 } as const;
+
+/** 睡眠定时可选分钟数 */
+export const SLEEP_TIMER_OPTIONS = [15, 30, 60] as const;
+
 function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
 }
@@ -57,6 +81,12 @@ export interface ReaderSettingsState {
   autoCacheEnabled: boolean;
   /** 自动缓存的后文章节数 */
   autoCacheCount: number;
+  autoReadMode: AutoReadMode;
+  autoReadSeconds: number;
+  /** 0 表示跟随系统亮度 */
+  brightness: number;
+  /** 护眼遮罩强度，0 表示关闭 */
+  eyeCareStrength: number;
   setMode: (mode: ReaderMode) => void;
   setFontSize: (size: number) => void;
   increaseFontSize: () => void;
@@ -69,6 +99,10 @@ export interface ReaderSettingsState {
   setSpeechRate: (rate: number) => void;
   setAutoCacheEnabled: (enabled: boolean) => void;
   setAutoCacheCount: (count: number) => void;
+  setAutoReadMode: (mode: AutoReadMode) => void;
+  setAutoReadSeconds: (seconds: number) => void;
+  setBrightness: (value: number) => void;
+  setEyeCareStrength: (value: number) => void;
   reset: () => void;
 }
 
@@ -83,6 +117,10 @@ const defaultSettings = {
   speechRate: 1,
   autoCacheEnabled: true,
   autoCacheCount: 5,
+  autoReadMode: 'scroll' as AutoReadMode,
+  autoReadSeconds: AUTO_READ_DEFAULT_SECONDS,
+  brightness: 0,
+  eyeCareStrength: 0,
 };
 
 export const useReaderSettingsStore = create<ReaderSettingsState>((set) => ({
@@ -146,6 +184,35 @@ export const useReaderSettingsStore = create<ReaderSettingsState>((set) => ({
       ),
     }),
 
+  setAutoReadMode: (autoReadMode) => set({ autoReadMode }),
+
+  setAutoReadSeconds: (autoReadSeconds) =>
+    set({
+      autoReadSeconds: clamp(
+        Math.round(autoReadSeconds),
+        AUTO_READ_SECONDS_RANGE.min,
+        AUTO_READ_SECONDS_RANGE.max,
+      ),
+    }),
+
+  /** 0 表示恢复跟随系统，其余值限制在可调范围内 */
+  setBrightness: (brightness) =>
+    set({
+      brightness:
+        brightness <= 0
+          ? 0
+          : clamp(roundTwoDecimals(brightness), BRIGHTNESS_RANGE.min, BRIGHTNESS_RANGE.max),
+    }),
+
+  setEyeCareStrength: (eyeCareStrength) =>
+    set({
+      eyeCareStrength: clamp(
+        roundTwoDecimals(eyeCareStrength),
+        EYE_CARE_RANGE.min,
+        EYE_CARE_RANGE.max,
+      ),
+    }),
+
   reset: () => set({ ...defaultSettings }),
 }));
 
@@ -164,7 +231,11 @@ useReaderSettingsStore.subscribe((state, previous) => {
     state.theme === previous.theme &&
     state.speechRate === previous.speechRate &&
     state.autoCacheEnabled === previous.autoCacheEnabled &&
-    state.autoCacheCount === previous.autoCacheCount
+    state.autoCacheCount === previous.autoCacheCount &&
+    state.autoReadMode === previous.autoReadMode &&
+    state.autoReadSeconds === previous.autoReadSeconds &&
+    state.brightness === previous.brightness &&
+    state.eyeCareStrength === previous.eyeCareStrength
   ) {
     return;
   }
@@ -180,5 +251,9 @@ useReaderSettingsStore.subscribe((state, previous) => {
     speechRate: state.speechRate,
     autoCacheEnabled: state.autoCacheEnabled,
     autoCacheCount: state.autoCacheCount,
+    autoReadMode: state.autoReadMode,
+    autoReadSeconds: state.autoReadSeconds,
+    brightness: state.brightness,
+    eyeCareStrength: state.eyeCareStrength,
   });
 });

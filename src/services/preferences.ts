@@ -10,6 +10,7 @@ import { createRepositories, getDatabase } from '@/database';
 export type PersistedReaderMode = 'scroll' | 'slide' | 'simulation' | 'cover';
 export type PersistedReaderFontFamily = 'system' | 'serif' | 'sans' | 'rounded';
 export type PersistedReaderTheme = 'paper' | 'sepia' | 'night' | 'green';
+export type PersistedAutoReadMode = 'scroll' | 'cover' | 'direct';
 
 export interface PersistedReaderSettings {
   mode: PersistedReaderMode;
@@ -22,6 +23,11 @@ export interface PersistedReaderSettings {
   speechRate: number;
   autoCacheEnabled: boolean;
   autoCacheCount: number;
+  autoReadMode: PersistedAutoReadMode;
+  autoReadSeconds: number;
+  /** 0 表示跟随系统亮度 */
+  brightness: number;
+  eyeCareStrength: number;
 }
 
 export type PersistedShelfViewMode = 'grid' | 'list';
@@ -40,6 +46,7 @@ const WRITE_DEBOUNCE_MS = 250;
 const READER_MODES: readonly PersistedReaderMode[] = ['scroll', 'slide', 'simulation', 'cover'];
 const READER_THEMES: readonly PersistedReaderTheme[] = ['paper', 'sepia', 'night', 'green'];
 const READER_FONTS: readonly PersistedReaderFontFamily[] = ['system', 'serif', 'sans', 'rounded'];
+const READER_AUTO_READ_MODES: readonly PersistedAutoReadMode[] = ['scroll', 'cover', 'direct'];
 const SHELF_VIEW_MODES: readonly PersistedShelfViewMode[] = ['grid', 'list'];
 const SHELF_SORT_KEYS: readonly PersistedShelfSortKey[] = [
   'lastReadAt',
@@ -93,6 +100,12 @@ export async function loadReaderSettings(): Promise<PersistedReaderSettings | nu
       speechRate: clampNumber(value.speechRate, 0.5, 2, 1),
       autoCacheEnabled: typeof value.autoCacheEnabled === 'boolean' ? value.autoCacheEnabled : true,
       autoCacheCount: Math.round(clampNumber(value.autoCacheCount, 1, 10, 5)),
+      autoReadMode: isOneOf(READER_AUTO_READ_MODES, value.autoReadMode)
+        ? value.autoReadMode
+        : 'scroll',
+      autoReadSeconds: Math.round(clampNumber(value.autoReadSeconds, 1, 60, 10)),
+      brightness: clampNumber(value.brightness, 0, 1, 0),
+      eyeCareStrength: clampNumber(value.eyeCareStrength, 0, 0.6, 0),
     };
   } catch {
     return null;

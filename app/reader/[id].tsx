@@ -1,4 +1,6 @@
+import * as Brightness from 'expo-brightness';
 import * as Clipboard from 'expo-clipboard';
+import { useKeepAwake } from 'expo-keep-awake';
 import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import {
@@ -14,6 +16,7 @@ import {
   RotateCcw,
   Search,
   Star,
+  Timer,
   Trash,
   Type,
   X,
@@ -36,6 +39,8 @@ import { AppText } from '@/components/ui/AppText';
 import { ReviewSheet } from '@/components/ui/ReviewSheet';
 import { SegmentedControl } from '@/components/ui/SegmentedControl';
 import type { Bookmark, ChapterHighlight } from '@/domain';
+import { AutoReadPanel } from '@/features/reader/components/AutoReadPanel';
+import { AutoReadProgressBar } from '@/features/reader/components/AutoReadProgressBar';
 import { ChapterProgressBar } from '@/features/reader/components/ChapterProgressBar';
 import { ReaderPageStatus } from '@/features/reader/components/ReaderPageStatus';
 import { ReaderSettingsPanel } from '@/features/reader/components/ReaderSettingsPanel';
@@ -76,7 +81,7 @@ import {
   loadChapterHighlights,
   removeHighlight,
 } from '@/services/readerHighlights';
-import { useReaderSettingsStore } from '@/stores/readerSettingsStore';
+import { useReaderSettingsStore, type AutoReadMode } from '@/stores/readerSettingsStore';
 import { getReaderFontFamily, getReaderPalette, useAppTheme } from '@/theme';
 import type { AsyncStatus } from '@/types';
 import { getErrorMessage } from '@/utils/errors';
@@ -100,6 +105,8 @@ interface CatalogListItem {
 const PAGE_EDGE_GAP = 4;
 /** 页脚允许贴近屏幕底部，按这个值收缩底部安全区 */
 const PAGE_FOOTER_INSET = 12;
+/** 页脚状态栏高度，自动阅读进度条要停在它上方 */
+const PAGE_STATUS_HEIGHT = 26;
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
@@ -143,6 +150,8 @@ export default function ReaderScreen() {
   const theme = useAppTheme();
   const router = useRouter();
   const insets = useSafeAreaInsets();
+  // 阅读期间保持屏幕常亮，离开页面自动释放
+  useKeepAwake('reader');
   const params = useLocalSearchParams<{ id: string; chapter?: string }>();
   const bookId = typeof params.id === 'string' ? params.id : '';
   const requestedChapter = Number.parseInt(
@@ -161,6 +170,15 @@ export default function ReaderScreen() {
   const setSpeechRate = useReaderSettingsStore((state) => state.setSpeechRate);
   const autoCacheEnabled = useReaderSettingsStore((state) => state.autoCacheEnabled);
   const autoCacheCount = useReaderSettingsStore((state) => state.autoCacheCount);
+  const autoReadMode = useReaderSettingsStore((state) => state.autoReadMode);
+  const autoReadSeconds = useReaderSettingsStore((state) => state.autoReadSeconds);
+  const setAutoReadMode = useReaderSettingsStore((state) => state.setAutoReadMode);
+  const setAutoReadSeconds = useReaderSettingsStore((state) => state.setAutoReadSeconds);
+  const setMode = useReaderSettingsStore((state) => state.setMode);
+  const brightnessSetting = useReaderSettingsStore((state) => state.brightness);
+  const setBrightnessSetting = useReaderSettingsStore((state) => state.setBrightness);
+  const eyeCareStrength = useReaderSettingsStore((state) => state.eyeCareStrength);
+  const setEyeCareStrength = useReaderSettingsStore((state) => state.setEyeCareStrength);
 
   const palette = getReaderPalette(readerTheme);
   const fontFamilyValue = getReaderFontFamily(fontFamily);
@@ -227,6 +245,13 @@ export default function ReaderScreen() {
     bookId: string;
     items: ChapterHighlight[];
   } | null>(null);
+  const [autoReading, setAutoReading] = useState(false);
+  const [autoReadOpen, setAutoReadOpen] = useState(false);
+  const [sleepMinutes, setSleepMinutes] = useState(0);
+  const [sleepUntil, setSleepUntil] = useState<number | null>(null);
+  const [systemBrightness, setSystemBrightness] = useState(1);
+  /** 已拿到进入页面时的原亮度，之后才允许覆盖，避免退出时无法恢复 */
+  const [brightnessReady, setBrightnessReady] = useState(false);
 
   const webReaderRef = useRef<WebReaderHandle>(null);
   const sessionRef = useRef<ReaderSession | null>(null);
@@ -252,10 +277,53 @@ export default function ReaderScreen() {
   const pendingHighlightRef = useRef<{ blockIndex: number; offset: number } | null>(null);
   /** 全书搜索请求序号，切换关键词时丢弃过期结果 */
   const bookSearchRequestRef = useRef(0);
+  /** 分页总数，自动阅读的定时器里读取最新值 */
+  const totalPagesRef = useRef(0);
+  const sleepTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /** 进入阅读页时的系统亮度，退出时恢复 */
+  const originalBrightnessRef = useRef<number | null>(null);
 
   useEffect(() => {
     modeRef.current = mode;
   }, [mode]);
+
+  // 进入阅读页记录系统亮度，退出时恢复；页面内的亮度设置单独生效
+  useEffect(() => {
+    let active = true;
+
+    Brightness.getBrightnessAsync()
+      .then((value) => {
+        if (!active) {
+          return;
+        }
+
+        originalBrightnessRef.current = value;
+        setSystemBrightness(value);
+        setBrightnessReady(true);
+      })
+      .catch(() => {
+        if (active) {
+          setBrightnessReady(true);
+        }
+      });
+
+    return () => {
+      active = false;
+      const original = originalBrightnessRef.current;
+
+      if (original !== null) {
+        void Brightness.setBrightnessAsync(original).catch(() => undefined);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!brightnessReady || brightnessSetting <= 0) {
+      return;
+    }
+
+    void Brightness.setBrightnessAsync(clamp(brightnessSetting, 0.05, 1)).catch(() => undefined);
+  }, [brightnessReady, brightnessSetting]);
 
   // 进入阅读页隐藏系统状态栏，离开时恢复。
   // 用 useFocusEffect 而不是 useEffect：栈切换或返回时页面可能重新获得焦点，
@@ -795,9 +863,11 @@ export default function ReaderScreen() {
       setWebLayout(info);
       setPageIndex(info.page);
       pageIndexRef.current = info.page;
+      totalPagesRef.current = info.total;
 
-      // 用户手动翻页时清除点击命中留下的高亮
+      // 用户手动翻页时清除点击命中留下的高亮，并暂停自动阅读
       if (info.user) {
+        setAutoReading(false);
         webReaderRef.current?.clearSearch();
         setChapterSearch(null);
       }
@@ -830,6 +900,7 @@ export default function ReaderScreen() {
 
       webReaderRef.current?.clearSearch();
       setChapterSearch(null);
+      setAutoReading(false);
 
       if (modeRef.current === 'scroll') {
         webReaderRef.current?.goToRatio(value);
@@ -871,6 +942,9 @@ export default function ReaderScreen() {
       if (direction === 1) {
         if (current && index < current.chapters.length - 1) {
           void goToChapter(index + 1, 0);
+        } else {
+          // 全书最后一章读完，停止自动阅读
+          setAutoReading(false);
         }
         return;
       }
@@ -1142,11 +1216,18 @@ export default function ReaderScreen() {
   }, []);
 
   const toggleChrome = useCallback(() => {
-    setChromeVisible((visible) => !visible);
+    const willShow = !chromeVisible;
+    setChromeVisible(willShow);
+
+    // 自动阅读时点正文：先停下自动翻页，方便操作
+    if (willShow) {
+      setAutoReading(false);
+    }
+
     clearSearchHighlight();
     webReaderRef.current?.clearSelection();
     setSelection(null);
-  }, [clearSearchHighlight]);
+  }, [chromeVisible, clearSearchHighlight]);
 
   /** 本章搜索交给 Web 正文：高亮命中段落并定位到段内偏移 */
   const runChapterSearch = useCallback((keyword: string) => {
@@ -1457,6 +1538,7 @@ export default function ReaderScreen() {
     }
 
     setChromeVisible(true);
+    setAutoReading(false);
 
     const queue = isPaged
       ? buildSpeechQueue(webLayout.startBlock, webLayout.startOffset)
@@ -1478,6 +1560,135 @@ export default function ReaderScreen() {
   ]);
 
   const isOnlineBook = session?.book.format === 'online';
+
+  /** 自动阅读方式决定排版：滚动用滚动布局，覆盖 / 直接翻页用分页布局 */
+  const handleAutoReadModeChange = useCallback(
+    (nextMode: AutoReadMode) => {
+      setAutoReadMode(nextMode);
+
+      if (nextMode === 'scroll') {
+        setMode('scroll');
+      } else {
+        setMode(nextMode === 'cover' ? 'cover' : 'slide');
+      }
+    },
+    [setAutoReadMode, setMode],
+  );
+
+  /** 启动 / 停止自动阅读；启动时让朗读让路，并保证排版与方式一致 */
+  const toggleAutoRead = useCallback(() => {
+    if (autoReading) {
+      setAutoReading(false);
+      return;
+    }
+
+    if (tts.active) {
+      stopSpeech();
+    }
+
+    if (autoReadMode === 'scroll' && mode !== 'scroll') {
+      setMode('scroll');
+    } else if (autoReadMode !== 'scroll' && mode === 'scroll') {
+      setMode(autoReadMode === 'cover' ? 'cover' : 'slide');
+    }
+
+    // 开始自动阅读后收起面板与工具栏，进入沉浸阅读
+    setAutoReadOpen(false);
+    setChromeVisible(false);
+    setAutoReading(true);
+  }, [autoReadMode, autoReading, mode, setMode, stopSpeech, tts.active]);
+
+  // 自动阅读：滚动方式在 Web 内平滑滚动，覆盖 / 直接翻页按间隔翻页
+  useEffect(() => {
+    if (!autoReading) {
+      return;
+    }
+
+    if (autoReadMode === 'scroll') {
+      if (mode !== 'scroll') {
+        // 排版还没切到滚动；若用户手动改成分页则停止自动阅读
+        const stopTimer = setTimeout(() => setAutoReading(false), 0);
+        return () => clearTimeout(stopTimer);
+      }
+
+      // 每秒滚过 1/N 屏，N 即翻页间隔
+      const reader = webReaderRef.current;
+      reader?.startAutoScroll(1 / Math.max(1, autoReadSeconds));
+
+      return () => reader?.stopAutoScroll();
+    }
+
+    if (mode === 'scroll') {
+      const stopTimer = setTimeout(() => setAutoReading(false), 0);
+      return () => clearTimeout(stopTimer);
+    }
+
+    const timer = setInterval(() => {
+      const total = totalPagesRef.current;
+
+      if (total <= 0) {
+        return;
+      }
+
+      if (pageIndexRef.current >= total - 1) {
+        const chapters = sessionRef.current?.chapters ?? [];
+        const nextIndex = chapterIndexRef.current + 1;
+
+        if (nextIndex >= chapters.length) {
+          // 已经在全书最后一页，自动阅读到此为止
+          setAutoReading(false);
+          return;
+        }
+
+        // 新章尚未排版，先清空旧页数，避免下一个 tick 连续跳章
+        totalPagesRef.current = 0;
+        void goToChapter(nextIndex, 0);
+        return;
+      }
+
+      webReaderRef.current?.turnPage(autoReadMode === 'cover' ? 'cover' : 'none');
+    }, autoReadSeconds * 1000);
+
+    return () => clearInterval(timer);
+  }, [autoReadMode, autoReadSeconds, autoReading, goToChapter, mode]);
+  /** 睡眠定时：到点停止自动阅读与朗读 */
+  const handleSleepChange = useCallback(
+    (minutes: number) => {
+      if (sleepTimerRef.current) {
+        clearTimeout(sleepTimerRef.current);
+        sleepTimerRef.current = null;
+      }
+
+      if (minutes <= 0) {
+        setSleepMinutes(0);
+        setSleepUntil(null);
+        return;
+      }
+
+      const until = Date.now() + minutes * 60_000;
+      setSleepMinutes(minutes);
+      setSleepUntil(until);
+
+      sleepTimerRef.current = setTimeout(() => {
+        sleepTimerRef.current = null;
+        setSleepMinutes(0);
+        setSleepUntil(null);
+        setAutoReading(false);
+        stopSpeech();
+        Alert.alert('睡眠定时', '已到设定时间，自动阅读与朗读已停止。');
+      }, minutes * 60_000);
+    },
+    [stopSpeech],
+  );
+
+  useEffect(
+    () => () => {
+      if (sleepTimerRef.current) {
+        clearTimeout(sleepTimerRef.current);
+      }
+    },
+    [],
+  );
 
   const catalogItems = useMemo<CatalogListItem[]>(() => {
     const chapters = session?.chapters ?? [];
@@ -1741,10 +1952,16 @@ export default function ReaderScreen() {
               onScrollInfo={handleWebScroll}
               onSearchResult={handleWebSearch}
               onSelectionChange={handleWebSelection}
+              onAutoScrollStop={() => setAutoReading(false)}
               onBoundary={handleWebBoundary}
               onToggleChrome={toggleChrome}
               onOpenReview={setReviewUrl}
               onReady={() => {
+                // 滚动方式的自动阅读在换章后由 Web 侧停下，新正文就绪时重新启动
+                if (autoReading && autoReadMode === 'scroll') {
+                  webReaderRef.current?.startAutoScroll(1 / Math.max(1, autoReadSeconds));
+                }
+
                 const pendingSearch = pendingChapterSearchRef.current;
 
                 if (pendingSearch) {
@@ -1802,7 +2019,31 @@ export default function ReaderScreen() {
             <ActivityIndicator color={palette.mutedText} />
           </View>
         )}
+
+        {/* 护眼：暖色遮罩盖在正文上，不拦截触摸 */}
+        {eyeCareStrength > 0 ? (
+          <View
+            pointerEvents="none"
+            style={[
+              StyleSheet.absoluteFill,
+              { backgroundColor: `rgba(255, 176, 92, ${eyeCareStrength})` },
+            ]}
+          />
+        ) : null}
       </View>
+
+      {/* 自动阅读倒计时：分页方式下在右侧显示距离下一次翻页的进度 */}
+      {autoReading && autoReadMode !== 'scroll' ? (
+        <AutoReadProgressBar
+          key={`${chapterIndex}-${pageIndex}`}
+          durationMs={autoReadSeconds * 1000}
+          color={theme.colors.accent}
+          trackColor={palette.separator}
+          top={insets.top + PAGE_EDGE_GAP}
+          bottom={Math.max(insets.bottom - PAGE_FOOTER_INSET, 2) + PAGE_STATUS_HEIGHT}
+          right={6}
+        />
+      ) : null}
 
       {/* 搜索入口：固定在正文右下角，仅工具栏显示时出现 */}
       {chromeVisible && formatted ? (
@@ -2037,9 +2278,11 @@ export default function ReaderScreen() {
                   canNext={!isLastChapter}
                   onSeek={handleSeekProgress}
                   onPrevious={() => {
+                    setAutoReading(false);
                     void goToChapter(chapterIndex - 1);
                   }}
                   onNext={() => {
+                    setAutoReading(false);
                     void goToChapter(chapterIndex + 1);
                   }}
                 />
@@ -2099,6 +2342,29 @@ export default function ReaderScreen() {
                 >
                   <Type size={19} color={palette.text} strokeWidth={2} />
                   <AppText style={{ color: palette.text, fontSize: 12 }}>排版</AppText>
+                </Pressable>
+
+                <Pressable
+                  onPress={() => setAutoReadOpen(true)}
+                  hitSlop={6}
+                  style={styles.toolButton}
+                  accessibilityRole="button"
+                  accessibilityLabel={autoReading ? '自动阅读进行中' : '自动阅读'}
+                  accessibilityState={{ selected: autoReading }}
+                >
+                  <Timer
+                    size={19}
+                    color={autoReading ? theme.colors.accent : palette.text}
+                    strokeWidth={2}
+                  />
+                  <AppText
+                    style={{
+                      color: autoReading ? theme.colors.accent : palette.text,
+                      fontSize: 12,
+                    }}
+                  >
+                    自动
+                  </AppText>
                 </Pressable>
               </View>
             </>
@@ -2715,10 +2981,31 @@ export default function ReaderScreen() {
         </View>
       </Modal>
 
+      <AutoReadPanel
+        visible={autoReadOpen}
+        palette={palette}
+        bottomInset={insets.bottom}
+        accent={theme.colors.accent}
+        active={autoReading}
+        mode={autoReadMode}
+        seconds={autoReadSeconds}
+        sleepMinutes={sleepMinutes}
+        sleepUntil={sleepUntil}
+        onToggle={toggleAutoRead}
+        onModeChange={handleAutoReadModeChange}
+        onSecondsChange={setAutoReadSeconds}
+        onSleepChange={handleSleepChange}
+        onClose={() => setAutoReadOpen(false)}
+      />
+
       <ReaderSettingsPanel
         visible={settingsOpen}
         palette={palette}
         bottomInset={insets.bottom}
+        brightness={brightnessSetting > 0 ? brightnessSetting : systemBrightness}
+        eyeCareStrength={eyeCareStrength}
+        onBrightnessChange={setBrightnessSetting}
+        onEyeCareChange={setEyeCareStrength}
         onClose={() => setSettingsOpen(false)}
       />
     </View>

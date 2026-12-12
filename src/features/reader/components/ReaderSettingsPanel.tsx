@@ -2,7 +2,10 @@ import { Minus, Plus, X } from 'lucide-react-native';
 import { Modal, Pressable, ScrollView, StyleSheet, View } from 'react-native';
 
 import { AppText } from '@/components/ui/AppText';
+import { RateSlider } from '@/features/reader/components/RateSlider';
 import {
+  BRIGHTNESS_RANGE,
+  EYE_CARE_RANGE,
   READER_FONT_LABELS,
   READER_FONT_ORDER,
   READER_MODE_LABELS,
@@ -14,12 +17,18 @@ import {
   type ReaderMode,
   type ReaderThemeKey,
 } from '@/stores/readerSettingsStore';
+import { useAppTheme } from '@/theme';
 import type { ReaderPalette } from '@/theme/readerTheme';
 
 interface ReaderSettingsPanelProps {
   visible: boolean;
   palette: ReaderPalette;
   bottomInset: number;
+  /** 当前实际亮度，0 表示跟随系统 */
+  brightness: number;
+  eyeCareStrength: number;
+  onBrightnessChange: (value: number) => void;
+  onEyeCareChange: (value: number) => void;
   onClose: () => void;
 }
 
@@ -65,8 +74,13 @@ export function ReaderSettingsPanel({
   visible,
   palette,
   bottomInset,
+  brightness,
+  eyeCareStrength,
+  onBrightnessChange,
+  onEyeCareChange,
   onClose,
 }: ReaderSettingsPanelProps) {
+  const theme = useAppTheme();
   const mode = useReaderSettingsStore((state) => state.mode);
   const fontSize = useReaderSettingsStore((state) => state.fontSize);
   const lineHeight = useReaderSettingsStore((state) => state.lineHeight);
@@ -218,6 +232,48 @@ export function ReaderSettingsPanel({
                 />
               ))}
             </View>
+
+            <AppText style={[styles.sectionLabel, labelStyle]}>亮度</AppText>
+
+            <View style={styles.sliderRow}>
+              <RateSlider
+                value={brightness}
+                min={BRIGHTNESS_RANGE.min}
+                max={BRIGHTNESS_RANGE.max}
+                step={BRIGHTNESS_RANGE.step}
+                accent={theme.colors.accent}
+                trackColor={palette.separator}
+                onPreview={onBrightnessChange}
+                onCommit={onBrightnessChange}
+              />
+              <AppText
+                style={{ color: palette.text, fontSize: 13, minWidth: 44, textAlign: 'right' }}
+              >
+                {Math.round(brightness * 100)}%
+              </AppText>
+            </View>
+
+            <AppText style={[styles.sectionLabel, labelStyle]}>护眼</AppText>
+
+            <View style={styles.sliderRow}>
+              <RateSlider
+                value={eyeCareStrength}
+                min={EYE_CARE_RANGE.min}
+                max={EYE_CARE_RANGE.max}
+                step={EYE_CARE_RANGE.step}
+                accent={theme.colors.accent}
+                trackColor={palette.separator}
+                onPreview={onEyeCareChange}
+                onCommit={onEyeCareChange}
+              />
+              <AppText
+                style={{ color: palette.text, fontSize: 13, minWidth: 44, textAlign: 'right' }}
+              >
+                {eyeCareStrength <= 0
+                  ? '关'
+                  : `${Math.round((eyeCareStrength / EYE_CARE_RANGE.max) * 100)}%`}
+              </AppText>
+            </View>
           </ScrollView>
         </View>
       </View>
@@ -264,6 +320,12 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'space-between',
     marginTop: 16,
+  },
+  sliderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    marginTop: 4,
   },
   stepper: {
     flexDirection: 'row',
