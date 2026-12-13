@@ -56,7 +56,7 @@ export default function ProfileScreen() {
 
   const [sheet, setSheet] = useState<SheetKey>(null);
 
-  const appVersion = Constants.expoConfig?.version ?? '0.1.0';
+  const appVersion = Constants.expoConfig?.version ?? '0.1.2';
 
   const themeMode = useThemeStore((state) => state.mode);
   const setThemeMode = useThemeStore((state) => state.setMode);

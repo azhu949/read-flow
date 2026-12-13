@@ -3,6 +3,8 @@ name: iOS Unsigned IPA
 # 触发规则：
 #   - 向 master 推送且 app.json 有改动时，比较前后 commit 的 expo.version，版本号变化才构建
 #   - 也可以在 Actions 页面手动 Run workflow 强制出一版
+# 发布说明：从 CHANGELOG.md 中提取 `## [x.y.z]` 段落作为 Release 正文，
+#           找不到对应版本时回退为 GitHub 自动生成的 Release Notes。
 # 产物是未签名 IPA：下载后用 Sideloadly / AltStore 以免费 Apple ID 自签安装（7 天有效）。
 
 on:
@@ -133,7 +135,47 @@ jobs:
           path: ReadFlow-*-unsigned.ipa
           retention-days: 14
 
+      - name: Extract release notes from CHANGELOG.md
+        id: notes
+        run: |
+          VERSION="${{ needs.version-check.outputs.version }}"
+          node - "$VERSION" <<'NODE'
+          const fs = require('fs');
+          const version = process.argv[2];
+          const escape = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          const lines = fs.readFileSync('CHANGELOG.md', 'utf8').split(/\r?\n/);
+          const start = lines.findIndex((line) =>
+            new RegExp(`^##\\s*\\[?v?${escape(version)}\\]?`).test(line)
+          );
+          let body = '';
+          if (start >= 0) {
+            const rest = lines.slice(start + 1);
+            const end = rest.findIndex((line) => /^##\s/.test(line));
+            body = (end >= 0 ? rest.slice(0, end) : rest).join('\n').trim();
+          }
+          fs.writeFileSync('release-body.md', body ? `${body}\n` : '');
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, `has_body=${body ? 'true' : 'false'}\n`);
+          NODE
+          if [ -s release-body.md ]; then
+            echo "release notes found in CHANGELOG.md"
+          else
+            echo "no CHANGELOG.md entry for v${{ needs.version-check.outputs.version }}, falling back to generated notes"
+          fi
+
       - name: Create GitHub Release
+        if: steps.notes.outputs.has_body == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ needs.version-check.outputs.version }}
+          name: ReadFlow v${{ needs.version-check.outputs.version }}
+          body_path: release-body.md
+          files: ReadFlow-*-unsigned.ipa
+          fail_on_unmatched_files: true
+          overwrite_files: true
+          make_latest: true
+
+      - name: Create GitHub Release (generated notes)
+        if: steps.notes.outputs.has_body != 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ needs.version-check.outputs.version }}
