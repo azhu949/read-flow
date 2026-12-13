@@ -1,6 +1,7 @@
 import * as Brightness from 'expo-brightness';
 import * as Clipboard from 'expo-clipboard';
 import { useKeepAwake } from 'expo-keep-awake';
+import { Image } from 'expo-image';
 import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import {
@@ -8,29 +9,33 @@ import {
   Bookmark as BookmarkIcon,
   ChevronLeft,
   ChevronRight,
+  CircleCheck,
   Copy,
-  Download,
   Headphones,
   Highlighter,
   List,
+  MoreVertical,
   RotateCcw,
   Search,
   Star,
   Timer,
   Trash,
   Type,
+  User,
   X,
 } from 'lucide-react-native';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
+  Animated,
   FlatList,
   Modal,
   Pressable,
   StatusBar as RNStatusBar,
   StyleSheet,
   TextInput,
+  useWindowDimensions,
   View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -39,6 +44,8 @@ import { AppText } from '@/components/ui/AppText';
 import { ReviewSheet } from '@/components/ui/ReviewSheet';
 import { SegmentedControl } from '@/components/ui/SegmentedControl';
 import type { Bookmark, ChapterHighlight } from '@/domain';
+import { BookCover } from '@/features/bookshelf/components/BookCover';
+import { coverToneIndex } from '@/features/bookshelf/utils/coverTone';
 import { AutoReadPanel } from '@/features/reader/components/AutoReadPanel';
 import { AutoReadProgressBar } from '@/features/reader/components/AutoReadProgressBar';
 import { ChapterProgressBar } from '@/features/reader/components/ChapterProgressBar';
@@ -59,6 +66,7 @@ import {
   formatChapterContent,
   type FormattedChapterText,
 } from '@/features/reader/utils/formatChapter';
+import { computeTocScrollRuler } from '@/features/reader/utils/tocScrollRuler';
 import { addChapterBookmark, loadBookmarks, removeBookmark } from '@/services/bookmarks';
 import { setBookFavorite } from '@/services/bookshelf';
 import {
@@ -177,6 +185,7 @@ export default function ReaderScreen() {
   const theme = useAppTheme();
   const router = useRouter();
   const insets = useSafeAreaInsets();
+  const { height: windowHeight } = useWindowDimensions();
   // 阅读期间保持屏幕常亮，离开页面自动释放
   useKeepAwake('reader');
   const params = useLocalSearchParams<{ id: string; chapter?: string }>();
@@ -264,6 +273,18 @@ export default function ReaderScreen() {
   }, [customFontUri]);
   const [catalogOpen, setCatalogOpen] = useState(false);
   const [catalogTab, setCatalogTab] = useState<'catalog' | 'bookmarks' | 'highlights'>('catalog');
+  /** 目录面板右上角「更多」菜单：缓存全部、更新目录、清除缓存 */
+  const [catalogMenuOpen, setCatalogMenuOpen] = useState(false);
+  /** 目录抽屉内的章节名过滤关键词 */
+  const [catalogKeyword, setCatalogKeyword] = useState('');
+  /** 目录列表内容与视口高度，用于计算右侧滚动条滑块长度 */
+  const [catalogContentHeight, setCatalogContentHeight] = useState(0);
+  const [catalogViewportHeight, setCatalogViewportHeight] = useState(0);
+  /** 目录列表滚动位置：交给 Animated 驱动滑块，避免逐帧 setState */
+  const [catalogScrollY] = useState(() => new Animated.Value(0));
+  const catalogOffsetRef = useRef(0);
+  const catalogDragStartRef = useRef({ offset: 0, pageY: 0 });
+  const [failedCoverUrl, setFailedCoverUrl] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [chromeVisible, setChromeVisible] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
@@ -1911,7 +1932,7 @@ export default function ReaderScreen() {
 
   // initialScrollIndex 只在列表首次挂载时生效，每次打开目录都重新定位到当前章
   useEffect(() => {
-    if (!catalogOpen || catalogItems.length === 0) {
+    if (!catalogOpen || catalogItems.length === 0 || catalogKeyword.trim().length > 0) {
       return;
     }
 
@@ -1924,7 +1945,60 @@ export default function ReaderScreen() {
     }, 60);
 
     return () => clearTimeout(timer);
-  }, [catalogCurrentIndex, catalogItems.length, catalogOpen]);
+  }, [catalogCurrentIndex, catalogItems.length, catalogKeyword, catalogOpen]);
+
+  // 目录滚动位置由 Animated 监听回写，拖动滚动条时作为起点偏移
+  useEffect(() => {
+    const id = catalogScrollY.addListener(({ value }) => {
+      catalogOffsetRef.current = value;
+    });
+
+    return () => {
+      catalogScrollY.removeListener(id);
+    };
+  }, [catalogScrollY]);
+
+  /** 目录搜索：分卷标题不参与匹配，与书源预览页的抽屉一致 */
+  const catalogKeywordText = catalogKeyword.trim().toLowerCase();
+  const visibleCatalogItems = useMemo(
+    () =>
+      catalogKeywordText
+        ? catalogItems.filter(
+            (item) =>
+              item.kind === 'chapter' && item.title.toLowerCase().includes(catalogKeywordText),
+          )
+        : catalogItems,
+    [catalogItems, catalogKeywordText],
+  );
+
+  /** 目录抽屉里的书籍信息 */
+  const sessionBook = session?.book ?? null;
+
+  /** 右侧滚动条：滑块长度按内容比例换算，位置由 Animated 驱动 */
+  const catalogRuler = computeTocScrollRuler(catalogContentHeight, catalogViewportHeight);
+  const showCatalogScrollbar = catalogRuler.range > 2 && catalogRuler.thumb > 0;
+  const catalogThumbTranslate = catalogScrollY.interpolate({
+    inputRange: [0, Math.max(catalogRuler.range, 1)],
+    outputRange: [0, catalogRuler.maxTop],
+    extrapolate: 'clamp',
+  });
+
+  /** 拖动滚动条：手指位移按轨道比例换算成列表偏移 */
+  const dragCatalogThumb = (pageY: number) => {
+    const { range, maxTop } = catalogRuler;
+
+    if (range <= 0 || maxTop <= 0) {
+      return;
+    }
+
+    const dy = pageY - catalogDragStartRef.current.pageY;
+    const nextOffset = Math.min(
+      Math.max(catalogDragStartRef.current.offset + (dy / maxTop) * range, 0),
+      range,
+    );
+
+    catalogListRef.current?.scrollToOffset({ offset: nextOffset, animated: false });
+  };
 
   // 切换书籍时重置自动缓存的尝试记录
   useEffect(() => {
@@ -2467,6 +2541,8 @@ export default function ReaderScreen() {
                 <Pressable
                   onPress={() => {
                     setCatalogTab('catalog');
+                    setCatalogKeyword('');
+                    setCatalogMenuOpen(false);
                     setCatalogOpen(true);
                     void refreshSessionFromDatabase().catch(() => undefined);
                   }}
@@ -2548,215 +2624,436 @@ export default function ReaderScreen() {
       ) : null}
 
       <Modal
-        visible={catalogOpen}
+        transparent
         animationType="slide"
-        presentationStyle="pageSheet"
-        onRequestClose={() => setCatalogOpen(false)}
+        visible={catalogOpen}
+        statusBarTranslucent
+        onRequestClose={() => {
+          setCatalogMenuOpen(false);
+          setCatalogOpen(false);
+        }}
       >
-        <View style={{ flex: 1, backgroundColor: palette.background }}>
+        <View style={[styles.catalogOverlay, { backgroundColor: theme.colors.overlay }]}>
+          <Pressable
+            style={StyleSheet.absoluteFill}
+            onPress={() => {
+              setCatalogMenuOpen(false);
+              setCatalogOpen(false);
+            }}
+            accessibilityLabel="关闭目录"
+          />
+
           <View
             style={[
-              styles.modalHeader,
-              { borderBottomColor: palette.separator, paddingHorizontal: theme.spacing.xl },
+              styles.catalogSheet,
+              {
+                height: Math.min(windowHeight * 0.9, 880),
+                paddingBottom: insets.bottom,
+                backgroundColor: palette.background,
+                borderTopLeftRadius: theme.radius.xl,
+                borderTopRightRadius: theme.radius.xl,
+              },
             ]}
           >
-            <View>
+            <View style={[styles.catalogSheetHeader, { borderBottomColor: palette.separator }]}>
               <AppText style={{ color: palette.text, fontSize: 17, fontWeight: '600' }}>
-                {catalogTab === 'catalog' ? '目录' : catalogTab === 'bookmarks' ? '书签' : '划线'}
+                目录
               </AppText>
-              <AppText style={{ color: palette.mutedText, fontSize: 12, marginTop: 2 }}>
-                {catalogTab === 'catalog'
-                  ? `共 ${totalChapters} 章`
-                  : catalogTab === 'bookmarks'
-                    ? `共 ${bookmarks.length} 条`
-                    : `共 ${highlightList.length} 条`}
-              </AppText>
+
+              <View style={styles.catalogHeaderSpacer} />
+
+              <View style={styles.catalogHeaderActions}>
+                {catalogBusy || cacheBusy ? (
+                  <ActivityIndicator size="small" color={palette.mutedText} />
+                ) : null}
+
+                {isOnlineBook ? (
+                  <Pressable
+                    onPress={() => setCatalogMenuOpen((open) => !open)}
+                    hitSlop={10}
+                    accessibilityRole="button"
+                    accessibilityLabel="更多目录操作"
+                    accessibilityState={{ expanded: catalogMenuOpen }}
+                  >
+                    <MoreVertical size={20} color={palette.text} strokeWidth={2} />
+                  </Pressable>
+                ) : null}
+
+                <Pressable
+                  onPress={() => {
+                    setCatalogMenuOpen(false);
+                    setCatalogOpen(false);
+                  }}
+                  hitSlop={10}
+                  accessibilityRole="button"
+                  accessibilityLabel="关闭目录"
+                >
+                  <X size={20} color={palette.text} strokeWidth={2} />
+                </Pressable>
+              </View>
             </View>
 
-            <Pressable
-              onPress={() => setCatalogOpen(false)}
-              hitSlop={10}
-              accessibilityRole="button"
-              accessibilityLabel="关闭目录"
-            >
-              <X size={20} color={palette.text} strokeWidth={2} />
-            </Pressable>
-          </View>
-
-          <View style={{ paddingHorizontal: theme.spacing.xl, paddingTop: theme.spacing.md }}>
-            <SegmentedControl
-              options={[
-                { value: 'catalog', label: '目录' },
-                { value: 'bookmarks', label: '书签' },
-                { value: 'highlights', label: '划线' },
-              ]}
-              value={catalogTab}
-              onChange={setCatalogTab}
-            />
-          </View>
-
-          {isOnlineBook && catalogTab === 'catalog' ? (
-            <View
-              style={{
-                flexDirection: 'row',
-                alignItems: 'center',
-                justifyContent: 'flex-end',
-                gap: 16,
-                paddingHorizontal: theme.spacing.xl,
-                paddingTop: theme.spacing.sm,
-              }}
-            >
-              {catalogBusy ? <ActivityIndicator size="small" color={palette.mutedText} /> : null}
-
-              <Pressable
-                onPress={() => {
-                  void handleCacheAll();
-                }}
-                disabled={cacheBusy || catalogBusy}
-                hitSlop={8}
-                accessibilityRole="button"
-                accessibilityLabel="缓存剩余章节"
+            {sessionBook ? (
+              <View
+                style={[
+                  styles.catalogBook,
+                  {
+                    paddingHorizontal: theme.layout.cardPadding,
+                    borderBottomColor: palette.separator,
+                  },
+                ]}
               >
-                <AppText
-                  style={{
-                    color: cacheBusy || catalogBusy ? palette.mutedText : palette.text,
-                    fontSize: 12,
-                  }}
-                >
-                  {cacheBusy ? (cacheProgress ?? '缓存中') : '缓存剩余章节'}
-                </AppText>
-              </Pressable>
+                <View style={styles.catalogBookRow}>
+                  {sessionBook.coverUrl && sessionBook.coverUrl !== failedCoverUrl ? (
+                    <Image
+                      source={{ uri: sessionBook.coverUrl }}
+                      style={[styles.catalogCover, { borderRadius: theme.radius.sm }]}
+                      contentFit="cover"
+                      transition={150}
+                      onError={() => setFailedCoverUrl(sessionBook.coverUrl)}
+                    />
+                  ) : (
+                    <BookCover
+                      title={sessionBook.title}
+                      author={sessionBook.author ?? undefined}
+                      toneIndex={coverToneIndex(sessionBook.id, theme.coverTones.length)}
+                      width={64}
+                      height={88}
+                      borderRadius={theme.radius.sm}
+                    />
+                  )}
 
-              <Pressable
-                onPress={() => {
-                  void handleRefreshCatalog();
-                }}
-                disabled={catalogBusy || cacheBusy}
-                hitSlop={8}
-                accessibilityRole="button"
-                accessibilityLabel="重新抓取目录"
-              >
-                <AppText
-                  style={{
-                    color: catalogBusy || cacheBusy ? palette.mutedText : palette.text,
-                    fontSize: 12,
-                  }}
-                >
-                  重抓目录
-                </AppText>
-              </Pressable>
+                  <View style={styles.catalogBookInfo}>
+                    <AppText
+                      numberOfLines={2}
+                      style={{ color: palette.text, fontSize: 17, fontWeight: '600' }}
+                    >
+                      {sessionBook.title}
+                    </AppText>
 
-              <Pressable
-                onPress={() => {
-                  void handleClearContentCache();
-                }}
-                disabled={catalogBusy || cacheBusy}
-                hitSlop={8}
-                accessibilityRole="button"
-                accessibilityLabel="清除正文缓存"
-              >
-                <AppText
-                  style={{
-                    color: catalogBusy || cacheBusy ? palette.mutedText : palette.text,
-                    fontSize: 12,
-                  }}
-                >
-                  清除正文缓存
-                </AppText>
-              </Pressable>
-            </View>
-          ) : null}
+                    <View style={styles.catalogAuthorRow}>
+                      <User size={12} color={palette.mutedText} strokeWidth={2} />
 
-          {catalogTab === 'catalog' ? (
-            <FlatList
-              ref={catalogListRef}
-              data={catalogItems}
-              keyExtractor={(item) => item.key}
-              getItemLayout={(_, index) => ({
-                length: catalogLayout[index]?.length ?? CATALOG_ROW_HEIGHT,
-                offset: catalogLayout[index]?.offset ?? CATALOG_ROW_HEIGHT * index,
-                index,
-              })}
-              onScrollToIndexFailed={({ index }) => {
-                catalogListRef.current?.scrollToOffset({
-                  offset: catalogLayout[index]?.offset ?? 0,
-                  animated: false,
-                });
-              }}
-              contentContainerStyle={{
-                marginHorizontal: theme.spacing.xl,
-                marginTop: theme.spacing.md,
-                marginBottom: insets.bottom + theme.spacing.md,
-                borderWidth: StyleSheet.hairlineWidth,
-                borderColor: palette.separator,
-                borderRadius: theme.radius.md,
-                overflow: 'hidden',
-              }}
-              renderItem={({ item, index }) => {
-                if (item.kind === 'volume') {
-                  return (
-                    <View style={[styles.catalogVolumeRow, { backgroundColor: palette.separator }]}>
                       <AppText
                         numberOfLines={1}
-                        style={{ color: palette.mutedText, fontSize: 12, fontWeight: '600' }}
+                        style={[
+                          styles.catalogAuthorText,
+                          { color: palette.mutedText, fontSize: 13 },
+                        ]}
                       >
-                        {item.title}
+                        {sessionBook.author ?? '未知作者'}
                       </AppText>
                     </View>
-                  );
-                }
+                  </View>
+                </View>
+              </View>
+            ) : null}
 
-                const active = item.chapterIndex === chapterIndex;
-                const last = index === catalogItems.length - 1;
+            <View
+              style={{
+                paddingHorizontal: theme.layout.cardPadding,
+                paddingTop: theme.spacing.md,
+              }}
+            >
+              <SegmentedControl
+                options={[
+                  { value: 'catalog', label: '目录' },
+                  { value: 'bookmarks', label: '书签' },
+                  { value: 'highlights', label: '划线' },
+                ]}
+                value={catalogTab}
+                onChange={setCatalogTab}
+              />
+            </View>
 
-                return (
-                  <Pressable
-                    onPress={() => {
-                      void goToChapter(item.chapterIndex ?? 0, 0);
-                    }}
-                    accessibilityRole="button"
-                    accessibilityLabel={`${item.title}${active ? '，当前章节' : ''}`}
-                    style={({ pressed }) => [
-                      styles.catalogRow,
-                      {
-                        paddingHorizontal: theme.spacing.md,
-                        borderBottomWidth: last ? 0 : StyleSheet.hairlineWidth,
-                        borderBottomColor: palette.separator,
-                        backgroundColor: pressed ? palette.separator : 'transparent',
-                      },
+            {catalogTab === 'catalog' ? (
+              <>
+                <View
+                  style={{
+                    paddingHorizontal: theme.layout.cardPadding,
+                    paddingTop: theme.spacing.md,
+                    gap: theme.spacing.sm,
+                  }}
+                >
+                  <View
+                    style={[
+                      styles.catalogSearchWrap,
+                      { backgroundColor: palette.toolbar, borderColor: palette.separator },
                     ]}
                   >
-                    <View style={styles.catalogText}>
-                      <AppText
-                        numberOfLines={1}
-                        style={{
-                          color: active ? theme.colors.accent : palette.text,
-                          fontSize: 15,
-                        }}
+                    <Search size={16} color={palette.mutedText} strokeWidth={2} />
+
+                    <TextInput
+                      value={catalogKeyword}
+                      onChangeText={setCatalogKeyword}
+                      placeholder="搜索章节名"
+                      placeholderTextColor={palette.mutedText}
+                      style={[styles.searchInput, { color: palette.text }]}
+                    />
+
+                    {catalogKeyword.length > 0 ? (
+                      <Pressable
+                        onPress={() => setCatalogKeyword('')}
+                        hitSlop={8}
+                        accessibilityRole="button"
+                        accessibilityLabel="清空关键词"
                       >
-                        {item.title}
-                      </AppText>
-                      {item.subtitle ? (
+                        <X size={16} color={palette.mutedText} strokeWidth={2} />
+                      </Pressable>
+                    ) : null}
+                  </View>
+
+                  <AppText style={{ color: palette.mutedText, fontSize: 12 }}>
+                    {catalogKeywordText
+                      ? `匹配 ${visibleCatalogItems.length} 章 / 共 ${totalChapters} 章`
+                      : `共 ${totalChapters} 章`}
+                  </AppText>
+                </View>
+
+                {visibleCatalogItems.length === 0 ? (
+                  <View
+                    style={[styles.catalogEmpty, { paddingHorizontal: theme.layout.cardPadding }]}
+                  >
+                    <AppText style={{ color: palette.mutedText, fontSize: 14 }}>
+                      {catalogKeywordText ? '没有匹配的章节' : '还没有目录'}
+                    </AppText>
+                    <AppText
+                      style={{
+                        color: palette.mutedText,
+                        fontSize: 12,
+                        marginTop: 6,
+                        textAlign: 'center',
+                      }}
+                    >
+                      {catalogKeywordText ? '换个关键词试试' : '这卷书暂时没有可用章节'}
+                    </AppText>
+                  </View>
+                ) : (
+                  <View style={styles.catalogListWrap}>
+                    <FlatList
+                      ref={catalogListRef}
+                      data={visibleCatalogItems}
+                      keyExtractor={(item) => item.key}
+                      keyboardShouldPersistTaps="handled"
+                      style={{ flex: 1 }}
+                      scrollEventThrottle={16}
+                      getItemLayout={
+                        catalogKeywordText
+                          ? undefined
+                          : (_, index) => ({
+                              length: catalogLayout[index]?.length ?? CATALOG_ROW_HEIGHT,
+                              offset: catalogLayout[index]?.offset ?? CATALOG_ROW_HEIGHT * index,
+                              index,
+                            })
+                      }
+                      onScrollToIndexFailed={({ index }) => {
+                        catalogListRef.current?.scrollToOffset({
+                          offset: catalogLayout[index]?.offset ?? 0,
+                          animated: false,
+                        });
+                      }}
+                      onScroll={Animated.event(
+                        [{ nativeEvent: { contentOffset: { y: catalogScrollY } } }],
+                        { useNativeDriver: false },
+                      )}
+                      onContentSizeChange={(_, height) => {
+                        setCatalogContentHeight((previous) =>
+                          previous === height ? previous : height,
+                        );
+                      }}
+                      onLayout={(event) => {
+                        const { height } = event.nativeEvent.layout;
+
+                        setCatalogViewportHeight((previous) =>
+                          previous === height ? previous : height,
+                        );
+                      }}
+                      contentContainerStyle={{
+                        marginHorizontal: theme.layout.cardPadding,
+                        marginTop: theme.spacing.md,
+                        marginBottom: theme.spacing.md,
+                      }}
+                      showsVerticalScrollIndicator={false}
+                      renderItem={({ item, index }) => {
+                        const last = index === visibleCatalogItems.length - 1;
+
+                        if (item.kind === 'volume') {
+                          return (
+                            <View
+                              style={[
+                                styles.catalogVolumeRow,
+                                {
+                                  borderBottomWidth: last ? 0 : StyleSheet.hairlineWidth,
+                                  borderBottomColor: palette.separator,
+                                  backgroundColor: palette.separator,
+                                },
+                              ]}
+                            >
+                              <AppText
+                                numberOfLines={1}
+                                style={{
+                                  color: palette.mutedText,
+                                  fontSize: 12,
+                                  fontWeight: '600',
+                                }}
+                              >
+                                {item.title}
+                              </AppText>
+                            </View>
+                          );
+                        }
+
+                        const active = item.chapterIndex === chapterIndex;
+
+                        return (
+                          <Pressable
+                            onPress={() => {
+                              setCatalogMenuOpen(false);
+                              setCatalogOpen(false);
+                              void goToChapter(item.chapterIndex ?? 0, 0);
+                            }}
+                            accessibilityRole="button"
+                            accessibilityLabel={`${item.title}${active ? '，当前章节' : ''}`}
+                            style={({ pressed }) => [
+                              styles.catalogRow,
+                              {
+                                borderBottomWidth: last ? 0 : StyleSheet.hairlineWidth,
+                                borderBottomColor: palette.separator,
+                                backgroundColor: pressed ? palette.separator : 'transparent',
+                              },
+                            ]}
+                          >
+                            <View style={styles.catalogText}>
+                              <AppText
+                                numberOfLines={1}
+                                style={{
+                                  color: active ? theme.colors.accent : palette.text,
+                                  fontSize: 15,
+                                }}
+                              >
+                                {item.title}
+                              </AppText>
+                              {item.subtitle ? (
+                                <AppText
+                                  numberOfLines={1}
+                                  style={{ color: palette.mutedText, fontSize: 11, marginTop: 2 }}
+                                >
+                                  {item.subtitle}
+                                </AppText>
+                              ) : null}
+                            </View>
+
+                            {item.cached ? (
+                              <CircleCheck size={16} color={palette.mutedText} strokeWidth={2} />
+                            ) : null}
+                          </Pressable>
+                        );
+                      }}
+                    />
+
+                    {showCatalogScrollbar ? (
+                      <View
+                        pointerEvents="box-none"
+                        style={[styles.catalogScrollbar, { backgroundColor: palette.separator }]}
+                      >
+                        <Animated.View
+                          onStartShouldSetResponder={() => true}
+                          onMoveShouldSetResponder={() => true}
+                          onResponderTerminationRequest={() => false}
+                          onResponderGrant={(event) => {
+                            catalogDragStartRef.current = {
+                              offset: catalogOffsetRef.current,
+                              pageY: event.nativeEvent.pageY,
+                            };
+                          }}
+                          onResponderMove={(event) => {
+                            dragCatalogThumb(event.nativeEvent.pageY);
+                          }}
+                          hitSlop={{ top: 10, bottom: 10, left: 14, right: 14 }}
+                          style={[
+                            styles.catalogScrollbarThumb,
+                            {
+                              height: catalogRuler.thumb,
+                              transform: [{ translateY: catalogThumbTranslate }],
+                              backgroundColor: palette.mutedText,
+                            },
+                          ]}
+                        />
+                      </View>
+                    ) : null}
+                  </View>
+                )}
+              </>
+            ) : catalogTab === 'bookmarks' ? (
+              bookmarks.length === 0 ? (
+                <View
+                  style={[styles.bookmarkEmpty, { paddingHorizontal: theme.layout.cardPadding }]}
+                >
+                  <AppText style={{ color: palette.mutedText, fontSize: 14 }}>还没有书签</AppText>
+                  <AppText
+                    style={{
+                      color: palette.mutedText,
+                      fontSize: 12,
+                      marginTop: 6,
+                      textAlign: 'center',
+                    }}
+                  >
+                    阅读时点右上角的书签图标，即可记住当前章节
+                  </AppText>
+                </View>
+              ) : (
+                <FlatList
+                  data={bookmarks}
+                  keyExtractor={(item) => item.id}
+                  contentContainerStyle={{ paddingBottom: insets.bottom + theme.spacing.md }}
+                  renderItem={({ item }) => (
+                    <View
+                      style={[
+                        styles.bookmarkRow,
+                        {
+                          borderBottomColor: palette.separator,
+                          paddingHorizontal: theme.layout.cardPadding,
+                        },
+                      ]}
+                    >
+                      <Pressable
+                        style={styles.bookmarkInfo}
+                        onPress={() => {
+                          void goToChapter(item.chapterIndex, 0);
+                        }}
+                        accessibilityRole="button"
+                        accessibilityLabel={`跳转到 ${chapterTitles.get(item.chapterId ?? '') ?? `第 ${item.chapterIndex + 1} 章`}`}
+                      >
+                        <AppText numberOfLines={1} style={{ color: palette.text, fontSize: 15 }}>
+                          {chapterTitles.get(item.chapterId ?? '') ??
+                            `第 ${item.chapterIndex + 1} 章`}
+                        </AppText>
+
                         <AppText
                           numberOfLines={1}
                           style={{ color: palette.mutedText, fontSize: 11, marginTop: 2 }}
                         >
-                          {item.subtitle}
+                          {formatRelativeTime(item.createdAt)}
                         </AppText>
-                      ) : null}
-                    </View>
+                      </Pressable>
 
-                    {item.cached ? (
-                      <Download size={16} color={palette.mutedText} strokeWidth={2} />
-                    ) : null}
-                  </Pressable>
-                );
-              }}
-            />
-          ) : catalogTab === 'bookmarks' ? (
-            bookmarks.length === 0 ? (
-              <View style={[styles.bookmarkEmpty, { paddingHorizontal: theme.spacing.xl }]}>
-                <AppText style={{ color: palette.mutedText, fontSize: 14 }}>还没有书签</AppText>
+                      <Pressable
+                        onPress={() => {
+                          void handleRemoveBookmark(item);
+                        }}
+                        hitSlop={10}
+                        accessibilityRole="button"
+                        accessibilityLabel="删除书签"
+                      >
+                        <Trash size={18} color={palette.mutedText} strokeWidth={2} />
+                      </Pressable>
+                    </View>
+                  )}
+                />
+              )
+            ) : highlightList.length === 0 ? (
+              <View style={[styles.bookmarkEmpty, { paddingHorizontal: theme.layout.cardPadding }]}>
+                <AppText style={{ color: palette.mutedText, fontSize: 14 }}>还没有划线</AppText>
                 <AppText
                   style={{
                     color: palette.mutedText,
@@ -2765,114 +3062,147 @@ export default function ReaderScreen() {
                     textAlign: 'center',
                   }}
                 >
-                  阅读时点右上角的书签图标，即可记住当前章节
+                  长按正文选中文字，点「划线」即可保存
                 </AppText>
               </View>
             ) : (
               <FlatList
-                data={bookmarks}
+                data={highlightList}
                 keyExtractor={(item) => item.id}
                 contentContainerStyle={{ paddingBottom: insets.bottom + theme.spacing.md }}
                 renderItem={({ item }) => (
                   <View
                     style={[
                       styles.bookmarkRow,
-                      { borderBottomColor: palette.separator, paddingHorizontal: theme.spacing.xl },
+                      {
+                        borderBottomColor: palette.separator,
+                        paddingHorizontal: theme.layout.cardPadding,
+                      },
                     ]}
                   >
                     <Pressable
                       style={styles.bookmarkInfo}
-                      onPress={() => {
-                        void goToChapter(item.chapterIndex, 0);
-                      }}
+                      onPress={() => handleSelectHighlight(item)}
                       accessibilityRole="button"
-                      accessibilityLabel={`跳转到 ${chapterTitles.get(item.chapterId ?? '') ?? `第 ${item.chapterIndex + 1} 章`}`}
+                      accessibilityLabel={`跳转到 ${chapterTitles.get(item.chapterId) ?? `第 ${item.chapterIndex + 1} 章`}`}
                     >
                       <AppText numberOfLines={1} style={{ color: palette.text, fontSize: 15 }}>
-                        {chapterTitles.get(item.chapterId ?? '') ??
-                          `第 ${item.chapterIndex + 1} 章`}
+                        {chapterTitles.get(item.chapterId) ?? `第 ${item.chapterIndex + 1} 章`}
                       </AppText>
 
                       <AppText
-                        numberOfLines={1}
-                        style={{ color: palette.mutedText, fontSize: 11, marginTop: 2 }}
+                        numberOfLines={2}
+                        style={{ color: palette.mutedText, fontSize: 12, marginTop: 3 }}
                       >
-                        {formatRelativeTime(item.createdAt)}
+                        {item.text}
                       </AppText>
                     </Pressable>
 
                     <Pressable
                       onPress={() => {
-                        void handleRemoveBookmark(item);
+                        void handleRemoveHighlightFromList(item);
                       }}
                       hitSlop={10}
                       accessibilityRole="button"
-                      accessibilityLabel="删除书签"
+                      accessibilityLabel="删除划线"
                     >
                       <Trash size={18} color={palette.mutedText} strokeWidth={2} />
                     </Pressable>
                   </View>
                 )}
               />
-            )
-          ) : highlightList.length === 0 ? (
-            <View style={[styles.bookmarkEmpty, { paddingHorizontal: theme.spacing.xl }]}>
-              <AppText style={{ color: palette.mutedText, fontSize: 14 }}>还没有划线</AppText>
-              <AppText
-                style={{
-                  color: palette.mutedText,
-                  fontSize: 12,
-                  marginTop: 6,
-                  textAlign: 'center',
-                }}
-              >
-                长按正文选中文字，点「划线」即可保存
-              </AppText>
-            </View>
-          ) : (
-            <FlatList
-              data={highlightList}
-              keyExtractor={(item) => item.id}
-              contentContainerStyle={{ paddingBottom: insets.bottom + theme.spacing.md }}
-              renderItem={({ item }) => (
+            )}
+
+            {catalogMenuOpen ? (
+              <>
+                <Pressable
+                  style={StyleSheet.absoluteFill}
+                  onPress={() => setCatalogMenuOpen(false)}
+                  accessibilityLabel="关闭更多操作"
+                />
+
                 <View
                   style={[
-                    styles.bookmarkRow,
-                    { borderBottomColor: palette.separator, paddingHorizontal: theme.spacing.xl },
+                    styles.catalogMenu,
+                    {
+                      top: 54,
+                      right: theme.spacing.md,
+                      backgroundColor: palette.background,
+                      borderColor: palette.separator,
+                    },
                   ]}
                 >
                   <Pressable
-                    style={styles.bookmarkInfo}
-                    onPress={() => handleSelectHighlight(item)}
+                    onPress={() => {
+                      setCatalogMenuOpen(false);
+                      void handleCacheAll();
+                    }}
+                    disabled={catalogBusy || cacheBusy}
+                    style={styles.catalogMenuItem}
                     accessibilityRole="button"
-                    accessibilityLabel={`跳转到 ${chapterTitles.get(item.chapterId) ?? `第 ${item.chapterIndex + 1} 章`}`}
+                    accessibilityLabel="缓存全部章节"
                   >
-                    <AppText numberOfLines={1} style={{ color: palette.text, fontSize: 15 }}>
-                      {chapterTitles.get(item.chapterId) ?? `第 ${item.chapterIndex + 1} 章`}
-                    </AppText>
-
                     <AppText
-                      numberOfLines={2}
-                      style={{ color: palette.mutedText, fontSize: 12, marginTop: 3 }}
+                      style={{
+                        color: catalogBusy || cacheBusy ? palette.mutedText : palette.text,
+                        fontSize: 14,
+                      }}
                     >
-                      {item.text}
+                      {cacheBusy ? (cacheProgress ?? '缓存中') : '缓存全部'}
                     </AppText>
                   </Pressable>
+
+                  <View
+                    style={[styles.catalogMenuDivider, { backgroundColor: palette.separator }]}
+                  />
 
                   <Pressable
                     onPress={() => {
-                      void handleRemoveHighlightFromList(item);
+                      setCatalogMenuOpen(false);
+                      void handleRefreshCatalog();
                     }}
-                    hitSlop={10}
+                    disabled={catalogBusy || cacheBusy}
+                    style={styles.catalogMenuItem}
                     accessibilityRole="button"
-                    accessibilityLabel="删除划线"
+                    accessibilityLabel="更新目录"
                   >
-                    <Trash size={18} color={palette.mutedText} strokeWidth={2} />
+                    <AppText
+                      style={{
+                        color: catalogBusy || cacheBusy ? palette.mutedText : palette.text,
+                        fontSize: 14,
+                      }}
+                    >
+                      更新目录
+                    </AppText>
+                  </Pressable>
+
+                  <View
+                    style={[styles.catalogMenuDivider, { backgroundColor: palette.separator }]}
+                  />
+
+                  <Pressable
+                    onPress={() => {
+                      setCatalogMenuOpen(false);
+                      void handleClearContentCache();
+                    }}
+                    disabled={catalogBusy || cacheBusy}
+                    style={styles.catalogMenuItem}
+                    accessibilityRole="button"
+                    accessibilityLabel="清除正文缓存"
+                  >
+                    <AppText
+                      style={{
+                        color: catalogBusy || cacheBusy ? palette.mutedText : palette.text,
+                        fontSize: 14,
+                      }}
+                    >
+                      清除缓存
+                    </AppText>
                   </Pressable>
                 </View>
-              )}
-            />
-          )}
+              </>
+            ) : null}
+          </View>
         </View>
       </Modal>
 
@@ -3252,10 +3582,113 @@ const styles = StyleSheet.create({
     paddingVertical: 12,
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
+  catalogOverlay: {
+    flex: 1,
+    justifyContent: 'flex-end',
+  },
+  catalogSheet: {
+    width: '100%',
+    overflow: 'hidden',
+  },
+  catalogSheetHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    paddingHorizontal: 16,
+    paddingVertical: 14,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  catalogHeaderSpacer: {
+    flex: 1,
+  },
+  catalogBook: {
+    paddingTop: 12,
+    paddingBottom: 12,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  catalogBookRow: {
+    flexDirection: 'row',
+    gap: 12,
+  },
+  catalogCover: {
+    width: 64,
+    height: 88,
+  },
+  catalogBookInfo: {
+    flex: 1,
+    justifyContent: 'center',
+    gap: 4,
+  },
+  catalogAuthorRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+  },
+  catalogAuthorText: {
+    flexShrink: 1,
+  },
+  catalogListWrap: {
+    flex: 1,
+  },
+  catalogSearchWrap: {
+    height: 38,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 10,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderRadius: 10,
+  },
+  catalogEmpty: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingVertical: 48,
+    gap: 6,
+  },
+  catalogScrollbar: {
+    position: 'absolute',
+    top: 4,
+    bottom: 4,
+    right: 2,
+    width: 6,
+    borderRadius: 3,
+  },
+  catalogScrollbarThumb: {
+    width: 6,
+    borderRadius: 3,
+  },
+  catalogHeaderActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 18,
+  },
+  catalogMenu: {
+    position: 'absolute',
+    minWidth: 172,
+    paddingVertical: 2,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderRadius: 12,
+    zIndex: 12,
+    elevation: 8,
+    shadowColor: '#000000',
+    shadowOpacity: 0.16,
+    shadowRadius: 10,
+    shadowOffset: { width: 0, height: 3 },
+  },
+  catalogMenuItem: {
+    paddingHorizontal: 16,
+    paddingVertical: 12,
+  },
+  catalogMenuDivider: {
+    height: StyleSheet.hairlineWidth,
+    marginHorizontal: 12,
+  },
   catalogRow: {
     height: CATALOG_ROW_HEIGHT,
     flexDirection: 'row',
     alignItems: 'center',
+    paddingHorizontal: 16,
     gap: 8,
   },
   catalogVolumeRow: {

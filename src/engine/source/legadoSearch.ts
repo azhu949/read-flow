@@ -43,6 +43,22 @@ export interface SourceSearchBook {
   wordCount: string | null;
 }
 
+/**
+ * 聚合书源在搜不到内容时会返回一条「伪书」占位条目，例如
+ * 「没有找到包含：我在当铺鉴宝的那几年的书」，它不是真实书籍。
+ *
+ * 判定同时要求「无结果前缀」和「结果类措辞」，避免误伤
+ * 书名确实以「找不到」等词开头的作品。
+ */
+const NO_RESULT_PREFIX = /^(没有找到|未找到|找不到|搜索不到|搜不到|抱歉|暂无|无相关|没有相关)/;
+const NO_RESULT_MARKER = /(包含|相关|结果|书籍|小说|的书|的作品|关键词)/;
+
+export function isPlaceholderBookName(name: string): boolean {
+  const trimmed = name.trim();
+
+  return trimmed.length <= 60 && NO_RESULT_PREFIX.test(trimmed) && NO_RESULT_MARKER.test(trimmed);
+}
+
 export function readLegadoSearchConfig(rawConfig: string): LegadoSearchConfig {
   const config = readLegadoSourceConfig(rawConfig);
 
@@ -164,7 +180,7 @@ export async function parseBookList(
     const bookUrlRaw = await extractFieldAsync(item, rules.bookUrl ?? '', context);
     const coverRaw = await extractFieldAsync(item, rules.coverUrl ?? '', context);
 
-    if (!name) {
+    if (!name || isPlaceholderBookName(name)) {
       continue;
     }
 

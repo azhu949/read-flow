@@ -22,8 +22,17 @@ import {
 import { useAppStore } from '@/stores/appStore';
 import { useAppTheme } from '@/theme';
 import { getErrorMessage } from '@/utils/errors';
+import {
+  MIN_BEST_MATCH_SCORE,
+  rankSearchBooks,
+  searchBookDedupKey,
+  type RankedSearchBook,
+} from '@/utils/searchRanking';
 
+/** 每个书源分组默认展示的条数，超出后折叠为「展开全部」。 */
 const BOOKS_PER_SOURCE = 20;
+/** 「最佳匹配」里最多展示的书目数。 */
+const BEST_MATCH_LIMIT = 10;
 
 type BookstoreMode = 'search' | 'explore';
 
@@ -32,9 +41,68 @@ const MODE_OPTIONS: readonly SegmentOption<BookstoreMode>[] = [
   { value: 'explore', label: '发现' },
 ];
 
+interface BestMatch {
+  book: SourceSearchBook;
+  group: SourceSearchGroup;
+  score: number;
+}
+
 type ResultRow =
+  | { kind: 'bestHeader'; key: string; count: number }
+  | ({ kind: 'best'; key: string } & BestMatch)
   | { kind: 'group'; key: string; group: SourceSearchGroup }
-  | { kind: 'book'; key: string; group: SourceSearchGroup; book: SourceSearchBook };
+  | { kind: 'book'; key: string; group: SourceSearchGroup; book: SourceSearchBook }
+  | { kind: 'more'; key: string; group: SourceSearchGroup; expanded: boolean; hidden: number };
+
+/** 书籍行的副标题：作者、最新章节，必要时追加来源书源。 */
+function buildBookMeta(book: SourceSearchBook, extra?: string): string {
+  return [book.author, book.latestChapter, extra].filter((value) => Boolean(value)).join(' · ');
+}
+
+interface SearchResultBookProps {
+  book: SourceSearchBook;
+  meta: string;
+  onPress: () => void;
+}
+
+/** 搜索结果里的单本书目行，分组列表与「最佳匹配」共用。 */
+function SearchResultBook({ book, meta, onPress }: SearchResultBookProps) {
+  const theme = useAppTheme();
+
+  return (
+    <Pressable
+      onPress={onPress}
+      disabled={!book.bookUrl}
+      accessibilityRole="button"
+      accessibilityLabel={`查看 ${book.name}`}
+      style={({ pressed }) => [
+        styles.bookRow,
+        {
+          backgroundColor: pressed ? theme.colors.fill : theme.colors.surface,
+          borderBottomColor: theme.colors.separator,
+          opacity: book.bookUrl ? 1 : 0.6,
+        },
+      ]}
+    >
+      <View style={styles.bookText}>
+        <AppText variant="body" numberOfLines={1}>
+          {book.name}
+        </AppText>
+
+        <AppText
+          variant="caption1"
+          color="secondaryLabel"
+          numberOfLines={1}
+          style={{ marginTop: 2 }}
+        >
+          {meta || '无附加信息'}
+        </AppText>
+      </View>
+
+      <ChevronRight size={16} strokeWidth={2.2} color={theme.colors.tertiaryLabel} />
+    </Pressable>
+  );
+}
 
 export default function BookstoreScreen() {
   const theme = useAppTheme();
@@ -46,6 +114,10 @@ export default function BookstoreScreen() {
   const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
   const [result, setResult] = useState<MultiSourceSearchResult | null>(null);
   const [error, setError] = useState<string | null>(null);
+  /** 本次结果对应的关键词，输入框后续编辑不影响已出结果的排序。 */
+  const [searchedKeyword, setSearchedKeyword] = useState('');
+  /** 已展开全部结果的书源 id。 */
+  const [expandedSources, setExpandedSources] = useState<Record<string, boolean>>({});
 
   const searchHistory = useAppStore((state) => state.searchHistory);
   const setSearchHistory = useAppStore((state) => state.setSearchHistory);
@@ -77,6 +149,8 @@ export default function BookstoreScreen() {
       addSearchHistory(keyword);
       void saveSearchHistory(useAppStore.getState().searchHistory);
       setQuery(keyword);
+      setSearchedKeyword(keyword);
+      setExpandedSources({});
       setSearching(true);
       setResult(null);
       setError(null);
@@ -111,26 +185,88 @@ export default function BookstoreScreen() {
     void runSearch(value);
   };
 
-  const rows = useMemo<ResultRow[]>(() => {
+  /**
+   * 关联度分析：各书源内部按书源缓存排序结果，并汇总跨书源的「最佳匹配」。
+   * 只在结果或关键词变化时重算，展开/收起某个书源不会重复打分。
+   */
+  const analysis = useMemo(() => {
     if (!result) {
+      return null;
+    }
+
+    const rankedBySource = new Map<string, RankedSearchBook[]>();
+    const seenKeys = new Set<string>();
+    const best: BestMatch[] = [];
+
+    result.groups.forEach((group) => {
+      const ranked = rankSearchBooks(group.books, searchedKeyword);
+
+      rankedBySource.set(group.sourceId, ranked);
+
+      ranked.forEach(({ book, score }) => {
+        if (score < MIN_BEST_MATCH_SCORE) {
+          return;
+        }
+
+        const dedupKey = searchBookDedupKey(book);
+
+        if (seenKeys.has(dedupKey)) {
+          return;
+        }
+
+        seenKeys.add(dedupKey);
+        best.push({ book, group, score });
+      });
+    });
+
+    best.sort((left, right) => right.score - left.score);
+
+    return { rankedBySource, best };
+  }, [result, searchedKeyword]);
+
+  const rows = useMemo<ResultRow[]>(() => {
+    if (!result || !analysis) {
       return [];
     }
 
     const list: ResultRow[] = [];
+
+    if (analysis.best.length > 0) {
+      list.push({ kind: 'bestHeader', key: 'best-header', count: analysis.best.length });
+
+      analysis.best.slice(0, BEST_MATCH_LIMIT).forEach((match, index) => {
+        list.push({ kind: 'best', key: `best-${index}`, ...match });
+      });
+    }
 
     result.groups.forEach((group) => {
       if (group.books.length === 0) {
         return;
       }
 
+      const ranked = analysis.rankedBySource.get(group.sourceId) ?? [];
+      const expanded = expandedSources[group.sourceId] === true;
+      const visible = expanded ? ranked : ranked.slice(0, BOOKS_PER_SOURCE);
+
       list.push({ kind: 'group', key: `group-${group.sourceId}`, group });
-      group.books.slice(0, BOOKS_PER_SOURCE).forEach((book, index) => {
+
+      visible.forEach(({ book }, index) => {
         list.push({ kind: 'book', key: `book-${group.sourceId}-${index}`, group, book });
       });
+
+      if (ranked.length > BOOKS_PER_SOURCE) {
+        list.push({
+          kind: 'more',
+          key: `more-${group.sourceId}`,
+          group,
+          expanded,
+          hidden: ranked.length - BOOKS_PER_SOURCE,
+        });
+      }
     });
 
     return list;
-  }, [result]);
+  }, [result, analysis, expandedSources]);
 
   const openPreview = (book: SourceSearchBook, sourceId: string) => {
     if (!book.bookUrl) {
@@ -217,6 +353,37 @@ export default function BookstoreScreen() {
                 </AppText>
               }
               renderItem={({ item }) => {
+                if (item.kind === 'bestHeader') {
+                  return (
+                    <View style={[styles.groupHeader, { marginTop: theme.spacing.md }]}>
+                      <AppText
+                        variant="body"
+                        color="accent"
+                        style={styles.groupTitle}
+                        numberOfLines={1}
+                      >
+                        最佳匹配
+                      </AppText>
+
+                      <AppText variant="caption1" color="tertiaryLabel">
+                        {item.count > BEST_MATCH_LIMIT
+                          ? `共 ${item.count} 部相关作品 · 显示前 ${BEST_MATCH_LIMIT} 部`
+                          : `共 ${item.count} 部相关作品`}
+                      </AppText>
+                    </View>
+                  );
+                }
+
+                if (item.kind === 'best') {
+                  return (
+                    <SearchResultBook
+                      book={item.book}
+                      meta={buildBookMeta(item.book, item.group.sourceName)}
+                      onPress={() => openPreview(item.book, item.group.sourceId)}
+                    />
+                  );
+                }
+
                 if (item.kind === 'group') {
                   return (
                     <View style={[styles.groupHeader, { marginTop: theme.spacing.md }]}>
@@ -231,40 +398,44 @@ export default function BookstoreScreen() {
                   );
                 }
 
+                if (item.kind === 'more') {
+                  return (
+                    <Pressable
+                      onPress={() => {
+                        setExpandedSources((prev) => {
+                          const next = { ...prev };
+
+                          if (next[item.group.sourceId]) {
+                            delete next[item.group.sourceId];
+                          } else {
+                            next[item.group.sourceId] = true;
+                          }
+
+                          return next;
+                        });
+                      }}
+                      accessibilityRole="button"
+                      accessibilityLabel={item.expanded ? '收起该来源结果' : '展开该来源全部结果'}
+                      style={({ pressed }) => [
+                        styles.moreRow,
+                        { backgroundColor: pressed ? theme.colors.fill : 'transparent' },
+                      ]}
+                    >
+                      <AppText variant="footnote" color="accent">
+                        {item.expanded
+                          ? '收起'
+                          : `展开全部（另有 ${item.hidden} 条，共 ${item.group.books.length} 条）`}
+                      </AppText>
+                    </Pressable>
+                  );
+                }
+
                 return (
-                  <Pressable
+                  <SearchResultBook
+                    book={item.book}
+                    meta={buildBookMeta(item.book)}
                     onPress={() => openPreview(item.book, item.group.sourceId)}
-                    disabled={!item.book.bookUrl}
-                    accessibilityRole="button"
-                    accessibilityLabel={`查看 ${item.book.name}`}
-                    style={({ pressed }) => [
-                      styles.bookRow,
-                      {
-                        backgroundColor: pressed ? theme.colors.fill : theme.colors.surface,
-                        borderBottomColor: theme.colors.separator,
-                        opacity: item.book.bookUrl ? 1 : 0.6,
-                      },
-                    ]}
-                  >
-                    <View style={styles.bookText}>
-                      <AppText variant="body" numberOfLines={1}>
-                        {item.book.name}
-                      </AppText>
-
-                      <AppText
-                        variant="caption1"
-                        color="secondaryLabel"
-                        numberOfLines={1}
-                        style={{ marginTop: 2 }}
-                      >
-                        {[item.book.author, item.book.latestChapter]
-                          .filter((value) => Boolean(value))
-                          .join(' · ') || '无附加信息'}
-                      </AppText>
-                    </View>
-
-                    <ChevronRight size={16} strokeWidth={2.2} color={theme.colors.tertiaryLabel} />
-                  </Pressable>
+                  />
                 );
               }}
             />
@@ -352,5 +523,12 @@ const styles = StyleSheet.create({
   },
   bookText: {
     flex: 1,
+  },
+  moreRow: {
+    minHeight: 44,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 16,
+    paddingVertical: 12,
   },
 });
