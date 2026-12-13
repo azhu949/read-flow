@@ -1,6 +1,11 @@
 import { create } from 'zustand';
 
-import { queueReaderSettingsSave } from '@/services/preferences';
+import {
+  DEFAULT_HTTP_TTS_BODY,
+  queueReaderSettingsSave,
+  type PersistedHttpTtsMethod,
+  type PersistedSpeechEngine,
+} from '@/services/preferences';
 import {
   READER_FONT_LIMIT,
   READER_SYSTEM_FONT_ID,
@@ -36,6 +41,18 @@ export const FONT_SIZE_RANGE = { min: 12, max: 32 } as const;
 export const LINE_HEIGHT_RANGE = { min: 1.2, max: 2.4 } as const;
 /** 朗读语速滑块范围 */
 export const SPEECH_RATE_RANGE = { min: 0.5, max: 2, step: 0.05 } as const;
+
+export type SpeechEngine = PersistedSpeechEngine;
+export type HttpTtsMethod = PersistedHttpTtsMethod;
+
+export const SPEECH_ENGINE_ORDER: readonly SpeechEngine[] = ['system', 'http'];
+
+export const SPEECH_ENGINE_LABELS: Record<SpeechEngine, string> = {
+  system: '系统语音',
+  http: 'HTTP 接口',
+};
+
+export const HTTP_TTS_METHOD_ORDER: readonly HttpTtsMethod[] = ['GET', 'POST'];
 /** 自动缓存后续章节时可选的数量 */
 export const AUTO_CACHE_COUNT_OPTIONS = [1, 3, 5, 10] as const;
 
@@ -89,6 +106,17 @@ export interface ReaderSettingsState {
   /** 自定义主题的正文背景色，文字色按背景明暗自动适配 */
   customBackground: string;
   speechRate: number;
+  /** 朗读引擎：系统语音或用户配置的 HTTP 接口 */
+  speechEngine: SpeechEngine;
+  /** 选中的系统音色标识，空串表示自动选择中文音色 */
+  speechVoiceId: string;
+  /** HTTP TTS 接口地址模板 */
+  httpTtsUrl: string;
+  httpTtsMethod: HttpTtsMethod;
+  /** 请求头 JSON 文本 */
+  httpTtsHeaders: string;
+  /** POST 请求体模板 */
+  httpTtsBody: string;
   /** 阅读时自动缓存后续章节 */
   autoCacheEnabled: boolean;
   /** 自动缓存的后文章节数 */
@@ -115,6 +143,12 @@ export interface ReaderSettingsState {
   /** 只更新背景色，正文颜色由配色派生 */
   setCustomColors: (colors: Partial<ReaderCustomColors>) => void;
   setSpeechRate: (rate: number) => void;
+  setSpeechEngine: (engine: SpeechEngine) => void;
+  setSpeechVoiceId: (voiceId: string) => void;
+  setHttpTtsUrl: (url: string) => void;
+  setHttpTtsMethod: (method: HttpTtsMethod) => void;
+  setHttpTtsHeaders: (headers: string) => void;
+  setHttpTtsBody: (body: string) => void;
   setAutoCacheEnabled: (enabled: boolean) => void;
   setAutoCacheCount: (count: number) => void;
   setAutoReadMode: (mode: AutoReadMode) => void;
@@ -135,6 +169,12 @@ const defaultSettings = {
   theme: 'paper' as ReaderThemeKey,
   customBackground: READER_CUSTOM_COLORS_DEFAULT.background,
   speechRate: 1,
+  speechEngine: 'system' as SpeechEngine,
+  speechVoiceId: '',
+  httpTtsUrl: '',
+  httpTtsMethod: 'GET' as HttpTtsMethod,
+  httpTtsHeaders: '',
+  httpTtsBody: DEFAULT_HTTP_TTS_BODY,
   autoCacheEnabled: true,
   autoCacheCount: 5,
   autoReadMode: 'scroll' as AutoReadMode,
@@ -212,6 +252,18 @@ export const useReaderSettingsStore = create<ReaderSettingsState>((set) => ({
       speechRate: clamp(roundTwoDecimals(speechRate), SPEECH_RATE_RANGE.min, SPEECH_RATE_RANGE.max),
     }),
 
+  setSpeechEngine: (speechEngine) => set({ speechEngine }),
+
+  setSpeechVoiceId: (speechVoiceId) => set({ speechVoiceId }),
+
+  setHttpTtsUrl: (httpTtsUrl) => set({ httpTtsUrl: httpTtsUrl.slice(0, 2000) }),
+
+  setHttpTtsMethod: (httpTtsMethod) => set({ httpTtsMethod }),
+
+  setHttpTtsHeaders: (httpTtsHeaders) => set({ httpTtsHeaders: httpTtsHeaders.slice(0, 4000) }),
+
+  setHttpTtsBody: (httpTtsBody) => set({ httpTtsBody: httpTtsBody.slice(0, 4000) }),
+
   setAutoCacheEnabled: (autoCacheEnabled) => set({ autoCacheEnabled }),
 
   setAutoCacheCount: (autoCacheCount) =>
@@ -271,6 +323,12 @@ useReaderSettingsStore.subscribe((state, previous) => {
     state.customBackground === previous.customBackground &&
     state.customFonts === previous.customFonts &&
     state.speechRate === previous.speechRate &&
+    state.speechEngine === previous.speechEngine &&
+    state.speechVoiceId === previous.speechVoiceId &&
+    state.httpTtsUrl === previous.httpTtsUrl &&
+    state.httpTtsMethod === previous.httpTtsMethod &&
+    state.httpTtsHeaders === previous.httpTtsHeaders &&
+    state.httpTtsBody === previous.httpTtsBody &&
     state.autoCacheEnabled === previous.autoCacheEnabled &&
     state.autoCacheCount === previous.autoCacheCount &&
     state.autoReadMode === previous.autoReadMode &&
@@ -292,6 +350,12 @@ useReaderSettingsStore.subscribe((state, previous) => {
     customBackground: state.customBackground,
     customFonts: state.customFonts,
     speechRate: state.speechRate,
+    speechEngine: state.speechEngine,
+    speechVoiceId: state.speechVoiceId,
+    httpTtsUrl: state.httpTtsUrl,
+    httpTtsMethod: state.httpTtsMethod,
+    httpTtsHeaders: state.httpTtsHeaders,
+    httpTtsBody: state.httpTtsBody,
     autoCacheEnabled: state.autoCacheEnabled,
     autoCacheCount: state.autoCacheCount,
     autoReadMode: state.autoReadMode,

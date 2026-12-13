@@ -1,14 +1,24 @@
+import { useAudioPlayer } from 'expo-audio';
 import * as Speech from 'expo-speech';
 import type { SpeechOptions } from 'expo-speech';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Platform } from 'react-native';
 
+import type { SpeechEngine } from '@/stores/readerSettingsStore';
+
+import { cleanupHttpTtsCache, requestHttpTtsAudio, type HttpTtsRequestConfig } from './httpTts';
+
 /**
- * 阅读器朗读（系统 TTS）。
+ * 阅读器朗读。
+ *
+ * 支持两种引擎：
+ * - 系统语音：逐段调用 expo-speech；
+ * - HTTP 接口：把段落文本套进用户模板，取回音频后逐段播放。
  *
  * 段落由阅读页从格式化后的章节里提供，按段依次朗读：
- * 一段结束后自动播下一段，停止或出错时收起控制条。
- * 暂停采用「停止 + 记住当前段」的方式，兼容 Android 不支持暂停的情况。
+ * 一段结束后自动播下一段，本章读完交给调用方续读下一章。
+ * 暂停采用「停止 + 记住当前段」的方式，兼容系统语音不支持暂停的情况；
+ * HTTP 音频暂停后可以从原位置继续。
  */
 
 export interface ReaderTtsParagraph {
@@ -21,6 +31,14 @@ export interface ReaderTtsParagraph {
   startOffset?: number;
 }
 
+export interface ReaderTtsVoice {
+  id: string;
+  name: string;
+  language: string;
+  /** 'Enhanced' 表示已下载增强音质；同名音色优先保留增强版 */
+  quality?: string;
+}
+
 interface TtsState {
   active: boolean;
   paused: boolean;
@@ -29,6 +47,12 @@ interface TtsState {
 }
 
 interface UseReaderTtsOptions {
+  /** 朗读引擎，默认系统语音 */
+  engine?: SpeechEngine;
+  /** 选中的系统音色标识，空串表示自动选择中文音色 */
+  voiceId?: string;
+  /** HTTP TTS 接口配置 */
+  httpTts?: HttpTtsRequestConfig;
   /** 每段开始朗读时通知调用方（用于分页模式自动定位所在页） */
   onParagraph?: (paragraph: ReaderTtsParagraph, index: number) => void;
   /** 朗读无法开始或中途失败时通知调用方（用于给用户可见提示） */
@@ -47,6 +71,16 @@ const initialState: TtsState = {
 /** speak 之后多久没收到 onStart 就认为系统没有发声 */
 const START_TIMEOUT_MS = 4000;
 
+/** 缓存当前段与预取段的音频，避免重复请求 */
+const AUDIO_CACHE_LIMIT = 4;
+
+const EMPTY_HTTP_TTS: HttpTtsRequestConfig = {
+  url: '',
+  method: 'GET',
+  headers: '',
+  body: '',
+};
+
 /**
  * expo-speech 在 Android 上用 Locale.Builder#setLanguage 解析 language，
  * 只接受语言码本身；传 "zh-CN" 会被判为非法并回退到系统默认语言，
@@ -56,11 +90,55 @@ function defaultLanguage(): string {
   return Platform.OS === 'android' ? 'zh' : 'zh-CN';
 }
 
+/** 读取系统音色，中文排在最前，供朗读面板展示 */
+export async function listReaderTtsVoices(): Promise<ReaderTtsVoice[]> {
+  if (Platform.OS === 'web') {
+    return [];
+  }
+
+  try {
+    const voices = await Speech.getAvailableVoicesAsync();
+    const unique = new Map<string, ReaderTtsVoice>();
+
+    for (const voice of voices) {
+      if (!unique.has(voice.identifier)) {
+        unique.set(voice.identifier, {
+          id: voice.identifier,
+          name: voice.name,
+          language: voice.language ?? '',
+          quality: voice.quality,
+        });
+      }
+    }
+
+    return [...unique.values()].sort((left, right) => {
+      const leftChinese = /^zh(?:[-_]|$)/i.test(left.language) ? 0 : 1;
+      const rightChinese = /^zh(?:[-_]|$)/i.test(right.language) ? 0 : 1;
+
+      if (leftChinese !== rightChinese) {
+        return leftChinese - rightChinese;
+      }
+
+      const leftEnhanced = left.quality === 'Enhanced' ? 0 : 1;
+      const rightEnhanced = right.quality === 'Enhanced' ? 0 : 1;
+
+      if (leftEnhanced !== rightEnhanced) {
+        return leftEnhanced - rightEnhanced;
+      }
+
+      return left.name.localeCompare(right.name);
+    });
+  } catch {
+    return [];
+  }
+}
+
 /**
- * 优先选系统里的中文音色；拿不到语音列表时回退到 language。
+ * 优先使用用户选中的音色；未选择时挑系统里的中文音色，
+ * 拿不到语音列表时回退到 language。
  * Web 的 getVoices 可能一直不返回，而且 speak 必须在用户手势内调用，直接跳过。
  */
-async function resolveSpeechVoice(): Promise<{ language: string; voice?: string }> {
+async function resolveSpeechVoice(voiceId: string): Promise<{ language: string; voice?: string }> {
   const fallback = { language: defaultLanguage() };
 
   if (Platform.OS === 'web') {
@@ -69,9 +147,26 @@ async function resolveSpeechVoice(): Promise<{ language: string; voice?: string 
 
   try {
     const voices = await Speech.getAvailableVoicesAsync();
+
+    if (voiceId) {
+      const chosen = voices.find((voice) => voice.identifier === voiceId);
+
+      if (chosen) {
+        // Android 只接受语言码本身，音色由 identifier 决定，固定传 zh 避免回退到系统默认语言
+        return {
+          language: defaultLanguage(),
+          voice: chosen.identifier,
+        };
+      }
+    }
+
     const chinese = voices.filter((voice) => /^zh(?:[-_]|$)/i.test(voice.language));
+    const mainlandChinese = chinese.filter((voice) => /^zh[-_](CN|Hans)/i.test(voice.language));
     const preferred =
-      chinese.find((voice) => /^zh[-_](CN|Hans)/i.test(voice.language)) ?? chinese[0];
+      mainlandChinese.find((voice) => voice.quality === 'Enhanced') ??
+      mainlandChinese[0] ??
+      chinese.find((voice) => voice.quality === 'Enhanced') ??
+      chinese[0];
 
     return preferred ? { language: fallback.language, voice: preferred.identifier } : fallback;
   } catch {
@@ -92,14 +187,32 @@ export function useReaderTts(rate: number, options?: UseReaderTtsOptions) {
   const onQueueEndRef = useRef(options?.onQueueEnd);
   const continueQueueRef = useRef<() => Promise<void>>(async () => undefined);
   const voiceRef = useRef<{ language: string; voice?: string }>({ language: defaultLanguage() });
+  /** 已经解析到 voiceRef 的 voiceId，避免语速变化时重复读取系统音色列表 */
+  const resolvedVoiceIdRef = useRef<string | null>(null);
+  const engineRef = useRef<SpeechEngine>(options?.engine ?? 'system');
+  const voiceIdRef = useRef(options?.voiceId ?? '');
+  const httpTtsRef = useRef<HttpTtsRequestConfig>(options?.httpTts ?? EMPTY_HTTP_TTS);
   const startedRef = useRef(false);
   const startTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const errorReportedRef = useRef(false);
   const generationRef = useRef(0);
 
+  const player = useAudioPlayer(null, { updateInterval: 250 });
+  /** HTTP 音频播放完成后的推进回调 */
+  const audioDoneRef = useRef<(() => void) | null>(null);
+  /** 暂停时音频是否停在原位，恢复时可以直接继续播放 */
+  const audioPausedRef = useRef(false);
+  const audioCacheRef = useRef<Map<string, Promise<string>>>(new Map());
+
   useEffect(() => {
     rateRef.current = rate;
   }, [rate]);
+
+  useEffect(() => {
+    engineRef.current = options?.engine ?? 'system';
+    voiceIdRef.current = options?.voiceId ?? '';
+    httpTtsRef.current = options?.httpTts ?? EMPTY_HTTP_TTS;
+  }, [options?.engine, options?.voiceId, options?.httpTts]);
 
   useEffect(() => {
     onParagraphRef.current = options?.onParagraph;
@@ -126,13 +239,15 @@ export function useReaderTts(rate: number, options?: UseReaderTtsOptions) {
   const finish = useCallback(() => {
     stoppedRef.current = true;
     clearStartTimer();
+    audioDoneRef.current = null;
+    audioPausedRef.current = false;
     setCurrent(null);
     setState(initialState);
   }, [clearStartTimer]);
 
   /** 个别设备会静默忽略 speak，不触发任何回调，用超时兜底给出提示 */
   const guardStart = useCallback(() => {
-    if (Platform.OS === 'web') {
+    if (Platform.OS === 'web' || engineRef.current === 'http') {
       return;
     }
 
@@ -147,6 +262,103 @@ export function useReaderTts(rate: number, options?: UseReaderTtsOptions) {
       }
     }, START_TIMEOUT_MS);
   }, [clearStartTimer, finish, reportError]);
+
+  /** 请求音频并缓存当前段与预取段，失败时移出缓存便于重试 */
+  const getHttpAudio = useCallback((config: HttpTtsRequestConfig, text: string, speed: number) => {
+    const key = [config.method, config.url, config.headers, config.body, speed, text].join(
+      '\u0000',
+    );
+    const cached = audioCacheRef.current.get(key);
+
+    if (cached) {
+      return cached;
+    }
+
+    const promise = requestHttpTtsAudio(config, text, speed).catch((error: unknown) => {
+      audioCacheRef.current.delete(key);
+      throw error;
+    });
+
+    audioCacheRef.current.set(key, promise);
+
+    if (audioCacheRef.current.size > AUDIO_CACHE_LIMIT) {
+      const oldest = audioCacheRef.current.keys().next().value;
+
+      if (oldest && oldest !== key) {
+        audioCacheRef.current.delete(oldest);
+      }
+    }
+
+    return promise;
+  }, []);
+
+  const prefetchNextAudio = useCallback(
+    (index: number) => {
+      if (engineRef.current !== 'http') {
+        return;
+      }
+
+      const config = httpTtsRef.current;
+      const next = paragraphsRef.current[index + 1];
+
+      if (!config.url.trim() || !next) {
+        return;
+      }
+
+      void getHttpAudio(config, next.text, rateRef.current).catch(() => undefined);
+    },
+    [getHttpAudio],
+  );
+
+  const speakHttpAt = useCallback(
+    async (paragraph: ReaderTtsParagraph, index: number, generation: number) => {
+      const config = httpTtsRef.current;
+
+      if (!config.url.trim()) {
+        reportError('请先在朗读面板填写 HTTP TTS 接口地址。');
+        finish();
+        return;
+      }
+
+      let uri: string;
+
+      try {
+        uri = await getHttpAudio(config, paragraph.text, rateRef.current);
+      } catch (error) {
+        if (stoppedRef.current || generation !== generationRef.current) {
+          return;
+        }
+
+        reportError(error instanceof Error ? error.message : 'HTTP 朗读请求失败。');
+        finish();
+        return;
+      }
+
+      if (stoppedRef.current || generation !== generationRef.current) {
+        return;
+      }
+
+      audioPausedRef.current = false;
+      audioDoneRef.current = () => {
+        if (!stoppedRef.current) {
+          speakRef.current(index + 1);
+        }
+      };
+
+      try {
+        player.replace({ uri });
+        player.play();
+      } catch {
+        audioDoneRef.current = null;
+        reportError('HTTP 朗读播放失败，请检查接口返回的音频格式。');
+        finish();
+        return;
+      }
+
+      prefetchNextAudio(index);
+    },
+    [finish, getHttpAudio, player, prefetchNextAudio, reportError],
+  );
 
   const speakAt = useCallback(
     (index: number) => {
@@ -168,6 +380,13 @@ export function useReaderTts(rate: number, options?: UseReaderTtsOptions) {
       setState({ active: true, paused: false, index, total: paragraphs.length });
       setCurrent(paragraph);
       onParagraphRef.current?.(paragraph, index);
+
+      if (engineRef.current === 'http') {
+        clearStartTimer();
+        startedRef.current = true;
+        void speakHttpAt(paragraph, index, generationRef.current);
+        return;
+      }
 
       const speechOptions: SpeechOptions = {
         language: voiceRef.current.language,
@@ -195,7 +414,7 @@ export function useReaderTts(rate: number, options?: UseReaderTtsOptions) {
 
       Speech.speak(paragraph.text, speechOptions);
     },
-    [clearStartTimer, finish, reportError],
+    [clearStartTimer, finish, reportError, speakHttpAt],
   );
 
   /** 队列读完后请求下一章，拿到新段落就接着读，否则收尾 */
@@ -241,6 +460,32 @@ export function useReaderTts(rate: number, options?: UseReaderTtsOptions) {
     speakRef.current = speakAt;
   }, [speakAt]);
 
+  // HTTP 音频播放完成或出错时推进队列
+  useEffect(() => {
+    const subscription = player.addListener('playbackStatusUpdate', (status) => {
+      if (stoppedRef.current) {
+        return;
+      }
+
+      if (status.error) {
+        if (engineRef.current === 'http') {
+          reportError('HTTP 朗读播放失败，请检查接口返回的音频格式。');
+          finish();
+        }
+
+        return;
+      }
+
+      if (status.didJustFinish) {
+        const done = audioDoneRef.current;
+        audioDoneRef.current = null;
+        done?.();
+      }
+    });
+
+    return () => subscription.remove();
+  }, [finish, player, reportError]);
+
   const start = useCallback(
     async (paragraphs: ReaderTtsParagraph[], fromIndex = 0) => {
       if (paragraphs.length === 0) {
@@ -254,11 +499,19 @@ export function useReaderTts(rate: number, options?: UseReaderTtsOptions) {
       stoppedRef.current = false;
       paragraphsRef.current = paragraphs;
       indexRef.current = target;
+      audioDoneRef.current = null;
+      audioPausedRef.current = false;
+      audioCacheRef.current.clear();
+
+      if (engineRef.current === 'http') {
+        cleanupHttpTtsCache();
+      }
+
       // 先点亮控制条，等 stop 完成后再发声
       setState({ active: true, paused: false, index: target, total: paragraphs.length });
       onParagraphRef.current?.(paragraphs[target], target);
 
-      if (Platform.OS === 'web') {
+      if (Platform.OS === 'web' && engineRef.current !== 'http') {
         // Web 的 speak 必须在用户手势内触发，不能经过 await
         speakAt(target);
         return;
@@ -271,10 +524,13 @@ export function useReaderTts(rate: number, options?: UseReaderTtsOptions) {
         return;
       }
 
-      voiceRef.current = await resolveSpeechVoice();
+      if (engineRef.current !== 'http') {
+        voiceRef.current = await resolveSpeechVoice(voiceIdRef.current);
+        resolvedVoiceIdRef.current = voiceIdRef.current;
 
-      if (stoppedRef.current || generation !== generationRef.current) {
-        return;
+        if (stoppedRef.current || generation !== generationRef.current) {
+          return;
+        }
       }
 
       guardStart();
@@ -287,10 +543,20 @@ export function useReaderTts(rate: number, options?: UseReaderTtsOptions) {
     stoppedRef.current = true;
     generationRef.current += 1;
     clearStartTimer();
+    audioDoneRef.current = null;
+    audioPausedRef.current = false;
+
+    try {
+      player.pause();
+      player.replace(null);
+    } catch {
+      // 播放器可能已被释放，忽略
+    }
+
     void Speech.stop();
     setCurrent(null);
     setState(initialState);
-  }, [clearStartTimer]);
+  }, [clearStartTimer, player]);
 
   const pause = useCallback(() => {
     if (stoppedRef.current) {
@@ -300,19 +566,52 @@ export function useReaderTts(rate: number, options?: UseReaderTtsOptions) {
     stoppedRef.current = true;
     generationRef.current += 1;
     clearStartTimer();
+    audioDoneRef.current = null;
+
+    if (engineRef.current === 'http' && player.playing) {
+      try {
+        player.pause();
+        audioPausedRef.current = true;
+      } catch {
+        audioPausedRef.current = false;
+      }
+    } else {
+      audioPausedRef.current = false;
+    }
+
     void Speech.stop();
     setState((previous) => ({ ...previous, paused: true }));
-  }, [clearStartTimer]);
+  }, [clearStartTimer, player]);
 
   const resume = useCallback(() => {
     if (paragraphsRef.current.length === 0) {
       return;
     }
 
+    // HTTP 音频暂停在原位：直接继续播放，避免重新请求
+    if (audioPausedRef.current) {
+      const index = indexRef.current;
+      audioPausedRef.current = false;
+      stoppedRef.current = false;
+      audioDoneRef.current = () => {
+        if (!stoppedRef.current) {
+          speakRef.current(index + 1);
+        }
+      };
+
+      try {
+        player.play();
+        setState((previous) => ({ ...previous, paused: false }));
+        return;
+      } catch {
+        audioDoneRef.current = null;
+      }
+    }
+
     stoppedRef.current = false;
     guardStart();
     speakAt(indexRef.current);
-  }, [guardStart, speakAt]);
+  }, [guardStart, player, speakAt]);
 
   const next = useCallback(async () => {
     const total = paragraphsRef.current.length;
@@ -325,7 +624,14 @@ export function useReaderTts(rate: number, options?: UseReaderTtsOptions) {
     const generation = generationRef.current + 1;
     generationRef.current = generation;
     stoppedRef.current = false;
+    audioDoneRef.current = null;
+    audioPausedRef.current = false;
     clearStartTimer();
+    try {
+      player.pause();
+    } catch {
+      // 播放器可能已被释放，忽略
+    }
     await Speech.stop().catch(() => undefined);
 
     if (stoppedRef.current || generation !== generationRef.current) {
@@ -333,7 +639,7 @@ export function useReaderTts(rate: number, options?: UseReaderTtsOptions) {
     }
 
     speakAt(target);
-  }, [clearStartTimer, speakAt]);
+  }, [clearStartTimer, player, speakAt]);
 
   const previous = useCallback(async () => {
     if (paragraphsRef.current.length === 0) {
@@ -344,7 +650,14 @@ export function useReaderTts(rate: number, options?: UseReaderTtsOptions) {
     const generation = generationRef.current + 1;
     generationRef.current = generation;
     stoppedRef.current = false;
+    audioDoneRef.current = null;
+    audioPausedRef.current = false;
     clearStartTimer();
+    try {
+      player.pause();
+    } catch {
+      // 播放器可能已被释放，忽略
+    }
     await Speech.stop().catch(() => undefined);
 
     if (stoppedRef.current || generation !== generationRef.current) {
@@ -352,9 +665,9 @@ export function useReaderTts(rate: number, options?: UseReaderTtsOptions) {
     }
 
     speakAt(target);
-  }, [clearStartTimer, speakAt]);
+  }, [clearStartTimer, player, speakAt]);
 
-  /** 语速变化后重读当前段，让新语速立即生效 */
+  /** 语速或音色变化后重读当前段，让新设置立即生效 */
   const restart = useCallback(async () => {
     if (paragraphsRef.current.length === 0) {
       return;
@@ -364,24 +677,49 @@ export function useReaderTts(rate: number, options?: UseReaderTtsOptions) {
     const generation = generationRef.current + 1;
     generationRef.current = generation;
     stoppedRef.current = false;
+    audioDoneRef.current = null;
+    audioPausedRef.current = false;
     clearStartTimer();
+    try {
+      player.pause();
+    } catch {
+      // 播放器可能已被释放，忽略
+    }
     await Speech.stop().catch(() => undefined);
 
     if (stoppedRef.current || generation !== generationRef.current) {
       return;
     }
 
+    // 音色可能在朗读期间被修改，重读前重新解析，否则会一直用开始朗读时的音色
+    if (engineRef.current !== 'http' && resolvedVoiceIdRef.current !== voiceIdRef.current) {
+      voiceRef.current = await resolveSpeechVoice(voiceIdRef.current);
+      resolvedVoiceIdRef.current = voiceIdRef.current;
+
+      if (stoppedRef.current || generation !== generationRef.current) {
+        return;
+      }
+    }
+
     speakAt(target);
-  }, [clearStartTimer, speakAt]);
+  }, [clearStartTimer, player, speakAt]);
 
   useEffect(() => {
     return () => {
       stoppedRef.current = true;
       generationRef.current += 1;
       clearStartTimer();
+      audioDoneRef.current = null;
+
+      try {
+        player.pause();
+      } catch {
+        // 播放器可能已被释放，忽略
+      }
+
       void Speech.stop();
     };
-  }, [clearStartTimer]);
+  }, [clearStartTimer, player]);
 
   return {
     ...state,

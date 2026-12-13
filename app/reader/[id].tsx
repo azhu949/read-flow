@@ -52,6 +52,7 @@ import { ChapterProgressBar } from '@/features/reader/components/ChapterProgress
 import { ReaderPageStatus } from '@/features/reader/components/ReaderPageStatus';
 import { ReaderSettingsPanel } from '@/features/reader/components/ReaderSettingsPanel';
 import { TtsBar } from '@/features/reader/components/TtsBar';
+import { TtsPanel } from '@/features/reader/components/TtsPanel';
 import {
   WebReaderView,
   type ReaderLayoutInfo,
@@ -93,7 +94,12 @@ import {
   removeHighlight,
 } from '@/services/readerHighlights';
 import { readReaderFontDataUrl } from '@/services/readerFonts';
-import { useReaderSettingsStore, type AutoReadMode } from '@/stores/readerSettingsStore';
+import {
+  SPEECH_ENGINE_LABELS,
+  useReaderSettingsStore,
+  type AutoReadMode,
+  type SpeechEngine,
+} from '@/stores/readerSettingsStore';
 import {
   getReaderFontStack,
   resolveReadingHighlightColor,
@@ -206,6 +212,18 @@ export default function ReaderScreen() {
   const customFonts = useReaderSettingsStore((state) => state.customFonts);
   const speechRate = useReaderSettingsStore((state) => state.speechRate);
   const setSpeechRate = useReaderSettingsStore((state) => state.setSpeechRate);
+  const speechEngine = useReaderSettingsStore((state) => state.speechEngine);
+  const speechVoiceId = useReaderSettingsStore((state) => state.speechVoiceId);
+  const httpTtsUrl = useReaderSettingsStore((state) => state.httpTtsUrl);
+  const httpTtsMethod = useReaderSettingsStore((state) => state.httpTtsMethod);
+  const httpTtsHeaders = useReaderSettingsStore((state) => state.httpTtsHeaders);
+  const httpTtsBody = useReaderSettingsStore((state) => state.httpTtsBody);
+  const setSpeechEngine = useReaderSettingsStore((state) => state.setSpeechEngine);
+  const setSpeechVoiceId = useReaderSettingsStore((state) => state.setSpeechVoiceId);
+  const setHttpTtsUrl = useReaderSettingsStore((state) => state.setHttpTtsUrl);
+  const setHttpTtsMethod = useReaderSettingsStore((state) => state.setHttpTtsMethod);
+  const setHttpTtsHeaders = useReaderSettingsStore((state) => state.setHttpTtsHeaders);
+  const setHttpTtsBody = useReaderSettingsStore((state) => state.setHttpTtsBody);
   const autoCacheEnabled = useReaderSettingsStore((state) => state.autoCacheEnabled);
   const autoCacheCount = useReaderSettingsStore((state) => state.autoCacheCount);
   const autoReadMode = useReaderSettingsStore((state) => state.autoReadMode);
@@ -331,6 +349,7 @@ export default function ReaderScreen() {
   } | null>(null);
   const [autoReading, setAutoReading] = useState(false);
   const [autoReadOpen, setAutoReadOpen] = useState(false);
+  const [ttsOpen, setTtsOpen] = useState(false);
   const [sleepMinutes, setSleepMinutes] = useState(0);
   const [sleepUntil, setSleepUntil] = useState<number | null>(null);
   const [systemBrightness, setSystemBrightness] = useState(1);
@@ -853,7 +872,20 @@ export default function ReaderScreen() {
     return null;
   }, []);
 
+  const httpTtsConfig = useMemo(
+    () => ({
+      url: httpTtsUrl,
+      method: httpTtsMethod,
+      headers: httpTtsHeaders,
+      body: httpTtsBody,
+    }),
+    [httpTtsBody, httpTtsHeaders, httpTtsMethod, httpTtsUrl],
+  );
+
   const tts = useReaderTts(speechRate, {
+    engine: speechEngine,
+    voiceId: speechVoiceId,
+    httpTts: httpTtsConfig,
     onParagraph: handleTtsParagraph,
     onQueueEnd: handleTtsQueueEnd,
     onError: (message) => {
@@ -883,6 +915,20 @@ export default function ReaderScreen() {
 
     void restartSpeech();
   }, [restartSpeech, speechRate, tts.active]);
+
+  // 音色变化后重读当前段，让新音色立即生效（HTTP 引擎不使用系统音色）
+  const lastSpeechVoiceIdRef = useRef(speechVoiceId);
+
+  useEffect(() => {
+    const previousVoiceId = lastSpeechVoiceIdRef.current;
+    lastSpeechVoiceIdRef.current = speechVoiceId;
+
+    if (previousVoiceId === speechVoiceId || !tts.active || speechEngine !== 'system') {
+      return;
+    }
+
+    void restartSpeech();
+  }, [restartSpeech, speechEngine, speechVoiceId, tts.active]);
 
   // 停止朗读后清掉 Web 正文里的高亮
   useEffect(() => {
@@ -1742,6 +1788,38 @@ export default function ReaderScreen() {
     webLayout.startOffset,
   ]);
 
+  /** 工具栏与朗读控制条都从这里打开朗读面板 */
+  const openTtsPanel = useCallback(() => {
+    setChromeVisible(true);
+    setTtsOpen(true);
+  }, []);
+
+  const handleTtsToggle = useCallback(() => {
+    if (tts.active) {
+      stopSpeech();
+      return;
+    }
+
+    setTtsOpen(false);
+    startTts();
+  }, [startTts, stopSpeech, tts.active]);
+
+  /** 切换引擎时先停掉当前朗读，避免系统语音与 HTTP 音频交叉播放 */
+  const handleTtsEngineChange = useCallback(
+    (nextEngine: SpeechEngine) => {
+      if (nextEngine === speechEngine) {
+        return;
+      }
+
+      if (tts.active) {
+        stopSpeech();
+      }
+
+      setSpeechEngine(nextEngine);
+    },
+    [setSpeechEngine, speechEngine, stopSpeech, tts.active],
+  );
+
   const isOnlineBook = session?.book.format === 'online';
 
   /** 自动阅读方式决定排版：滚动用滚动布局，覆盖 / 直接翻页用分页布局 */
@@ -2501,6 +2579,7 @@ export default function ReaderScreen() {
             index={tts.index}
             total={tts.total}
             rate={speechRate}
+            engineLabel={SPEECH_ENGINE_LABELS[speechEngine]}
             onToggle={() => {
               if (tts.paused) {
                 resumeSpeech();
@@ -2511,6 +2590,7 @@ export default function ReaderScreen() {
             onPrevious={previousSpeech}
             onNext={nextSpeech}
             onRateChange={setSpeechRate}
+            onOpenSettings={openTtsPanel}
             onClose={stopSpeech}
           />
 
@@ -2556,17 +2636,11 @@ export default function ReaderScreen() {
                 </Pressable>
 
                 <Pressable
-                  onPress={() => {
-                    if (tts.active) {
-                      stopSpeech();
-                    } else {
-                      startTts();
-                    }
-                  }}
+                  onPress={openTtsPanel}
                   hitSlop={6}
                   style={styles.toolButton}
                   accessibilityRole="button"
-                  accessibilityLabel={tts.active ? '停止朗读' : '朗读本章'}
+                  accessibilityLabel={tts.active ? '朗读进行中，打开朗读设置' : '朗读设置'}
                   accessibilityState={{ selected: tts.active }}
                 >
                   <Headphones
@@ -3485,6 +3559,33 @@ export default function ReaderScreen() {
           )}
         </View>
       </Modal>
+
+      <TtsPanel
+        visible={ttsOpen}
+        palette={palette}
+        bottomInset={insets.bottom}
+        accent={theme.colors.accent}
+        active={tts.active}
+        engine={speechEngine}
+        voiceId={speechVoiceId}
+        httpTtsUrl={httpTtsUrl}
+        httpTtsMethod={httpTtsMethod}
+        httpTtsHeaders={httpTtsHeaders}
+        httpTtsBody={httpTtsBody}
+        rate={speechRate}
+        sleepMinutes={sleepMinutes}
+        sleepUntil={sleepUntil}
+        onToggle={handleTtsToggle}
+        onEngineChange={handleTtsEngineChange}
+        onVoiceChange={setSpeechVoiceId}
+        onHttpTtsUrlChange={setHttpTtsUrl}
+        onHttpTtsMethodChange={setHttpTtsMethod}
+        onHttpTtsHeadersChange={setHttpTtsHeaders}
+        onHttpTtsBodyChange={setHttpTtsBody}
+        onRateChange={setSpeechRate}
+        onSleepChange={handleSleepChange}
+        onClose={() => setTtsOpen(false)}
+      />
 
       <AutoReadPanel
         visible={autoReadOpen}

@@ -15,10 +15,13 @@ interface TtsBarProps {
   index: number;
   total: number;
   rate: number;
+  /** 当前朗读引擎名称，显示在进度行右侧 */
+  engineLabel: string;
   onToggle: () => void;
   onPrevious: () => void;
   onNext: () => void;
   onRateChange: (rate: number) => void;
+  onOpenSettings: () => void;
   onClose: () => void;
 }
 
@@ -38,10 +41,12 @@ export function TtsBar({
   index,
   total,
   rate,
+  engineLabel,
   onToggle,
   onPrevious,
   onNext,
   onRateChange,
+  onOpenSettings,
   onClose,
 }: TtsBarProps) {
   const [draftRate, setDraftRate] = useState(rate);
@@ -56,7 +61,14 @@ export function TtsBar({
         <AppText numberOfLines={1} style={{ color: palette.text, fontSize: 13 }}>
           朗读中 · 第 {Math.min(index + 1, Math.max(total, 1))} / {Math.max(total, 1)} 段
         </AppText>
-        <AppText style={{ color: palette.mutedText, fontSize: 11 }}>系统语音</AppText>
+        <Pressable
+          onPress={onOpenSettings}
+          hitSlop={8}
+          accessibilityRole="button"
+          accessibilityLabel="打开朗读设置"
+        >
+          <AppText style={{ color: palette.mutedText, fontSize: 11 }}>{engineLabel} · 设置</AppText>
+        </Pressable>
       </View>
 
       <View style={styles.controls}>

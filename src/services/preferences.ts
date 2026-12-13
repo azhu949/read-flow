@@ -16,6 +16,11 @@ import { READER_CUSTOM_COLORS_DEFAULT } from '@/theme/readerTheme';
 export type PersistedReaderMode = 'scroll' | 'slide' | 'simulation' | 'cover';
 export type PersistedReaderTheme = 'paper' | 'sepia' | 'night' | 'green' | 'custom';
 export type PersistedAutoReadMode = 'scroll' | 'cover' | 'direct';
+export type PersistedSpeechEngine = 'system' | 'http';
+export type PersistedHttpTtsMethod = 'GET' | 'POST';
+
+/** HTTP TTS 请求体默认模板：JSON 文本与语速 */
+export const DEFAULT_HTTP_TTS_BODY = '{"text":"{jsonText}","speed":{speed}}';
 
 export interface PersistedReaderSettings {
   mode: PersistedReaderMode;
@@ -38,6 +43,17 @@ export interface PersistedReaderSettings {
   /** 0 表示跟随系统亮度 */
   brightness: number;
   eyeCareStrength: number;
+  /** 朗读引擎：系统语音或用户配置的 HTTP 接口 */
+  speechEngine: PersistedSpeechEngine;
+  /** 选中的系统音色标识，空串表示自动选择中文音色 */
+  speechVoiceId: string;
+  /** HTTP TTS 接口地址模板，支持 {text} / {rawText} / {jsonText} / {speed} */
+  httpTtsUrl: string;
+  httpTtsMethod: PersistedHttpTtsMethod;
+  /** 请求头 JSON 文本 */
+  httpTtsHeaders: string;
+  /** POST 请求体模板 */
+  httpTtsBody: string;
 }
 
 export type PersistedShelfViewMode = 'grid' | 'list';
@@ -63,6 +79,8 @@ const READER_THEMES: readonly PersistedReaderTheme[] = [
 ];
 const HEX_COLOR_PATTERN = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
 const READER_AUTO_READ_MODES: readonly PersistedAutoReadMode[] = ['scroll', 'cover', 'direct'];
+const SPEECH_ENGINES: readonly PersistedSpeechEngine[] = ['system', 'http'];
+const HTTP_TTS_METHODS: readonly PersistedHttpTtsMethod[] = ['GET', 'POST'];
 const SHELF_VIEW_MODES: readonly PersistedShelfViewMode[] = ['grid', 'list'];
 const SHELF_SORT_KEYS: readonly PersistedShelfSortKey[] = [
   'lastReadAt',
@@ -170,6 +188,16 @@ export async function loadReaderSettings(): Promise<PersistedReaderSettings | nu
       autoReadSeconds: Math.round(clampNumber(value.autoReadSeconds, 1, 60, 10)),
       brightness: clampNumber(value.brightness, 0, 1, 0),
       eyeCareStrength: clampNumber(value.eyeCareStrength, 0, 0.6, 0),
+      speechEngine: isOneOf(SPEECH_ENGINES, value.speechEngine) ? value.speechEngine : 'system',
+      speechVoiceId: typeof value.speechVoiceId === 'string' ? value.speechVoiceId : '',
+      httpTtsUrl: typeof value.httpTtsUrl === 'string' ? value.httpTtsUrl.slice(0, 2000) : '',
+      httpTtsMethod: isOneOf(HTTP_TTS_METHODS, value.httpTtsMethod) ? value.httpTtsMethod : 'GET',
+      httpTtsHeaders:
+        typeof value.httpTtsHeaders === 'string' ? value.httpTtsHeaders.slice(0, 4000) : '',
+      httpTtsBody:
+        typeof value.httpTtsBody === 'string'
+          ? value.httpTtsBody.slice(0, 4000)
+          : DEFAULT_HTTP_TTS_BODY,
     };
   } catch {
     return null;
