@@ -123,6 +123,7 @@ function RootNavigator() {
         <Stack.Screen name="source/logs/[id]" />
         <Stack.Screen name="source/preview" />
         <Stack.Screen name="source/edit/[id]" />
+        <Stack.Screen name="replace-rules" />
       </Stack>
     </NavigationThemeProvider>
   );

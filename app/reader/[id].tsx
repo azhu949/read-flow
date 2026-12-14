@@ -11,6 +11,7 @@ import {
   ChevronRight,
   CircleCheck,
   Copy,
+  Eraser,
   Headphones,
   Highlighter,
   List,
@@ -51,6 +52,7 @@ import { AutoReadProgressBar } from '@/features/reader/components/AutoReadProgre
 import { ChapterProgressBar } from '@/features/reader/components/ChapterProgressBar';
 import { ReaderPageStatus } from '@/features/reader/components/ReaderPageStatus';
 import { ReaderSettingsPanel } from '@/features/reader/components/ReaderSettingsPanel';
+import { ReplaceHitsPanel } from '@/features/reader/components/ReplaceHitsPanel';
 import { TtsBar } from '@/features/reader/components/TtsBar';
 import { TtsPanel } from '@/features/reader/components/TtsPanel';
 import {
@@ -94,12 +96,14 @@ import {
   removeHighlight,
 } from '@/services/readerHighlights';
 import { readReaderFontDataUrl } from '@/services/readerFonts';
+import { applyReplaceRulesToFormatted } from '@/services/replaceRules';
 import {
   SPEECH_ENGINE_LABELS,
   useReaderSettingsStore,
   type AutoReadMode,
   type SpeechEngine,
 } from '@/stores/readerSettingsStore';
+import { useReplaceRulesStore } from '@/stores/replaceRulesStore';
 import {
   getReaderFontStack,
   resolveReadingHighlightColor,
@@ -236,6 +240,11 @@ export default function ReaderScreen() {
   const eyeCareStrength = useReaderSettingsStore((state) => state.eyeCareStrength);
   const setEyeCareStrength = useReaderSettingsStore((state) => state.setEyeCareStrength);
 
+  const replaceRules = useReplaceRulesStore((state) => state.rules);
+  const replaceDisabledMap = useReplaceRulesStore((state) => state.disabledByBook);
+  const loadReplaceRules = useReplaceRulesStore((state) => state.load);
+  const setReplaceRuleDisabled = useReplaceRulesStore((state) => state.setRuleDisabledForBook);
+
   const activeFont = customFonts.find((font) => font.id === fontFamily) ?? null;
   const customFontUri = activeFont?.uri ?? '';
 
@@ -289,6 +298,12 @@ export default function ReaderScreen() {
       active = false;
     };
   }, [customFontUri]);
+
+  // 替换规则一次读入内存，管理页改完后阅读页直接重排
+  useEffect(() => {
+    void loadReplaceRules();
+  }, [loadReplaceRules]);
+
   const [catalogOpen, setCatalogOpen] = useState(false);
   const [catalogTab, setCatalogTab] = useState<'catalog' | 'bookmarks' | 'highlights'>('catalog');
   /** 目录面板右上角「更多」菜单：缓存全部、更新目录、清除缓存 */
@@ -304,6 +319,7 @@ export default function ReaderScreen() {
   const catalogDragStartRef = useRef({ offset: 0, pageY: 0 });
   const [failedCoverUrl, setFailedCoverUrl] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [replacePanelOpen, setReplacePanelOpen] = useState(false);
   const [chromeVisible, setChromeVisible] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [catalogBusy, setCatalogBusy] = useState(false);
@@ -731,6 +747,28 @@ export default function ReaderScreen() {
     [currentChapter, contentText],
   );
 
+  /** 本书停用的替换规则；没有设置时为空 */
+  const replaceDisabledIds = replaceDisabledMap[bookId];
+
+  // 替换只作用在渲染副本上，改规则立即重排，不写回章节缓存
+  const replaced = useMemo(
+    () =>
+      formatted
+        ? applyReplaceRulesToFormatted(formatted, replaceRules, replaceDisabledIds ?? [])
+        : null,
+    [formatted, replaceDisabledIds, replaceRules],
+  );
+
+  const displayFormatted = replaced?.formatted ?? formatted;
+  const replaceHits = replaced?.hits ?? [];
+  const replaceTotalHits = replaced?.totalHits ?? 0;
+
+  const disabledReplaceRules = useMemo(() => {
+    const ids = new Set(replaceDisabledIds ?? []);
+
+    return replaceRules.filter((rule) => ids.has(rule.id));
+  }, [replaceDisabledIds, replaceRules]);
+
   const pageTurnMode: WebPageTurnMode =
     mode === 'cover' ? 'cover' : mode === 'simulation' ? 'simulation' : 'slide';
   const readerMode: WebPageTurnMode = isPaged ? pageTurnMode : 'scroll';
@@ -751,8 +789,8 @@ export default function ReaderScreen() {
   }, [currentChapter?.id, highlightState]);
 
   const ttsParagraphs = useMemo<ReaderTtsParagraph[]>(
-    () => (formatted ? buildTtsParagraphs(formatted) : []),
-    [formatted],
+    () => (displayFormatted ? buildTtsParagraphs(displayFormatted) : []),
+    [displayFormatted],
   );
 
   /** 朗读高亮只染文字，颜色跟随当前配色 */
@@ -2246,13 +2284,13 @@ export default function ReaderScreen() {
           },
         ]}
       >
-        {formatted ? (
+        {displayFormatted ? (
           <View style={styles.pagedBody}>
             <WebReaderView
               ref={webReaderRef}
               chapterKey={`${currentChapter?.id ?? ''}#${contentToken}`}
-              title={formatted.title}
-              blocks={formatted.blocks}
+              title={displayFormatted.title}
+              blocks={displayFormatted.blocks}
               startPage={webStartPage}
               startRatio={webStartRatio}
               fontSize={fontSize}
@@ -2362,7 +2400,7 @@ export default function ReaderScreen() {
       ) : null}
 
       {/* 搜索入口：固定在正文右下角，仅工具栏显示时出现 */}
-      {chromeVisible && formatted ? (
+      {chromeVisible && displayFormatted ? (
         <Pressable
           onPress={openSearch}
           hitSlop={8}
@@ -2381,7 +2419,7 @@ export default function ReaderScreen() {
         </Pressable>
       ) : null}
 
-      {selection && formatted ? (
+      {selection && displayFormatted ? (
         <View style={[styles.selectionBar, { bottom: insets.bottom + theme.spacing.xl }]}>
           <View
             style={[
@@ -2689,6 +2727,34 @@ export default function ReaderScreen() {
                     }}
                   >
                     自动
+                  </AppText>
+                </Pressable>
+
+                <Pressable
+                  onPress={() => {
+                    setReplacePanelOpen(true);
+                    void loadReplaceRules();
+                  }}
+                  hitSlop={6}
+                  style={styles.toolButton}
+                  accessibilityRole="button"
+                  accessibilityLabel={
+                    replaceTotalHits > 0 ? `替换净化，本章替换 ${replaceTotalHits} 处` : '替换净化'
+                  }
+                  accessibilityState={{ selected: replacePanelOpen }}
+                >
+                  <Eraser
+                    size={19}
+                    color={replaceTotalHits > 0 ? theme.colors.accent : palette.text}
+                    strokeWidth={2}
+                  />
+                  <AppText
+                    style={{
+                      color: replaceTotalHits > 0 ? theme.colors.accent : palette.text,
+                      fontSize: 12,
+                    }}
+                  >
+                    净化
                   </AppText>
                 </Pressable>
               </View>
@@ -3613,6 +3679,21 @@ export default function ReaderScreen() {
         onBrightnessChange={setBrightnessSetting}
         onEyeCareChange={setEyeCareStrength}
         onClose={() => setSettingsOpen(false)}
+      />
+
+      <ReplaceHitsPanel
+        visible={replacePanelOpen}
+        palette={palette}
+        bottomInset={insets.bottom}
+        hits={replaceHits}
+        totalHits={replaceTotalHits}
+        disabledRules={disabledReplaceRules}
+        onToggleDisabled={(ruleId, disabled) => setReplaceRuleDisabled(bookId, ruleId, disabled)}
+        onManage={() => {
+          setReplacePanelOpen(false);
+          router.push('/replace-rules');
+        }}
+        onClose={() => setReplacePanelOpen(false)}
       />
     </View>
   );

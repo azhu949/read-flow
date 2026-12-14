@@ -257,6 +257,10 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
   });
   const styleRef = useRef(style);
   const sentLayoutRef = useRef<string | null>(null);
+  /** 已注入正文 HTML，替换规则变化后正文内容不同也要重新注入 */
+  const sentHtmlRef = useRef<string | null>(null);
+  /** Web 端当前页与滚动比例，仅内容更新（如替换规则变化）时用来保留位置 */
+  const livePositionRef = useRef<{ page: number; ratio: number }>({ page: 0, ratio: 0 });
 
   useEffect(() => {
     contentRef.current = {
@@ -427,39 +431,60 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
     [inject, sendHighlights],
   );
 
-  const sendContent = useCallback(() => {
-    if (!readyRef.current) {
-      return;
-    }
+  const sendContent = useCallback(
+    (options?: { keepPosition?: boolean }) => {
+      if (!readyRef.current) {
+        return;
+      }
 
-    const current = contentRef.current;
-    const layoutChanged =
-      sentLayoutRef.current !== null && sentLayoutRef.current !== current.layout;
+      const current = contentRef.current;
+      const layoutChanged =
+        sentLayoutRef.current !== null && sentLayoutRef.current !== current.layout;
+      const keepPosition = options?.keepPosition === true;
+      const live = livePositionRef.current;
+      // 同一章内正文内容变化（例如改了替换规则）时按 Web 端当前位置重注入，避免跳回章首；
+      // 切章、切换布局仍使用传入的起始页与比例
+      const startPage = keepPosition
+        ? current.layout === 'scroll'
+          ? 0
+          : live.page
+        : current.startPage;
+      const ratio = keepPosition
+        ? current.layout === 'scroll'
+          ? live.ratio
+          : 0
+        : current.startRatio;
 
-    inject(
-      `window.__reader.setContent(${toScriptArgument({
-        html: current.html,
-        textLength: current.textLength,
-        startPage: current.startPage,
-        ratio: current.startRatio,
-        animateIn: true,
-        style: styleRef.current,
-        mode: current.mode,
-        layoutChanged: layoutChanged,
-      })}); true;`,
-    );
+      inject(
+        `window.__reader.setContent(${toScriptArgument({
+          html: current.html,
+          textLength: current.textLength,
+          startPage,
+          ratio,
+          // 内容更新（保留位置）时不做入场动画，避免原地闪一下
+          animateIn: !keepPosition,
+          style: styleRef.current,
+          mode: current.mode,
+          layoutChanged: layoutChanged,
+        })}); true;`,
+      );
 
-    sentLayoutRef.current = current.layout;
-    sentContentRef.current = current.key;
-  }, [inject]);
+      sentLayoutRef.current = current.layout;
+      sentContentRef.current = current.key;
+      sentHtmlRef.current = current.html;
+    },
+    [inject],
+  );
 
   useEffect(() => {
-    if (sentContentRef.current === contentKey) {
+    const sameKey = sentContentRef.current === contentKey;
+
+    if (sameKey && sentHtmlRef.current === html) {
       return;
     }
 
-    sendContent();
-  }, [contentKey, sendContent]);
+    sendContent({ keepPosition: sameKey });
+  }, [contentKey, html, sendContent]);
 
   // 样式与模式只在正文已注入后单独下发，避免重复排版
   useEffect(() => {
@@ -506,9 +531,12 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
       }
 
       if (type === 'layout' || type === 'page') {
+        const page = typeof payload.page === 'number' ? payload.page : 0;
+        livePositionRef.current.page = Math.max(0, page);
+
         onLayoutInfo({
           total: typeof payload.total === 'number' ? payload.total : 1,
-          page: typeof payload.page === 'number' ? payload.page : 0,
+          page,
           startBlock: typeof payload.startBlock === 'number' ? payload.startBlock : -1,
           startOffset: typeof payload.startOffset === 'number' ? payload.startOffset : 0,
           user: payload.user === true,
@@ -522,6 +550,10 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
       }
 
       if (type === 'scroll') {
+        if (typeof payload.ratio === 'number') {
+          livePositionRef.current.ratio = Math.min(1, Math.max(0, payload.ratio));
+        }
+
         onScrollInfo?.({
           ratio: typeof payload.ratio === 'number' ? payload.ratio : 0,
           startBlock: typeof payload.startBlock === 'number' ? payload.startBlock : -1,

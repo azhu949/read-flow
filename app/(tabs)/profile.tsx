@@ -5,6 +5,7 @@ import {
   CircleUserRound,
   Database,
   Download,
+  Filter,
   HardDrive,
   Layers,
   LibraryBig,
@@ -12,7 +13,7 @@ import {
   Palette,
   Type,
 } from 'lucide-react-native';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Alert, StyleSheet, View } from 'react-native';
 
 import { ActionSheet, type ActionSheetOption } from '@/components/ui/ActionSheet';
@@ -29,6 +30,7 @@ import {
   READER_THEME_ORDER,
   useReaderSettingsStore,
 } from '@/stores/readerSettingsStore';
+import { useReplaceRulesStore } from '@/stores/replaceRulesStore';
 import {
   THEME_MODE_LABELS,
   THEME_MODE_ORDER,
@@ -74,6 +76,15 @@ export default function ProfileScreen() {
 
   const bootstrapStatus = useAppStore((state) => state.bootstrapStatus);
   const databaseInfo = useAppStore((state) => state.databaseInfo);
+
+  const replaceRules = useReplaceRulesStore((state) => state.rules);
+  const loadReplaceRules = useReplaceRulesStore((state) => state.load);
+
+  useEffect(() => {
+    void loadReplaceRules();
+  }, [loadReplaceRules]);
+
+  const enabledReplaceRuleCount = replaceRules.filter((rule) => rule.enabled).length;
 
   const databaseSummary =
     bootstrapStatus === 'ready'
@@ -149,6 +160,14 @@ export default function ProfileScreen() {
             trailing={THEME_MODE_LABELS[themeMode]}
             showDivider
             onPress={() => setSheet('appearance')}
+          />
+          <ListRow
+            icon={Filter}
+            title="替换净化"
+            subtitle="按规则去掉广告、水印与重复内容"
+            trailing={`${enabledReplaceRuleCount} 条`}
+            showDivider
+            onPress={() => router.push('/replace-rules')}
           />
           <ListRow
             icon={LibraryBig}
