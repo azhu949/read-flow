@@ -1,12 +1,13 @@
 import { Image } from 'expo-image';
-import { useRouter } from 'expo-router';
-import { BookOpen, ChevronLeft, Trash2 } from 'lucide-react-native';
-import { useEffect, useState } from 'react';
+import { useFocusEffect, useRouter } from 'expo-router';
+import { BookOpen, ChevronLeft, FileText, Trash2 } from 'lucide-react-native';
+import { useCallback, useState } from 'react';
 import { ActivityIndicator, Alert, Pressable, StyleSheet, View } from 'react-native';
 
 import { AppText } from '@/components/ui/AppText';
 import { Card } from '@/components/ui/Card';
 import { EmptyState } from '@/components/ui/EmptyState';
+import { IconButton } from '@/components/ui/IconButton';
 import { Screen } from '@/components/ui/Screen';
 import type { BookWithProgress } from '@/domain';
 import { deleteBook, loadBookshelf } from '@/services/bookshelf';
@@ -41,33 +42,24 @@ export default function LocalBooksScreen() {
   const router = useRouter();
   const [books, setBooks] = useState<BookWithProgress[] | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [refreshKey, setRefreshKey] = useState(0);
 
-  useEffect(() => {
-    let active = true;
+  const loadBooks = useCallback(async () => {
+    try {
+      const data = await loadBookshelf();
+      setBooks(data.books.filter((book) => book.format !== 'online'));
+      setError(null);
+    } catch (unknownError) {
+      setBooks([]);
+      setError(getErrorMessage(unknownError));
+    }
+  }, []);
 
-    loadBookshelf()
-      .then((data) => {
-        if (!active) {
-          return;
-        }
-
-        setBooks(data.books.filter((book) => book.format !== 'online'));
-        setError(null);
-      })
-      .catch((unknownError: unknown) => {
-        if (!active) {
-          return;
-        }
-
-        setBooks([]);
-        setError(getErrorMessage(unknownError));
-      });
-
-    return () => {
-      active = false;
-    };
-  }, [refreshKey]);
+  // 每次回到本页都重新读取：详情页的「重新分章」会改变章节数与字数
+  useFocusEffect(
+    useCallback(() => {
+      void loadBooks();
+    }, [loadBooks]),
+  );
 
   const handleRemove = (book: BookWithProgress) => {
     Alert.alert('删除本地书籍', `将删除「${book.title}」的目录、正文缓存与导入文件。`, [
@@ -77,7 +69,7 @@ export default function LocalBooksScreen() {
         style: 'destructive',
         onPress: () => {
           void deleteBook(book.id)
-            .then(() => setRefreshKey((key) => key + 1))
+            .then(() => loadBooks())
             .catch((unknownError: unknown) => {
               Alert.alert('删除失败', getErrorMessage(unknownError));
             });
@@ -89,18 +81,19 @@ export default function LocalBooksScreen() {
   return (
     <Screen scroll>
       <View style={[styles.header, { marginTop: theme.spacing.sm }]}>
-        <Pressable
-          onPress={() => router.back()}
-          hitSlop={10}
-          accessibilityRole="button"
-          accessibilityLabel="返回"
-        >
-          <ChevronLeft size={24} color={theme.colors.accent} strokeWidth={2} />
-        </Pressable>
+        <IconButton icon={ChevronLeft} label="返回" onPress={() => router.back()} />
 
         <AppText variant="title3" style={{ marginLeft: theme.spacing.xs }}>
           本地书籍
         </AppText>
+
+        <View style={styles.headerSpacer} />
+
+        <IconButton
+          icon={FileText}
+          label="TXT 目录规则"
+          onPress={() => router.push('/txt-toc-rules')}
+        />
       </View>
 
       {books === null ? (
@@ -188,6 +181,9 @@ const styles = StyleSheet.create({
   header: {
     flexDirection: 'row',
     alignItems: 'center',
+  },
+  headerSpacer: {
+    flex: 1,
   },
   centered: {
     paddingVertical: 48,

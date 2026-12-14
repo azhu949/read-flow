@@ -47,6 +47,7 @@ import {
   type BookshelfSortKey,
   type BookshelfViewMode,
 } from '@/stores/bookshelfStore';
+import { useTxtTocRulesStore } from '@/stores/txtTocRulesStore';
 import { useAppTheme } from '@/theme';
 import { getErrorMessage } from '@/utils/errors';
 
@@ -174,11 +175,16 @@ export default function BookshelfScreen() {
 
         message = `《${imported.title}》${imported.author ? ` · ${imported.author}` : ''}\n${imported.chapterCount} 章 · ${imported.characterCount} 字 · EPUB`;
       } else {
-        const imported = await importTxtFile({
-          uri: asset.uri,
-          name: asset.name,
-          size: asset.size,
-        });
+        await useTxtTocRulesStore.getState().load();
+
+        const imported = await importTxtFile(
+          {
+            uri: asset.uri,
+            name: asset.name,
+            size: asset.size,
+          },
+          { rules: useTxtTocRulesStore.getState().rules },
+        );
 
         message = `《${imported.title}》\n${imported.chapterCount} 章 · ${imported.characterCount} 字 · ${imported.encoding}`;
       }

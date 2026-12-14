@@ -5,6 +5,7 @@ import {
   CircleUserRound,
   Database,
   Download,
+  FileText,
   Filter,
   HardDrive,
   Layers,
@@ -31,6 +32,7 @@ import {
   useReaderSettingsStore,
 } from '@/stores/readerSettingsStore';
 import { useReplaceRulesStore } from '@/stores/replaceRulesStore';
+import { useTxtTocRulesStore } from '@/stores/txtTocRulesStore';
 import {
   THEME_MODE_LABELS,
   THEME_MODE_ORDER,
@@ -81,10 +83,29 @@ export default function ProfileScreen() {
   const loadReplaceRules = useReplaceRulesStore((state) => state.load);
 
   useEffect(() => {
+    // 与 TXT 目录规则一致：数据库就绪后再读，避免读取失败被当成「没有规则」
+    if (bootstrapStatus !== 'ready') {
+      return;
+    }
+
     void loadReplaceRules();
-  }, [loadReplaceRules]);
+  }, [bootstrapStatus, loadReplaceRules]);
 
   const enabledReplaceRuleCount = replaceRules.filter((rule) => rule.enabled).length;
+
+  const txtTocRules = useTxtTocRulesStore((state) => state.rules);
+  const loadTxtTocRules = useTxtTocRulesStore((state) => state.load);
+
+  useEffect(() => {
+    // 数据库就绪后再读，避免首次读取失败被当成「没有规则」而回退内置规则
+    if (bootstrapStatus !== 'ready') {
+      return;
+    }
+
+    void loadTxtTocRules();
+  }, [bootstrapStatus, loadTxtTocRules]);
+
+  const enabledTxtTocRuleCount = txtTocRules.filter((rule) => rule.enabled).length;
 
   const databaseSummary =
     bootstrapStatus === 'ready'
@@ -168,6 +189,14 @@ export default function ProfileScreen() {
             trailing={`${enabledReplaceRuleCount} 条`}
             showDivider
             onPress={() => router.push('/replace-rules')}
+          />
+          <ListRow
+            icon={FileText}
+            title="TXT 目录规则"
+            subtitle="导入 TXT 时的分章正则"
+            trailing={`${enabledTxtTocRuleCount} 条`}
+            showDivider
+            onPress={() => router.push('/txt-toc-rules')}
           />
           <ListRow
             icon={LibraryBig}

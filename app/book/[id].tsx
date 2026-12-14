@@ -4,6 +4,7 @@ import {
   ChevronLeft,
   CircleDot,
   Download,
+  FileText,
   Heart,
   Pencil,
   RefreshCw,
@@ -41,7 +42,9 @@ import {
   updateBookInfo,
 } from '@/services/bookshelf';
 import { refreshOnlineBook } from '@/services/onlineBook';
+import { rebuildTxtChapters } from '@/services/txtImport';
 import { useAppStore } from '@/stores/appStore';
+import { useTxtTocRulesStore } from '@/stores/txtTocRulesStore';
 import { useAppTheme } from '@/theme';
 import { getErrorMessage } from '@/utils/errors';
 import { formatCount, formatPercent, formatRelativeTime } from '@/utils/format';
@@ -94,6 +97,7 @@ export default function BookDetailScreen() {
   const [editOpen, setEditOpen] = useState(false);
   const [saving, setSaving] = useState(false);
   const [updateBusy, setUpdateBusy] = useState(false);
+  const [rebuildBusy, setRebuildBusy] = useState(false);
   const [deleteBusy, setDeleteBusy] = useState(false);
   /** 删除成功后不再重新读取已不存在的书籍 */
   const removedRef = useRef(false);
@@ -180,6 +184,59 @@ export default function BookDetailScreen() {
       Alert.alert('检查更新失败', getErrorMessage(updateError));
     } finally {
       setUpdateBusy(false);
+    }
+  };
+
+  const handleRebuildChapters = () => {
+    if (!book || rebuildBusy || book.format !== 'txt') {
+      return;
+    }
+
+    Alert.alert(
+      '重新分章',
+      `将按当前 TXT 目录规则重建《${book.title}》的目录。\n\n本书正文缓存会被清空；阅读进度按章节序号近似保留，新目录更短时回到第一章；原有划线会从正文隐藏，数据仍保留在划线列表里。`,
+      [
+        { text: '取消', style: 'cancel' },
+        {
+          text: '重新分章',
+          style: 'destructive',
+          onPress: () => {
+            void runRebuildChapters();
+          },
+        },
+      ],
+    );
+  };
+
+  const runRebuildChapters = async () => {
+    if (!book) {
+      return;
+    }
+
+    setRebuildBusy(true);
+
+    try {
+      await useTxtTocRulesStore.getState().load();
+
+      const result = await rebuildTxtChapters(bookId, {
+        rules: useTxtTocRulesStore.getState().rules,
+      });
+
+      await reload();
+
+      Alert.alert(
+        '重新分章完成',
+        [
+          `共 ${result.chapterCount} 章 · ${result.characterCount} 字 · ${result.encoding}。`,
+          result.resumeChapter > 0 ? `阅读进度保留在第 ${result.resumeChapter} 章。` : '',
+        ]
+          .filter((line) => line.length > 0)
+          .join('\n'),
+      );
+    } catch (rebuildError) {
+      Alert.alert('重新分章失败', getErrorMessage(rebuildError));
+    } finally {
+      setRebuildBusy(false);
     }
   };
 
@@ -482,6 +539,17 @@ export default function BookDetailScreen() {
                   showDivider
                 />
               </>
+            ) : null}
+
+            {book.format === 'txt' ? (
+              <ListRow
+                icon={FileText}
+                title={rebuildBusy ? '正在重新分章' : '重新分章'}
+                subtitle="按 TXT 目录规则重建目录，会清空本书正文缓存"
+                trailing={rebuildBusy ? '处理中' : undefined}
+                onPress={rebuildBusy ? undefined : handleRebuildChapters}
+                showDivider
+              />
             ) : null}
 
             <ListRow
