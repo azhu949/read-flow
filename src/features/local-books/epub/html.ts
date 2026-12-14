@@ -5,6 +5,8 @@
  * 把段落级标签转换成换行，并解码常见 HTML 实体。
  */
 
+import { markInlineTags } from '@/features/reader/utils/tagMarks';
+
 const NAMED_ENTITIES: Record<string, string> = {
   amp: '&',
   lt: '<',
@@ -73,6 +75,14 @@ export function htmlToText(html: string): string {
     .replace(/ *\n */g, '\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
+}
+
+/**
+ * 与 htmlToText 相同，但把内联标签（i/em/b/strong…）转换成不可见标记，
+ * 供阅读页按「高亮标签规则」着色；标记字符不会进入渲染文本。
+ */
+export function htmlToTextWithTagMarks(html: string): string {
+  return htmlToText(markInlineTags(html));
 }
 
 /** 从 HTML 中提取章节标题：优先 h1，其次 h2/h3，最后 title 标签 */

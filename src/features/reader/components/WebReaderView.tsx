@@ -73,6 +73,14 @@ export interface ReaderHighlightMark {
   color: ReaderHighlightColor;
 }
 
+/** 交给 Web 绘制的正文标签高亮，颜色为 css 颜色（rgba） */
+export interface ReaderTagMark {
+  block: number;
+  start: number;
+  end: number;
+  color: string;
+}
+
 /** 选区按段拆出的片段，用于按段保存划线 */
 export interface ReaderSelectionPart {
   block: number;
@@ -134,6 +142,8 @@ export interface WebReaderHandle {
   clearSearch: () => void;
   /** 下发本章划线，重新排版或换章后再次调用即可恢复 */
   setHighlights: (items: readonly ReaderHighlightMark[]) => void;
+  /** 下发本章正文标签高亮，重新排版或换章后再次调用即可恢复 */
+  setTagHighlights: (items: readonly ReaderTagMark[]) => void;
   /** 收起当前选区 */
   clearSelection: () => void;
 }
@@ -171,6 +181,8 @@ interface WebReaderViewProps {
   onToggleChrome: () => void;
   onOpenReview: (url: string) => void;
   onReady?: () => void;
+  /** 正文标签高亮，按当前高亮标签规则算出 */
+  tagMarks?: readonly ReaderTagMark[];
 }
 
 function toScriptArgument(value: unknown): string {
@@ -204,6 +216,7 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
     onToggleChrome,
     onOpenReview,
     onReady,
+    tagMarks = [],
   }: WebReaderViewProps,
   ref,
 ) {
@@ -313,6 +326,27 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
     inject(`window.__reader.setHighlights(${toScriptArgument(highlightsRef.current)}); true;`);
   }, [inject]);
 
+  // 正文标签高亮同样在正文重建后需要重发
+  const tagMarksRef = useRef<ReaderTagMark[]>([]);
+
+  const sendTagMarks = useCallback(() => {
+    if (!readyRef.current) {
+      return;
+    }
+
+    inject(`window.__reader.setTagHighlights(${toScriptArgument(tagMarksRef.current)}); true;`);
+  }, [inject]);
+
+  useEffect(() => {
+    tagMarksRef.current = tagMarks.map((item) => ({
+      block: item.block,
+      start: item.start,
+      end: item.end,
+      color: item.color,
+    }));
+    sendTagMarks();
+  }, [sendTagMarks, tagMarks]);
+
   useImperativeHandle(
     ref,
     () => ({
@@ -420,6 +454,15 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
         }));
         sendHighlights();
       },
+      setTagHighlights: (items: readonly ReaderTagMark[]) => {
+        tagMarksRef.current = items.map((item) => ({
+          block: item.block,
+          start: item.start,
+          end: item.end,
+          color: item.color,
+        }));
+        sendTagMarks();
+      },
       clearSelection: () => {
         if (!readyRef.current) {
           return;
@@ -428,7 +471,7 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
         inject('window.__reader.clearSelection(); true;');
       },
     }),
-    [inject, sendHighlights],
+    [inject, sendHighlights, sendTagMarks],
   );
 
   const sendContent = useCallback(
@@ -523,8 +566,9 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
       }
 
       if (type === 'ready') {
-        // 正文注入会重建 DOM 并清空 Web 端状态，重新下发本章划线
+        // 正文注入会重建 DOM 并清空 Web 端状态，重新下发本章划线与标签高亮
         sendHighlights();
+        sendTagMarks();
         sendCustomFont();
         onReady?.();
         return;
@@ -643,6 +687,7 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
       sendContent,
       sendCustomFont,
       sendHighlights,
+      sendTagMarks,
     ],
   );
 

@@ -460,12 +460,17 @@ body {
     blue: 'rgba(96, 156, 232, 0.26)'
   };
   var SELECTION_COLOR = 'rgba(64, 140, 224, 0.20)';
-  var MARK_LINE_LIMIT = 400;
+  var MARK_LINE_LIMIT = 600;
+  /** 标签底色单独计数，避免标签多时把划线的绘制额度占满 */
+  var TAG_LINE_LIMIT = 400;
+  var tagLineCount = 0;
   var WORD_MAX_LENGTH = 80;
   var LONG_PRESS_MS = 420;
   var CJK_BOUNDARY = '，。！？；：、“”‘’（）《》〈〉【】『』「」…—·';
 
   var highlightState = { items: [] };
+  /** 正文内联标签的高亮区间，由 RN 按规则计算后下发 */
+  var tagMarkState = { items: [] };
   var CUSTOM_FONT_FAMILY = 'ReadFlowCustomFont';
   var customFontData = null;
   var customFontFace = null;
@@ -1437,6 +1442,29 @@ body {
     return true;
   }
 
+  /** 标签底色单独计数，避免占满划线的绘制额度 */
+  function appendTagLine(rect, color) {
+    if (!rect || rect.height < 1 || rect.width < 1) {
+      return false;
+    }
+
+    if (tagLineCount >= TAG_LINE_LIMIT) {
+      return false;
+    }
+
+    var line = document.createElement('div');
+    line.className = 'mark-line';
+    line.style.left = Math.round(rect.left) + 'px';
+    line.style.top = Math.round(rect.top) + 'px';
+    line.style.width = Math.ceil(rect.width) + 'px';
+    line.style.height = Math.ceil(rect.height) + 'px';
+    line.style.backgroundColor = color;
+    lineLayer.appendChild(line);
+    tagLineCount += 1;
+
+    return true;
+  }
+
   function createHandle(which) {
     var handle = document.createElement('div');
     handle.className = 'sel-handle';
@@ -1500,6 +1528,27 @@ body {
     }
 
     lineLayer.innerHTML = '';
+    tagLineCount = 0;
+
+    // 标签高亮先画，作为底色；划线与选区随后叠加在上面
+    var tagItems = tagMarkState.items;
+
+    for (var tagIndex = 0; tagIndex < tagItems.length; tagIndex++) {
+      var tagItem = tagItems[tagIndex];
+      var tagNode = tagItem ? textNodeOf(tagItem.block) : null;
+
+      if (!tagNode) {
+        continue;
+      }
+
+      var tagRects = rectsOfRange(tagNode, tagItem.start, tagItem.end);
+
+      for (var tagRectIndex = 0; tagRectIndex < tagRects.length; tagRectIndex++) {
+        if (!appendTagLine(tagRects[tagRectIndex], tagItem.color)) {
+          break;
+        }
+      }
+    }
 
     var items = highlightState.items;
 
@@ -2558,6 +2607,33 @@ body {
       }
 
       highlightState.items = list;
+      redrawMarks();
+    },
+    /**
+     * 下发正文标签高亮。颜色由 RN 侧按规则算好（rgba），
+     * 与划线共用 #mark-lines 图层，重排版后由 RN 再次下发恢复。
+     */
+    setTagHighlights: function (items) {
+      var list = [];
+
+      if (items && items.length) {
+        for (var i = 0; i < items.length; i++) {
+          var item = items[i];
+
+          if (!item || typeof item.block !== 'number' || typeof item.color !== 'string') {
+            continue;
+          }
+
+          list.push({
+            block: item.block,
+            start: Math.max(0, item.start || 0),
+            end: Math.max(0, item.end || 0),
+            color: item.color
+          });
+        }
+      }
+
+      tagMarkState.items = list;
       redrawMarks();
     },
     /** 收起当前选区，不改变已保存的划线 */

@@ -1,5 +1,6 @@
 import { getDatabase } from '@/database';
 import { parseStoredEpubContent } from '@/features/local-books/epub/storage';
+import { stripTagMarks } from '@/features/reader/utils/tagMarks';
 import { AppError, toAppError } from '@/utils/errors';
 
 /**
@@ -82,9 +83,10 @@ export async function searchCachedChapterContents(
 
     for (const row of rows) {
       // EPUB 结构化章节在库里是 JSON，先还原成纯文本，否则会把 JSON 当正文命中。
+      // 内联标签标记只服务于阅读页着色，搜索前要剥离；
       // 段评/本章说占位符不属于正文，去掉后再匹配与截取。
       const stored = parseStoredEpubContent(row.content);
-      const text = (stored ? stored.plainText : row.content)
+      const text = stripTagMarks(stored ? stored.plainText : row.content)
         .replace(BUBBLE_MARKER, ' ')
         .replace(/\s+/g, ' ');
       const haystack = text.toLowerCase();

@@ -6,6 +6,7 @@ import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import {
   ArrowLeftRight,
+  BookOpen,
   Bookmark as BookmarkIcon,
   ChevronLeft,
   ChevronRight,
@@ -41,6 +42,7 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { ActionSheet } from '@/components/ui/ActionSheet';
 import { AppText } from '@/components/ui/AppText';
 import { ReviewSheet } from '@/components/ui/ReviewSheet';
 import { SegmentedControl } from '@/components/ui/SegmentedControl';
@@ -60,6 +62,7 @@ import {
   type ReaderLayoutInfo,
   type ReaderSearchInfo,
   type ReaderSelectionInfo,
+  type ReaderTagMark,
   type WebPageTurnMode,
   type WebReaderHandle,
   type WebScrollInfo,
@@ -69,9 +72,11 @@ import {
   formatChapterContent,
   type FormattedChapterText,
 } from '@/features/reader/utils/formatChapter';
+import { matchTagRule, toMarkColor } from '@/features/reader/utils/tagMarks';
 import { computeTocScrollRuler } from '@/features/reader/utils/tocScrollRuler';
 import { addChapterBookmark, loadBookmarks, removeBookmark } from '@/services/bookmarks';
 import { setBookFavorite } from '@/services/bookshelf';
+import { buildDictQueryUrl, type DictRule } from '@/services/dictRules';
 import {
   clearOnlineBookContent,
   cacheOnlineBookContent,
@@ -103,6 +108,8 @@ import {
   type AutoReadMode,
   type SpeechEngine,
 } from '@/stores/readerSettingsStore';
+import { useDictRulesStore } from '@/stores/dictRulesStore';
+import { useHighlightTagRulesStore } from '@/stores/highlightTagRulesStore';
 import { useReplaceRulesStore } from '@/stores/replaceRulesStore';
 import {
   getReaderFontStack,
@@ -244,6 +251,10 @@ export default function ReaderScreen() {
   const replaceDisabledMap = useReplaceRulesStore((state) => state.disabledByBook);
   const loadReplaceRules = useReplaceRulesStore((state) => state.load);
   const setReplaceRuleDisabled = useReplaceRulesStore((state) => state.setRuleDisabledForBook);
+  const highlightTagRules = useHighlightTagRulesStore((state) => state.rules);
+  const loadHighlightTagRules = useHighlightTagRulesStore((state) => state.load);
+  const dictRules = useDictRulesStore((state) => state.rules);
+  const loadDictRules = useDictRulesStore((state) => state.load);
 
   const activeFont = customFonts.find((font) => font.id === fontFamily) ?? null;
   const customFontUri = activeFont?.uri ?? '';
@@ -304,6 +315,21 @@ export default function ReaderScreen() {
     void loadReplaceRules();
   }, [loadReplaceRules]);
 
+  // 高亮标签规则与词典同样一次读入内存
+  useEffect(() => {
+    void loadHighlightTagRules();
+  }, [loadHighlightTagRules]);
+
+  useEffect(() => {
+    void loadDictRules();
+  }, [loadDictRules]);
+
+  const enabledDictRules = useMemo(() => dictRules.filter((rule) => rule.enabled), [dictRules]);
+  const dictOptions = useMemo(
+    () => enabledDictRules.map((rule) => ({ value: rule.id, label: rule.name || rule.urlRule })),
+    [enabledDictRules],
+  );
+
   const [catalogOpen, setCatalogOpen] = useState(false);
   const [catalogTab, setCatalogTab] = useState<'catalog' | 'bookmarks' | 'highlights'>('catalog');
   /** 目录面板右上角「更多」菜单：缓存全部、更新目录、清除缓存 */
@@ -354,6 +380,9 @@ export default function ReaderScreen() {
   const [bookSearching, setBookSearching] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
   const [selection, setSelection] = useState<ReaderSelectionInfo | null>(null);
+  /** 多词典时弹出的选择面板 */
+  const [dictSheetOpen, setDictSheetOpen] = useState(false);
+  const [dictKeyword, setDictKeyword] = useState('');
   const [highlightState, setHighlightState] = useState<{
     chapterId: string;
     items: ChapterHighlight[];
@@ -762,6 +791,41 @@ export default function ReaderScreen() {
   const displayFormatted = replaced?.formatted ?? formatted;
   const replaceHits = replaced?.hits ?? [];
   const replaceTotalHits = replaced?.totalHits ?? 0;
+
+  /**
+   * 正文标签高亮：按启用规则匹配 block 上的标签区间。
+   * 替换改写过的段落已丢弃原区间，这里不会再画错位置。
+   */
+  const tagMarks = useMemo<ReaderTagMark[]>(() => {
+    if (!displayFormatted) {
+      return [];
+    }
+
+    const activeRules = highlightTagRules.filter((rule) => rule.enabled);
+
+    if (activeRules.length === 0) {
+      return [];
+    }
+
+    const marks: ReaderTagMark[] = [];
+
+    displayFormatted.blocks.forEach((block, blockIndex) => {
+      block.tagMarks?.forEach((mark) => {
+        const rule = activeRules.find((item) => matchTagRule(mark.tag, item.tag));
+
+        if (rule) {
+          marks.push({
+            block: blockIndex,
+            start: mark.start,
+            end: mark.end,
+            color: toMarkColor(rule.color),
+          });
+        }
+      });
+    });
+
+    return marks;
+  }, [displayFormatted, highlightTagRules]);
 
   const disabledReplaceRules = useMemo(() => {
     const ids = new Set(replaceDisabledIds ?? []);
@@ -1619,6 +1683,42 @@ export default function ReaderScreen() {
     setSelection(null);
   }, [selection]);
 
+  const runDictQuery = useCallback(
+    (rule: DictRule, keyword: string) => {
+      const url = buildDictQueryUrl(rule.urlRule, keyword);
+
+      if (!url) {
+        return;
+      }
+
+      webReaderRef.current?.clearSelection();
+      setSelection(null);
+      setDictSheetOpen(false);
+      router.push({
+        pathname: '/dict-query',
+        params: { url, title: rule.name || '词典', keyword },
+      });
+    },
+    [router],
+  );
+
+  const handleDictSelection = useCallback(() => {
+    const keyword = selection?.text.trim() ?? '';
+    const first = enabledDictRules[0];
+
+    if (!keyword || !first) {
+      return;
+    }
+
+    if (enabledDictRules.length === 1) {
+      runDictQuery(first, keyword);
+      return;
+    }
+
+    setDictKeyword(keyword);
+    setDictSheetOpen(true);
+  }, [enabledDictRules, runDictQuery, selection]);
+
   const handleHighlightSelection = useCallback(async () => {
     const target = selection;
 
@@ -2302,6 +2402,7 @@ export default function ReaderScreen() {
               palette={palette}
               mode={readerMode}
               ttsColor={ttsColor}
+              tagMarks={tagMarks}
               onLayoutInfo={handleWebLayout}
               onScrollInfo={handleWebScroll}
               onSearchResult={handleWebSearch}
@@ -2481,6 +2582,19 @@ export default function ReaderScreen() {
               </Pressable>
             )}
 
+            {enabledDictRules.length > 0 ? (
+              <Pressable
+                onPress={handleDictSelection}
+                hitSlop={6}
+                style={styles.selectionAction}
+                accessibilityRole="button"
+                accessibilityLabel="用词典查询选中文字"
+              >
+                <BookOpen size={18} color={palette.text} strokeWidth={2} />
+                <AppText style={{ color: palette.text, fontSize: 12 }}>词典</AppText>
+              </Pressable>
+            ) : null}
+
             <Pressable
               onPress={() => {
                 webReaderRef.current?.clearSelection();
@@ -2497,6 +2611,22 @@ export default function ReaderScreen() {
           </View>
         </View>
       ) : null}
+
+      <ActionSheet<string>
+        visible={dictSheetOpen}
+        title="选择词典"
+        options={dictOptions}
+        onSelect={(id) => {
+          const rule = enabledDictRules.find((item) => item.id === id);
+
+          if (rule) {
+            runDictQuery(rule, dictKeyword);
+          } else {
+            setDictSheetOpen(false);
+          }
+        }}
+        onClose={() => setDictSheetOpen(false)}
+      />
 
       <ReviewSheet url={reviewUrl} onClose={() => setReviewUrl(null)} />
 

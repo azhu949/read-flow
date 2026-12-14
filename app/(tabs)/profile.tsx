@@ -8,6 +8,7 @@ import {
   FileText,
   Filter,
   HardDrive,
+  Highlighter,
   Layers,
   LibraryBig,
   MoonStar,
@@ -31,6 +32,8 @@ import {
   READER_THEME_ORDER,
   useReaderSettingsStore,
 } from '@/stores/readerSettingsStore';
+import { useDictRulesStore } from '@/stores/dictRulesStore';
+import { useHighlightTagRulesStore } from '@/stores/highlightTagRulesStore';
 import { useReplaceRulesStore } from '@/stores/replaceRulesStore';
 import { useTxtTocRulesStore } from '@/stores/txtTocRulesStore';
 import {
@@ -106,6 +109,32 @@ export default function ProfileScreen() {
   }, [bootstrapStatus, loadTxtTocRules]);
 
   const enabledTxtTocRuleCount = txtTocRules.filter((rule) => rule.enabled).length;
+
+  const highlightTagRules = useHighlightTagRulesStore((state) => state.rules);
+  const loadHighlightTagRules = useHighlightTagRulesStore((state) => state.load);
+
+  useEffect(() => {
+    if (bootstrapStatus !== 'ready') {
+      return;
+    }
+
+    void loadHighlightTagRules();
+  }, [bootstrapStatus, loadHighlightTagRules]);
+
+  const enabledHighlightTagCount = highlightTagRules.filter((rule) => rule.enabled).length;
+
+  const dictRules = useDictRulesStore((state) => state.rules);
+  const loadDictRules = useDictRulesStore((state) => state.load);
+
+  useEffect(() => {
+    if (bootstrapStatus !== 'ready') {
+      return;
+    }
+
+    void loadDictRules();
+  }, [bootstrapStatus, loadDictRules]);
+
+  const enabledDictCount = dictRules.filter((rule) => rule.enabled).length;
 
   const databaseSummary =
     bootstrapStatus === 'ready'
@@ -197,6 +226,22 @@ export default function ProfileScreen() {
             trailing={`${enabledTxtTocRuleCount} 条`}
             showDivider
             onPress={() => router.push('/txt-toc-rules')}
+          />
+          <ListRow
+            icon={Highlighter}
+            title="高亮标签规则"
+            subtitle="按书源正文里的内联标签着色"
+            trailing={`${enabledHighlightTagCount} 条`}
+            showDivider
+            onPress={() => router.push('/highlight-tag-rules')}
+          />
+          <ListRow
+            icon={BookOpen}
+            title="词典规则"
+            subtitle="长按选词后用内置浏览器查询"
+            trailing={`${enabledDictCount} 个`}
+            showDivider
+            onPress={() => router.push('/dict-rules')}
           />
           <ListRow
             icon={LibraryBig}

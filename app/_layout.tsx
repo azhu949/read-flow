@@ -125,6 +125,9 @@ function RootNavigator() {
         <Stack.Screen name="source/edit/[id]" />
         <Stack.Screen name="replace-rules" />
         <Stack.Screen name="txt-toc-rules" />
+        <Stack.Screen name="highlight-tag-rules" />
+        <Stack.Screen name="dict-rules" />
+        <Stack.Screen name="dict-query" />
       </Stack>
     </NavigationThemeProvider>
   );

@@ -10,6 +10,7 @@
 import { base64Decode } from '@/engine/legado-js/encoding';
 import type { EpubContentKind } from '@/features/local-books/epub/content';
 import { parseStoredEpubContent } from '@/features/local-books/epub/storage';
+import { splitTagMarks, type TagMark } from './tagMarks';
 
 export interface ChapterBubble {
   /** 段评气泡，或章节末尾的本章说入口 */
@@ -30,6 +31,8 @@ export type ChapterBlockKind = EpubContentKind;
 export interface ChapterBlock {
   text: string;
   bubbles: ChapterBubble[];
+  /** 正文内联标签的字符区间，按高亮标签规则着色 */
+  tagMarks?: TagMark[];
   kind?: ChapterBlockKind;
   /** 标题级别 1-6 */
   headingLevel?: number;
@@ -126,6 +129,56 @@ function splitBubbles(line: string): ChapterBlock {
   };
 }
 
+/** 该行 offset 之前已被段评/本章说占位符占掉多少个字符 */
+function removedLengthBefore(line: string, offset: number): number {
+  // 与 splitBubbles 使用同一个匹配规则，避免把正文里的普通 {{...}} 当成占位符
+  BUBBLE_MARKER.lastIndex = 0;
+
+  let removed = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = BUBBLE_MARKER.exec(line))) {
+    if (match.index + match[0].length <= offset) {
+      removed += match[0].length;
+    } else {
+      break;
+    }
+  }
+
+  return removed;
+}
+
+/** 把整章的标签区间裁剪到一行，并换算成 block.text 的坐标 */
+function collectBlockMarks(
+  marks: readonly TagMark[],
+  lineStart: number,
+  line: string,
+  blockText: string,
+): TagMark[] {
+  const lineEnd = lineStart + line.length;
+  const result: TagMark[] = [];
+
+  for (const mark of marks) {
+    const start = Math.max(mark.start, lineStart);
+    const end = Math.min(mark.end, lineEnd);
+
+    if (end <= start) {
+      continue;
+    }
+
+    const startOffset = start - lineStart - removedLengthBefore(line, start - lineStart);
+    const endOffset = end - lineStart - removedLengthBefore(line, end - lineStart);
+    const cleanStart = Math.max(0, Math.min(blockText.length, startOffset));
+    const cleanEnd = Math.max(0, Math.min(blockText.length, endOffset));
+
+    if (cleanEnd > cleanStart) {
+      result.push({ start: cleanStart, end: cleanEnd, tag: mark.tag });
+    }
+  }
+
+  return result;
+}
+
 export function formatChapterContent(title: string, rawContent: string): FormattedChapterText {
   // EPUB 章节以结构化块存储，直接还原为渲染块
   const stored = parseStoredEpubContent(rawContent);
@@ -150,9 +203,16 @@ export function formatChapterContent(title: string, rawContent: string): Formatt
   }
 
   const normalized = rawContent.replace(/\r\n?/g, '\n').trim();
-  const lines = normalized.split('\n');
+  const parsed = splitTagMarks(normalized);
+  const lines = parsed.text.split('\n');
   const firstLine = lines[0]?.trim() ?? '';
-  const content = firstLine === title.trim() ? lines.slice(1).join('\n') : normalized;
+  const dropFirstLine = firstLine === title.trim();
+  const content = dropFirstLine ? lines.slice(1).join('\n') : parsed.text;
+  // 去掉与标题重复的首行后，标签区间整体前移
+  const shift = dropFirstLine ? (lines[0]?.length ?? 0) + 1 : 0;
+  const contentMarks = parsed.marks
+    .map((mark) => ({ start: mark.start - shift, end: mark.end - shift, tag: mark.tag }))
+    .filter((mark) => mark.end > 0 && mark.start < content.length);
 
   const plain = content.replace(BUBBLE_MARKER, '');
   const body = plain
@@ -162,10 +222,30 @@ export function formatChapterContent(title: string, rawContent: string): Formatt
     .map((line) => `${PARAGRAPH_INDENT}${line}`)
     .join('\n');
 
-  const blocks = content
-    .split(/\n+/)
-    .map((line) => splitBubbles(line.trim()))
-    .filter((block) => block.text.length > 0 || block.bubbles.length > 0);
+  const blocks: ChapterBlock[] = [];
+  let lineStart = 0;
+
+  for (const line of content.split('\n')) {
+    const lineOffset = lineStart;
+    lineStart += line.length + 1;
+
+    const trimmed = line.trim();
+
+    if (trimmed.length === 0) {
+      continue;
+    }
+
+    const leading = line.length - line.trimStart().length;
+    const block = splitBubbles(trimmed);
+
+    if (block.text.length === 0 && block.bubbles.length === 0) {
+      continue;
+    }
+
+    const tagMarks = collectBlockMarks(contentMarks, lineOffset + leading, trimmed, block.text);
+
+    blocks.push(tagMarks.length > 0 ? { ...block, tagMarks } : block);
+  }
 
   return { title, body, blocks };
 }

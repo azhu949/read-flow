@@ -7,6 +7,7 @@ import {
   type SourceBookDetail,
   type SourceChapter,
 } from '@/engine/source/legadoBook';
+import { stripTagMarks } from '@/features/reader/utils/tagMarks';
 import {
   createRuleRunner,
   flushSourceRuntime,
@@ -113,9 +114,12 @@ export async function loadSourceContent(
     const response = await requestSourceContent(chapterUrl, {
       headers: preview.runtime.config.header,
     });
-    const text = await parseContent(response.text, preview.runtime.config, response.url, {
-      runner: preview.runner,
-    });
+    // 正文里的内联标签标记只服务于阅读页着色，预览显示前要剥离
+    const text = stripTagMarks(
+      await parseContent(response.text, preview.runtime.config, response.url, {
+        runner: preview.runner,
+      }),
+    );
 
     await appendSourceDebugLog({
       sourceId,

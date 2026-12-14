@@ -1,4 +1,4 @@
-import { htmlToText } from '@/features/local-books/epub/html';
+import { htmlToTextWithTagMarks } from '@/features/local-books/epub/html';
 import { AppError } from '@/utils/errors';
 
 import { resolveRuleUrl } from '../network/url';
@@ -276,9 +276,10 @@ export async function parseContent(
   }
 
   // 先把段评气泡替换成占位符，再由 htmlToText 去掉其余标签，
-  // 否则气泡会随 <img> 一起被剥掉。
+  // 否则气泡会随 <img> 一起被剥掉。内联标签转成不可见标记，
+  // 阅读页据此按高亮标签规则给指定内容着色。
   const marked = extractBubbles(raw, baseUrl);
-  const text = marked.includes('<') ? htmlToText(marked) : marked;
+  const text = marked.includes('<') ? htmlToTextWithTagMarks(marked) : marked;
   const normalized = text
     .replace(/\r\n?/g, '\n')
     .replace(/\n{3,}/g, '\n\n')
