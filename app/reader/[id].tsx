@@ -582,9 +582,15 @@ export default function ReaderScreen() {
 
   const session = sessionState?.bookId === bookId ? sessionState.data : null;
   const sessionErrorMessage = sessionError?.bookId === bookId ? sessionError.message : null;
-  const loadErrorMessage = bookId ? sessionErrorMessage : '缺少书籍参数';
+  // 0 章书（例如旧版本转出来的空订阅源书籍）没有可读章节，
+  // 直接给出错误提示，否则正文分支永远停在加载指示器上。
+  const sessionChapterEmpty = session !== null && session.chapters.length === 0;
+  const loadErrorMessage = bookId
+    ? (sessionErrorMessage ??
+      (sessionChapterEmpty ? '这本书还没有章节，可能是订阅源没有解析到文章' : null))
+    : '缺少书籍参数';
   const status: AsyncStatus =
-    !bookId || sessionErrorMessage ? 'error' : session ? 'success' : 'loading';
+    !bookId || loadErrorMessage ? 'error' : session ? 'success' : 'loading';
 
   const currentChapter = session?.chapters[chapterIndex] ?? null;
   // 进入或切换章节时读取该章的划线

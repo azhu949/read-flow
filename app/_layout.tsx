@@ -128,6 +128,11 @@ function RootNavigator() {
         <Stack.Screen name="highlight-tag-rules" />
         <Stack.Screen name="dict-rules" />
         <Stack.Screen name="dict-query" />
+        <Stack.Screen name="rss" />
+        <Stack.Screen name="rss-sources" />
+        <Stack.Screen name="rss-source-edit" />
+        <Stack.Screen name="rss-favorites" />
+        <Stack.Screen name="rss-article" />
       </Stack>
     </NavigationThemeProvider>
   );

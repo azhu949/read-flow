@@ -10,7 +10,7 @@ import { z } from 'zod';
 export const bookStatusSchema = z.enum(['unread', 'reading', 'finished', 'abandoned']);
 export type BookStatus = z.infer<typeof bookStatusSchema>;
 
-export const bookFormatSchema = z.enum(['online', 'txt', 'epub']);
+export const bookFormatSchema = z.enum(['online', 'txt', 'epub', 'rss']);
 export type BookFormat = z.infer<typeof bookFormatSchema>;
 
 export const readerModeSchema = z.enum(['scroll', 'slide', 'simulation', 'cover']);

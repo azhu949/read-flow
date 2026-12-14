@@ -67,6 +67,7 @@ const FORMAT_LABELS: Record<Book['format'], string> = {
   online: '在线书源',
   txt: 'TXT',
   epub: 'EPUB',
+  rss: 'RSS 订阅',
 };
 
 interface BookOverviewState {

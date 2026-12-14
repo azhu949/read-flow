@@ -53,6 +53,10 @@ export interface BookRepository {
   getById(id: string): Promise<Book | null>;
   /** 按来源与详情页地址查找在线书籍，用于加入书架去重 */
   getByOrigin(sourceId: string, originUrl: string): Promise<Book | null>;
+  /** 按来源地址查 RSS 转书籍（sourceId 为空） */
+  getByOriginUrl(originUrl: string): Promise<Book | null>;
+  /** 订阅源地址变更后，把 RSS 转书籍的绑定迁到新地址，返回更新条数 */
+  renameRssOriginUrl(oldOriginUrl: string, nextOriginUrl: string): Promise<number>;
   save(book: Book): Promise<void>;
   /** 目录同步后更新章节数量与最新章节，不整条读改写 */
   updateCatalogInfo(bookId: string, info: BookCatalogInfo): Promise<void>;

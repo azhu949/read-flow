@@ -20,6 +20,13 @@ export interface SourceRequestOptions {
    * 与 Legado 的 OkHttp 行为一致，4xx/5xx 仍把响应体交给脚本判断。
    */
   throwOnHttpError?: boolean;
+  /**
+   * 响应体字节上限。
+   *
+   * 导入规则文件这类场景不需要超大响应：先看 content-length，超限直接拒绝；
+   * 没有 content-length 时在读取字节后再检查一次。
+   */
+  maxBytes?: number;
 }
 
 export interface SourceResponse {
@@ -73,7 +80,26 @@ export async function requestText(
       throw new AppError('NETWORK_ERROR', `请求失败：HTTP ${response.status}`);
     }
 
+    if (options.maxBytes) {
+      const declared = Number(response.headers.get('content-length') ?? '');
+
+      if (Number.isFinite(declared) && declared > options.maxBytes) {
+        throw new AppError(
+          'NETWORK_ERROR',
+          `返回内容过大（超过 ${Math.round(options.maxBytes / 1024)}KB）`,
+        );
+      }
+    }
+
     const buffer = await response.arrayBuffer();
+
+    if (options.maxBytes && buffer.byteLength > options.maxBytes) {
+      throw new AppError(
+        'NETWORK_ERROR',
+        `返回内容过大（超过 ${Math.round(options.maxBytes / 1024)}KB）`,
+      );
+    }
+
     const decoded = decodeTextFile(new Uint8Array(buffer));
     const setCookieHeader = response.headers.get('set-cookie');
 

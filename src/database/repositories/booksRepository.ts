@@ -125,6 +125,26 @@ export function createBookRepository(db: SqlDatabase): BookRepository {
       return row ? mapBookRow(row) : null;
     },
 
+    async getByOriginUrl(originUrl: string): Promise<Book | null> {
+      const row = await db.getFirstAsync<BookRow>(
+        `SELECT ${BOOK_COLUMNS_ALIASED} FROM books b
+         WHERE b.origin_url = ? AND b.format = 'rss'
+         LIMIT 1`,
+        [originUrl],
+      );
+
+      return row ? mapBookRow(row) : null;
+    },
+
+    async renameRssOriginUrl(oldOriginUrl: string, nextOriginUrl: string): Promise<number> {
+      const result = await db.runAsync(
+        "UPDATE books SET origin_url = ?, updated_at = ? WHERE origin_url = ? AND format = 'rss'",
+        [nextOriginUrl, Date.now(), oldOriginUrl],
+      );
+
+      return result.changes;
+    },
+
     async save(book: Book): Promise<void> {
       await db.runAsync(
         `INSERT INTO books (

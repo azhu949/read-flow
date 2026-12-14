@@ -1,6 +1,8 @@
 import { createRepositories, getDatabase, type Repositories } from '@/database';
 import type { Book, Bookmark, Chapter, ReadingProgress } from '@/domain';
 import { fetchOnlineChapter } from '@/services/onlineBook';
+import { resolveRssChapterBody } from '@/services/rss';
+import { findRssSourceByUrl } from '@/services/rssSources';
 import { AppError, getErrorMessage, toAppError } from '@/utils/errors';
 
 /**
@@ -81,6 +83,32 @@ export async function loadChapterContent(input: LoadChapterInput): Promise<strin
 
     if (cached !== null && !input.forceRefresh) {
       return cached;
+    }
+
+    // RSS 转书籍没有书源，正文按订阅源的 ruleContent 或 feed 条目抓取
+    if (input.book.format === 'rss') {
+      const source = await findRssSourceByUrl(input.book.originUrl ?? '');
+
+      if (!source || !input.chapter.url) {
+        return cached;
+      }
+
+      const result = await resolveRssChapterBody(source, input.chapter.url);
+
+      if (!result.text) {
+        return cached;
+      }
+
+      // 摘要只用于当前显示：不写入章节缓存，也不覆盖已经缓存的全文
+      if (result.kind === 'summary') {
+        return cached ?? result.text;
+      }
+
+      await withRepositories((repositories) =>
+        repositories.chapters.saveContent(input.chapter.id, result.text),
+      );
+
+      return result.text;
     }
 
     if (input.book.format !== 'online' || !input.book.sourceId || !input.chapter.url) {

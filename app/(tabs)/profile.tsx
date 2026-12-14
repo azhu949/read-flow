@@ -13,6 +13,7 @@ import {
   LibraryBig,
   MoonStar,
   Palette,
+  Rss,
   Type,
 } from 'lucide-react-native';
 import { useEffect, useState } from 'react';
@@ -35,6 +36,7 @@ import {
 import { useDictRulesStore } from '@/stores/dictRulesStore';
 import { useHighlightTagRulesStore } from '@/stores/highlightTagRulesStore';
 import { useReplaceRulesStore } from '@/stores/replaceRulesStore';
+import { useRssSourcesStore } from '@/stores/rssSourcesStore';
 import { useTxtTocRulesStore } from '@/stores/txtTocRulesStore';
 import {
   THEME_MODE_LABELS,
@@ -135,6 +137,19 @@ export default function ProfileScreen() {
   }, [bootstrapStatus, loadDictRules]);
 
   const enabledDictCount = dictRules.filter((rule) => rule.enabled).length;
+
+  const rssSources = useRssSourcesStore((state) => state.sources);
+  const loadRssSources = useRssSourcesStore((state) => state.load);
+
+  useEffect(() => {
+    if (bootstrapStatus !== 'ready') {
+      return;
+    }
+
+    void loadRssSources();
+  }, [bootstrapStatus, loadRssSources]);
+
+  const enabledRssSourceCount = rssSources.filter((source) => source.enabled).length;
 
   const databaseSummary =
     bootstrapStatus === 'ready'
@@ -242,6 +257,14 @@ export default function ProfileScreen() {
             trailing={`${enabledDictCount} 个`}
             showDivider
             onPress={() => router.push('/dict-rules')}
+          />
+          <ListRow
+            icon={Rss}
+            title="RSS 订阅"
+            subtitle="订阅源管理、文章阅读、收藏与转书籍"
+            trailing={`${enabledRssSourceCount} 个`}
+            showDivider
+            onPress={() => router.push('/rss')}
           />
           <ListRow
             icon={LibraryBig}

@@ -46,7 +46,7 @@ export default function LocalBooksScreen() {
   const loadBooks = useCallback(async () => {
     try {
       const data = await loadBookshelf();
-      setBooks(data.books.filter((book) => book.format !== 'online'));
+      setBooks(data.books.filter((book) => book.format === 'txt' || book.format === 'epub'));
       setError(null);
     } catch (unknownError) {
       setBooks([]);
