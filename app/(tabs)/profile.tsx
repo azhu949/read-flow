@@ -323,8 +323,8 @@ export default function ProfileScreen() {
           <ListRow
             icon={HardDrive}
             title="数据备份与恢复"
-            subtitle="将在后续阶段提供"
-            onPress={() => Alert.alert('数据备份', '备份与恢复功能将在第七阶段提供。')}
+            subtitle="本地备份、WebDAV、导入安卓备份"
+            onPress={() => router.push('/backup')}
           />
         </Card>
       </View>

@@ -42,7 +42,7 @@ function readText(value: unknown, limit: number): string {
 }
 
 /** 正文超限时截断而不是整条收藏失败；空正文统一为 null */
-function normalizeFavoriteBody(value: unknown): string | null {
+export function normalizeFavoriteBody(value: unknown): string | null {
   if (typeof value !== 'string') {
     return null;
   }
@@ -402,4 +402,18 @@ export async function markRssArticleRead(link: string): Promise<void> {
   } catch {
     // 已读标记只是展示状态，失败不影响阅读
   }
+}
+
+/**
+ * 备份恢复时整体替换收藏与正文。
+ *
+ * 与收藏/取消共用写队列与落盘逻辑，恢复后模块缓存与数据库保持一致，
+ * 不需要重启应用才能看到新的收藏列表。
+ */
+export async function replaceRssFavorites(favorites: readonly RssFavoriteArticle[]): Promise<void> {
+  await enqueueWrite(async () => {
+    await saveRssFavorites(
+      favorites.slice(0, RSS_FAVORITE_LIMIT).map((favorite) => ({ ...favorite })),
+    );
+  });
 }

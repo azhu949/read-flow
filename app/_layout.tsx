@@ -133,6 +133,8 @@ function RootNavigator() {
         <Stack.Screen name="rss-source-edit" />
         <Stack.Screen name="rss-favorites" />
         <Stack.Screen name="rss-article" />
+        <Stack.Screen name="backup" />
+        <Stack.Screen name="webdav" />
       </Stack>
     </NavigationThemeProvider>
   );

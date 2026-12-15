@@ -109,7 +109,10 @@ export async function loadTxtTocRules(): Promise<TxtTocRule[]> {
   }
 }
 
-export async function saveTxtTocRules(rules: readonly TxtTocRule[]): Promise<void> {
+export async function saveTxtTocRules(
+  rules: readonly TxtTocRule[],
+  options?: { throwOnError?: boolean },
+): Promise<void> {
   try {
     const db = await getDatabase();
     const repositories = createRepositories(db);
@@ -127,7 +130,10 @@ export async function saveTxtTocRules(rules: readonly TxtTocRule[]): Promise<voi
         })),
       ),
     );
-  } catch {
+  } catch (error) {
+    if (options?.throwOnError) {
+      throw error;
+    }
     // 保存失败不影响本次导入，下次修改会再次尝试
   }
 }

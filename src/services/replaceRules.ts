@@ -386,7 +386,10 @@ export async function loadReplaceRules(): Promise<ReplaceRule[]> {
   }
 }
 
-export async function saveReplaceRules(rules: readonly ReplaceRule[]): Promise<void> {
+export async function saveReplaceRules(
+  rules: readonly ReplaceRule[],
+  options?: { throwOnError?: boolean },
+): Promise<void> {
   try {
     const db = await getDatabase();
     const repositories = createRepositories(db);
@@ -405,7 +408,10 @@ export async function saveReplaceRules(rules: readonly ReplaceRule[]): Promise<v
         })),
       ),
     );
-  } catch {
+  } catch (error) {
+    if (options?.throwOnError) {
+      throw error;
+    }
     // 规则保存失败不影响本次阅读，下次改动会再次尝试
   }
 }

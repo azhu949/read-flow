@@ -123,7 +123,10 @@ export async function loadHighlightTagRules(): Promise<HighlightTagRule[]> {
   }
 }
 
-export async function saveHighlightTagRules(rules: readonly HighlightTagRule[]): Promise<void> {
+export async function saveHighlightTagRules(
+  rules: readonly HighlightTagRule[],
+  options?: { throwOnError?: boolean },
+): Promise<void> {
   try {
     const db = await getDatabase();
     const repositories = createRepositories(db);
@@ -141,7 +144,10 @@ export async function saveHighlightTagRules(rules: readonly HighlightTagRule[]):
         })),
       ),
     );
-  } catch {
+  } catch (error) {
+    if (options?.throwOnError) {
+      throw error;
+    }
     // 保存失败不影响本次渲染，下次修改会再次尝试
   }
 }

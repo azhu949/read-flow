@@ -115,7 +115,10 @@ export async function loadDictRules(): Promise<DictRule[]> {
   }
 }
 
-export async function saveDictRules(rules: readonly DictRule[]): Promise<void> {
+export async function saveDictRules(
+  rules: readonly DictRule[],
+  options?: { throwOnError?: boolean },
+): Promise<void> {
   try {
     const db = await getDatabase();
     const repositories = createRepositories(db);
@@ -132,7 +135,10 @@ export async function saveDictRules(rules: readonly DictRule[]): Promise<void> {
         })),
       ),
     );
-  } catch {
+  } catch (error) {
+    if (options?.throwOnError) {
+      throw error;
+    }
     // 保存失败不影响本次查询，下次修改会再次尝试
   }
 }

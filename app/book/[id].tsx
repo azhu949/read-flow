@@ -1,4 +1,5 @@
 import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
+import * as Sharing from 'expo-sharing';
 import {
   BookOpen,
   ChevronLeft,
@@ -8,6 +9,7 @@ import {
   Heart,
   Pencil,
   RefreshCw,
+  Share,
   Trash2,
 } from 'lucide-react-native';
 import { useCallback, useRef, useState } from 'react';
@@ -42,6 +44,9 @@ import {
   updateBookInfo,
 } from '@/services/bookshelf';
 import { refreshOnlineBook } from '@/services/onlineBook';
+import { exportBookFile } from '@/services/bookExport';
+import { convertRssSourceToBook } from '@/services/rssToBook';
+import { findRssSourceByUrl } from '@/services/rssSources';
 import { rebuildTxtChapters } from '@/services/txtImport';
 import { useAppStore } from '@/stores/appStore';
 import { useTxtTocRulesStore } from '@/stores/txtTocRulesStore';
@@ -99,6 +104,7 @@ export default function BookDetailScreen() {
   const [saving, setSaving] = useState(false);
   const [updateBusy, setUpdateBusy] = useState(false);
   const [rebuildBusy, setRebuildBusy] = useState(false);
+  const [exportBusy, setExportBusy] = useState(false);
   const [deleteBusy, setDeleteBusy] = useState(false);
   /** 删除成功后不再重新读取已不存在的书籍 */
   const removedRef = useRef(false);
@@ -163,13 +169,40 @@ export default function BookDetailScreen() {
   };
 
   const handleCheckUpdates = async () => {
-    if (!book || updateBusy || book.format !== 'online') {
+    if (!book || updateBusy || (book.format !== 'online' && book.format !== 'rss')) {
       return;
     }
 
     setUpdateBusy(true);
 
     try {
+      if (book.format === 'rss') {
+        const originUrl = book.originUrl?.trim() ?? '';
+
+        if (!originUrl) {
+          Alert.alert('同步失败', '这本书没有订阅源地址，无法同步目录。');
+          return;
+        }
+
+        const source = await findRssSourceByUrl(originUrl);
+
+        if (!source) {
+          Alert.alert('未找到订阅源', '请先在 RSS 订阅里添加或导入对应订阅源后再同步目录。');
+          return;
+        }
+
+        const result = await convertRssSourceToBook(source);
+        await reload();
+
+        if (result.added > 0) {
+          Alert.alert('同步完成', `新增 ${result.added} 章，当前共 ${result.total} 章。`);
+        } else {
+          Alert.alert('已是最新', `当前共 ${result.total} 章，没有发现新文章。`);
+        }
+
+        return;
+      }
+
       const result = await refreshOnlineBook(bookId);
       await reload();
 
@@ -238,6 +271,33 @@ export default function BookDetailScreen() {
       Alert.alert('重新分章失败', getErrorMessage(rebuildError));
     } finally {
       setRebuildBusy(false);
+    }
+  };
+
+  const handleExportBook = async () => {
+    if (!book || exportBusy) {
+      return;
+    }
+
+    setExportBusy(true);
+
+    try {
+      const file = await exportBookFile(book.id);
+      const available = await Sharing.isAvailableAsync();
+
+      if (!available) {
+        Alert.alert('导出完成', `已生成 ${file.fileName}，当前设备不支持系统分享。`);
+        return;
+      }
+
+      await Sharing.shareAsync(file.uri, {
+        mimeType: file.mimeType,
+        dialogTitle: '导出书籍',
+      });
+    } catch (exportError) {
+      Alert.alert('导出失败', getErrorMessage(exportError));
+    } finally {
+      setExportBusy(false);
     }
   };
 
@@ -518,28 +578,34 @@ export default function BookDetailScreen() {
             />
 
             {book.format === 'online' && book.sourceId ? (
-              <>
-                <ListRow
-                  icon={RefreshCw}
-                  title="换源"
-                  subtitle="在其它书源中查找同名书籍，保留进度与书签"
-                  onPress={openSwitchSource}
-                  showDivider
-                />
+              <ListRow
+                icon={RefreshCw}
+                title="换源"
+                subtitle="在其它书源中查找同名书籍，保留进度与书签"
+                onPress={openSwitchSource}
+                showDivider
+              />
+            ) : null}
 
-                <ListRow
-                  icon={Download}
-                  title={updateBusy ? '正在检查更新' : '更新目录'}
-                  subtitle={
-                    book.newChapterCount > 0
+            {(book.format === 'online' && book.sourceId) || book.format === 'rss' ? (
+              <ListRow
+                icon={Download}
+                title={
+                  updateBusy ? '正在检查更新' : book.format === 'rss' ? '同步目录' : '更新目录'
+                }
+                subtitle={
+                  book.format === 'rss'
+                    ? book.newChapterCount > 0
+                      ? `发现 ${book.newChapterCount} 个新章节，可继续阅读`
+                      : '重新拉取订阅源并补全新文章'
+                    : book.newChapterCount > 0
                       ? `发现 ${book.newChapterCount} 个新章节，可继续阅读`
                       : '重新抓取目录并补全新章节'
-                  }
-                  trailing={updateBusy ? '检查中' : book.newChapterCount > 0 ? '有更新' : undefined}
-                  onPress={updateBusy ? undefined : () => void handleCheckUpdates()}
-                  showDivider
-                />
-              </>
+                }
+                trailing={updateBusy ? '检查中' : book.newChapterCount > 0 ? '有更新' : undefined}
+                onPress={updateBusy ? undefined : () => void handleCheckUpdates()}
+                showDivider
+              />
             ) : null}
 
             {book.format === 'txt' ? (
@@ -552,6 +618,19 @@ export default function BookDetailScreen() {
                 showDivider
               />
             ) : null}
+
+            <ListRow
+              icon={Share}
+              title={exportBusy ? '正在导出' : '导出书籍'}
+              subtitle={
+                book.format === 'online' || book.format === 'rss'
+                  ? '把已缓存章节拼成 TXT 后分享'
+                  : '导出 TXT / EPUB 原始文件'
+              }
+              trailing={exportBusy ? '处理中' : undefined}
+              showDivider
+              onPress={exportBusy ? undefined : () => void handleExportBook()}
+            />
 
             <ListRow
               icon={Pencil}

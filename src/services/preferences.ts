@@ -293,3 +293,20 @@ export function queueBookshelfPreferencesSave(preferences: PersistedBookshelfPre
     }
   }, WRITE_DEBOUNCE_MS);
 }
+
+/** 恢复备份前取消尚未落盘的旧设置快照，避免覆盖刚写入的偏好 */
+export function cancelPendingPreferenceSaves(): void {
+  if (readerSaveTimer) {
+    clearTimeout(readerSaveTimer);
+    readerSaveTimer = null;
+  }
+
+  pendingReaderSettings = null;
+
+  if (shelfSaveTimer) {
+    clearTimeout(shelfSaveTimer);
+    shelfSaveTimer = null;
+  }
+
+  pendingShelfPreferences = null;
+}
