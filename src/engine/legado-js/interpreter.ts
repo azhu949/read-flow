@@ -15,6 +15,7 @@
 
 import * as Application from 'expo-application';
 
+import { getNetworkSettings, resolveUserAgent } from '@/services/networkSettings';
 import { AppError, getErrorMessage } from '@/utils/errors';
 
 import {
@@ -794,8 +795,8 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
       readCookie(state, String(tag ?? ''), key ? String(key) : undefined),
     // 对应 Legado 的 java.androidId()，书源用它拼 Cookie 里的 deviceId
     androidId: () => readAndroidId(),
-    getWebViewUA: () =>
-      'Mozilla/5.0 (Linux; Android 14; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36',
+    // 书源常用它拼请求头，跟随「网络设置」里的全局 UA
+    getWebViewUA: () => resolveUserAgent(getNetworkSettings()),
     put: (key: unknown, value: unknown) => {
       state.locals[String(key)] = value;
       return value;

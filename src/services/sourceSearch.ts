@@ -6,6 +6,7 @@ import {
   type SourceSearchBook,
 } from '@/engine/source/legadoSearch';
 import { loadSources } from '@/services/bookSources';
+import { loadNetworkSettings } from '@/services/networkSettings';
 import {
   createRuleRunner,
   createSourceRuntime,
@@ -18,11 +19,10 @@ import { AppError, getErrorMessage } from '@/utils/errors';
 /**
  * 多书源并发搜索。
  *
- * 单次最多搜索 MAX_SOURCES 个书源，同时只发出 CONCURRENCY 个请求，
- * 单个书源失败不会中断整次搜索，失败原因随结果一起返回。
+ * 单次最多搜索 MAX_SOURCES 个书源，同时发出的请求数取自「我的 → 网络设置」
+ * （1-64，默认 4），单个书源失败不会中断整次搜索，失败原因随结果一起返回。
  */
 
-const CONCURRENCY = 4;
 const MAX_SOURCES = 30;
 
 export interface SourceSearchGroup {
@@ -58,6 +58,7 @@ export async function searchAcrossSources(
     throw new AppError('VALIDATION_FAILED', '没有可用的搜索书源，请先在书源页导入并启用');
   }
 
+  const { searchConcurrency } = await loadNetworkSettings();
   const groups: (SourceSearchGroup | undefined)[] = new Array(sources.length);
   let cursor = 0;
   let done = 0;
@@ -125,7 +126,9 @@ export async function searchAcrossSources(
     }
   };
 
-  await Promise.all(Array.from({ length: Math.min(CONCURRENCY, sources.length) }, () => worker()));
+  await Promise.all(
+    Array.from({ length: Math.min(searchConcurrency, sources.length) }, () => worker()),
+  );
 
   const resolvedGroups = groups.filter((group): group is SourceSearchGroup => Boolean(group));
 

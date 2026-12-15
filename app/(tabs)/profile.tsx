@@ -7,6 +7,7 @@ import {
   Download,
   FileText,
   Filter,
+  Globe,
   HardDrive,
   Highlighter,
   Layers,
@@ -35,6 +36,7 @@ import {
 } from '@/stores/readerSettingsStore';
 import { useDictRulesStore } from '@/stores/dictRulesStore';
 import { useHighlightTagRulesStore } from '@/stores/highlightTagRulesStore';
+import { useNetworkSettingsStore } from '@/stores/networkSettingsStore';
 import { useReplaceRulesStore } from '@/stores/replaceRulesStore';
 import { useRssSourcesStore } from '@/stores/rssSourcesStore';
 import { useTxtTocRulesStore } from '@/stores/txtTocRulesStore';
@@ -150,6 +152,17 @@ export default function ProfileScreen() {
   }, [bootstrapStatus, loadRssSources]);
 
   const enabledRssSourceCount = rssSources.filter((source) => source.enabled).length;
+
+  const networkSettings = useNetworkSettingsStore((state) => state.settings);
+  const loadNetworkSettings = useNetworkSettingsStore((state) => state.load);
+
+  useEffect(() => {
+    if (bootstrapStatus !== 'ready') {
+      return;
+    }
+
+    void loadNetworkSettings();
+  }, [bootstrapStatus, loadNetworkSettings]);
 
   const databaseSummary =
     bootstrapStatus === 'ready'
@@ -305,6 +318,26 @@ export default function ProfileScreen() {
             title="存储管理"
             subtitle="正文缓存、文件占用与数据库整理"
             onPress={() => router.push('/storage')}
+          />
+        </Card>
+      </View>
+
+      <View style={{ marginTop: theme.layout.sectionGap }}>
+        <AppText
+          variant="footnote"
+          color="secondaryLabel"
+          style={{ marginBottom: theme.spacing.sm, marginLeft: theme.spacing.xs }}
+        >
+          网络
+        </AppText>
+
+        <Card padded={false}>
+          <ListRow
+            icon={Globe}
+            title="网络设置"
+            subtitle="User-Agent、请求超时与搜索并发"
+            trailing={`超时 ${networkSettings.requestTimeoutSeconds} 秒 · 并发 ${networkSettings.searchConcurrency}`}
+            onPress={() => router.push('/network')}
           />
         </Card>
       </View>

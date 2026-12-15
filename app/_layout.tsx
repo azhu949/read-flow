@@ -136,6 +136,7 @@ function RootNavigator() {
         <Stack.Screen name="backup" />
         <Stack.Screen name="storage" />
         <Stack.Screen name="webdav" />
+        <Stack.Screen name="network" />
       </Stack>
     </NavigationThemeProvider>
   );

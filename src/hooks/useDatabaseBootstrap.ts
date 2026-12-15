@@ -2,9 +2,11 @@ import { useCallback, useEffect, useRef } from 'react';
 import { Platform } from 'react-native';
 
 import { bootstrapDatabase } from '@/services/database';
+import { loadNetworkSettings } from '@/services/networkSettings';
 import { loadBookshelfPreferences, loadReaderSettings } from '@/services/preferences';
 import { useAppStore } from '@/stores/appStore';
 import { useBookshelfStore } from '@/stores/bookshelfStore';
+import { useNetworkSettingsStore } from '@/stores/networkSettingsStore';
 import { useReaderSettingsStore } from '@/stores/readerSettingsStore';
 import { getErrorMessage } from '@/utils/errors';
 
@@ -32,9 +34,11 @@ export function useDatabaseBootstrap() {
 
     try {
       const result = await bootstrapDatabase();
-      const [readerSettings, shelfPreferences] = await Promise.all([
+      const [readerSettings, shelfPreferences, networkSettings] = await Promise.all([
         loadReaderSettings(),
         loadBookshelfPreferences(),
+        // 预热网络设置：书源请求与脚本里的 java.getWebViewUA() 都读这份内存副本
+        loadNetworkSettings(),
       ]);
 
       if (readerSettings) {
@@ -44,6 +48,8 @@ export function useDatabaseBootstrap() {
       if (shelfPreferences) {
         useBookshelfStore.setState(shelfPreferences);
       }
+
+      useNetworkSettingsStore.setState({ settings: networkSettings, loaded: true });
 
       setDatabaseInfo({ version: result.toVersion, tableCount: result.tables.length });
       setStatus('ready');

@@ -1,4 +1,5 @@
 import { decodeTextFile } from '@/features/local-books/txt/decoding';
+import { loadNetworkSettings, resolveUserAgent } from '@/services/networkSettings';
 import { AppError, getErrorMessage } from '@/utils/errors';
 
 /**
@@ -37,13 +38,8 @@ export interface SourceResponse {
   setCookie: string[];
 }
 
-const DEFAULT_TIMEOUT_MS = 15000;
-
+/** UA 与超时由「网络设置」决定，这里只放与站点无关的默认请求头 */
 const DEFAULT_HEADERS: Record<string, string> = {
-  // 与安卓 Legado 的 WebView UA 一致：部分书源站点按 UA 区分客户端平台，
-  // 发 iPhone UA 会被当成 iOS 阅读器，走的校验分支与安卓不同。
-  'User-Agent':
-    'Mozilla/5.0 (Linux; Android 14; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36',
   Accept: 'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8',
   'Accept-Language': 'zh-CN,zh-Hans;q=0.9,en;q=0.8',
 };
@@ -53,13 +49,44 @@ function hasHeader(headers: Record<string, string>, name: string): boolean {
   return Object.keys(headers).some((key) => key.toLowerCase() === target);
 }
 
+/**
+ * 收敛 UA 头。
+ *
+ * 请求头名大小写不敏感，但 JS 对象键区分大小写：书源常直接把浏览器的
+ * `user-agent` 复制进 header，整表展开后会与全局 `User-Agent` 并存，
+ * fetch 在原生层把两者拼成 "全局 UA, 书源 UA" 一条头，书源 UA 反而不优先。
+ * 这里按不区分大小写把 UA 收敛到 `User-Agent`，并删除其余写法。
+ */
+function normalizeUserAgentHeader(headers: Record<string, string>): void {
+  Object.keys(headers).forEach((key) => {
+    if (key === 'User-Agent' || key.toLowerCase() !== 'user-agent') {
+      return;
+    }
+
+    // 后出现的写法覆盖先出现的，与对象展开的覆盖顺序一致
+    headers['User-Agent'] = headers[key];
+    delete headers[key];
+  });
+}
+
 export async function requestText(
   url: string,
   options: SourceRequestOptions = {},
 ): Promise<SourceResponse> {
+  const settings = await loadNetworkSettings();
   const method = options.method === 'POST' ? 'POST' : 'GET';
-  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-  const headers: Record<string, string> = { ...DEFAULT_HEADERS, ...options.headers };
+
+  // 书源规则或调用方显式给出的超时优先，其余走「网络设置」里的全局值
+  const timeoutMs = options.timeoutMs ?? settings.requestTimeoutSeconds * 1000;
+
+  // 全局 UA 只作默认值：书源自己写的 User-Agent 仍然生效（部分站点按 UA 区分客户端平台）
+  const headers: Record<string, string> = {
+    ...DEFAULT_HEADERS,
+    'User-Agent': resolveUserAgent(settings),
+    ...options.headers,
+  };
+
+  normalizeUserAgentHeader(headers);
 
   if (method === 'POST' && !hasHeader(headers, 'content-type')) {
     headers['Content-Type'] = 'application/x-www-form-urlencoded';

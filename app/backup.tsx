@@ -21,6 +21,7 @@ import {
   type LocalBackupFile,
   type RestoreResult,
 } from '@/services/backup';
+import { clearCachedNetworkSettings, loadNetworkSettings } from '@/services/networkSettings';
 import {
   cancelPendingPreferenceSaves,
   loadBookshelfPreferences,
@@ -37,6 +38,7 @@ import {
 import { BOOKSHELF_GROUP_ALL, useBookshelfStore } from '@/stores/bookshelfStore';
 import { useDictRulesStore } from '@/stores/dictRulesStore';
 import { useHighlightTagRulesStore } from '@/stores/highlightTagRulesStore';
+import { useNetworkSettingsStore } from '@/stores/networkSettingsStore';
 import { useReaderSettingsStore } from '@/stores/readerSettingsStore';
 import { useReplaceRulesStore } from '@/stores/replaceRulesStore';
 import { useRssSourcesStore } from '@/stores/rssSourcesStore';
@@ -97,7 +99,7 @@ function formatRestoreResult(result: RestoreResult, safetyFileName: string): str
     `设置项：${result.settings} 项`,
     '',
     `恢复前已自动备份：${safetyFileName}`,
-    '阅读设置、主题与书架偏好已随恢复同步。',
+    '阅读设置、主题、书架偏好与网络设置已随恢复同步。',
   ];
 
   if (result.warnings.length > 0) {
@@ -109,15 +111,19 @@ function formatRestoreResult(result: RestoreResult, safetyFileName: string): str
 
 async function refreshRuleStores(): Promise<void> {
   cancelPendingPreferenceSaves();
+  // 网络设置以内存副本参与请求，恢复后必须丢弃，否则新配置要等重启才生效
+  clearCachedNetworkSettings();
   useReplaceRulesStore.setState({ loaded: false });
   useTxtTocRulesStore.setState({ loaded: false });
   useDictRulesStore.setState({ loaded: false });
   useHighlightTagRulesStore.setState({ loaded: false });
   useRssSourcesStore.setState({ loaded: false });
+  useNetworkSettingsStore.setState({ loaded: false });
 
-  const [readerSettings, shelfPreferences] = await Promise.all([
+  const [readerSettings, shelfPreferences, networkSettings] = await Promise.all([
     loadReaderSettings(),
     loadBookshelfPreferences(),
+    loadNetworkSettings(),
   ]);
 
   await Promise.all([
@@ -131,6 +137,8 @@ async function refreshRuleStores(): Promise<void> {
   if (readerSettings) {
     useReaderSettingsStore.setState(readerSettings);
   }
+
+  useNetworkSettingsStore.setState({ settings: networkSettings, loaded: true });
 
   if (shelfPreferences) {
     useBookshelfStore.setState(shelfPreferences);
