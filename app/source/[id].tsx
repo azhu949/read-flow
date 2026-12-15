@@ -2,6 +2,7 @@ import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 import {
   ChevronLeft,
   Compass,
+  ListChecks,
   LogIn,
   Pencil,
   ScrollText,
@@ -154,12 +155,22 @@ export default function SourceDetailScreen() {
           <View style={{ marginTop: theme.spacing.md }}>
             <Card padded={false}>
               <ListRow
+                icon={ListChecks}
+                title="规则编辑"
+                subtitle="可视化修改搜索、详情、目录、正文与发现规则"
+                onPress={() =>
+                  router.push({ pathname: '/source/rules/[id]', params: { id: sourceId } })
+                }
+                showDivider
+              />
+              <ListRow
                 icon={Search}
                 title="测试搜索"
                 subtitle="用关键词验证搜索地址与规则是否可用"
                 onPress={() =>
                   router.push({ pathname: '/source/test/[id]', params: { id: sourceId } })
                 }
+                showDivider
               />
               <ListRow
                 icon={LogIn}

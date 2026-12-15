@@ -14,6 +14,7 @@ import type {
   SourceDebugLog,
 } from '@/domain';
 import type { SqlParams } from '../sqlite';
+import type { BookSourceOption } from './types';
 
 export interface BookRow {
   id: string;
@@ -51,6 +52,13 @@ export interface BookSourceRow {
   last_error_at: number | null;
   created_at: number;
   updated_at: number;
+}
+
+export interface BookSourceOptionRow {
+  id: string;
+  name: string;
+  url: string;
+  enabled: number;
 }
 
 export interface BookSourceGroupRow {
@@ -162,6 +170,15 @@ export function mapBookSourceRow(row: BookSourceRow): BookSource {
     lastErrorAt: row.last_error_at,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
+  };
+}
+
+export function mapBookSourceOptionRow(row: BookSourceOptionRow): BookSourceOption {
+  return {
+    id: row.id,
+    name: row.name,
+    url: row.url,
+    enabled: row.enabled === 1,
   };
 }
 

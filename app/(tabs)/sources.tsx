@@ -1,10 +1,12 @@
 import * as DocumentPicker from 'expo-document-picker';
 import { File, Paths } from 'expo-file-system';
-import { useRouter } from 'expo-router';
+import { useFocusEffect, useRouter } from 'expo-router';
 import * as Sharing from 'expo-sharing';
 import {
   ArrowUpDown,
+  CloudDownload,
   Download,
+  FlaskConical,
   Folder,
   Power,
   PowerOff,
@@ -13,7 +15,7 @@ import {
   Upload,
   type LucideIcon,
 } from 'lucide-react-native';
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ActivityIndicator, Alert, Pressable, ScrollView, StyleSheet, View } from 'react-native';
 
 import { ActionSheet } from '@/components/ui/ActionSheet';
@@ -30,6 +32,7 @@ import { decodeTextFile } from '@/features/local-books/txt/decoding';
 import { SourceListItem } from '@/features/source/components/SourceListItem';
 import { useSourcesData } from '@/features/sources/hooks/useSourcesData';
 import {
+  PRESERVE_LOCAL_SOURCE_STATE,
   buildLegadoExport,
   deleteSources,
   importLegadoSources,
@@ -57,6 +60,8 @@ export default function SourcesScreen() {
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [batchBusy, setBatchBusy] = useState(false);
   const [groupSheetOpen, setGroupSheetOpen] = useState(false);
+  const [importSheetOpen, setImportSheetOpen] = useState(false);
+  const pendingFileImportRef = useRef(false);
 
   const groupFilter =
     activeGroup === SOURCE_GROUP_ALL
@@ -213,7 +218,7 @@ export default function SourcesScreen() {
       setImporting(true);
       const bytes = new Uint8Array(await new File(asset.uri).arrayBuffer());
       const decoded = decodeTextFile(bytes);
-      const imported = await importLegadoSources(decoded.text);
+      const imported = await importLegadoSources(decoded.text, PRESERVE_LOCAL_SOURCE_STATE);
 
       setKeyword('');
       setActiveGroup(SOURCE_GROUP_ALL);
@@ -229,6 +234,78 @@ export default function SourcesScreen() {
       setImporting(false);
     }
   }, [importing, reload]);
+
+  useEffect(() => {
+    if (importSheetOpen) {
+      // 重新打开面板时丢弃上次尚未执行的「从文件导入」
+      pendingFileImportRef.current = false;
+      return;
+    }
+
+    if (!pendingFileImportRef.current) {
+      return;
+    }
+
+    // 等 ActionSheet 的 Modal 完全关闭后再拉起系统文件选择器，
+    // 避免 iOS 上文件选择器被关闭中的弹层抢占。
+    const timer = setTimeout(() => {
+      if (!pendingFileImportRef.current) {
+        return;
+      }
+
+      pendingFileImportRef.current = false;
+      void handleImport();
+    }, 350);
+
+    return () => {
+      clearTimeout(timer);
+      pendingFileImportRef.current = false;
+    };
+  }, [importSheetOpen, handleImport]);
+
+  useFocusEffect(
+    useCallback(
+      () => () => {
+        // 离开页面时取消尚未执行的选文件动作
+        pendingFileImportRef.current = false;
+      },
+      [],
+    ),
+  );
+
+  const openImportSheet = () => {
+    if (importing) {
+      Alert.alert('正在导入', '请等待当前书源导入完成后再试。');
+      return;
+    }
+
+    pendingFileImportRef.current = false;
+    setImportSheetOpen(true);
+  };
+
+  const handleImportOption = (option: 'file' | 'clipboard' | 'url' | 'scan') => {
+    if (importing) {
+      Alert.alert('正在导入', '请等待当前书源导入完成后再试。');
+      return;
+    }
+
+    if (option === 'file') {
+      pendingFileImportRef.current = true;
+      return;
+    }
+
+    if (option === 'clipboard') {
+      router.push({ pathname: '/source/import', params: { mode: 'clipboard' } });
+      return;
+    }
+
+    if (option === 'url') {
+      router.push('/source/import');
+      return;
+    }
+
+    router.push('/source/scan');
+  };
 
   const handleExport = useCallback(async () => {
     if (exporting) {
@@ -320,7 +397,7 @@ export default function SourcesScreen() {
               onPress={handleExport}
               active={exporting}
             />
-            <IconButton icon={Upload} label="导入书源" onPress={handleImport} />
+            <IconButton icon={Upload} label="导入书源" onPress={openImportSheet} />
           </View>
         </View>
       )}
@@ -437,7 +514,7 @@ export default function SourcesScreen() {
               title="还没有书源"
               description="导入 Legado 书源 JSON 后，可在这里搜索、分组与启停"
               actionLabel="导入书源"
-              onActionPress={handleImport}
+              onActionPress={openImportSheet}
             />
           )
         ) : (
@@ -476,6 +553,20 @@ export default function SourcesScreen() {
 
         <View style={{ marginTop: theme.layout.sectionGap }}>
           <Card padded={false}>
+            <ListRow
+              icon={FlaskConical}
+              title="批量测源"
+              subtitle="用一个关键词测试多个书源并汇总失败原因"
+              onPress={() => router.push('/source/batch-test')}
+              showDivider
+            />
+            <ListRow
+              icon={CloudDownload}
+              title="书源订阅"
+              subtitle="订阅远程书源规则，一键同步更新"
+              onPress={() => router.push('/source/subscriptions')}
+              showDivider
+            />
             <ListRow
               icon={Folder}
               title="分组管理"
@@ -516,6 +607,17 @@ export default function SourcesScreen() {
             onPress={() => handleBatchEnabled(false)}
           />
           <BatchAction
+            icon={FlaskConical}
+            label="测源"
+            disabled={selectedCount === 0 || batchBusy}
+            onPress={() =>
+              router.push({
+                pathname: '/source/batch-test',
+                params: { ids: [...selectedIds].join(',') },
+              })
+            }
+          />
+          <BatchAction
             icon={Folder}
             label="分组"
             disabled={selectedCount === 0 || batchBusy}
@@ -540,6 +642,19 @@ export default function SourcesScreen() {
         ]}
         onSelect={handleBatchMove}
         onClose={() => setGroupSheetOpen(false)}
+      />
+
+      <ActionSheet<'file' | 'clipboard' | 'url' | 'scan'>
+        visible={importSheetOpen}
+        title="导入书源"
+        options={[
+          { value: 'file', label: '从文件导入' },
+          { value: 'clipboard', label: '从剪贴板读取' },
+          { value: 'url', label: '从地址导入' },
+          { value: 'scan', label: '扫码导入' },
+        ]}
+        onSelect={handleImportOption}
+        onClose={() => setImportSheetOpen(false)}
       />
     </Screen>
   );

@@ -123,6 +123,11 @@ function RootNavigator() {
         <Stack.Screen name="source/logs/[id]" />
         <Stack.Screen name="source/preview" />
         <Stack.Screen name="source/edit/[id]" />
+        <Stack.Screen name="source/import" />
+        <Stack.Screen name="source/scan" />
+        <Stack.Screen name="source/batch-test" />
+        <Stack.Screen name="source/subscriptions" />
+        <Stack.Screen name="source/rules/[id]" />
         <Stack.Screen name="replace-rules" />
         <Stack.Screen name="txt-toc-rules" />
         <Stack.Screen name="highlight-tag-rules" />

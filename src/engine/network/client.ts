@@ -28,6 +28,8 @@ export interface SourceRequestOptions {
    * 没有 content-length 时在读取字节后再检查一次。
    */
   maxBytes?: number;
+  /** 外部取消信号，用于停止批量下载等长任务 */
+  signal?: AbortSignal;
 }
 
 export interface SourceResponse {
@@ -94,6 +96,21 @@ export async function requestText(
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const externalSignal = options.signal;
+  let cancelled = false;
+  const abortFromExternal = () => {
+    cancelled = true;
+    controller.abort();
+  };
+
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      cancelled = true;
+      controller.abort();
+    } else {
+      externalSignal.addEventListener('abort', abortFromExternal);
+    }
+  }
 
   try {
     const response = await fetch(url, {
@@ -142,11 +159,16 @@ export async function requestText(
     }
 
     if (error instanceof Error && error.name === 'AbortError') {
+      if (cancelled) {
+        throw new AppError('CANCELLED', '请求已取消', error);
+      }
+
       throw new AppError('NETWORK_ERROR', `请求超时（${Math.round(timeoutMs / 1000)} 秒）`);
     }
 
     throw new AppError('NETWORK_ERROR', `请求失败：${getErrorMessage(error)}`, error);
   } finally {
     clearTimeout(timer);
+    externalSignal?.removeEventListener('abort', abortFromExternal);
   }
 }

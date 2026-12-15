@@ -38,7 +38,14 @@
       "expo-sqlite",
       "expo-sharing",
       "expo-audio",
-      "expo-secure-store"
+      "expo-secure-store",
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "允许 ReadFlow 使用相机扫描书源二维码",
+          "recordAudioAndroid": false
+        }
+      ]
     ],
     "experiments": {
       "typedRoutes": true,

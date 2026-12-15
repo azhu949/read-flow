@@ -1,13 +1,19 @@
+import { requestText } from '@/engine/network/client';
 import {
   createRepositories,
   getDatabase,
+  type BookSourceOption,
   type BookSourceQuery,
   type Repositories,
 } from '@/database';
 import type { BookSource, BookSourceGroup } from '@/domain';
 import { parseLegadoSources } from '@/features/sources/legado/importer';
+import { enqueueBookSourceWrite } from '@/services/bookSourceWriteQueue';
 import { AppError, toAppError } from '@/utils/errors';
 import { createId } from '@/utils/id';
+
+/** 书源选择列表的轻量投影类型，页面从服务层引用，避免直接依赖数据库层 */
+export type { BookSourceOption };
 
 /**
  * 书源数据服务。
@@ -40,6 +46,22 @@ export async function loadSources(query: BookSourceQuery = {}): Promise<SourcesD
 
       return { sources, groups, total, enabledCount };
     });
+  } catch (error) {
+    throw toAppError(error, 'DATABASE_QUERY_FAILED', '读取书源失败');
+  }
+}
+
+/**
+ * 读取书源选择列表。
+ *
+ * 只取 id / name / url / enabled，不把 raw_config 规则全文读进内存，
+ * 供批量测源这类需要一次展示全部书源的页面使用。
+ */
+export async function loadSourceOptions(
+  query: BookSourceQuery = {},
+): Promise<BookSourceOption[]> {
+  try {
+    return await withRepositories((repositories) => repositories.sources.listOptions(query));
   } catch (error) {
     throw toAppError(error, 'DATABASE_QUERY_FAILED', '读取书源失败');
   }
@@ -78,13 +100,81 @@ export interface SourceImportResult {
   groupsCreated: number;
 }
 
+export interface SourceImportOptions {
+  /**
+   * 保留本地启停状态。
+   *
+   * 订阅更新只应该刷新远程规则，用户手动关掉的书源不该被远程配置重新打开。
+   */
+  preserveEnabled?: boolean;
+  /**
+   * 保留本地分组。
+   *
+   * 订阅更新只刷新远程规则，用户手工归类的分组不该被远程分组覆盖，也不该在
+   * 远程未声明分组时被清空。
+   */
+  preserveGroup?: boolean;
+  /**
+   * 保留本地排序权重。
+   *
+   * 订阅刷新与重复导入只更新规则内容，用户在排序页手动调整的权重不该被远程
+   * customOrder 覆盖；新增书源仍使用远程权重。
+   */
+  preserveWeight?: boolean;
+}
+
+/**
+ * 用户主动导入书源时的统一选项。
+ *
+ * 与导入页的承诺一致：已存在相同地址的书源只更新规则内容，
+ * 本地 id、手动启停状态、手工分组与排序权重保持不变。新增入口也应复用它，避免再次分叉。
+ */
+export const PRESERVE_LOCAL_SOURCE_STATE: SourceImportOptions = {
+  preserveEnabled: true,
+  preserveGroup: true,
+  preserveWeight: true,
+};
+
 /**
  * 导入 Legado 书源 JSON。
  *
  * 按书源地址去重：已存在的书源更新字段并保留本地 id 与创建时间，
  * 不存在的书源新增；分组按名称复用，缺失时自动创建。
  */
-export async function importLegadoSources(text: string): Promise<SourceImportResult> {
+export async function importLegadoSources(
+  text: string,
+  options: SourceImportOptions = {},
+): Promise<SourceImportResult> {
+  return importLegadoSourcesText(text, options, true);
+}
+
+async function importLegadoSourcesText(
+  text: string,
+  options: SourceImportOptions,
+  enforceTextSizeLimit: boolean,
+  signal?: AbortSignal,
+): Promise<SourceImportResult> {
+  return enqueueBookSourceWrite(async () => {
+    if (signal?.aborted) {
+      throw new AppError('CANCELLED', '请求已取消');
+    }
+
+    return importLegadoSourcesTextUnsafe(text, options, enforceTextSizeLimit);
+  });
+}
+
+async function importLegadoSourcesTextUnsafe(
+  text: string,
+  options: SourceImportOptions,
+  enforceTextSizeLimit: boolean,
+): Promise<SourceImportResult> {
+  if (enforceTextSizeLimit && isSourceTextTooLarge(text)) {
+    throw new AppError(
+      'VALIDATION_FAILED',
+      `书源文本超过 ${SOURCE_FILE_MAX_BYTES / 1024 / 1024}MB，请改用「从地址导入」`,
+    );
+  }
+
   const { drafts, skipped } = parseLegadoSources(text);
 
   if (drafts.length === 0) {
@@ -93,13 +183,13 @@ export async function importLegadoSources(text: string): Promise<SourceImportRes
 
   try {
     const db = await getDatabase();
-    const repositories = createRepositories(db);
     const now = Date.now();
     let imported = 0;
     let updated = 0;
     let groupsCreated = 0;
 
-    await db.withTransactionAsync(async () => {
+    await db.withExclusiveTransactionAsync(async (tx) => {
+      const repositories = createRepositories(tx);
       const groupIds = new Map<string, string>();
       const sourceByUrl = new Map<string, BookSource>();
       const existingGroups = await repositories.sources.listGroups();
@@ -116,9 +206,12 @@ export async function importLegadoSources(text: string): Promise<SourceImportRes
       let nextSortOrder = existingGroups.length;
 
       for (const draft of drafts) {
+        const existing = sourceByUrl.get(draft.url);
+        // 保留本地分组时，已存在的书源不再按远程分组名新建分组，避免留下空分组
+        const keepsLocalGroup = Boolean(options.preserveGroup && existing);
         let groupId: string | null = null;
 
-        if (draft.groupName) {
+        if (draft.groupName && !keepsLocalGroup) {
           groupId = groupIds.get(draft.groupName) ?? null;
 
           if (!groupId) {
@@ -138,17 +231,17 @@ export async function importLegadoSources(text: string): Promise<SourceImportRes
           }
         }
 
-        const existing = sourceByUrl.get(draft.url);
-
         if (existing) {
           const next: BookSource = {
             ...existing,
             name: draft.name,
-            groupId,
-            enabled: draft.enabled,
-            enabledSearch: draft.enabledSearch,
-            enabledExplore: draft.enabledExplore,
-            weight: draft.weight,
+            groupId: options.preserveGroup ? existing.groupId : groupId,
+            enabled: options.preserveEnabled ? existing.enabled : draft.enabled,
+            enabledSearch: options.preserveEnabled ? existing.enabledSearch : draft.enabledSearch,
+            enabledExplore: options.preserveEnabled
+              ? existing.enabledExplore
+              : draft.enabledExplore,
+            weight: options.preserveWeight ? existing.weight : draft.weight,
             rawConfig: draft.rawConfig,
             updatedAt: now,
           };
@@ -194,22 +287,24 @@ export interface SourceFlagsPatch {
 
 /** 更新书源的启用、搜索、发现开关 */
 export async function updateSourceFlags(id: string, patch: SourceFlagsPatch): Promise<BookSource> {
-  try {
-    return await withRepositories(async (repositories) => {
-      const source = await repositories.sources.getById(id);
+  return enqueueBookSourceWrite(async () => {
+    try {
+      return await withRepositories(async (repositories) => {
+        const source = await repositories.sources.getById(id);
 
-      if (!source) {
-        throw new AppError('NOT_FOUND', '书源不存在或已被删除');
-      }
+        if (!source) {
+          throw new AppError('NOT_FOUND', '书源不存在或已被删除');
+        }
 
-      const next: BookSource = { ...source, ...patch, updatedAt: Date.now() };
-      await repositories.sources.save(next);
+        const next: BookSource = { ...source, ...patch, updatedAt: Date.now() };
+        await repositories.sources.save(next);
 
-      return next;
-    });
-  } catch (error) {
-    throw toAppError(error, 'DATABASE_QUERY_FAILED', '更新书源失败');
-  }
+        return next;
+      });
+    } catch (error) {
+      throw toAppError(error, 'DATABASE_QUERY_FAILED', '更新书源失败');
+    }
+  });
 }
 
 export async function loadSourceGroups(): Promise<BookSourceGroup[]> {
@@ -257,53 +352,55 @@ export async function updateBookSource(
     throw new AppError('VALIDATION_FAILED', '书源地址不能为空');
   }
 
-  try {
-    return await withRepositories(async (repositories) => {
-      const source = await repositories.sources.getById(id);
+  return enqueueBookSourceWrite(async () => {
+    try {
+      return await withRepositories(async (repositories) => {
+        const source = await repositories.sources.getById(id);
 
-      if (!source) {
-        throw new AppError('NOT_FOUND', '书源不存在或已被删除');
-      }
+        if (!source) {
+          throw new AppError('NOT_FOUND', '书源不存在或已被删除');
+        }
 
-      const duplicate = await repositories.sources.getByUrl(url);
+        const duplicate = await repositories.sources.getByUrl(url);
 
-      if (duplicate && duplicate.id !== id) {
-        throw new AppError('VALIDATION_FAILED', '已存在相同地址的书源');
-      }
+        if (duplicate && duplicate.id !== id) {
+          throw new AppError('VALIDATION_FAILED', '已存在相同地址的书源');
+        }
 
-      const groups = await repositories.sources.listGroups();
-      const groupName = input.groupId
-        ? (groups.find((group) => group.id === input.groupId)?.name ?? '')
-        : '';
+        const groups = await repositories.sources.listGroups();
+        const groupName = input.groupId
+          ? (groups.find((group) => group.id === input.groupId)?.name ?? '')
+          : '';
 
-      const rawUpdates: Record<string, unknown> = {
-        bookSourceName: name,
-        bookSourceUrl: url,
-        customOrder: input.weight,
-      };
+        const rawUpdates: Record<string, unknown> = {
+          bookSourceName: name,
+          bookSourceUrl: url,
+          customOrder: input.weight,
+        };
 
-      // 只有分组真正变化时才覆盖原始分组字段，避免把多分组压缩成单一分组
-      if (source.groupId !== input.groupId) {
-        rawUpdates.bookSourceGroup = groupName;
-      }
+        // 只有分组真正变化时才覆盖原始分组字段，避免把多分组压缩成单一分组
+        if (source.groupId !== input.groupId) {
+          rawUpdates.bookSourceGroup = groupName;
+        }
 
-      const next: BookSource = {
-        ...source,
-        name,
-        url,
-        groupId: input.groupId,
-        weight: input.weight,
-        rawConfig: mergeRawConfig(source.rawConfig, rawUpdates),
-        updatedAt: Date.now(),
-      };
+        const next: BookSource = {
+          ...source,
+          name,
+          url,
+          groupId: input.groupId,
+          weight: input.weight,
+          rawConfig: mergeRawConfig(source.rawConfig, rawUpdates),
+          updatedAt: Date.now(),
+        };
 
-      await repositories.sources.save(next);
+        await repositories.sources.save(next);
 
-      return next;
-    });
-  } catch (error) {
-    throw toAppError(error, 'DATABASE_QUERY_FAILED', '更新书源失败');
-  }
+        return next;
+      });
+    } catch (error) {
+      throw toAppError(error, 'DATABASE_QUERY_FAILED', '更新书源失败');
+    }
+  });
 }
 
 export interface LegadoExportResult {
@@ -355,31 +452,33 @@ export async function createSourceGroup(name: string): Promise<BookSourceGroup> 
     throw new AppError('VALIDATION_FAILED', '分组名称不能为空');
   }
 
-  try {
-    return await withRepositories(async (repositories) => {
-      const duplicate = await repositories.sources.getGroupByName(trimmed);
+  return enqueueBookSourceWrite(async () => {
+    try {
+      return await withRepositories(async (repositories) => {
+        const duplicate = await repositories.sources.getGroupByName(trimmed);
 
-      if (duplicate) {
-        throw new AppError('VALIDATION_FAILED', '已存在同名分组');
-      }
+        if (duplicate) {
+          throw new AppError('VALIDATION_FAILED', '已存在同名分组');
+        }
 
-      const groups = await repositories.sources.listGroups();
-      const now = Date.now();
-      const group: BookSourceGroup = {
-        id: createId('sourcegroup'),
-        name: trimmed,
-        sortOrder: groups.length,
-        createdAt: now,
-        updatedAt: now,
-      };
+        const groups = await repositories.sources.listGroups();
+        const now = Date.now();
+        const group: BookSourceGroup = {
+          id: createId('sourcegroup'),
+          name: trimmed,
+          sortOrder: groups.length,
+          createdAt: now,
+          updatedAt: now,
+        };
 
-      await repositories.sources.saveGroup(group);
+        await repositories.sources.saveGroup(group);
 
-      return group;
-    });
-  } catch (error) {
-    throw toAppError(error, 'DATABASE_QUERY_FAILED', '新建分组失败');
-  }
+        return group;
+      });
+    } catch (error) {
+      throw toAppError(error, 'DATABASE_QUERY_FAILED', '新建分组失败');
+    }
+  });
 }
 
 export async function renameSourceGroup(id: string, name: string): Promise<BookSourceGroup> {
@@ -389,45 +488,49 @@ export async function renameSourceGroup(id: string, name: string): Promise<BookS
     throw new AppError('VALIDATION_FAILED', '分组名称不能为空');
   }
 
-  try {
-    return await withRepositories(async (repositories) => {
-      const groups = await repositories.sources.listGroups();
-      const group = groups.find((item) => item.id === id);
+  return enqueueBookSourceWrite(async () => {
+    try {
+      return await withRepositories(async (repositories) => {
+        const groups = await repositories.sources.listGroups();
+        const group = groups.find((item) => item.id === id);
 
-      if (!group) {
-        throw new AppError('NOT_FOUND', '分组不存在');
-      }
+        if (!group) {
+          throw new AppError('NOT_FOUND', '分组不存在');
+        }
 
-      if (groups.some((item) => item.id !== id && item.name === trimmed)) {
-        throw new AppError('VALIDATION_FAILED', '已存在同名分组');
-      }
+        if (groups.some((item) => item.id !== id && item.name === trimmed)) {
+          throw new AppError('VALIDATION_FAILED', '已存在同名分组');
+        }
 
-      const next: BookSourceGroup = { ...group, name: trimmed, updatedAt: Date.now() };
-      await repositories.sources.saveGroup(next);
+        const next: BookSourceGroup = { ...group, name: trimmed, updatedAt: Date.now() };
+        await repositories.sources.saveGroup(next);
 
-      return next;
-    });
-  } catch (error) {
-    throw toAppError(error, 'DATABASE_QUERY_FAILED', '重命名分组失败');
-  }
+        return next;
+      });
+    } catch (error) {
+      throw toAppError(error, 'DATABASE_QUERY_FAILED', '重命名分组失败');
+    }
+  });
 }
 
 /** 删除分组，分组下的书源移动到未分组，书源本身保留 */
 export async function deleteSourceGroup(id: string): Promise<void> {
-  try {
-    const db = await getDatabase();
-    const now = Date.now();
+  return enqueueBookSourceWrite(async () => {
+    try {
+      const db = await getDatabase();
+      const now = Date.now();
 
-    await db.withTransactionAsync(async () => {
-      await db.runAsync(
-        'UPDATE book_sources SET group_id = NULL, updated_at = ? WHERE group_id = ?',
-        [now, id],
-      );
-      await db.runAsync('DELETE FROM book_source_groups WHERE id = ?', [id]);
-    });
-  } catch (error) {
-    throw toAppError(error, 'DATABASE_QUERY_FAILED', '删除分组失败');
-  }
+      await db.withExclusiveTransactionAsync(async (tx) => {
+        await tx.runAsync(
+          'UPDATE book_sources SET group_id = NULL, updated_at = ? WHERE group_id = ?',
+          [now, id],
+        );
+        await tx.runAsync('DELETE FROM book_source_groups WHERE id = ?', [id]);
+      });
+    } catch (error) {
+      throw toAppError(error, 'DATABASE_QUERY_FAILED', '删除分组失败');
+    }
+  });
 }
 
 const BATCH_SIZE = 500;
@@ -448,21 +551,23 @@ export async function setSourcesEnabled(ids: string[], enabled: boolean): Promis
     return;
   }
 
-  try {
-    const db = await getDatabase();
-    const now = Date.now();
+  return enqueueBookSourceWrite(async () => {
+    try {
+      const db = await getDatabase();
+      const now = Date.now();
 
-    await db.withTransactionAsync(async () => {
-      await forEachChunk(ids, async (chunk) => {
-        await db.runAsync(
-          `UPDATE book_sources SET enabled = ?, updated_at = ? WHERE id IN (${toPlaceholders(chunk.length)})`,
-          [enabled ? 1 : 0, now, ...chunk],
-        );
+      await db.withExclusiveTransactionAsync(async (tx) => {
+        await forEachChunk(ids, async (chunk) => {
+          await tx.runAsync(
+            `UPDATE book_sources SET enabled = ?, updated_at = ? WHERE id IN (${toPlaceholders(chunk.length)})`,
+            [enabled ? 1 : 0, now, ...chunk],
+          );
+        });
       });
-    });
-  } catch (error) {
-    throw toAppError(error, 'DATABASE_QUERY_FAILED', '批量更新书源失败');
-  }
+    } catch (error) {
+      throw toAppError(error, 'DATABASE_QUERY_FAILED', '批量更新书源失败');
+    }
+  });
 }
 
 export async function moveSourcesToGroup(ids: string[], groupId: string | null): Promise<void> {
@@ -470,21 +575,23 @@ export async function moveSourcesToGroup(ids: string[], groupId: string | null):
     return;
   }
 
-  try {
-    const db = await getDatabase();
-    const now = Date.now();
+  return enqueueBookSourceWrite(async () => {
+    try {
+      const db = await getDatabase();
+      const now = Date.now();
 
-    await db.withTransactionAsync(async () => {
-      await forEachChunk(ids, async (chunk) => {
-        await db.runAsync(
-          `UPDATE book_sources SET group_id = ?, updated_at = ? WHERE id IN (${toPlaceholders(chunk.length)})`,
-          [groupId, now, ...chunk],
-        );
+      await db.withExclusiveTransactionAsync(async (tx) => {
+        await forEachChunk(ids, async (chunk) => {
+          await tx.runAsync(
+            `UPDATE book_sources SET group_id = ?, updated_at = ? WHERE id IN (${toPlaceholders(chunk.length)})`,
+            [groupId, now, ...chunk],
+          );
+        });
       });
-    });
-  } catch (error) {
-    throw toAppError(error, 'DATABASE_QUERY_FAILED', '移动书源分组失败');
-  }
+    } catch (error) {
+      throw toAppError(error, 'DATABASE_QUERY_FAILED', '移动书源分组失败');
+    }
+  });
 }
 
 export async function deleteSources(ids: string[]): Promise<void> {
@@ -492,25 +599,27 @@ export async function deleteSources(ids: string[]): Promise<void> {
     return;
   }
 
-  try {
-    const db = await getDatabase();
-    const now = Date.now();
+  return enqueueBookSourceWrite(async () => {
+    try {
+      const db = await getDatabase();
+      const now = Date.now();
 
-    await db.withTransactionAsync(async () => {
-      await forEachChunk(ids, async (chunk) => {
-        const placeholders = toPlaceholders(chunk.length);
+      await db.withExclusiveTransactionAsync(async (tx) => {
+        await forEachChunk(ids, async (chunk) => {
+          const placeholders = toPlaceholders(chunk.length);
 
-        // 解除书籍与书源的关联，避免留下悬空 source_id
-        await db.runAsync(
-          `UPDATE books SET source_id = NULL, updated_at = ? WHERE source_id IN (${placeholders})`,
-          [now, ...chunk],
-        );
-        await db.runAsync(`DELETE FROM book_sources WHERE id IN (${placeholders})`, chunk);
+          // 解除书籍与书源的关联，避免留下悬空 source_id
+          await tx.runAsync(
+            `UPDATE books SET source_id = NULL, updated_at = ? WHERE source_id IN (${placeholders})`,
+            [now, ...chunk],
+          );
+          await tx.runAsync(`DELETE FROM book_sources WHERE id IN (${placeholders})`, chunk);
+        });
       });
-    });
-  } catch (error) {
-    throw toAppError(error, 'DATABASE_QUERY_FAILED', '删除书源失败');
-  }
+    } catch (error) {
+      throw toAppError(error, 'DATABASE_QUERY_FAILED', '删除书源失败');
+    }
+  });
 }
 
 export interface SourceOrderData {
@@ -525,47 +634,49 @@ export interface SourceOrderData {
  * 这种情况下先按当前顺序写入严格递减的连续权重，后续交换才有意义。
  */
 export async function loadSourceOrder(): Promise<SourceOrderData> {
-  try {
-    const db = await getDatabase();
-    const repositories = createRepositories(db);
-    const [sources, groups] = await Promise.all([
-      repositories.sources.list({ limit: 10000 }),
-      repositories.sources.listGroups(),
-    ]);
+  return enqueueBookSourceWrite(async () => {
+    try {
+      const db = await getDatabase();
+      const repositories = createRepositories(db);
+      const [sources, groups] = await Promise.all([
+        repositories.sources.list({ limit: 10000 }),
+        repositories.sources.listGroups(),
+      ]);
 
-    const ordered = sources.every((source, index) => {
-      const previous = sources[index - 1];
-      return index === 0 || (previous !== undefined && previous.weight > source.weight);
-    });
+      const ordered = sources.every((source, index) => {
+        const previous = sources[index - 1];
+        return index === 0 || (previous !== undefined && previous.weight > source.weight);
+      });
 
-    if (ordered) {
-      return { sources, groups };
-    }
-
-    const total = sources.length;
-
-    await db.withTransactionAsync(async () => {
-      for (let index = 0; index < sources.length; index += 1) {
-        const source = sources[index];
-
-        if (!source) {
-          continue;
-        }
-
-        await db.runAsync('UPDATE book_sources SET weight = ? WHERE id = ?', [
-          total - index,
-          source.id,
-        ]);
+      if (ordered) {
+        return { sources, groups };
       }
-    });
 
-    return {
-      sources: sources.map((source, index) => ({ ...source, weight: total - index })),
-      groups,
-    };
-  } catch (error) {
-    throw toAppError(error, 'DATABASE_QUERY_FAILED', '读取书源排序失败');
-  }
+      const total = sources.length;
+
+      await db.withExclusiveTransactionAsync(async (tx) => {
+        for (let index = 0; index < sources.length; index += 1) {
+          const source = sources[index];
+
+          if (!source) {
+            continue;
+          }
+
+          await tx.runAsync('UPDATE book_sources SET weight = ? WHERE id = ?', [
+            total - index,
+            source.id,
+          ]);
+        }
+      });
+
+      return {
+        sources: sources.map((source, index) => ({ ...source, weight: total - index })),
+        groups,
+      };
+    } catch (error) {
+      throw toAppError(error, 'DATABASE_QUERY_FAILED', '读取书源排序失败');
+    }
+  });
 }
 
 /** 批量写入书源权重，用于手动排序 */
@@ -576,33 +687,138 @@ export async function updateSourceWeights(
     return;
   }
 
-  try {
-    const db = await getDatabase();
+  return enqueueBookSourceWrite(async () => {
+    try {
+      const db = await getDatabase();
 
-    await db.withTransactionAsync(async () => {
-      for (const entry of entries) {
-        await db.runAsync('UPDATE book_sources SET weight = ? WHERE id = ?', [
-          entry.weight,
-          entry.id,
-        ]);
-      }
-    });
-  } catch (error) {
-    throw toAppError(error, 'DATABASE_QUERY_FAILED', '保存书源排序失败');
-  }
+      await db.withExclusiveTransactionAsync(async (tx) => {
+        for (const entry of entries) {
+          await tx.runAsync('UPDATE book_sources SET weight = ? WHERE id = ?', [
+            entry.weight,
+            entry.id,
+          ]);
+        }
+      });
+    } catch (error) {
+      throw toAppError(error, 'DATABASE_QUERY_FAILED', '保存书源排序失败');
+    }
+  });
 }
 
 /** 记录书源最近一次解析错误，成功时传 null 清空 */
 export async function recordSourceError(sourceId: string, message: string | null): Promise<void> {
-  try {
-    const db = await getDatabase();
-    const now = Date.now();
+  return enqueueBookSourceWrite(async () => {
+    try {
+      const db = await getDatabase();
+      const now = Date.now();
 
-    await db.runAsync(
-      'UPDATE book_sources SET last_error = ?, last_error_at = ?, updated_at = ? WHERE id = ?',
-      [message, message ? now : null, now, sourceId],
-    );
-  } catch (error) {
-    throw toAppError(error, 'DATABASE_QUERY_FAILED', '更新书源错误状态失败');
+      await db.runAsync(
+        'UPDATE book_sources SET last_error = ?, last_error_at = ?, updated_at = ? WHERE id = ?',
+        [message, message ? now : null, now, sourceId],
+      );
+    } catch (error) {
+      throw toAppError(error, 'DATABASE_QUERY_FAILED', '更新书源错误状态失败');
+    }
+  });
+}
+
+/** 远程书源文件大小上限：规则集合通常 1~4MB，超过直接拒绝 */
+export const SOURCE_FILE_MAX_BYTES = 8 * 1024 * 1024;
+
+/** 书源地址长度上限，与订阅记录保存地址的长度保持一致 */
+const SOURCE_IMPORT_URL_MAX_LENGTH = 2000;
+
+/** 按 UTF-8 估算文本字节数，用于和下载链路的 8MB 上限对齐 */
+function utf8ByteLength(text: string): number {
+  let bytes = 0;
+
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+
+    if (code < 0x80) {
+      bytes += 1;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      // 代理对共 4 字节，跳过紧随的低位代理
+      bytes += 4;
+      index += 1;
+    } else {
+      bytes += 3;
+    }
   }
+
+  return bytes;
+}
+
+/**
+ * 书源文本是否超过大小上限。
+ *
+ * 粘贴与剪贴板链路没有下载时的 maxBytes 保护，几 MB 的合集塞进受控输入框再同步
+ * JSON.parse，在 Android 上容易卡住主线程；入口据此提前拦下并引导改用地址导入。
+ */
+export function isSourceTextTooLarge(text: string): boolean {
+  return utf8ByteLength(text) > SOURCE_FILE_MAX_BYTES;
+}
+
+/**
+ * 是否为明文 http 的远程书源地址。
+ *
+ * 下载的书源规则可能含 @js / jsLib，会在本地脚本引擎里执行并可能带着 Cookie 发请求，
+ * 明文 http 下整份规则都可能被中间人替换，导入、扫码与订阅入口需要用户显式确认。
+ */
+export function isInsecureSourceUrl(url: string): boolean {
+  return /^http:\/\//i.test(url.trim());
+}
+
+/** 校验并返回可下载的书源地址 */
+export function readSourceImportUrl(url: string): string {
+  const target = url.trim();
+
+  if (target.length > SOURCE_IMPORT_URL_MAX_LENGTH) {
+    throw new AppError(
+      'VALIDATION_FAILED',
+      `地址过长（最多 ${SOURCE_IMPORT_URL_MAX_LENGTH} 个字符）`,
+    );
+  }
+
+  if (!/^https?:\/\//i.test(target)) {
+    throw new AppError('VALIDATION_FAILED', '请填写 http 或 https 地址');
+  }
+
+  return target;
+}
+
+/** 下载远程书源 JSON 文本，UA 与超时跟随「网络设置」 */
+export async function fetchLegadoSourcesText(url: string, signal?: AbortSignal): Promise<string> {
+  const target = readSourceImportUrl(url);
+
+  try {
+    const response = await requestText(target, { maxBytes: SOURCE_FILE_MAX_BYTES, signal });
+
+    // 初始 https 被重定向到明文 http 时拒绝下载，避免绕过导入前的确认
+    if (!isInsecureSourceUrl(target) && isInsecureSourceUrl(response.url)) {
+      throw new AppError(
+        'NETWORK_ERROR',
+        '书源地址重定向到不安全的明文 http，已拒绝下载，请改用 https 地址',
+      );
+    }
+
+    return response.text;
+  } catch (error) {
+    throw toAppError(error, 'NETWORK_ERROR', '下载书源文件失败');
+  }
+}
+
+/** 从地址导入书源：下载后按地址去重写入 */
+export async function importLegadoSourcesFromUrl(
+  url: string,
+  options: SourceImportOptions = {},
+  signal?: AbortSignal,
+): Promise<SourceImportResult> {
+  const text = await fetchLegadoSourcesText(url, signal);
+
+  // 下载链路已按原始字节限制上限，解码后按 UTF-8 再估算会让 GBK/UTF-16
+  // 文件膨胀误判，这里跳过文本体积复检。
+  return importLegadoSourcesText(text, options, false, signal);
 }

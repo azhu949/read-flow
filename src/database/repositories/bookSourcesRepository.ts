@@ -2,41 +2,48 @@ import type { BookSource, BookSourceGroup } from '@/domain';
 import type { SqlDatabase, SqlParams } from '../sqlite';
 import {
   mapBookSourceGroupRow,
+  mapBookSourceOptionRow,
   mapBookSourceRow,
   mapBookSourceToParams,
   type BookSourceGroupRow,
+  type BookSourceOptionRow,
   type BookSourceRow,
 } from './mappers';
-import type { BookSourceQuery, BookSourceRepository } from './types';
+import type { BookSourceOption, BookSourceQuery, BookSourceRepository } from './types';
 
 const DEFAULT_LIMIT = 2000;
+
+/** 构造书源列表的筛选条件，供完整查询与轻量查询共用 */
+function buildSourceFilter(query: BookSourceQuery): { where: string; params: SqlParams } {
+  const clauses: string[] = [];
+  const params: SqlParams = [];
+
+  if (query.keyword) {
+    clauses.push('(name LIKE ? OR url LIKE ?)');
+    const pattern = `%${query.keyword}%`;
+    params.push(pattern, pattern);
+  }
+
+  if (query.enabledOnly) {
+    clauses.push('enabled = 1');
+  }
+
+  if (query.groupId !== undefined) {
+    if (query.groupId === null) {
+      clauses.push('group_id IS NULL');
+    } else {
+      clauses.push('group_id = ?');
+      params.push(query.groupId);
+    }
+  }
+
+  return { where: clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '', params };
+}
 
 export function createBookSourceRepository(db: SqlDatabase): BookSourceRepository {
   return {
     async list(query: BookSourceQuery = {}): Promise<BookSource[]> {
-      const clauses: string[] = [];
-      const params: SqlParams = [];
-
-      if (query.keyword) {
-        clauses.push('(name LIKE ? OR url LIKE ?)');
-        const pattern = `%${query.keyword}%`;
-        params.push(pattern, pattern);
-      }
-
-      if (query.enabledOnly) {
-        clauses.push('enabled = 1');
-      }
-
-      if (query.groupId !== undefined) {
-        if (query.groupId === null) {
-          clauses.push('group_id IS NULL');
-        } else {
-          clauses.push('group_id = ?');
-          params.push(query.groupId);
-        }
-      }
-
-      const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+      const { where, params } = buildSourceFilter(query);
       params.push(query.limit ?? DEFAULT_LIMIT);
 
       const rows = await db.getAllAsync<BookSourceRow>(
@@ -45,6 +52,18 @@ export function createBookSourceRepository(db: SqlDatabase): BookSourceRepositor
       );
 
       return rows.map(mapBookSourceRow);
+    },
+
+    async listOptions(query: BookSourceQuery = {}): Promise<BookSourceOption[]> {
+      const { where, params } = buildSourceFilter(query);
+      params.push(query.limit ?? DEFAULT_LIMIT);
+
+      const rows = await db.getAllAsync<BookSourceOptionRow>(
+        `SELECT id, name, url, enabled FROM book_sources ${where} ORDER BY weight DESC, name ASC LIMIT ?`,
+        params,
+      );
+
+      return rows.map(mapBookSourceOptionRow);
     },
 
     async getById(id: string): Promise<BookSource | null> {

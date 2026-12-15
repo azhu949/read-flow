@@ -13,6 +13,7 @@ export type AppErrorCode =
   | 'VALIDATION_FAILED'
   | 'NOT_FOUND'
   | 'NETWORK_ERROR'
+  | 'CANCELLED'
   | 'RULE_UNSUPPORTED'
   | 'UNKNOWN';
 

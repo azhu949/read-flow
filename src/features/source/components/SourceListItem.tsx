@@ -6,7 +6,8 @@ import type { BookSource } from '@/domain';
 import { useAppTheme } from '@/theme';
 
 interface SourceListItemProps {
-  source: BookSource;
+  /** 只用到名称、地址与启用状态，轻量选择列表的书源投影也能直接传入 */
+  source: Pick<BookSource, 'id' | 'name' | 'url' | 'enabled'>;
   groupName: string | null;
   showDivider?: boolean;
   onPress?: () => void;

@@ -43,6 +43,9 @@ const BACKUP_SETTING_PREFIXES = [
   'dict.',
   'reader.',
   'rss.',
+  // 书源订阅是完整键，不能写成 'source.'：source.session.* 存书源登录信息与 Cookie，
+  // 用命名空间前缀会把凭据一起写进明文备份
+  'source.subscriptions',
 ] as const;
 
 export function isBackupSettingKey(key: string): boolean {

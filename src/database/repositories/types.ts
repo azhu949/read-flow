@@ -84,8 +84,18 @@ export interface BookSourceQuery {
   limit?: number;
 }
 
+/** 书源选择列表用的轻量投影：不含 raw_config，避免大批量列表把规则全文读进内存 */
+export interface BookSourceOption {
+  id: string;
+  name: string;
+  url: string;
+  enabled: boolean;
+}
+
 export interface BookSourceRepository {
   list(query?: BookSourceQuery): Promise<BookSource[]>;
+  /** 只查 id/name/url/enabled，供批量选择列表使用 */
+  listOptions(query?: BookSourceQuery): Promise<BookSourceOption[]>;
   getById(id: string): Promise<BookSource | null>;
   /** 按 Legado 书源地址查询，用于导入去重 */
   getByUrl(url: string): Promise<BookSource | null>;

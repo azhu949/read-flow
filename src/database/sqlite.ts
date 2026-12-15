@@ -20,11 +20,21 @@ export interface SqlDatabase {
   getFirstAsync<T>(sql: string, params?: SqlParams): Promise<T | null>;
   getAllAsync<T>(sql: string, params?: SqlParams): Promise<T[]>;
   withTransactionAsync(task: () => Promise<void>): Promise<void>;
+  withExclusiveTransactionAsync(task: (db: SqlDatabase) => Promise<void>): Promise<void>;
   closeAsync(): Promise<void>;
 }
 
-export function createExpoSqlDatabase(db: SQLiteDatabase): SqlDatabase {
-  return {
+export interface ExpoSqlDatabaseOptions {
+  /** Web 平台不支持独占事务，降级为普通事务 */
+  supportsExclusiveTransaction?: boolean;
+}
+
+export function createExpoSqlDatabase(
+  db: SQLiteDatabase,
+  options: ExpoSqlDatabaseOptions = {},
+): SqlDatabase {
+  const supportsExclusiveTransaction = options.supportsExclusiveTransaction ?? true;
+  const adapter: SqlDatabase = {
     execAsync: (sql) => db.execAsync(sql),
 
     runAsync: async (sql, params = []) => {
@@ -38,6 +48,19 @@ export function createExpoSqlDatabase(db: SQLiteDatabase): SqlDatabase {
 
     withTransactionAsync: (task) => db.withTransactionAsync(task),
 
+    withExclusiveTransactionAsync: async (task) => {
+      if (!supportsExclusiveTransaction) {
+        await db.withTransactionAsync(() => task(adapter));
+        return;
+      }
+
+      await db.withExclusiveTransactionAsync(async (txn) => {
+        await task(createExpoSqlDatabase(txn, options));
+      });
+    },
+
     closeAsync: () => db.closeAsync(),
   };
+
+  return adapter;
 }
