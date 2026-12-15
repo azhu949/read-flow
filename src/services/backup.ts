@@ -622,6 +622,16 @@ export async function createBackupFile(
   return { uri: file.uri, fileName, size: bytes.byteLength, createdAt, summary };
 }
 
+/** 备份文件名是否属于本应用生成的备份包 */
+export function isBackupFileName(fileName: string): boolean {
+  return fileName.startsWith(BACKUP_FILE_PREFIX) && fileName.endsWith('.zip');
+}
+
+/** 文件名带定长时间戳，按名称倒序即为最新在前 */
+export function compareBackupFileNamesDesc(left: string, right: string): number {
+  return right.localeCompare(left);
+}
+
 /** 列出应用文档目录 backups/ 下的本地备份，按生成时间从新到旧排列 */
 export async function listBackupFiles(): Promise<LocalBackupFile[]> {
   const directory = new Directory(Paths.document, BACKUP_DIRECTORY);
@@ -637,7 +647,7 @@ export async function listBackupFiles(): Promise<LocalBackupFile[]> {
       continue;
     }
 
-    if (!entry.name.startsWith(BACKUP_FILE_PREFIX) || !entry.name.endsWith('.zip')) {
+    if (!isBackupFileName(entry.name)) {
       continue;
     }
 
@@ -649,7 +659,7 @@ export async function listBackupFiles(): Promise<LocalBackupFile[]> {
   }
 
   // 文件名里带按字典序可排的时间戳，直接按文件名倒序即为最新在前
-  return files.sort((left, right) => right.fileName.localeCompare(left.fileName));
+  return files.sort((left, right) => compareBackupFileNamesDesc(left.fileName, right.fileName));
 }
 
 /** 删除本地备份文件；文件已不存在时视为成功 */
@@ -1238,8 +1248,8 @@ async function restoreShelf(
     for (const row of preservedRssContents) {
       await db.runAsync(
         `INSERT OR IGNORE INTO chapter_contents (chapter_id, content, byte_size, cached_at)
-         VALUES (?, ?, ?, ?)`,
-        [row.chapter_id, row.content, row.byte_size, row.cached_at],
+         VALUES (?, ?, LENGTH(CAST(? AS BLOB)), ?)`,
+        [row.chapter_id, row.content, row.content, row.cached_at],
       );
     }
 

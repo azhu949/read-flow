@@ -69,10 +69,11 @@ export async function insertChapter(
   );
 
   if (input.content !== null) {
+    // byte_size 按 UTF-8 字节数记录（content.length 是字符数，中文正文会低估约三倍）
     await db.runAsync(
       `INSERT INTO chapter_contents (chapter_id, content, byte_size, cached_at)
-       VALUES (?, ?, ?, ?)`,
-      [id, input.content, input.content.length, input.now],
+       VALUES (?, ?, LENGTH(CAST(? AS BLOB)), ?)`,
+      [id, input.content, input.content, input.now],
     );
   }
 }
@@ -233,14 +234,15 @@ export function createChapterRepository(db: SqlDatabase): ChapterRepository {
       const now = Date.now();
 
       await db.withTransactionAsync(async () => {
+        // byte_size 按 UTF-8 字节数记录，供存储统计直接累加而不用读正文
         await db.runAsync(
           `INSERT INTO chapter_contents (chapter_id, content, byte_size, cached_at)
-           VALUES (?, ?, ?, ?)
+           VALUES (?, ?, LENGTH(CAST(? AS BLOB)), ?)
            ON CONFLICT(chapter_id) DO UPDATE SET
              content = excluded.content,
              byte_size = excluded.byte_size,
              cached_at = excluded.cached_at`,
-          [chapterId, content, content.length, now],
+          [chapterId, content, content, now],
         );
 
         await db.runAsync('UPDATE chapters SET is_cached = 1, updated_at = ? WHERE id = ?', [

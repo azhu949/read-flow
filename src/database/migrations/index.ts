@@ -1,3 +1,4 @@
+import { chapterByteSizeMigration } from './data-byte-size';
 import { initialSchemaMigration } from './initial-schema';
 import type { Migration } from './types';
 
@@ -6,8 +7,10 @@ import type { Migration } from './types';
  *
  * 开发阶段只保留一条初始迁移；表结构变更时递增 `client.ts` 里的
  * `DEV_SCHEMA_VERSION`，不追加历史迁移。发布前需要改回逐版本追加的方式。
+ *
+ * 例外：纯数据修复（不改表结构）按版本追加迁移，例如修正历史行的统计口径。
  */
-export const MIGRATIONS: readonly Migration[] = [initialSchemaMigration];
+export const MIGRATIONS: readonly Migration[] = [initialSchemaMigration, chapterByteSizeMigration];
 
 export function getLatestSchemaVersion(migrations: readonly Migration[] = MIGRATIONS): number {
   return migrations.reduce((latest, migration) => Math.max(latest, migration.version), 0);
@@ -42,7 +45,7 @@ export function validateMigrations(migrations: readonly Migration[] = MIGRATIONS
       throw new Error(`迁移名称不能为空：${migration.version}`);
     }
 
-    if (migration.statements.length === 0) {
+    if (migration.statements.length === 0 && !migration.apply) {
       throw new Error(`迁移语句不能为空：${migration.name}`);
     }
 

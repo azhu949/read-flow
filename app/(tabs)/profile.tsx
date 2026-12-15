@@ -297,7 +297,14 @@ export default function ProfileScreen() {
             icon={Layers}
             title="缓存章节数"
             trailing={`${autoCacheCount} 章`}
+            showDivider
             onPress={() => setSheet('cacheCount')}
+          />
+          <ListRow
+            icon={HardDrive}
+            title="存储管理"
+            subtitle="正文缓存、文件占用与数据库整理"
+            onPress={() => router.push('/storage')}
           />
         </Card>
       </View>

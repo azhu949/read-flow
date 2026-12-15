@@ -27,11 +27,20 @@ export async function getAppliedVersion(db: SqlDatabase): Promise<number> {
   return row?.version ?? 0;
 }
 
+async function recordVersion(db: SqlDatabase, migration: Migration): Promise<void> {
+  await db.runAsync('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)', [
+    migration.version,
+    migration.name,
+    Date.now(),
+  ]);
+}
+
 /**
  * 执行所有待应用的迁移。
  *
  * - 可重复执行：已应用的版本会跳过。
- * - 每条迁移在事务中执行，失败会回滚该条迁移。
+ * - 结构性迁移（statements）在事务中执行，失败会回滚该条迁移。
+ * - 数据修复迁移可以声明 bestEffort：执行体失败时只记告警并照常记录版本，不阻断启动。
  * - 数据库版本高于应用支持版本时拒绝启动，避免降级破坏数据。
  */
 export async function runMigrations(
@@ -61,16 +70,45 @@ export async function runMigrations(
   const appliedVersions: number[] = [];
 
   for (const migration of pending) {
+    // 自定义执行体自己控制事务与提交粒度（例如按 rowid 分批提交的回填）
+    if (migration.apply) {
+      try {
+        await migration.apply(db);
+        await recordVersion(db, migration);
+        appliedVersions.push(migration.version);
+        logger.info(`数据库迁移已应用：${migration.version} - ${migration.name}`);
+      } catch (error) {
+        if (!migration.bestEffort) {
+          throw toAppError(error, 'DATABASE_MIGRATION_FAILED', `数据库迁移失败：${migration.name}`);
+        }
+
+        logger.warn(
+          `数据迁移未完成，已跳过并记录版本：${migration.version} - ${migration.name}`,
+          error,
+        );
+
+        try {
+          // 失败也记录版本：避免每次启动都重试一次大表回填，反而把启动拖慢
+          await recordVersion(db, migration);
+          appliedVersions.push(migration.version);
+        } catch (recordError) {
+          logger.warn(
+            `数据迁移跳过时写入版本失败，下次启动会重试：${migration.version} - ${migration.name}`,
+            recordError,
+          );
+        }
+      }
+
+      continue;
+    }
+
     try {
       await db.withTransactionAsync(async () => {
         for (const statement of migration.statements) {
           await db.execAsync(statement);
         }
 
-        await db.runAsync(
-          'INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)',
-          [migration.version, migration.name, Date.now()],
-        );
+        await recordVersion(db, migration);
       });
 
       appliedVersions.push(migration.version);
