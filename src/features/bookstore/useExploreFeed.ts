@@ -35,7 +35,7 @@ export interface ExploreFeed {
   booksStatus: AsyncStatus;
   booksError: string | null;
   selectEntry: (entry: ExploreEntry) => void;
-  refresh: () => void;
+  refresh: (options?: { reloadCategories?: boolean }) => Promise<BookSource[] | null>;
   retryCategories: () => void;
   retryBooks: () => void;
 }
@@ -232,21 +232,25 @@ export function useExploreFeed(active: boolean): ExploreFeed {
     [activeSourceId, loadBooks],
   );
 
-  const refresh = useCallback(() => {
-    void (async () => {
+  const refresh = useCallback(
+    async (options?: { reloadCategories?: boolean }): Promise<BookSource[] | null> => {
+      const reloadCategories = options?.reloadCategories !== false;
       const before = activeSourceIdRef.current;
       const list = await loadSourceList();
 
       if (!list) {
-        return;
+        return null;
       }
 
       // 书源未变化时手动重载分类；书源变化会由 activeSourceId 的副作用接管
-      if (before && activeSourceIdRef.current === before) {
+      if (reloadCategories && before && activeSourceIdRef.current === before) {
         void loadCategories(before);
       }
-    })();
-  }, [loadCategories, loadSourceList]);
+
+      return list;
+    },
+    [loadCategories, loadSourceList],
+  );
 
   const retryCategories = useCallback(() => {
     if (activeSourceId) {

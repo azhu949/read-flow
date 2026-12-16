@@ -92,7 +92,8 @@ function splitTemplate(raw: string): { urlTemplate: string; options: Record<stri
 async function resolveSearchUrl(
   raw: string,
   keyword: string,
-  runner?: RuleScriptRunner,
+  runner: RuleScriptRunner | undefined,
+  page: number,
 ): Promise<string> {
   const script = parseScriptRule(raw);
 
@@ -104,7 +105,7 @@ async function resolveSearchUrl(
     throw new AppError('RULE_UNSUPPORTED', '书源搜索地址是脚本，但没有提供脚本执行器');
   }
 
-  const result = await runner(script.code, { key: keyword, page: 1 });
+  const result = await runner(script.code, { key: keyword, page });
   const text = scriptValueToText(result).trim();
 
   return text;
@@ -115,6 +116,7 @@ export async function buildSearchRequest(
   config: LegadoSearchConfig,
   keyword: string,
   runner?: RuleScriptRunner,
+  page = 1,
 ): Promise<SearchRequest> {
   const raw = config.searchUrl.trim();
 
@@ -122,14 +124,18 @@ export async function buildSearchRequest(
     throw new AppError('RULE_UNSUPPORTED', '书源没有配置搜索地址 searchUrl');
   }
 
-  const resolved = await resolveSearchUrl(raw, keyword, runner);
+  const safePage = Number.isFinite(page) && page >= 1 ? Math.floor(page) : 1;
+  const resolved = await resolveSearchUrl(raw, keyword, runner, safePage);
   const { urlTemplate, options } = splitTemplate(resolved);
   const encodedKey = encodeURIComponent(keyword);
+  const pageText = String(safePage);
   const method =
     typeof options.method === 'string' && options.method.toUpperCase() === 'POST' ? 'POST' : 'GET';
   const bodyTemplate = typeof options.body === 'string' ? options.body : null;
-  const body = bodyTemplate ? bodyTemplate.split('{{key}}').join(encodedKey) : null;
-  let urlPart = urlTemplate.split('{{key}}').join(encodedKey).split('{{page}}').join('1');
+  const body = bodyTemplate
+    ? bodyTemplate.split('{{key}}').join(encodedKey).split('{{page}}').join(pageText)
+    : null;
+  let urlPart = urlTemplate.split('{{key}}').join(encodedKey).split('{{page}}').join(pageText);
 
   if (!urlTemplate.includes('{{key}}') && method === 'GET') {
     urlPart += encodedKey;

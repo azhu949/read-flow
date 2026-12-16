@@ -6,7 +6,7 @@ import {
   readLegadoSearchConfig,
   type SourceSearchBook,
 } from '@/engine/source/legadoSearch';
-import { loadSources } from '@/services/bookSources';
+import { loadBookSource, loadSources } from '@/services/bookSources';
 import { loadNetworkSettings } from '@/services/networkSettings';
 import {
   createRuleRunner,
@@ -50,6 +50,12 @@ export interface SearchAcrossSourcesOptions {
   maxSources?: number;
   shouldCancel?: () => boolean;
   signal?: AbortSignal;
+  /** 显式传入 sources 时是否忽略 enabledSearch 过滤（书源详情内的指定书源搜索） */
+  ignoreEnabledSearch?: boolean;
+  /** 每个书源完成后回调当前已返回的结果（按书源原顺序），用于渐进展示 */
+  onUpdate?: (result: MultiSourceSearchResult) => void;
+  /** 书源列表确定后回调本次参与搜索的 sourceId 列表 */
+  onSourcesResolved?: (sourceIds: readonly string[]) => void;
 }
 
 export async function searchAcrossSources(
@@ -68,17 +74,34 @@ export async function searchAcrossSources(
   const rawSources =
     options.sources ?? (await loadSources({ enabledOnly: true, limit: 500 })).sources;
   const maxSources = Math.max(1, Math.min(options.maxSources ?? MAX_SOURCES, MAX_SOURCES));
-  const sources = rawSources.filter((source) => source.enabledSearch).slice(0, maxSources);
+  const searchableSources = options.ignoreEnabledSearch
+    ? rawSources
+    : rawSources.filter((source) => source.enabledSearch);
+  const sources = searchableSources.slice(0, maxSources);
 
   if (sources.length === 0) {
     throw new AppError('VALIDATION_FAILED', '没有可用的搜索书源，请先在书源页导入并启用');
   }
+
+  options.onSourcesResolved?.(sources.map((source) => source.id));
 
   const { searchConcurrency } = await loadNetworkSettings();
   const groups: (SourceSearchGroup | undefined)[] = new Array(sources.length);
   let cursor = 0;
   let done = 0;
   let canceled = false;
+
+  const buildResult = (): MultiSourceSearchResult => {
+    const resolvedGroups = groups.filter((group): group is SourceSearchGroup => Boolean(group));
+
+    return {
+      groups: resolvedGroups,
+      totalBooks: resolvedGroups.reduce((total, group) => total + group.books.length, 0),
+      searchedSources: resolvedGroups.length,
+      failedSources: resolvedGroups.filter((group) => group.error !== null).length,
+      canceled: canceled || isCanceled(),
+    };
+  };
 
   const worker = async (): Promise<void> => {
     while (cursor < sources.length && !canceled && !isCanceled()) {
@@ -151,13 +174,14 @@ export async function searchAcrossSources(
           detail: source.url,
         }).catch(() => undefined);
       } finally {
-        if (runtime) {
-          await flushSourceRuntime(runtime).catch(() => undefined);
-        }
-
         if (!canceled && !isCanceled()) {
           done += 1;
           onProgress?.(done, sources.length);
+          options.onUpdate?.(buildResult());
+        }
+
+        if (runtime) {
+          await flushSourceRuntime(runtime).catch(() => undefined);
         }
       }
     }
@@ -167,13 +191,73 @@ export async function searchAcrossSources(
     Array.from({ length: Math.min(searchConcurrency, sources.length) }, () => worker()),
   );
 
-  const resolvedGroups = groups.filter((group): group is SourceSearchGroup => Boolean(group));
+  return buildResult();
+}
 
-  return {
-    groups: resolvedGroups,
-    totalBooks: resolvedGroups.reduce((total, group) => total + group.books.length, 0),
-    searchedSources: resolvedGroups.length,
-    failedSources: resolvedGroups.filter((group) => group.error !== null).length,
-    canceled: canceled || isCanceled(),
-  };
+/**
+ * 单个书源的指定页搜索，用于搜索结果的「加载更多」。
+ *
+ * 复用与多书源搜索相同的请求与解析流程，把 page 传给 searchUrl 的 `{{page}}`
+ * 占位、POST 请求体与 `<js>` 搜索脚本；失败时把原因放进返回的 error 字段，
+ * 便于结果页原地重试。
+ */
+export async function searchSourcePage(
+  sourceId: string,
+  keyword: string,
+  page: number,
+): Promise<SourceSearchGroup> {
+  const trimmed = keyword.trim();
+  const safePage = Math.max(1, Math.floor(page));
+
+  if (!trimmed) {
+    throw new AppError('VALIDATION_FAILED', '请输入搜索关键词');
+  }
+
+  const { source } = await loadBookSource(sourceId);
+  const startedAt = Date.now();
+  let runtime: SourceRuntime | null = null;
+
+  try {
+    runtime = await createSourceRuntime(source);
+    const runner = createRuleRunner(runtime);
+    const config = readLegadoSearchConfig(source.rawConfig);
+    const request = await buildSearchRequest(source.url, config, trimmed, runner, safePage);
+    const response = await requestSourceContent(request.url, {
+      method: request.method,
+      headers: request.headers,
+      body: request.body,
+    });
+    const books = await parseSearchResults(response.text, config, response.url, runner);
+
+    return {
+      sourceId: source.id,
+      sourceName: source.name,
+      sourceUrl: source.url,
+      books,
+      error: null,
+      elapsedMs: Date.now() - startedAt,
+    };
+  } catch (error) {
+    const message = getErrorMessage(error);
+
+    await appendSourceDebugLog({
+      sourceId: source.id,
+      level: 'warn',
+      message: `书源「${source.name}」第 ${safePage} 页搜索「${trimmed}」失败：${message}`,
+      detail: source.url,
+    }).catch(() => undefined);
+
+    return {
+      sourceId: source.id,
+      sourceName: source.name,
+      sourceUrl: source.url,
+      books: [],
+      error: message,
+      elapsedMs: Date.now() - startedAt,
+    };
+  } finally {
+    if (runtime) {
+      await flushSourceRuntime(runtime).catch(() => undefined);
+    }
+  }
 }

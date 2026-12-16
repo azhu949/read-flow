@@ -7,8 +7,6 @@ import { create } from 'zustand';
 
 export type BootstrapStatus = 'idle' | 'initializing' | 'ready' | 'error';
 
-export const MAX_SEARCH_HISTORY = 10;
-
 export interface DatabaseInfo {
   version: number;
   tableCount: number;
@@ -26,6 +24,7 @@ export interface AppState {
   setDatabaseInfo: (info: DatabaseInfo | null) => void;
   setSearchHistory: (history: string[]) => void;
   addSearchHistory: (keyword: string) => void;
+  removeSearchHistory: (keyword: string) => void;
   clearSearchHistory: () => void;
 }
 
@@ -48,9 +47,14 @@ export const useAppStore = create<AppState>((set) => ({
         return {};
       }
 
-      const next = [value, ...state.searchHistory.filter((item) => item !== value)];
-      return { searchHistory: next.slice(0, MAX_SEARCH_HISTORY) };
+      // 最近的排最前，重复搜索只移动位置；不设条数上限
+      return { searchHistory: [value, ...state.searchHistory.filter((item) => item !== value)] };
     }),
+
+  removeSearchHistory: (keyword) =>
+    set((state) => ({
+      searchHistory: state.searchHistory.filter((item) => item !== keyword),
+    })),
 
   clearSearchHistory: () => set({ searchHistory: [] }),
 }));

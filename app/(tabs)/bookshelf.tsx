@@ -71,6 +71,13 @@ const SORT_OPTIONS: readonly ActionSheetOption<BookshelfSortKey>[] = BOOKSHELF_S
   (key) => ({ value: key, label: BOOKSHELF_SORT_LABELS[key] }),
 );
 
+type AddBookMethod = 'file' | 'url';
+
+const ADD_BOOK_OPTIONS: readonly ActionSheetOption<AddBookMethod>[] = [
+  { value: 'file', label: '导入 TXT / EPUB 文件' },
+  { value: 'url', label: '通过书籍链接导入' },
+];
+
 export default function BookshelfScreen() {
   const theme = useAppTheme();
   const router = useRouter();
@@ -90,6 +97,7 @@ export default function BookshelfScreen() {
 
   const [searchOpen, setSearchOpen] = useState(false);
   const [sortOpen, setSortOpen] = useState(false);
+  const [addSheetOpen, setAddSheetOpen] = useState(false);
   const [importing, setImporting] = useState(false);
   /** 批量管理：选择模式下点击书籍切换选中，不再进入阅读 */
   const [selecting, setSelecting] = useState(false);
@@ -451,7 +459,7 @@ export default function BookshelfScreen() {
             </>
           ) : (
             <>
-              <IconButton icon={Upload} label="导入 TXT" onPress={handleImport} />
+              <IconButton icon={Upload} label="添加书籍" onPress={() => setAddSheetOpen(true)} />
               <IconButton
                 icon={RefreshCw}
                 label="检查更新"
@@ -730,6 +738,21 @@ export default function BookshelfScreen() {
         options={groupSelectOptions}
         onSelect={(value) => void handleMoveSelected(value)}
         onClose={() => setMoveSheetOpen(false)}
+      />
+
+      <ActionSheet<AddBookMethod>
+        visible={addSheetOpen}
+        title="添加书籍"
+        options={ADD_BOOK_OPTIONS}
+        onSelect={(method) => {
+          if (method === 'url') {
+            router.push('/book/import-url');
+            return;
+          }
+
+          void handleImport();
+        }}
+        onClose={() => setAddSheetOpen(false)}
       />
     </Screen>
   );

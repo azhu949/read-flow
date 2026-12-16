@@ -3,7 +3,7 @@ import type { Book, Chapter } from '@/domain';
 import { requestSourceContent } from '@/engine/legado-js/transport';
 import { parseContent, type SourceChapter } from '@/engine/source/legadoBook';
 import { scriptValueToText } from '@/engine/rule/script';
-import { loadSourceCatalog } from '@/services/sourcePreview';
+import { loadSourceCatalog, type SourceCatalogPreview } from '@/services/sourcePreview';
 import { createRuleRunner, loadSourceRuntime, runSourceScript } from '@/services/sourceScript';
 import { AppError, getErrorMessage, toAppError } from '@/utils/errors';
 import { createId } from '@/utils/id';
@@ -20,6 +20,8 @@ export interface AddOnlineBookInput {
   bookUrl: string;
   /** 详情解析失败时的备用书名 */
   title: string;
+  /** 调用方已解析好的详情与目录，传入后不再重复请求 */
+  catalog?: SourceCatalogPreview;
 }
 
 export interface AddOnlineBookResult {
@@ -71,7 +73,7 @@ export async function addOnlineBook(input: AddOnlineBookInput): Promise<AddOnlin
       };
     }
 
-    const catalog = await loadSourceCatalog(input.sourceId, input.bookUrl);
+    const catalog = input.catalog ?? (await loadSourceCatalog(input.sourceId, input.bookUrl));
     // 分卷标题只用于目录分组，不能写进章节目录，否则阅读器会把它当成正文
     const chapters = catalog.chapters.filter((chapter) => !chapter.isVolume);
     const now = Date.now();

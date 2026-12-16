@@ -53,6 +53,7 @@ export async function loadExploreEntries(sourceId: string): Promise<ExploreEntry
 export async function loadExploreBooks(
   sourceId: string,
   entryUrl: string,
+  signal?: AbortSignal,
 ): Promise<SourceSearchBook[]> {
   const runtime = await loadSourceRuntime(sourceId);
   const config = readLegadoExploreConfig(runtime.source.rawConfig);
@@ -73,6 +74,7 @@ export async function loadExploreBooks(
           : {}),
       },
       body: typeof options.body === 'string' ? options.body : null,
+      signal,
     });
     const books = await parseBookList(
       response.text,
@@ -91,6 +93,10 @@ export async function loadExploreBooks(
 
     return books;
   } catch (error) {
+    if (signal?.aborted) {
+      throw error;
+    }
+
     await appendSourceDebugLog({
       sourceId,
       level: 'error',

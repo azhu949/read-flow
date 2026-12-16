@@ -105,6 +105,7 @@ function RootNavigator() {
         <Stack.Screen name="book/[id]" />
         <Stack.Screen name="book/switch-source" />
         <Stack.Screen name="book/batch-switch-source" />
+        <Stack.Screen name="book/import-url" />
         <Stack.Screen name="group/manage" />
         <Stack.Screen name="group/auto" />
         {/*
@@ -120,10 +121,12 @@ function RootNavigator() {
         <Stack.Screen name="source/groups" />
         <Stack.Screen name="source/order" />
         <Stack.Screen name="source/test/[id]" />
+        <Stack.Screen name="source/search/[id]" />
         <Stack.Screen name="source/login/[id]" />
         <Stack.Screen name="source/explore/[id]" />
         <Stack.Screen name="source/logs/[id]" />
         <Stack.Screen name="source/preview" />
+        <Stack.Screen name="source/switch" />
         <Stack.Screen name="source/edit/[id]" />
         <Stack.Screen name="source/import" />
         <Stack.Screen name="source/scan" />

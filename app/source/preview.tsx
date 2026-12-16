@@ -8,7 +8,9 @@ import {
   Highlighter,
   ListTree,
   MoreVertical,
+  Pencil,
   Plus,
+  RefreshCw,
   Server,
   User,
   X,
@@ -33,10 +35,13 @@ import { AppText } from '@/components/ui/AppText';
 import { Card } from '@/components/ui/Card';
 import { EmptyState } from '@/components/ui/EmptyState';
 import { IconButton } from '@/components/ui/IconButton';
+import { ListRow } from '@/components/ui/ListRow';
 import { Screen } from '@/components/ui/Screen';
 import { SearchInput } from '@/components/ui/SearchInput';
 import { SegmentedControl, type SegmentOption } from '@/components/ui/SegmentedControl';
+import type { Book } from '@/domain';
 import type { SourceChapter } from '@/engine/source/legadoBook';
+import { BookInfoEditModal } from '@/features/book/components/BookInfoEditModal';
 import { BookCover } from '@/features/bookshelf/components/BookCover';
 import { coverToneIndex } from '@/features/bookshelf/utils/coverTone';
 import { computeTocScrollRuler } from '@/features/reader/utils/tocScrollRuler';
@@ -47,6 +52,7 @@ import {
   loadSourceContent,
   type SourceCatalogPreview,
 } from '@/services/sourcePreview';
+import { loadBookOverview } from '@/services/bookshelf';
 import { useAppTheme } from '@/theme';
 import type { AsyncStatus } from '@/types';
 import { getErrorMessage } from '@/utils/errors';
@@ -97,6 +103,9 @@ export default function SourcePreviewScreen() {
   const [contentTitle, setContentTitle] = useState('');
   const [adding, setAdding] = useState(false);
   const [shelfBookId, setShelfBookId] = useState<string | null>(null);
+  /** 已加入书架的书籍记录；编辑信息与展示同步以本地书籍为准 */
+  const [shelfBook, setShelfBook] = useState<Book | null>(null);
+  const [editOpen, setEditOpen] = useState(false);
   /** 已在书架的书：按章节地址记录哪些章节本地已有正文缓存 */
   const [cachedChapterUrls, setCachedChapterUrls] = useState<Set<string>>(new Set());
   /** 目录列表的内容与视口高度，用于计算滚动条滑块长度（变化很少，才放进 state） */
@@ -150,11 +159,35 @@ export default function SourcePreviewScreen() {
 
     findShelfBookId(sourceId, bookUrl)
       .then((bookId) => {
-        if (active) {
-          setShelfBookId(bookId);
+        if (!active) {
+          return undefined;
         }
+
+        setShelfBookId(bookId);
+
+        if (!bookId) {
+          setShelfBook(null);
+          return undefined;
+        }
+
+        return loadBookOverview(bookId)
+          .then((overview) => {
+            if (active) {
+              setShelfBook(overview.book);
+            }
+          })
+          .catch(() => {
+            if (active) {
+              setShelfBook(null);
+            }
+          });
       })
-      .catch(() => undefined);
+      .catch(() => {
+        if (active) {
+          setShelfBookId(null);
+          setShelfBook(null);
+        }
+      });
 
     return () => {
       active = false;
@@ -268,7 +301,24 @@ export default function SourcePreviewScreen() {
   const detail = data?.detail ?? null;
   const chapters = useMemo(() => data?.chapters ?? [], [data]);
   const chapterCount = chapters.filter((chapter) => !chapter.isVolume).length;
-  const coverUrl = detail?.coverUrl ?? null;
+  const boundShelfBook =
+    shelfBook && shelfBook.sourceId === sourceId && shelfBook.originUrl === bookUrl
+      ? shelfBook
+      : null;
+  const displayTitle = boundShelfBook ? boundShelfBook.title : (detail?.name ?? initialTitle);
+  const displayAuthor = boundShelfBook ? boundShelfBook.author : (detail?.author ?? null);
+  const coverUrl = boundShelfBook ? boundShelfBook.coverUrl : (detail?.coverUrl ?? null);
+  const displayIntro = boundShelfBook ? boundShelfBook.intro : (detail?.intro ?? null);
+
+  const refreshShelfBook = useCallback(async (bookId: string) => {
+    try {
+      const overview = await loadBookOverview(bookId);
+      setShelfBook(overview.book);
+    } catch {
+      setShelfBook(null);
+    }
+  }, []);
+
   const handleAddToShelf = useCallback(async () => {
     if (adding || !detail) {
       return;
@@ -284,6 +334,7 @@ export default function SourcePreviewScreen() {
       });
 
       setShelfBookId(result.bookId);
+      void refreshShelfBook(result.bookId);
 
       Alert.alert(
         result.existed ? '已在书架' : '已加入书架',
@@ -305,7 +356,49 @@ export default function SourcePreviewScreen() {
     } finally {
       setAdding(false);
     }
-  }, [adding, bookUrl, detail, initialTitle, router, sourceId]);
+  }, [adding, bookUrl, detail, initialTitle, refreshShelfBook, router, sourceId]);
+
+  const handleSwitchSource = () => {
+    if (shelfBookId) {
+      router.push({
+        pathname: '/book/switch-source',
+        params: { bookId: shelfBookId, from: 'preview' },
+      });
+      return;
+    }
+
+    router.push({
+      pathname: '/source/switch',
+      params: {
+        sourceId,
+        bookUrl,
+        title: displayTitle,
+        author: displayAuthor ?? '',
+      },
+    });
+  };
+
+  const handleEditInfo = () => {
+    if (!shelfBookId) {
+      Alert.alert('先加入书架', '编辑书籍信息需要先把这本书加入书架。', [
+        { text: '取消', style: 'cancel' },
+        {
+          text: '加入书架',
+          onPress: () => {
+            void handleAddToShelf();
+          },
+        },
+      ]);
+      return;
+    }
+
+    if (!boundShelfBook) {
+      Alert.alert('正在读取书籍信息', '请稍候再试。');
+      return;
+    }
+
+    setEditOpen(true);
+  };
 
   /** 目录抽屉内按章节名过滤；分卷标题不参与搜索，避免干扰匹配。 */
   const chapterKeyword = tocKeyword.trim().toLowerCase();
@@ -401,8 +494,8 @@ export default function SourcePreviewScreen() {
               />
             ) : (
               <BookCover
-                title={detail?.name ?? initialTitle}
-                author={detail?.author ?? undefined}
+                title={displayTitle}
+                author={displayAuthor ?? undefined}
                 toneIndex={coverToneIndex(bookUrl, theme.coverTones.length)}
                 width={96}
                 height={132}
@@ -412,7 +505,7 @@ export default function SourcePreviewScreen() {
 
             <View style={styles.heroInfo}>
               <AppText variant="title2" numberOfLines={2}>
-                {detail?.name ?? initialTitle}
+                {displayTitle}
               </AppText>
 
               <View style={styles.tocAuthorRow}>
@@ -424,7 +517,7 @@ export default function SourcePreviewScreen() {
                   numberOfLines={1}
                   style={styles.tocAuthorText}
                 >
-                  {[detail?.author, detail?.kind].filter((value) => Boolean(value)).join(' · ') ||
+                  {[displayAuthor, detail?.kind].filter((value) => Boolean(value)).join(' · ') ||
                     '未知作者'}
                 </AppText>
               </View>
@@ -481,10 +574,31 @@ export default function SourcePreviewScreen() {
             </View>
           </View>
 
-          {detail?.intro ? (
+          <Card padded={false} style={{ marginTop: theme.spacing.md }}>
+            <ListRow
+              icon={RefreshCw}
+              title="换源"
+              subtitle={
+                shelfBookId
+                  ? '在其它书源中查找同名书籍，保留进度与书签'
+                  : '按书名与作者查找其它书源并预览'
+              }
+              onPress={handleSwitchSource}
+              showDivider
+            />
+
+            <ListRow
+              icon={Pencil}
+              title="编辑信息"
+              subtitle={shelfBookId ? '修改书名、作者、封面与简介' : '加入书架后可修改书籍信息'}
+              onPress={handleEditInfo}
+            />
+          </Card>
+
+          {displayIntro ? (
             <Card style={{ marginTop: theme.spacing.md }}>
               <AppText variant="footnote" color="secondaryLabel">
-                {detail.intro}
+                {displayIntro}
               </AppText>
             </Card>
           ) : null}
@@ -564,8 +678,8 @@ export default function SourcePreviewScreen() {
                   />
                 ) : (
                   <BookCover
-                    title={detail?.name ?? initialTitle}
-                    author={detail?.author ?? undefined}
+                    title={displayTitle}
+                    author={displayAuthor ?? undefined}
                     toneIndex={coverToneIndex(bookUrl, theme.coverTones.length)}
                     width={64}
                     height={88}
@@ -575,7 +689,7 @@ export default function SourcePreviewScreen() {
 
                 <View style={styles.tocBookInfo}>
                   <AppText variant="headline" numberOfLines={2}>
-                    {detail?.name ?? initialTitle}
+                    {displayTitle}
                   </AppText>
 
                   <View style={styles.tocAuthorRow}>
@@ -587,7 +701,7 @@ export default function SourcePreviewScreen() {
                       numberOfLines={1}
                       style={styles.tocAuthorText}
                     >
-                      {[detail?.author, detail?.kind]
+                      {[displayAuthor, detail?.kind]
                         .filter((value) => Boolean(value))
                         .join(' · ') || '未知作者'}
                     </AppText>
@@ -915,6 +1029,15 @@ export default function SourcePreviewScreen() {
           )}
         </View>
       </Modal>
+
+      {editOpen && shelfBookId && boundShelfBook ? (
+        <BookInfoEditModal
+          bookId={shelfBookId}
+          book={boundShelfBook}
+          onClose={() => setEditOpen(false)}
+          onSaved={() => refreshShelfBook(shelfBookId)}
+        />
+      ) : null}
     </Screen>
   );
 }

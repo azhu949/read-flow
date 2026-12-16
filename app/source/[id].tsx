@@ -1,5 +1,6 @@
 import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 import {
+  BookOpen,
   ChevronLeft,
   Compass,
   ListChecks,
@@ -154,6 +155,15 @@ export default function SourceDetailScreen() {
 
           <View style={{ marginTop: theme.spacing.md }}>
             <Card padded={false}>
+              <ListRow
+                icon={BookOpen}
+                title="在该书源搜索"
+                subtitle="只使用当前书源搜索书籍并进入详情预览"
+                onPress={() =>
+                  router.push({ pathname: '/source/search/[id]', params: { id: sourceId } })
+                }
+                showDivider
+              />
               <ListRow
                 icon={ListChecks}
                 title="规则编辑"

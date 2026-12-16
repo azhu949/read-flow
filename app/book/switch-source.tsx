@@ -137,6 +137,12 @@ export default function SwitchSourceScreen() {
         {
           text: '完成',
           onPress: () => {
+            // 从书源预览页发起换源时，完成后进入书籍详情页展示新书源的数据
+            if (from === 'preview') {
+              router.replace({ pathname: '/book/[id]', params: { id: bookId } });
+              return;
+            }
+
             if (router.canGoBack()) {
               router.back();
               return;

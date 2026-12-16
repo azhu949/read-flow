@@ -1,11 +1,10 @@
 import { createRepositories, getDatabase } from '@/database';
-import { MAX_SEARCH_HISTORY } from '@/stores/appStore';
 
 /**
  * 书城搜索历史。
  *
  * 搜索结果本身是临时的，但关键词需要在重新加载应用后保留，
- * 所以放进 app_settings，不额外建表。
+ * 所以放进 app_settings，不额外建表；历史记录不设条数上限。
  */
 
 const HISTORY_KEY = 'bookstore.searchHistory';
@@ -15,9 +14,7 @@ function normalize(value: unknown): string[] {
     return [];
   }
 
-  return value
-    .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
-    .slice(0, MAX_SEARCH_HISTORY);
+  return value.filter((item): item is string => typeof item === 'string' && item.trim().length > 0);
 }
 
 export async function loadSearchHistory(): Promise<string[]> {

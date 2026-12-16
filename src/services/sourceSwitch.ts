@@ -3,7 +3,7 @@ import type { Book } from '@/domain';
 import { base64Decode } from '@/engine/legado-js/encoding';
 import { parseWordCount } from '@/services/onlineBook';
 import { loadSourceCatalog } from '@/services/sourcePreview';
-import { searchAcrossSources } from '@/services/sourceSearch';
+import { searchAcrossSources, type MultiSourceSearchResult } from '@/services/sourceSearch';
 import { AppError, getErrorMessage, toAppError } from '@/utils/errors';
 
 /**
@@ -93,11 +93,123 @@ function scoreCandidate(candidate: SwitchSourceCandidate, author: string): numbe
 }
 
 /**
- * 搜索可用于换源的同名书籍。
+ * 从多书源搜索结果里挑出书名与作者一致、且不是当前详情页的候选。
  *
- * 对齐 Legado 安卓与 legado-ios：搜索关键词虽然是书名，但搜索接口通常返回模糊结果，
- * 因此必须再按书名精确匹配（忽略空白与标点），并校对作者，只保留同一本书。
+ * 搜索接口通常是模糊匹配，因此必须再按书名精确匹配（忽略空白与标点），
+ * 并校对作者，只保留同一本书。
  */
+function collectSwitchCandidates(
+  result: MultiSourceSearchResult,
+  current: { sourceId: string; originUrl: string | null; title: string; author: string | null },
+): SwitchSourceCandidate[] {
+  const normalizedTitle = normalizeTitle(current.title);
+  const normalizedAuthor = normalizeAuthor(current.author);
+  const seen = new Set<string>();
+  const candidates: SwitchSourceCandidate[] = [];
+
+  for (const group of result.groups) {
+    for (const item of group.books) {
+      if (!item.bookUrl) {
+        continue;
+      }
+
+      // 搜索接口是模糊匹配，这里只保留书名一致的结果，避免把同人、续作当成换源目标
+      if (normalizeTitle(item.name) !== normalizedTitle) {
+        continue;
+      }
+
+      // 同名但作者不同的基本都是同人，原书有作者时必须匹配上（对齐 Legado 的“校对作者”）
+      if (normalizedAuthor) {
+        const candidateAuthor = normalizeAuthor(item.author);
+
+        if (
+          !candidateAuthor ||
+          (!candidateAuthor.includes(normalizedAuthor) &&
+            !normalizedAuthor.includes(candidateAuthor))
+        ) {
+          continue;
+        }
+      }
+
+      // 同一本书的同一个详情页没有换源意义；同书源下的其它地址仍然保留
+      if (group.sourceId === current.sourceId && item.bookUrl === current.originUrl) {
+        continue;
+      }
+
+      const key = `${group.sourceId}|${item.bookUrl}|${item.name}`;
+
+      if (seen.has(key)) {
+        continue;
+      }
+
+      seen.add(key);
+
+      candidates.push({
+        sourceId: group.sourceId,
+        sourceName: group.sourceName,
+        bookUrl: item.bookUrl,
+        title: item.name,
+        author: item.author,
+        coverUrl: item.coverUrl,
+        latestChapter: item.latestChapter,
+        wordCount: item.wordCount,
+        kind: item.kind,
+        channel: resolveChannel(item.bookUrl),
+      });
+    }
+  }
+
+  candidates.sort(
+    (left, right) =>
+      scoreCandidate(left, normalizedAuthor) - scoreCandidate(right, normalizedAuthor) ||
+      left.sourceName.localeCompare(right.sourceName),
+  );
+
+  return candidates;
+}
+
+/**
+ * 书源预览页的切换书源候选：还没有加入书架，按书名与作者搜索其它启用搜索的书源。
+ */
+export interface PreviewSwitchCandidates {
+  candidates: SwitchSourceCandidate[];
+  searchedSources: number;
+  failedSources: number;
+}
+
+export async function loadPreviewSwitchCandidates(
+  input: { sourceId: string; bookUrl: string; title: string; author: string | null },
+  onProgress?: (done: number, total: number) => void,
+): Promise<PreviewSwitchCandidates> {
+  const title = input.title.trim();
+
+  if (!title) {
+    throw new AppError('VALIDATION_FAILED', '缺少书名，无法查找其它书源');
+  }
+
+  try {
+    const result = await searchAcrossSources(title, onProgress);
+    const candidates = collectSwitchCandidates(result, {
+      sourceId: input.sourceId,
+      originUrl: input.bookUrl,
+      title,
+      author: input.author,
+    });
+
+    return {
+      candidates,
+      searchedSources: result.searchedSources,
+      failedSources: result.failedSources,
+    };
+  } catch (error) {
+    if (error instanceof AppError) {
+      throw error;
+    }
+
+    throw toAppError(error, 'UNKNOWN', `搜索可换书源失败：${getErrorMessage(error)}`);
+  }
+}
+
 export async function loadSwitchCandidates(
   bookId: string,
   onProgress?: (done: number, total: number) => void,
@@ -117,68 +229,12 @@ export async function loadSwitchCandidates(
 
     const currentSource = await repositories.sources.getById(book.sourceId);
     const result = await searchAcrossSources(book.title, onProgress);
-    const normalizedTitle = normalizeTitle(book.title);
-    const normalizedAuthor = normalizeAuthor(book.author);
-    const seen = new Set<string>();
-    const candidates: SwitchSourceCandidate[] = [];
-
-    for (const group of result.groups) {
-      for (const item of group.books) {
-        if (!item.bookUrl) {
-          continue;
-        }
-
-        // 搜索接口是模糊匹配，这里只保留书名一致的结果，避免把同人、续作当成换源目标
-        if (normalizeTitle(item.name) !== normalizedTitle) {
-          continue;
-        }
-
-        // 同名但作者不同的基本都是同人，原书有作者时必须匹配上（对齐 Legado 的“校对作者”）
-        if (normalizedAuthor) {
-          const candidateAuthor = normalizeAuthor(item.author);
-
-          if (
-            !candidateAuthor ||
-            (!candidateAuthor.includes(normalizedAuthor) &&
-              !normalizedAuthor.includes(candidateAuthor))
-          ) {
-            continue;
-          }
-        }
-
-        // 同一本书的同一个详情页没有换源意义；同书源下的其它地址仍然保留
-        if (group.sourceId === book.sourceId && item.bookUrl === book.originUrl) {
-          continue;
-        }
-
-        const key = `${group.sourceId}|${item.bookUrl}|${item.name}`;
-
-        if (seen.has(key)) {
-          continue;
-        }
-
-        seen.add(key);
-        candidates.push({
-          sourceId: group.sourceId,
-          sourceName: group.sourceName,
-          bookUrl: item.bookUrl,
-          title: item.name,
-          author: item.author,
-          coverUrl: item.coverUrl,
-          latestChapter: item.latestChapter,
-          wordCount: item.wordCount,
-          kind: item.kind,
-          channel: resolveChannel(item.bookUrl),
-        });
-      }
-    }
-
-    candidates.sort(
-      (left, right) =>
-        scoreCandidate(left, normalizedAuthor) - scoreCandidate(right, normalizedAuthor) ||
-        left.sourceName.localeCompare(right.sourceName),
-    );
-
+    const candidates = collectSwitchCandidates(result, {
+      sourceId: book.sourceId,
+      originUrl: book.originUrl,
+      title: book.title,
+      author: book.author,
+    });
     const currentChannel = resolveChannel(book.originUrl);
 
     return {
