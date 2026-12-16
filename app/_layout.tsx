@@ -104,7 +104,9 @@ function RootNavigator() {
         <Stack.Screen name="(tabs)" />
         <Stack.Screen name="book/[id]" />
         <Stack.Screen name="book/switch-source" />
+        <Stack.Screen name="book/batch-switch-source" />
         <Stack.Screen name="group/manage" />
+        <Stack.Screen name="group/auto" />
         {/*
           阅读页保留系统侧滑返回：正文中间的横滑归 WebView 翻页，左边缘由系统手势接管。
           iOS 26 起系统返回手势默认全屏响应，会把工具栏里拖动语速滑块的横滑误判成返回，
@@ -142,6 +144,7 @@ function RootNavigator() {
         <Stack.Screen name="storage" />
         <Stack.Screen name="webdav" />
         <Stack.Screen name="network" />
+        <Stack.Screen name="bookshelf-settings" />
       </Stack>
     </NavigationThemeProvider>
   );

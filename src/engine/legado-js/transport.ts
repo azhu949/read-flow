@@ -81,7 +81,12 @@ export interface SourceContentResponse {
  */
 export async function requestSourceContent(
   url: string,
-  options: { method?: 'GET' | 'POST'; headers?: Record<string, string>; body?: string | null } = {},
+  options: {
+    method?: 'GET' | 'POST';
+    headers?: Record<string, string>;
+    body?: string | null;
+    signal?: AbortSignal;
+  } = {},
 ): Promise<SourceContentResponse> {
   const dataPayload = decodeDataUrlPayload(url);
 

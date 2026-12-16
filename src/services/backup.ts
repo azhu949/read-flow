@@ -1457,24 +1457,22 @@ async function restoreReadRecords(
 
   await db.withTransactionAsync(async () => {
     for (const [bookId, records] of grouped) {
-      // 覆盖这本书的阅读记录，重复恢复不会叠加计时
+      // 覆盖这本书的阅读记录，重复恢复不会叠加计时；同书多条记录按导出汇总口径合并
       await db.runAsync('DELETE FROM reading_history WHERE book_id = ?', [bookId]);
 
-      for (const item of records) {
-        await db.runAsync(
-          `INSERT INTO reading_history (id, book_id, chapter_id, chapter_title, read_at, duration_seconds)
-           VALUES (?, ?, ?, ?, ?, ?)`,
-          [
-            createId('history'),
-            bookId,
-            null,
-            null,
-            item.lastRead || Date.now(),
-            Math.max(0, Math.round(item.readTime / 1000)),
-          ],
-        );
-        restored += 1;
-      }
+      const durationSeconds = records.reduce(
+        (total, item) => total + Math.max(0, Math.round(item.readTime / 1000)),
+        0,
+      );
+      const lastRead =
+        records.reduce((latest, item) => Math.max(latest, item.lastRead || 0), 0) || Date.now();
+
+      await db.runAsync(
+        `INSERT INTO reading_history (id, book_id, chapter_id, chapter_title, read_at, duration_seconds)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        [createId('history'), bookId, null, null, lastRead, durationSeconds],
+      );
+      restored += 1;
     }
   });
 

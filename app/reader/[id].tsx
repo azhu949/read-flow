@@ -31,6 +31,7 @@ import {
   ActivityIndicator,
   Alert,
   Animated,
+  AppState,
   FlatList,
   Modal,
   Pressable,
@@ -432,6 +433,101 @@ export default function ReaderScreen() {
   const sleepTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   /** 进入阅读页时的系统亮度，退出时恢复 */
   const originalBrightnessRef = useRef<number | null>(null);
+  /** 阅读计时起点；null 表示当前没有在计时（失焦、后台或已结算） */
+  const readingStartedAtRef = useRef<number | null>(null);
+  /** 阅读页是否处于聚焦状态 */
+  const isSceneFocusedRef = useRef(false);
+  /** 应用是否处于前台 */
+  const isAppActiveRef = useRef(AppState.currentState === 'active');
+
+  /** 取走距上次结算的前台阅读秒数；pause 为 true 时停止计时 */
+  const takeReadingSeconds = useCallback((pause: boolean): number => {
+    const startedAt = readingStartedAtRef.current;
+
+    if (startedAt === null) {
+      return 0;
+    }
+
+    const now = Date.now();
+    const seconds = Math.max(0, Math.floor((now - startedAt) / 1000));
+    readingStartedAtRef.current = pause ? null : now;
+    return seconds;
+  }, []);
+
+  const resumeReadingTimer = useCallback(() => {
+    if (
+      isSceneFocusedRef.current &&
+      isAppActiveRef.current &&
+      sessionRef.current &&
+      readingStartedAtRef.current === null
+    ) {
+      readingStartedAtRef.current = Date.now();
+    }
+  }, []);
+
+  /** 保存当前进度并结算本次前台阅读时长 */
+  const persistReadingProgress = useCallback(
+    (pauseTimer: boolean) => {
+      const current = sessionRef.current;
+      const chapter = current?.chapters[chapterIndexRef.current];
+
+      if (!current || !chapter) {
+        if (pauseTimer) {
+          readingStartedAtRef.current = null;
+        }
+        return;
+      }
+
+      const readingSeconds = takeReadingSeconds(pauseTimer);
+
+      void saveReadingProgress({
+        bookId: current.book.id,
+        chapterId: chapter.id,
+        chapterTitle: chapter.title,
+        chapterIndex: chapterIndexRef.current,
+        totalChapters: current.chapters.length,
+        paragraphIndex: modeRef.current === 'scroll' ? 0 : pageIndexRef.current,
+        readingSeconds,
+      }).catch(() => undefined);
+    },
+    [takeReadingSeconds],
+  );
+
+  // 阅读计时只在阅读页聚焦且应用处于前台时进行；失焦、切后台与离开页面时结算时长
+  useFocusEffect(
+    useCallback(() => {
+      isSceneFocusedRef.current = true;
+      resumeReadingTimer();
+
+      return () => {
+        isSceneFocusedRef.current = false;
+        persistReadingProgress(true);
+      };
+    }, [persistReadingProgress, resumeReadingTimer]),
+  );
+
+  useEffect(() => {
+    const subscription = AppState.addEventListener('change', (nextState) => {
+      const nextActive = nextState === 'active';
+
+      if (nextActive === isAppActiveRef.current) {
+        return;
+      }
+
+      isAppActiveRef.current = nextActive;
+
+      if (nextActive) {
+        resumeReadingTimer();
+        return;
+      }
+
+      persistReadingProgress(true);
+    });
+
+    return () => {
+      subscription.remove();
+    };
+  }, [persistReadingProgress, resumeReadingTimer]);
 
   useEffect(() => {
     modeRef.current = mode;
@@ -532,6 +628,7 @@ export default function ReaderScreen() {
         setWebStartRatio(0);
         setSessionState({ bookId, data });
         setChapterIndex(initialChapterIndex);
+        resumeReadingTimer();
 
         if (switched) {
           pendingSourceSwitchRef.current = false;
@@ -552,7 +649,7 @@ export default function ReaderScreen() {
     return () => {
       active = false;
     };
-  }, [bookId, requestedChapter, sessionToken]);
+  }, [bookId, requestedChapter, resumeReadingTimer, sessionToken]);
 
   useEffect(() => {
     if (!bookId) {
@@ -754,25 +851,12 @@ export default function ReaderScreen() {
   const contentText = chapterContent?.text ?? null;
   const contentError = chapterContent?.text === null ? (chapterContent?.error ?? null) : null;
 
-  // 离开阅读页时保存当前章节与页码，返回书架后即可看到进度
+  // 离开阅读页时保存当前章节与页码，并结算剩余的前台阅读时长
   useEffect(() => {
     return () => {
-      const current = sessionRef.current;
-      const chapter = current?.chapters[chapterIndexRef.current];
-
-      if (!current || !chapter) {
-        return;
-      }
-
-      void saveReadingProgress({
-        bookId: current.book.id,
-        chapterId: chapter.id,
-        chapterIndex: chapterIndexRef.current,
-        totalChapters: current.chapters.length,
-        paragraphIndex: modeRef.current === 'scroll' ? 0 : pageIndexRef.current,
-      }).catch(() => undefined);
+      persistReadingProgress(true);
     };
-  }, []);
+  }, [persistReadingProgress]);
 
   const formatted = useMemo(
     () =>
@@ -962,9 +1046,11 @@ export default function ReaderScreen() {
       void saveReadingProgress({
         bookId: current.book.id,
         chapterId: chapter.id,
+        chapterTitle: chapter.title,
         chapterIndex: nextIndex,
         totalChapters: current.chapters.length,
         paragraphIndex: 0,
+        readingSeconds: takeReadingSeconds(false),
       }).catch(() => undefined);
 
       if (paragraphs.length > 0) {
@@ -978,7 +1064,7 @@ export default function ReaderScreen() {
     }
 
     return null;
-  }, []);
+  }, [takeReadingSeconds]);
 
   const httpTtsConfig = useMemo(
     () => ({
@@ -1115,9 +1201,11 @@ export default function ReaderScreen() {
       void saveReadingProgress({
         bookId: current.book.id,
         chapterId: chapter.id,
+        chapterTitle: chapter.title,
         chapterIndex: next,
         totalChapters: current.chapters.length,
         paragraphIndex: 0,
+        readingSeconds: takeReadingSeconds(false),
       }).catch(() => undefined);
     },
     [
@@ -1128,6 +1216,7 @@ export default function ReaderScreen() {
       setWebStartPage,
       setWebStartRatio,
       setScrollPercent,
+      takeReadingSeconds,
     ],
   );
 
@@ -1144,9 +1233,11 @@ export default function ReaderScreen() {
       await saveReadingProgress({
         bookId: current.book.id,
         chapterId: chapter.id,
+        chapterTitle: chapter.title,
         chapterIndex: chapterIndexRef.current,
         totalChapters: current.chapters.length,
         paragraphIndex: modeRef.current === 'scroll' ? 0 : pageIndexRef.current,
+        readingSeconds: takeReadingSeconds(false),
       }).catch(() => undefined);
     }
 

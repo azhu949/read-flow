@@ -38,13 +38,13 @@ export interface SwitchSourceCandidates {
   failedSources: number;
 }
 
-function normalizeTitle(value: string): string {
+export function normalizeTitle(value: string): string {
   return value
     .replace(/[\s《》〈〉「」『』〖〗【】〔〕_\-—–~～·•:：,，.。!！?？'"“”‘’()（）\[\]{}]/g, '')
     .toLowerCase();
 }
 
-function normalizeAuthor(value: string | null): string {
+export function normalizeAuthor(value: string | null): string {
   return normalizeTitle((value ?? '').replace(/作者|著/g, ''));
 }
 
@@ -374,4 +374,247 @@ export async function switchBookSource(
 
     throw toAppError(error, 'UNKNOWN', `换源失败：${getErrorMessage(error)}`);
   }
+}
+
+export type BatchSwitchPlanStatus = 'ready' | 'no_candidate' | 'skipped' | 'failed';
+
+export interface BatchSwitchPlanItem {
+  bookId: string;
+  title: string;
+  author: string | null;
+  status: BatchSwitchPlanStatus;
+  currentSourceName: string | null;
+  currentChannel: string | null;
+  /** status 为 ready 时按排序取第一条候选 */
+  candidate: SwitchSourceCandidate | null;
+  candidateCount: number;
+  reason: string | null;
+}
+
+export interface BatchSwitchPlan {
+  items: BatchSwitchPlanItem[];
+  readyCount: number;
+  skippedCount: number;
+}
+
+export interface LoadBatchSwitchPlanOptions {
+  onProgress?: (done: number, total: number) => void;
+  shouldCancel?: () => boolean;
+}
+
+const BATCH_SWITCH_INTERVAL_MS = 300;
+
+function delayBatchSwitch(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+/**
+ * 批量换源前逐本搜索最佳候选。
+ *
+ * 仅处理在线书：本地书与 RSS 书标记跳过；找不到候选或搜索失败的书保留失败原因，
+ * 不中断整批搜索。候选沿用单本换源的书名、作者精确匹配与排序规则，取第一条。
+ */
+export async function loadBatchSwitchPlan(
+  bookIds: readonly string[],
+  options: LoadBatchSwitchPlanOptions = {},
+): Promise<BatchSwitchPlan> {
+  const uniqueIds = Array.from(new Set(bookIds.filter((id) => Boolean(id))));
+
+  if (uniqueIds.length === 0) {
+    throw new AppError('VALIDATION_FAILED', '请先选择要换源的书籍');
+  }
+
+  const db = await getDatabase();
+  const repositories = createRepositories(db);
+  const items: BatchSwitchPlanItem[] = [];
+
+  for (let index = 0; index < uniqueIds.length; index += 1) {
+    if (options.shouldCancel?.()) {
+      break;
+    }
+
+    options.onProgress?.(index, uniqueIds.length);
+
+    const bookId = uniqueIds[index];
+
+    if (!bookId) {
+      continue;
+    }
+
+    const book = await repositories.books.getById(bookId);
+
+    if (!book) {
+      items.push({
+        bookId,
+        title: '未知书籍',
+        author: null,
+        status: 'failed',
+        currentSourceName: null,
+        currentChannel: null,
+        candidate: null,
+        candidateCount: 0,
+        reason: '书籍不存在或已被删除',
+      });
+      continue;
+    }
+
+    if (book.format !== 'online' || !book.sourceId) {
+      items.push({
+        bookId: book.id,
+        title: book.title,
+        author: book.author,
+        status: 'skipped',
+        currentSourceName: null,
+        currentChannel: null,
+        candidate: null,
+        candidateCount: 0,
+        reason: '仅在线书籍支持换源',
+      });
+      continue;
+    }
+
+    try {
+      if (index > 0) {
+        await delayBatchSwitch(BATCH_SWITCH_INTERVAL_MS);
+      }
+
+      if (options.shouldCancel?.()) {
+        break;
+      }
+
+      const result = await loadSwitchCandidates(book.id);
+      const candidate = result.candidates[0] ?? null;
+
+      items.push({
+        bookId: book.id,
+        title: book.title,
+        author: book.author,
+        status: candidate ? 'ready' : 'no_candidate',
+        currentSourceName: result.currentSourceName,
+        currentChannel: result.currentChannel,
+        candidate,
+        candidateCount: result.candidates.length,
+        reason: candidate ? null : '没有书名、作者一致的可换书源',
+      });
+    } catch (error) {
+      items.push({
+        bookId: book.id,
+        title: book.title,
+        author: book.author,
+        status: 'failed',
+        currentSourceName: null,
+        currentChannel: null,
+        candidate: null,
+        candidateCount: 0,
+        reason: getErrorMessage(error),
+      });
+    }
+  }
+
+  options.onProgress?.(items.length, uniqueIds.length);
+
+  const readyCount = items.filter((item) => item.status === 'ready').length;
+
+  return { items, readyCount, skippedCount: items.length - readyCount };
+}
+
+export interface BatchSwitchItemResult {
+  bookId: string;
+  title: string;
+  sourceName: string | null;
+  ok: boolean;
+  message: string;
+}
+
+export interface BatchSwitchApplyResult {
+  succeeded: number;
+  failed: number;
+  total: number;
+  remaining: number;
+  cancelled: boolean;
+  items: BatchSwitchItemResult[];
+}
+
+export interface ApplyBatchSwitchPlanOptions {
+  onProgress?: (done: number, total: number) => void;
+  shouldCancel?: () => boolean;
+}
+
+/**
+ * 应用批量换源方案。逐本调用单本换源，单本失败只记录结果、不中断后续书籍；
+ * 成功前其余逻辑与单本换源一致（进度与书签按章节序号迁移，正文缓存清空）。
+ */
+export async function applyBatchSwitchPlan(
+  plan: BatchSwitchPlan,
+  options: ApplyBatchSwitchPlanOptions = {},
+): Promise<BatchSwitchApplyResult> {
+  const targets = plan.items.filter(
+    (item): item is BatchSwitchPlanItem & { candidate: SwitchSourceCandidate } =>
+      item.status === 'ready' && item.candidate !== null,
+  );
+  const items: BatchSwitchItemResult[] = [];
+  let cancelled = false;
+
+  for (let index = 0; index < targets.length; index += 1) {
+    if (options.shouldCancel?.()) {
+      cancelled = true;
+      break;
+    }
+
+    options.onProgress?.(index, targets.length);
+
+    const item = targets[index];
+
+    if (!item) {
+      continue;
+    }
+
+    const candidate = item.candidate;
+
+    try {
+      if (index > 0) {
+        await delayBatchSwitch(BATCH_SWITCH_INTERVAL_MS);
+      }
+
+      if (options.shouldCancel?.()) {
+        cancelled = true;
+        break;
+      }
+
+      const result = await switchBookSource(item.bookId, {
+        sourceId: candidate.sourceId,
+        bookUrl: candidate.bookUrl,
+      });
+      items.push({
+        bookId: item.bookId,
+        title: item.title,
+        sourceName: candidate.sourceName,
+        ok: true,
+        message: `已切换到「${candidate.sourceName}」，共 ${result.chapterCount} 章`,
+      });
+    } catch (error) {
+      items.push({
+        bookId: item.bookId,
+        title: item.title,
+        sourceName: candidate.sourceName,
+        ok: false,
+        message: getErrorMessage(error),
+      });
+    }
+  }
+
+  options.onProgress?.(items.length, targets.length);
+
+  const succeeded = items.filter((item) => item.ok).length;
+
+  return {
+    succeeded,
+    failed: items.length - succeeded,
+    items,
+    total: targets.length,
+    remaining: targets.length - items.length,
+    cancelled,
+  };
 }

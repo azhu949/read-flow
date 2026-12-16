@@ -1,6 +1,8 @@
 import * as DocumentPicker from 'expo-document-picker';
 import { useRouter } from 'expo-router';
+import * as Sharing from 'expo-sharing';
 import {
+  Download,
   FolderInput,
   LibraryBig,
   ListChecks,
@@ -36,6 +38,11 @@ import { BookListItem } from '@/features/bookshelf/components/BookListItem';
 import { useBookshelfData } from '@/features/bookshelf/hooks/useBookshelfData';
 import { moveBooksToGroup } from '@/services/bookGroups';
 import { deleteBooks } from '@/services/bookshelf';
+import {
+  MAX_BATCH_EXPORT_BOOKS,
+  MAX_BATCH_EXPORT_TOTAL_BYTES,
+  exportBooksZip,
+} from '@/services/bookExport';
 import { importEpubFile } from '@/services/epubImport';
 import { checkBookshelfUpdates } from '@/services/onlineBook';
 import { importTxtFile } from '@/services/txtImport';
@@ -48,6 +55,7 @@ import {
   type BookshelfViewMode,
 } from '@/stores/bookshelfStore';
 import { useTxtTocRulesStore } from '@/stores/txtTocRulesStore';
+import { useBookshelfUpdateStore } from '@/stores/bookshelfUpdateStore';
 import { useAppTheme } from '@/theme';
 import { getErrorMessage } from '@/utils/errors';
 
@@ -73,6 +81,7 @@ export default function BookshelfScreen() {
   const activeGroupId = useBookshelfStore((state) => state.activeGroupId);
   const keyword = useBookshelfStore((state) => state.keyword);
   const favoriteOnly = useBookshelfStore((state) => state.favoriteOnly);
+  const updateRefreshTick = useBookshelfUpdateStore((state) => state.refreshTick);
   const setViewMode = useBookshelfStore((state) => state.setViewMode);
   const setSortKey = useBookshelfStore((state) => state.setSortKey);
   const setActiveGroup = useBookshelfStore((state) => state.setActiveGroup);
@@ -86,6 +95,7 @@ export default function BookshelfScreen() {
   const [selecting, setSelecting] = useState(false);
   const [selectedIds, setSelectedIds] = useState<ReadonlySet<string>>(() => new Set());
   const [removing, setRemoving] = useState(false);
+  const [exporting, setExporting] = useState(false);
   const [moving, setMoving] = useState(false);
   const [moveSheetOpen, setMoveSheetOpen] = useState(false);
   const [checkingUpdates, setCheckingUpdates] = useState(false);
@@ -103,6 +113,7 @@ export default function BookshelfScreen() {
     groupId: groupFilter,
     sortKey,
     favoriteOnly,
+    refreshKey: updateRefreshTick,
   });
 
   const groupOptions = useMemo(
@@ -282,6 +293,81 @@ export default function BookshelfScreen() {
       Alert.alert('移出失败', getErrorMessage(error));
     } finally {
       setRemoving(false);
+    }
+  };
+
+  const handleBatchSwitch = () => {
+    if (selectedCount === 0 || removing || moving || exporting) {
+      return;
+    }
+
+    router.push({
+      pathname: '/book/batch-switch-source',
+      params: { bookIds: selectedBooks.map((book) => book.id).join(',') },
+    });
+  };
+
+  const handleBatchExport = () => {
+    if (selectedCount === 0 || removing || moving || exporting) {
+      return;
+    }
+
+    if (selectedBooks.length > MAX_BATCH_EXPORT_BOOKS) {
+      Alert.alert(
+        '无法导出',
+        `单次最多导出 ${MAX_BATCH_EXPORT_BOOKS} 本，当前已选择 ${selectedBooks.length} 本，请分批导出。`,
+      );
+      return;
+    }
+
+    Alert.alert(
+      '导出选中书籍',
+      `将把选中的 ${selectedBooks.length} 本书打包为一个 zip。单次最多导出 ${MAX_BATCH_EXPORT_BOOKS} 本、总大小不超过 ${Math.round(
+        MAX_BATCH_EXPORT_TOTAL_BYTES / (1024 * 1024),
+      )} MB，超过限制的书籍会跳过并在结束时说明。`,
+      [
+        { text: '取消', style: 'cancel' },
+        { text: '开始导出', onPress: () => void runBatchExport() },
+      ],
+    );
+  };
+
+  const runBatchExport = async () => {
+    if (selectedCount === 0 || removing || moving || exporting) {
+      return;
+    }
+
+    setExporting(true);
+
+    try {
+      const result = await exportBooksZip(selectedBooks.map((book) => book.id));
+      const available = await Sharing.isAvailableAsync();
+
+      if (!available) {
+        Alert.alert('导出完成', `已生成 ${result.file.fileName}，当前设备不支持系统分享。`);
+        return;
+      }
+
+      await Sharing.shareAsync(result.file.uri, {
+        mimeType: result.file.mimeType,
+        dialogTitle: '导出选中书籍',
+      });
+
+      if (result.failed.length > 0) {
+        const failureLines = result.failed
+          .slice(0, 5)
+          .map((item) => `《${item.title}》：${item.reason}`)
+          .join('\n');
+
+        Alert.alert(
+          '部分书籍未导出',
+          `${result.exportedCount} 本已打包，${result.failed.length} 本失败。\n${failureLines}`,
+        );
+      }
+    } catch (exportError) {
+      Alert.alert('导出失败', getErrorMessage(exportError));
+    } finally {
+      setExporting(false);
     }
   };
 
@@ -577,27 +663,53 @@ export default function BookshelfScreen() {
             },
           ]}
         >
-          <View style={[styles.selectionActions, { gap: theme.spacing.sm }]}>
-            <View style={styles.selectionAction}>
-              <AppButton
-                label={moving ? '正在移动' : '移动到分组'}
-                variant="secondary"
-                icon={FolderInput}
-                disabled={removing || moving || selectedCount === 0}
-                onPress={() => setMoveSheetOpen(true)}
-                fullWidth
-              />
+          <View style={{ gap: theme.spacing.sm }}>
+            <View style={[styles.selectionActions, { gap: theme.spacing.sm }]}>
+              <View style={styles.selectionAction}>
+                <AppButton
+                  label={moving ? '正在移动' : '移动到分组'}
+                  variant="secondary"
+                  icon={FolderInput}
+                  disabled={removing || moving || exporting || selectedCount === 0}
+                  onPress={() => setMoveSheetOpen(true)}
+                  fullWidth
+                />
+              </View>
+
+              <View style={styles.selectionAction}>
+                <AppButton
+                  label={exporting ? '正在导出' : '导出选中'}
+                  variant="secondary"
+                  icon={Download}
+                  disabled={removing || moving || exporting || selectedCount === 0}
+                  onPress={() => void handleBatchExport()}
+                  fullWidth
+                />
+              </View>
             </View>
 
-            <View style={styles.selectionAction}>
-              <AppButton
-                label={removing ? '正在移出书架' : `移出选中（${selectedCount}）`}
-                variant="danger"
-                icon={Trash2}
-                disabled={removing || moving || selectedCount === 0}
-                onPress={handleRemoveSelected}
-                fullWidth
-              />
+            <View style={[styles.selectionActions, { gap: theme.spacing.sm }]}>
+              <View style={styles.selectionAction}>
+                <AppButton
+                  label="批量换源"
+                  variant="secondary"
+                  icon={RefreshCw}
+                  disabled={removing || moving || exporting || selectedCount === 0}
+                  onPress={handleBatchSwitch}
+                  fullWidth
+                />
+              </View>
+
+              <View style={styles.selectionAction}>
+                <AppButton
+                  label={removing ? '正在移出书架' : `移出选中（${selectedCount}）`}
+                  variant="danger"
+                  icon={Trash2}
+                  disabled={removing || moving || exporting || selectedCount === 0}
+                  onPress={handleRemoveSelected}
+                  fullWidth
+                />
+              </View>
             </View>
           </View>
         </View>

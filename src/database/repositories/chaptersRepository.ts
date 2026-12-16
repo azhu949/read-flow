@@ -157,26 +157,42 @@ export function createChapterRepository(db: SqlDatabase): ChapterRepository {
           'SELECT MAX(chapter_index) AS max_index FROM chapters WHERE book_id = ?',
           [bookId],
         );
-        const startIndex = (row?.max_index ?? -1) + 1;
+        const urlRows = await db.getAllAsync<{ url: string | null }>(
+          'SELECT url FROM chapters WHERE book_id = ? AND url IS NOT NULL',
+          [bookId],
+        );
+        const seenUrls = new Set(
+          urlRows.map((item) => item.url).filter((url): url is string => Boolean(url)),
+        );
+        let nextIndex = (row?.max_index ?? -1) + 1;
 
-        for (let offset = 0; offset < chapters.length; offset += 1) {
-          const chapter = chapters[offset];
-
+        for (const chapter of chapters) {
           if (!chapter) {
             continue;
           }
 
+          const url = chapter.url ?? null;
+
+          if (url) {
+            if (seenUrls.has(url)) {
+              continue;
+            }
+
+            seenUrls.add(url);
+          }
+
           await insertChapter(db, {
             bookId,
-            index: startIndex + offset,
+            index: nextIndex,
             title: chapter.title,
-            url: chapter.url ?? null,
+            url,
             volume: chapter.volume ?? null,
             chapterUpdatedAt: chapter.chapterUpdatedAt ?? null,
             content: chapter.content,
             now,
           });
 
+          nextIndex += 1;
           inserted += 1;
         }
       });

@@ -4,6 +4,7 @@ import { fetchOnlineChapter } from '@/services/onlineBook';
 import { resolveRssChapterBody } from '@/services/rss';
 import { findRssSourceByUrl } from '@/services/rssSources';
 import { AppError, getErrorMessage, toAppError } from '@/utils/errors';
+import { logger } from '@/utils/logger';
 
 /**
  * 阅读相关数据服务。
@@ -134,34 +135,96 @@ export interface SaveProgressInput {
   totalChapters: number;
   /** 分页模式下的页码，滚动模式为 0 */
   paragraphIndex?: number;
+  /** 当前章节标题，写入阅读历史 */
+  chapterTitle?: string | null;
+  /** 本次新增的前台阅读秒数，累加到阅读历史时长 */
+  readingSeconds?: number;
 }
 
-/** 保存阅读进度，同时更新书籍的最近阅读时间 */
-export async function saveReadingProgress(input: SaveProgressInput): Promise<void> {
+let readingProgressQueue: Promise<void> = Promise.resolve();
+
+const SAVE_PROGRESS_MAX_RETRIES = 3;
+const SAVE_PROGRESS_RETRY_DELAYS_MS = [100, 300, 800];
+
+function isDatabaseBusyError(error: unknown): boolean {
+  const message = getErrorMessage(error).toLowerCase();
+
+  return (
+    message.includes('database is locked') ||
+    message.includes('database table is locked') ||
+    message.includes('sqlite_busy')
+  );
+}
+
+function waitBeforeProgressRetry(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+/** 保存阅读进度，同时更新最近阅读时间与阅读历史 */
+export function saveReadingProgress(input: SaveProgressInput): Promise<void> {
+  const task = readingProgressQueue.then(() => saveReadingProgressInternal(input));
+
+  readingProgressQueue = task.then(
+    () => undefined,
+    () => undefined,
+  );
+
+  return task;
+}
+
+async function saveReadingProgressInternal(input: SaveProgressInput): Promise<void> {
   const now = Date.now();
   const percent =
     input.totalChapters > 0 ? Math.min(1, (input.chapterIndex + 1) / input.totalChapters) : 0;
 
   try {
-    await withRepositories(async (repositories) => {
-      await repositories.progress.save({
-        bookId: input.bookId,
-        chapterId: input.chapterId,
-        chapterIndex: input.chapterIndex,
-        paragraphIndex: input.paragraphIndex ?? 0,
-        characterOffset: 0,
-        percent,
-        updatedAt: now,
-      });
+    const db = await getDatabase();
 
-      await repositories.books.touchRead(input.bookId, now);
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        await db.withExclusiveTransactionAsync(async (tx) => {
+          const repositories = createRepositories(tx);
 
-      // 读到最后一章即视为追平更新，清掉书架上的新章提示
-      if (input.totalChapters > 0 && input.chapterIndex + 1 >= input.totalChapters) {
-        await repositories.books.clearNewChapterCount(input.bookId);
+          await repositories.progress.save({
+            bookId: input.bookId,
+            chapterId: input.chapterId,
+            chapterIndex: input.chapterIndex,
+            paragraphIndex: input.paragraphIndex ?? 0,
+            characterOffset: 0,
+            percent,
+            updatedAt: now,
+          });
+
+          await repositories.books.touchRead(input.bookId, now);
+
+          // 每本书保留一条阅读历史：更新最近章节与时间，并累加本次前台阅读时长
+          await repositories.history.record({
+            bookId: input.bookId,
+            chapterId: input.chapterId,
+            chapterTitle: input.chapterTitle ?? null,
+            readAt: now,
+            durationSeconds: input.readingSeconds ?? 0,
+          });
+
+          // 读到最后一章即视为追平更新，清掉书架上的新章提示
+          if (input.totalChapters > 0 && input.chapterIndex + 1 >= input.totalChapters) {
+            await repositories.books.clearNewChapterCount(input.bookId);
+          }
+        });
+
+        return;
+      } catch (error) {
+        if (attempt >= SAVE_PROGRESS_MAX_RETRIES || !isDatabaseBusyError(error)) {
+          throw error;
+        }
+
+        await waitBeforeProgressRetry(SAVE_PROGRESS_RETRY_DELAYS_MS[attempt] ?? 800);
       }
-    });
+    }
   } catch (error) {
+    logger.error('保存阅读进度失败', { bookId: input.bookId, chapterId: input.chapterId }, error);
     throw toAppError(error, 'DATABASE_QUERY_FAILED', '保存阅读进度失败');
   }
 }

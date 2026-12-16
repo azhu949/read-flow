@@ -124,7 +124,8 @@ CREATE TABLE IF NOT EXISTS reading_history (
 );`;
 
 const readingHistoryIndex = `
-CREATE INDEX IF NOT EXISTS idx_reading_history_read_at ON reading_history(read_at DESC);`;
+CREATE INDEX IF NOT EXISTS idx_reading_history_read_at ON reading_history(read_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_reading_history_book ON reading_history(book_id);`;
 
 const bookmarks = `
 CREATE TABLE IF NOT EXISTS bookmarks (

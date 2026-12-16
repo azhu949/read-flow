@@ -273,28 +273,28 @@ export async function saveBookshelfPreferences(
   }
 }
 
-let shelfSaveTimer: ReturnType<typeof setTimeout> | null = null;
-let pendingShelfPreferences: PersistedBookshelfPreferences | null = null;
+let shelfSaveChain: Promise<void> = Promise.resolve();
+let shelfSaveGeneration = 0;
 
+/**
+ * 书架视图、排序与收藏筛选变化后立即排队写入。
+ *
+ * 数据很小且改动不频繁，不再做防抖：避免用户改完偏好后马上退出应用，
+ * 定时器还没触发就丢失。按调用顺序串行写入，保证最后一次改动落盘。
+ */
 export function queueBookshelfPreferencesSave(preferences: PersistedBookshelfPreferences): void {
-  pendingShelfPreferences = preferences;
+  const generation = shelfSaveGeneration;
 
-  if (shelfSaveTimer) {
-    return;
-  }
-
-  shelfSaveTimer = setTimeout(() => {
-    shelfSaveTimer = null;
-    const pending = pendingShelfPreferences;
-    pendingShelfPreferences = null;
-
-    if (pending) {
-      void saveBookshelfPreferences(pending);
+  shelfSaveChain = shelfSaveChain.then(() => {
+    if (generation !== shelfSaveGeneration) {
+      return;
     }
-  }, WRITE_DEBOUNCE_MS);
+
+    return saveBookshelfPreferences(preferences);
+  });
 }
 
-/** 恢复备份前取消尚未落盘的旧设置快照，避免覆盖刚写入的偏好 */
+/** 恢复备份前丢弃尚未落盘的旧设置快照，避免覆盖刚写入的偏好 */
 export function cancelPendingPreferenceSaves(): void {
   if (readerSaveTimer) {
     clearTimeout(readerSaveTimer);
@@ -303,10 +303,6 @@ export function cancelPendingPreferenceSaves(): void {
 
   pendingReaderSettings = null;
 
-  if (shelfSaveTimer) {
-    clearTimeout(shelfSaveTimer);
-    shelfSaveTimer = null;
-  }
-
-  pendingShelfPreferences = null;
+  // 队列中尚未执行的旧快照按代际丢弃
+  shelfSaveGeneration += 1;
 }

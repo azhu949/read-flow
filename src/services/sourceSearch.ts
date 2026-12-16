@@ -1,3 +1,4 @@
+import type { BookSource } from '@/domain';
 import { requestSourceContent } from '@/engine/legado-js/transport';
 import {
   buildSearchRequest,
@@ -39,11 +40,22 @@ export interface MultiSourceSearchResult {
   totalBooks: number;
   searchedSources: number;
   failedSources: number;
+  canceled: boolean;
+}
+
+export interface SearchAcrossSourcesOptions {
+  /** 已加载的书源列表；传入时不再重复读取数据库 */
+  sources?: readonly BookSource[];
+  /** 本次搜索最多使用的书源数量，不超过 MAX_SOURCES */
+  maxSources?: number;
+  shouldCancel?: () => boolean;
+  signal?: AbortSignal;
 }
 
 export async function searchAcrossSources(
   keyword: string,
   onProgress?: (done: number, total: number) => void,
+  options: SearchAcrossSourcesOptions = {},
 ): Promise<MultiSourceSearchResult> {
   const trimmed = keyword.trim();
 
@@ -51,8 +63,12 @@ export async function searchAcrossSources(
     throw new AppError('VALIDATION_FAILED', '请输入搜索关键词');
   }
 
-  const data = await loadSources({ enabledOnly: true, limit: 500 });
-  const sources = data.sources.filter((source) => source.enabledSearch).slice(0, MAX_SOURCES);
+  const isCanceled = () => Boolean(options.shouldCancel?.()) || Boolean(options.signal?.aborted);
+
+  const rawSources =
+    options.sources ?? (await loadSources({ enabledOnly: true, limit: 500 })).sources;
+  const maxSources = Math.max(1, Math.min(options.maxSources ?? MAX_SOURCES, MAX_SOURCES));
+  const sources = rawSources.filter((source) => source.enabledSearch).slice(0, maxSources);
 
   if (sources.length === 0) {
     throw new AppError('VALIDATION_FAILED', '没有可用的搜索书源，请先在书源页导入并启用');
@@ -62,9 +78,10 @@ export async function searchAcrossSources(
   const groups: (SourceSearchGroup | undefined)[] = new Array(sources.length);
   let cursor = 0;
   let done = 0;
+  let canceled = false;
 
   const worker = async (): Promise<void> => {
-    while (cursor < sources.length) {
+    while (cursor < sources.length && !canceled && !isCanceled()) {
       const index = cursor;
       cursor += 1;
 
@@ -82,11 +99,24 @@ export async function searchAcrossSources(
         const runner = createRuleRunner(runtime);
         const config = readLegadoSearchConfig(source.rawConfig);
         const request = await buildSearchRequest(source.url, config, trimmed, runner);
+
+        if (canceled || isCanceled()) {
+          canceled = true;
+          break;
+        }
+
         const response = await requestSourceContent(request.url, {
           method: request.method,
           headers: request.headers,
           body: request.body,
+          signal: options.signal,
         });
+
+        if (canceled || isCanceled()) {
+          canceled = true;
+          break;
+        }
+
         const books = await parseSearchResults(response.text, config, response.url, runner);
 
         groups[index] = {
@@ -98,6 +128,11 @@ export async function searchAcrossSources(
           elapsedMs: Date.now() - startedAt,
         };
       } catch (error) {
+        if (isCanceled() || (error instanceof AppError && error.code === 'CANCELLED')) {
+          canceled = true;
+          break;
+        }
+
         const message = getErrorMessage(error);
 
         groups[index] = {
@@ -120,8 +155,10 @@ export async function searchAcrossSources(
           await flushSourceRuntime(runtime).catch(() => undefined);
         }
 
-        done += 1;
-        onProgress?.(done, sources.length);
+        if (!canceled && !isCanceled()) {
+          done += 1;
+          onProgress?.(done, sources.length);
+        }
       }
     }
   };
@@ -135,7 +172,8 @@ export async function searchAcrossSources(
   return {
     groups: resolvedGroups,
     totalBooks: resolvedGroups.reduce((total, group) => total + group.books.length, 0),
-    searchedSources: sources.length,
+    searchedSources: resolvedGroups.length,
     failedSources: resolvedGroups.filter((group) => group.error !== null).length,
+    canceled: canceled || isCanceled(),
   };
 }

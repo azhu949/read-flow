@@ -1,5 +1,6 @@
 import { chapterByteSizeMigration } from './data-byte-size';
 import { initialSchemaMigration } from './initial-schema';
+import { readingHistoryUniqueMigration } from './reading-history-unique';
 import type { Migration } from './types';
 
 /**
@@ -10,7 +11,11 @@ import type { Migration } from './types';
  *
  * 例外：纯数据修复（不改表结构）按版本追加迁移，例如修正历史行的统计口径。
  */
-export const MIGRATIONS: readonly Migration[] = [initialSchemaMigration, chapterByteSizeMigration];
+export const MIGRATIONS: readonly Migration[] = [
+  initialSchemaMigration,
+  chapterByteSizeMigration,
+  readingHistoryUniqueMigration,
+];
 
 export function getLatestSchemaVersion(migrations: readonly Migration[] = MIGRATIONS): number {
   return migrations.reduce((latest, migration) => Math.max(latest, migration.version), 0);

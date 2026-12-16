@@ -125,9 +125,32 @@ export async function addOnlineBook(input: AddOnlineBookInput): Promise<AddOnlin
 export interface RefreshOnlineBookResult {
   /** 本次新增的章节数 */
   addedCount: number;
+  /** 本次新增章节的 id，供自动下载新章使用 */
+  addedChapterIds: string[];
   totalChapters: number;
   latestChapterTitle: string | null;
   book: Book;
+}
+
+const bookCatalogQueues = new Map<string, Promise<void>>();
+const refreshingBooks = new Map<string, Promise<RefreshOnlineBookResult>>();
+
+function enqueueBookCatalogTask<T>(bookId: string, task: () => Promise<T>): Promise<T> {
+  const previous = bookCatalogQueues.get(bookId) ?? Promise.resolve();
+  const run = previous.then(task, task);
+  const tail = run.then(
+    () => undefined,
+    () => undefined,
+  );
+
+  bookCatalogQueues.set(bookId, tail);
+  void tail.then(() => {
+    if (bookCatalogQueues.get(bookId) === tail) {
+      bookCatalogQueues.delete(bookId);
+    }
+  });
+
+  return run;
 }
 
 /**
@@ -135,8 +158,35 @@ export interface RefreshOnlineBookResult {
  *
  * 重新抓取详情与目录，只追加目录中尚未出现的章节，
  * 已有章节（含正文缓存、书签与阅读进度）保持不变。
+ * 同一本书的并发检查会复用同一进行中任务。
  */
-export async function refreshOnlineBook(bookId: string): Promise<RefreshOnlineBookResult> {
+export function refreshOnlineBook(bookId: string): Promise<RefreshOnlineBookResult> {
+  const existing = refreshingBooks.get(bookId);
+
+  if (existing) {
+    return existing;
+  }
+
+  const task = enqueueBookCatalogTask(bookId, () => runRefreshOnlineBook(bookId));
+  refreshingBooks.set(bookId, task);
+
+  void task.then(
+    () => {
+      if (refreshingBooks.get(bookId) === task) {
+        refreshingBooks.delete(bookId);
+      }
+    },
+    () => {
+      if (refreshingBooks.get(bookId) === task) {
+        refreshingBooks.delete(bookId);
+      }
+    },
+  );
+
+  return task;
+}
+
+async function runRefreshOnlineBook(bookId: string): Promise<RefreshOnlineBookResult> {
   try {
     const db = await getDatabase();
     const repositories = createRepositories(db);
@@ -158,6 +208,7 @@ export async function refreshOnlineBook(bookId: string): Promise<RefreshOnlineBo
     }
 
     const existing = await repositories.chapters.listByBook(bookId);
+    const existingIds = new Set(existing.map((chapter) => chapter.id));
     const knownUrls = new Set(
       existing.map((chapter) => chapter.url).filter((url): url is string => Boolean(url)),
     );
@@ -183,7 +234,26 @@ export async function refreshOnlineBook(bookId: string): Promise<RefreshOnlineBo
       })),
     );
 
-    const totalChapters = existing.length + addedCount;
+    let addedChapterIds: string[] = [];
+    let totalChapters: number;
+
+    if (addedCount > 0) {
+      const newUrls = new Set(
+        pending.map((chapter) => chapter.url).filter((url): url is string => Boolean(url)),
+      );
+      const nextChapters = await repositories.chapters.listByBook(bookId);
+      addedChapterIds = nextChapters
+        .filter(
+          (chapter) =>
+            !existingIds.has(chapter.id) &&
+            Boolean(chapter.url) &&
+            newUrls.has(chapter.url as string),
+        )
+        .map((chapter) => chapter.id);
+      totalChapters = nextChapters.length;
+    } else {
+      totalChapters = await repositories.chapters.countByBook(bookId);
+    }
     const latestChapterTitle =
       catalog.detail.lastChapter ?? chapters[chapters.length - 1]?.name ?? book.latestChapterTitle;
     const wordCount = parseWordCount(catalog.detail.wordCount);
@@ -205,6 +275,7 @@ export async function refreshOnlineBook(bookId: string): Promise<RefreshOnlineBo
 
     return {
       addedCount,
+      addedChapterIds,
       totalChapters,
       latestChapterTitle,
       book: {
@@ -232,14 +303,43 @@ export interface RefreshOnlineCatalogResult {
   totalChapters: number;
 }
 
+const refreshingCatalogs = new Map<string, Promise<RefreshOnlineCatalogResult>>();
+
 /**
  * 重新抓取目录，回填分卷与更新时间。
  *
  * 与 refreshOnlineBook 只追加新章不同，这里会按章节地址匹配已有章节，
  * 把书源目录里的分卷名与更新时间补写进本地目录；
  * 正文缓存、阅读进度与书签都不受影响。
+ * 同一本书的并发检查会复用同一进行中任务。
  */
-export async function refreshOnlineCatalog(bookId: string): Promise<RefreshOnlineCatalogResult> {
+export function refreshOnlineCatalog(bookId: string): Promise<RefreshOnlineCatalogResult> {
+  const existing = refreshingCatalogs.get(bookId);
+
+  if (existing) {
+    return existing;
+  }
+
+  const task = enqueueBookCatalogTask(bookId, () => runRefreshOnlineCatalog(bookId));
+  refreshingCatalogs.set(bookId, task);
+
+  void task.then(
+    () => {
+      if (refreshingCatalogs.get(bookId) === task) {
+        refreshingCatalogs.delete(bookId);
+      }
+    },
+    () => {
+      if (refreshingCatalogs.get(bookId) === task) {
+        refreshingCatalogs.delete(bookId);
+      }
+    },
+  );
+
+  return task;
+}
+
+async function runRefreshOnlineCatalog(bookId: string): Promise<RefreshOnlineCatalogResult> {
   try {
     const db = await getDatabase();
     const repositories = createRepositories(db);
@@ -288,7 +388,7 @@ export async function refreshOnlineCatalog(bookId: string): Promise<RefreshOnlin
       })),
     );
 
-    const totalChapters = existing.length + addedCount;
+    const totalChapters = await repositories.chapters.countByBook(bookId);
     const latestChapterTitle =
       catalog.detail.lastChapter ?? chapters[chapters.length - 1]?.name ?? book.latestChapterTitle;
     const wordCount = parseWordCount(catalog.detail.wordCount);
@@ -328,10 +428,18 @@ export interface BookshelfUpdateSummary {
   failed: number;
 }
 
+export interface BookshelfBookUpdateInfo {
+  bookId: string;
+  addedCount: number;
+  addedChapterIds: string[];
+}
+
 export interface CheckBookshelfUpdatesOptions {
   /** 每本书开始检查前回调，便于页面展示进度 */
   onProgress?: (done: number, total: number) => void;
   shouldCancel?: () => boolean;
+  /** 单本发现新章后回调，用于后台自动下载新章正文 */
+  onBookUpdated?: (info: BookshelfBookUpdateInfo) => void | Promise<void>;
 }
 
 /** 书架批量检查更新时相邻两本的间隔，避免集中请求触发站点反爬 */
@@ -367,6 +475,10 @@ export async function checkBookshelfUpdates(
 
       if (index > 0) {
         await delay(UPDATE_CHECK_INTERVAL_MS);
+
+        if (options.shouldCancel?.()) {
+          break;
+        }
       }
 
       options.onProgress?.(index, books.length);
@@ -385,6 +497,18 @@ export async function checkBookshelfUpdates(
         if (result.addedCount > 0) {
           summary.updated += 1;
           summary.addedChapters += result.addedCount;
+
+          if (options.onBookUpdated) {
+            try {
+              await options.onBookUpdated({
+                bookId: book.id,
+                addedCount: result.addedCount,
+                addedChapterIds: result.addedChapterIds,
+              });
+            } catch {
+              // 自动下载失败不影响检查更新结果与后续书籍
+            }
+          }
         }
       } catch {
         summary.failed += 1;

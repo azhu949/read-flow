@@ -3,6 +3,7 @@ import { useRouter } from 'expo-router';
 import {
   BookOpen,
   CircleUserRound,
+  Clock,
   Database,
   Download,
   FileText,
@@ -15,6 +16,7 @@ import {
   MoonStar,
   Palette,
   Rss,
+  RefreshCw,
   Type,
 } from 'lucide-react-native';
 import { useEffect, useState } from 'react';
@@ -283,7 +285,14 @@ export default function ProfileScreen() {
             icon={LibraryBig}
             title="本地书籍"
             subtitle="TXT / EPUB 导入的书籍"
+            showDivider
             onPress={() => router.push('/local-books')}
+          />
+          <ListRow
+            icon={Clock}
+            title="阅读历史"
+            subtitle="按最近阅读时间查看各本书的记录"
+            onPress={() => router.push('/reading-history')}
           />
         </Card>
       </View>
@@ -312,6 +321,13 @@ export default function ProfileScreen() {
             trailing={`${autoCacheCount} 章`}
             showDivider
             onPress={() => setSheet('cacheCount')}
+          />
+          <ListRow
+            icon={RefreshCw}
+            title="书架设置"
+            subtitle="启动自动更新与自动下载新章"
+            showDivider
+            onPress={() => router.push('/bookshelf-settings')}
           />
           <ListRow
             icon={HardDrive}
@@ -363,7 +379,7 @@ export default function ProfileScreen() {
           <ListRow
             icon={HardDrive}
             title="数据备份与恢复"
-            subtitle="本地备份、WebDAV、导入安卓备份"
+            subtitle="本地备份、WebDAV、导入安卓备份与书单"
             onPress={() => router.push('/backup')}
           />
         </Card>

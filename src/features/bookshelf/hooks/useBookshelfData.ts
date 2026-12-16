@@ -1,5 +1,5 @@
 import { useFocusEffect } from 'expo-router';
-import { useCallback, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 
 import type { BookGroup, BookWithProgress } from '@/domain';
 import { loadBookshelf } from '@/services/bookshelf';
@@ -14,6 +14,8 @@ export interface UseBookshelfDataInput {
   groupId: string | null | undefined;
   sortKey: BookshelfSortKey;
   favoriteOnly: boolean;
+  /** 后台自动更新等外部刷新信号，变化时重新查询书架 */
+  refreshKey?: number;
 }
 
 export interface BookshelfDataState {
@@ -38,6 +40,7 @@ export function useBookshelfData({
   groupId,
   sortKey,
   favoriteOnly,
+  refreshKey = 0,
 }: UseBookshelfDataInput) {
   const bootstrapStatus = useAppStore((state) => state.bootstrapStatus);
   const [state, setState] = useState<BookshelfDataState>(initialState);
@@ -85,6 +88,30 @@ export function useBookshelfData({
       void load();
     }, [bootstrapStatus, load]),
   );
+
+  // 始终持有最新的 load，避免刷新 effect 依赖 load 而在筛选变化时重复触发
+  const loadRef = useRef(load);
+
+  useEffect(() => {
+    loadRef.current = load;
+  }, [load]);
+
+  // refreshKey 初始为 0，启动自动更新完成后递增，仅在其真正变化时触发一次后台刷新
+  const lastRefreshKeyRef = useRef(refreshKey);
+
+  useEffect(() => {
+    if (lastRefreshKeyRef.current === refreshKey) {
+      return;
+    }
+
+    lastRefreshKeyRef.current = refreshKey;
+
+    if (refreshKey === 0 || bootstrapStatus !== 'ready') {
+      return;
+    }
+
+    void loadRef.current();
+  }, [bootstrapStatus, refreshKey]);
 
   return { ...state, reload: load };
 }

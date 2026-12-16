@@ -123,6 +123,40 @@ export interface ReadingProgressRepository {
   remove(bookId: string): Promise<void>;
 }
 
+/** 阅读历史页展示的一行：每本书最近一条记录 + 书籍信息 */
+export interface ReadingHistoryEntry {
+  id: string;
+  bookId: string;
+  chapterId: string | null;
+  chapterTitle: string | null;
+  readAt: number;
+  durationSeconds: number;
+  bookTitle: string;
+  bookAuthor: string | null;
+  bookCoverUrl: string | null;
+  bookFormat: Book['format'];
+  totalChapters: number;
+}
+
+export interface ReadingHistoryRecordInput {
+  bookId: string;
+  chapterId: string | null;
+  chapterTitle: string | null;
+  readAt: number;
+  /** 本次新增的前台阅读秒数 */
+  durationSeconds: number;
+}
+
+export interface ReadingHistoryRepository {
+  /** 按最近阅读时间倒序，每本书只返回最近一条 */
+  list(limit?: number): Promise<ReadingHistoryEntry[]>;
+  /** 每本书只保留一条：更新最近章节与阅读时间，并累加阅读时长 */
+  record(input: ReadingHistoryRecordInput): Promise<void>;
+  /** 删除某本书的阅读历史 */
+  removeByBook(bookId: string): Promise<void>;
+  clear(): Promise<void>;
+}
+
 export interface BookmarkRepository {
   /** 按章节顺序返回一本书的全部书签 */
   listByBook(bookId: string): Promise<Bookmark[]>;
@@ -206,6 +240,7 @@ export interface Repositories {
   sources: BookSourceRepository;
   settings: SettingsRepository;
   progress: ReadingProgressRepository;
+  history: ReadingHistoryRepository;
   bookmarks: BookmarkRepository;
   highlights: ChapterHighlightRepository;
   sourceLogs: SourceDebugLogRepository;

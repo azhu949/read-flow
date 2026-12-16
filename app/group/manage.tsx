@@ -1,8 +1,17 @@
 import { useFocusEffect, useRouter } from 'expo-router';
-import { ChevronDown, ChevronLeft, ChevronUp, Folder, Plus, Trash } from 'lucide-react-native';
+import {
+  ChevronDown,
+  ChevronLeft,
+  ChevronUp,
+  Folder,
+  Plus,
+  Sparkles,
+  Trash,
+} from 'lucide-react-native';
 import { useCallback, useRef, useState } from 'react';
 import { ActivityIndicator, Alert, Pressable, StyleSheet, View } from 'react-native';
 
+import { AppButton } from '@/components/ui/AppButton';
 import { AppText } from '@/components/ui/AppText';
 import { Card } from '@/components/ui/Card';
 import { EmptyState } from '@/components/ui/EmptyState';
@@ -199,6 +208,15 @@ export default function BookGroupManageScreen() {
       <AppText variant="caption1" color="tertiaryLabel" style={{ marginTop: theme.spacing.md }}>
         点击分组可重命名，上下箭头调整展示顺序；删除分组只会把书移到未分组。
       </AppText>
+
+      <View style={{ marginTop: theme.spacing.md }}>
+        <AppButton
+          label="自动分组"
+          icon={Sparkles}
+          variant="secondary"
+          onPress={() => router.push('/group/auto')}
+        />
+      </View>
 
       {status === 'error' ? (
         <EmptyState

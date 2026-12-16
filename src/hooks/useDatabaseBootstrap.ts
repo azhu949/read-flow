@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef } from 'react';
-import { Platform } from 'react-native';
+import { AppState, Platform } from 'react-native';
 
+import { runStartupBookshelfUpdate } from '@/services/bookshelfUpdate';
 import { bootstrapDatabase } from '@/services/database';
 import { loadNetworkSettings } from '@/services/networkSettings';
 import { loadBookshelfPreferences, loadReaderSettings } from '@/services/preferences';
@@ -20,6 +21,7 @@ export function useDatabaseBootstrap() {
   const setError = useAppStore((state) => state.setBootstrapError);
   const setDatabaseInfo = useAppStore((state) => state.setDatabaseInfo);
   const startedRef = useRef(false);
+  const startupUpdateCanceledRef = useRef(false);
 
   const run = useCallback(async () => {
     setStatus('initializing');
@@ -53,11 +55,29 @@ export function useDatabaseBootstrap() {
 
       setDatabaseInfo({ version: result.toVersion, tableCount: result.tables.length });
       setStatus('ready');
+
+      // 冷启动后后台静默检查在线书更新；未开启时 runStartupBookshelfUpdate 会直接返回
+      startupUpdateCanceledRef.current = false;
+      void runStartupBookshelfUpdate({
+        shouldCancel: () => startupUpdateCanceledRef.current,
+      });
     } catch (unknownError) {
       setError(getErrorMessage(unknownError));
       setStatus('error');
     }
   }, [setDatabaseInfo, setError, setStatus]);
+
+  useEffect(() => {
+    const subscription = AppState.addEventListener('change', (nextState) => {
+      if (nextState !== 'active') {
+        startupUpdateCanceledRef.current = true;
+      }
+    });
+
+    return () => {
+      subscription.remove();
+    };
+  }, []);
 
   useEffect(() => {
     if (startedRef.current) {
