@@ -19,12 +19,33 @@ import {
  * 这些规则需要交给脚本内核执行；纯选择器规则仍然走同步实现。
  */
 
-export type RuleScriptRunner = (code: string, values: LegadoScriptValues) => Promise<unknown>;
+export interface RuleScriptRunner {
+  (code: string, values: LegadoScriptValues): Promise<unknown>;
+  /** 取出并清空自上次读取以来被容错吞掉的脚本错误，供调试轨迹标注失败原因 */
+  takeErrors?: () => string[];
+}
+
+export type RuleTraceStatus = 'success' | 'empty' | 'error';
+
+/** 规则调试记录：每一步提取/列表/正文规则的结果，用于书源调试页定位问题 */
+export interface RuleTraceEvent {
+  field?: string;
+  rule: string;
+  status: RuleTraceStatus;
+  output?: string | null;
+  itemCount?: number;
+  itemIndex?: number;
+  error?: string | null;
+  elapsedMs?: number;
+}
+
+export type RuleTraceRecorder = (event: RuleTraceEvent) => void;
 
 export interface RuleEvaluationContext {
   runner: RuleScriptRunner;
   values?: LegadoScriptValues;
   baseUrl?: string;
+  trace?: RuleTraceRecorder;
 }
 
 export interface ParsedScriptRule {
@@ -274,6 +295,140 @@ export async function selectItemsAsync(
   }
 
   return [parsed];
+}
+
+function errorMessageOf(error: unknown): string {
+  if (error instanceof Error) {
+    return error.message;
+  }
+
+  if (typeof error === 'string') {
+    return error;
+  }
+
+  return '未知错误';
+}
+
+function consumeRunnerErrors(runner: RuleScriptRunner): string[] {
+  return runner.takeErrors?.() ?? [];
+}
+
+/** 带调试记录的单字段提取，未传 trace 时与 extractFieldAsync 完全一致 */
+export async function tracedExtractField(
+  item: RuleItem,
+  rule: string,
+  field: string,
+  context: RuleEvaluationContext,
+  itemIndex?: number,
+): Promise<string | null> {
+  if (!rule.trim()) {
+    return extractFieldAsync(item, rule, context);
+  }
+
+  const startedAt = Date.now();
+  consumeRunnerErrors(context.runner);
+
+  try {
+    const value = await extractFieldAsync(item, rule, context);
+    const scriptErrors = consumeRunnerErrors(context.runner);
+    const failed = scriptErrors.length > 0;
+
+    context.trace?.({
+      field,
+      rule,
+      status: failed ? 'error' : value ? 'success' : 'empty',
+      output: value,
+      itemIndex,
+      error: failed ? scriptErrors.join('；') : null,
+      elapsedMs: Date.now() - startedAt,
+    });
+    return value;
+  } catch (error) {
+    consumeRunnerErrors(context.runner);
+    context.trace?.({
+      field,
+      rule,
+      status: 'error',
+      error: errorMessageOf(error),
+      itemIndex,
+      elapsedMs: Date.now() - startedAt,
+    });
+    throw error;
+  }
+}
+
+/** 带调试记录的列表规则拆分 */
+export async function tracedSelectItems(
+  content: string,
+  rule: string,
+  field: string,
+  context: RuleEvaluationContext,
+): Promise<RuleItem[]> {
+  const startedAt = Date.now();
+  consumeRunnerErrors(context.runner);
+
+  try {
+    const items = await selectItemsAsync(content, rule, context);
+    const scriptErrors = consumeRunnerErrors(context.runner);
+    const failed = scriptErrors.length > 0;
+
+    context.trace?.({
+      field,
+      rule,
+      status: failed ? 'error' : items.length > 0 ? 'success' : 'empty',
+      itemCount: items.length,
+      error: failed ? scriptErrors.join('；') : null,
+      elapsedMs: Date.now() - startedAt,
+    });
+    return items;
+  } catch (error) {
+    consumeRunnerErrors(context.runner);
+    context.trace?.({
+      field,
+      rule,
+      status: 'error',
+      error: errorMessageOf(error),
+      elapsedMs: Date.now() - startedAt,
+    });
+    throw error;
+  }
+}
+
+/** 带调试记录的整段内容/脚本规则执行 */
+export async function tracedEvaluateContent(
+  content: string,
+  rule: string,
+  field: string,
+  context: RuleEvaluationContext,
+): Promise<string> {
+  const startedAt = Date.now();
+  consumeRunnerErrors(context.runner);
+
+  try {
+    const output = await evaluateContentAsync(content, rule, context);
+    const scriptErrors = consumeRunnerErrors(context.runner);
+    const failed = scriptErrors.length > 0;
+
+    context.trace?.({
+      field,
+      rule,
+      status: failed ? 'error' : output.trim() ? 'success' : 'empty',
+      output,
+      error: failed ? scriptErrors.join('；') : null,
+      elapsedMs: Date.now() - startedAt,
+    });
+    return output;
+  } catch (error) {
+    consumeRunnerErrors(context.runner);
+    context.trace?.({
+      field,
+      rule,
+      status: 'error',
+      error: errorMessageOf(error),
+      elapsedMs: Date.now() - startedAt,
+    });
+    throw error;
+  }
 }
 
 export { jsonValueToText };

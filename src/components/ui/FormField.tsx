@@ -9,6 +9,7 @@ interface FormFieldProps {
   onChangeText: (value: string) => void;
   placeholder?: string;
   hint?: string;
+  error?: string | null;
   keyboardType?: TextInputProps['keyboardType'];
   autoCapitalize?: TextInputProps['autoCapitalize'];
   autoCorrect?: boolean;
@@ -27,6 +28,7 @@ export function FormField({
   onChangeText,
   placeholder,
   hint,
+  error,
   keyboardType,
   autoCapitalize = 'sentences',
   autoCorrect = false,
@@ -47,7 +49,9 @@ export function FormField({
           styles.inputWrapper,
           {
             backgroundColor: theme.colors.fill,
+            borderColor: theme.colors.danger,
             borderRadius: theme.radius.sm,
+            borderWidth: error ? 1 : 0,
             marginTop: theme.spacing.xs,
             paddingHorizontal: theme.spacing.md,
           },
@@ -74,6 +78,12 @@ export function FormField({
           ]}
         />
       </View>
+
+      {error ? (
+        <AppText variant="caption1" color="danger" style={{ marginTop: theme.spacing.xs }}>
+          {error}
+        </AppText>
+      ) : null}
 
       {hint ? (
         <AppText variant="caption1" color="tertiaryLabel" style={{ marginTop: theme.spacing.xs }}>

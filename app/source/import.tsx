@@ -19,42 +19,17 @@ import {
   isSourceTextTooLarge,
   type SourceImportResult,
 } from '@/services/bookSources';
+import { useAppStore } from '@/stores/appStore';
 import { useAppTheme } from '@/theme';
 import { getErrorMessage } from '@/utils/errors';
+import { isLegadoDeepLink, readLegadoDeepLinkSource } from '@/utils/legadoDeepLink';
 
 const EMPTY_HINT =
   '支持 Legado 书源数组、单个书源对象或 { bookSources: [...] }；剪贴板中的 http(s) 地址或 legado:// 链接会填入下方「从地址导入」。';
 
-/** 从 legado:// 分享链接里取出 src 参数 */
-function readDeepLinkSource(raw: string): string | null {
-  const queryIndex = raw.indexOf('?');
-
-  if (queryIndex < 0) {
-    return null;
-  }
-
-  const query = raw.slice(queryIndex + 1);
-  const match = /(?:^|&)src=([^&]+)/i.exec(query);
-
-  if (match?.[1]) {
-    try {
-      return decodeURIComponent(match[1]);
-    } catch {
-      return match[1];
-    }
-  }
-
-  // 少数分享链接直接把地址放在 ? 之后
-  if (/^https?:\/\//i.test(query)) {
-    return query;
-  }
-
-  return null;
-}
-
 /** 从剪贴板内容里识别可直接下载的书源地址 */
 function readClipboardSourceUrl(value: string): string | null {
-  const target = /^legado:/i.test(value) ? readDeepLinkSource(value) : value;
+  const target = isLegadoDeepLink(value) ? readLegadoDeepLinkSource(value) : value;
 
   return target && /^https?:\/\//i.test(target) ? target : null;
 }
@@ -91,28 +66,33 @@ function describeResult(result: SourceImportResult): string {
 export default function SourceImportScreen() {
   const theme = useAppTheme();
   const router = useRouter();
-  const params = useLocalSearchParams<{ mode?: string }>();
+  const params = useLocalSearchParams<{ mode?: string; url?: string; ts?: string }>();
+  const bootstrapStatus = useAppStore((state) => state.bootstrapStatus);
 
   const [text, setText] = useState('');
   const [url, setUrl] = useState('');
   const [busy, setBusy] = useState<'clipboard' | 'url' | 'text' | null>(null);
   const clipboardLoaded = useRef(false);
+  const deepLinkHandledRef = useRef<string | null>(null);
 
-  const goBack = () => {
+  const goBack = useCallback(() => {
     if (router.canGoBack()) {
       router.back();
       return;
     }
 
     router.replace('/(tabs)/sources');
-  };
+  }, [router]);
 
-  const finishImport = (result: SourceImportResult) => {
-    Alert.alert('导入完成', describeResult(result), [
-      { text: '继续导入', style: 'cancel' },
-      { text: '返回书源', onPress: goBack },
-    ]);
-  };
+  const finishImport = useCallback(
+    (result: SourceImportResult) => {
+      Alert.alert('导入完成', describeResult(result), [
+        { text: '继续导入', style: 'cancel' },
+        { text: '返回书源', onPress: goBack },
+      ]);
+    },
+    [goBack],
+  );
 
   const readClipboard = useCallback(async () => {
     try {
@@ -204,28 +184,60 @@ export default function SourceImportScreen() {
     }
   };
 
-  const handleImportUrl = async () => {
-    if (busy) {
+  const handleImportUrl = useCallback(
+    async (overrideUrl?: string) => {
+      if (busy) {
+        return;
+      }
+
+      const targetUrl = overrideUrl ?? url;
+
+      // 明文 http 下载的规则会在本地执行脚本，下载前先让用户确认这一次
+      if (!(await confirmInsecureSourceUrl(targetUrl))) {
+        return;
+      }
+
+      setBusy('url');
+
+      try {
+        const result = await importLegadoSourcesFromUrl(targetUrl, PRESERVE_LOCAL_SOURCE_STATE);
+        setUrl('');
+        finishImport(result);
+      } catch (error) {
+        Alert.alert('导入失败', getErrorMessage(error));
+      } finally {
+        setBusy(null);
+      }
+    },
+    [busy, url, finishImport],
+  );
+
+  // 外部 legado://import/bookSource?src= 链接由 +native-intent 重定向到本页并带上 mode/url。
+  // 这里只回填地址，由用户核对后手动点击「从地址导入」，避免外部链接静默写入或覆盖书源。
+  useEffect(() => {
+    if (params.mode !== 'deeplink' || bootstrapStatus !== 'ready') {
       return;
     }
 
-    // 明文 http 下载的规则会在本地执行脚本，下载前先让用户确认这一次
-    if (!(await confirmInsecureSourceUrl(url))) {
+    const targetUrl = typeof params.url === 'string' ? params.url.trim() : '';
+
+    if (!/^https?:\/\//i.test(targetUrl)) {
       return;
     }
 
-    setBusy('url');
+    const handledKey = `${targetUrl}#${params.ts ?? ''}`;
 
-    try {
-      const result = await importLegadoSourcesFromUrl(url, PRESERVE_LOCAL_SOURCE_STATE);
-      setUrl('');
-      finishImport(result);
-    } catch (error) {
-      Alert.alert('导入失败', getErrorMessage(error));
-    } finally {
-      setBusy(null);
+    if (deepLinkHandledRef.current === handledKey) {
+      return;
     }
-  };
+
+    deepLinkHandledRef.current = handledKey;
+    setUrl(targetUrl);
+    Alert.alert(
+      '已填入外部书源地址',
+      '该地址来自外部链接，可能覆盖已有同地址书源。请核对地址可靠后，手动点击「从地址导入」。',
+    );
+  }, [params.mode, params.url, params.ts, bootstrapStatus]);
 
   return (
     <Screen scroll>

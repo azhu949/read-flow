@@ -137,12 +137,41 @@ function createDeviceId(): string {
   return readAndroidId();
 }
 
+function cloneSessionEntry(value: unknown): unknown {
+  if (value === null || typeof value !== 'object') {
+    return value;
+  }
+
+  if (Array.isArray(value)) {
+    return value.map((item) => cloneSessionEntry(item));
+  }
+
+  const record = value as Record<string, unknown>;
+  const copy: Record<string, unknown> = {};
+
+  Object.keys(record).forEach((key) => {
+    copy[key] = cloneSessionEntry(record[key]);
+  });
+
+  return copy;
+}
+
 export function cloneSessionState(state: LegadoSessionState): LegadoSessionState {
+  const cloneMap = (map: Record<string, unknown>): Record<string, unknown> => {
+    const copy: Record<string, unknown> = {};
+
+    Object.keys(map).forEach((key) => {
+      copy[key] = cloneSessionEntry(map[key]);
+    });
+
+    return copy;
+  };
+
   return {
-    variables: { ...state.variables },
+    variables: cloneMap(state.variables),
     loginInfo: { ...state.loginInfo },
     cookies: { ...state.cookies },
-    locals: { ...state.locals },
+    locals: cloneMap(state.locals),
     deviceId: state.deviceId,
   };
 }
@@ -1143,6 +1172,10 @@ async function sendPending(
           applyResponseCookies(jar, item.request.url, response.setCookie);
         }
       } catch (error) {
+        if (error instanceof AppError && error.code === 'CANCELLED') {
+          throw error;
+        }
+
         // 书源常把 java.ajax 包在 try/catch 里换线路，失败不能中断整段脚本：
         // 缓存失败原因，重放时在调用点抛出，让书源自己的容错继续跑。
         cache.set(item.key, {
@@ -1230,6 +1263,10 @@ async function runWithReplay(options: LegadoScriptOptions): Promise<LegadoScript
 
       return { value: normalizeValue(value), state, rounds: round };
     } catch (error) {
+      if (error instanceof AppError && error.code === 'CANCELLED') {
+        throw error;
+      }
+
       if (error instanceof PendingHttpError) {
         const unresolved = collectUnresolved(pending, cache);
 

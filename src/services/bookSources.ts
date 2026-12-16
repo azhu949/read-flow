@@ -9,6 +9,12 @@ import {
 import type { BookSource, BookSourceGroup } from '@/domain';
 import { parseLegadoSources } from '@/features/sources/legado/importer';
 import { enqueueBookSourceWrite } from '@/services/bookSourceWriteQueue';
+import {
+  clearSourceHealth,
+  readSourceHealth,
+  SOURCE_HEALTH_AUTO_DISABLE_THRESHOLD,
+  updateSourceHealth,
+} from '@/services/sourceHealth';
 import { AppError, toAppError } from '@/utils/errors';
 import { createId } from '@/utils/id';
 
@@ -57,9 +63,7 @@ export async function loadSources(query: BookSourceQuery = {}): Promise<SourcesD
  * 只取 id / name / url / enabled，不把 raw_config 规则全文读进内存，
  * 供批量测源这类需要一次展示全部书源的页面使用。
  */
-export async function loadSourceOptions(
-  query: BookSourceQuery = {},
-): Promise<BookSourceOption[]> {
+export async function loadSourceOptions(query: BookSourceQuery = {}): Promise<BookSourceOption[]> {
   try {
     return await withRepositories((repositories) => repositories.sources.listOptions(query));
   } catch (error) {
@@ -299,6 +303,11 @@ export async function updateSourceFlags(id: string, patch: SourceFlagsPatch): Pr
         const next: BookSource = { ...source, ...patch, updatedAt: Date.now() };
         await repositories.sources.save(next);
 
+        // 手动重新启用书源时重置失败计数与自动停用标记
+        if (patch.enabled === true) {
+          await clearSourceHealth(repositories.settings, [id]);
+        }
+
         return next;
       });
     } catch (error) {
@@ -408,6 +417,46 @@ export interface LegadoExportResult {
   count: number;
 }
 
+/** 以原始配置为基底，用本地字段覆盖可编辑项，构建单个 Legado 书源对象 */
+function buildLegadoSourceItem(
+  source: BookSource,
+  groupName: string | null,
+): Record<string, unknown> {
+  let base: Record<string, unknown> = {};
+
+  try {
+    const parsed: unknown = JSON.parse(source.rawConfig);
+
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      base = parsed as Record<string, unknown>;
+    }
+  } catch {
+    base = {};
+  }
+
+  return {
+    ...base,
+    bookSourceName: source.name,
+    bookSourceUrl: source.url,
+    bookSourceGroup: groupName ?? '',
+    enabled: source.enabled,
+    enabledSearch: source.enabledSearch,
+    enabledExplore: source.enabledExplore,
+    customOrder: source.weight,
+  };
+}
+
+/** 构建单本书源的 Legado JSON：默认格式化输出，二维码等紧凑场景可关闭缩进 */
+export function buildLegadoSourceJson(
+  source: BookSource,
+  groupName: string | null,
+  pretty = true,
+): string {
+  const item = buildLegadoSourceItem(source, groupName);
+
+  return pretty ? JSON.stringify(item, null, 2) : JSON.stringify(item);
+}
+
 /** 构建 Legado 书源数组：以原始配置为基底，用本地字段覆盖可编辑项 */
 export async function buildLegadoExport(): Promise<LegadoExportResult> {
   const data = await loadSources({ limit: 10000 });
@@ -417,30 +466,9 @@ export async function buildLegadoExport(): Promise<LegadoExportResult> {
     groupNames.set(group.id, group.name);
   });
 
-  const items = data.sources.map((source) => {
-    let base: Record<string, unknown> = {};
-
-    try {
-      const parsed: unknown = JSON.parse(source.rawConfig);
-
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        base = parsed as Record<string, unknown>;
-      }
-    } catch {
-      base = {};
-    }
-
-    return {
-      ...base,
-      bookSourceName: source.name,
-      bookSourceUrl: source.url,
-      bookSourceGroup: source.groupId ? (groupNames.get(source.groupId) ?? '') : '',
-      enabled: source.enabled,
-      enabledSearch: source.enabledSearch,
-      enabledExplore: source.enabledExplore,
-      customOrder: source.weight,
-    };
-  });
+  const items = data.sources.map((source) =>
+    buildLegadoSourceItem(source, source.groupId ? (groupNames.get(source.groupId) ?? null) : null),
+  );
 
   return { json: JSON.stringify(items, null, 2), count: items.length };
 }
@@ -557,12 +585,19 @@ export async function setSourcesEnabled(ids: string[], enabled: boolean): Promis
       const now = Date.now();
 
       await db.withExclusiveTransactionAsync(async (tx) => {
+        const repositories = createRepositories(tx);
+
         await forEachChunk(ids, async (chunk) => {
           await tx.runAsync(
             `UPDATE book_sources SET enabled = ?, updated_at = ? WHERE id IN (${toPlaceholders(chunk.length)})`,
             [enabled ? 1 : 0, now, ...chunk],
           );
         });
+
+        // 批量重新启用时同样重置失败计数与自动停用标记
+        if (enabled) {
+          await clearSourceHealth(repositories.settings, ids);
+        }
       });
     } catch (error) {
       throw toAppError(error, 'DATABASE_QUERY_FAILED', '批量更新书源失败');
@@ -605,6 +640,8 @@ export async function deleteSources(ids: string[]): Promise<void> {
       const now = Date.now();
 
       await db.withExclusiveTransactionAsync(async (tx) => {
+        const repositories = createRepositories(tx);
+
         await forEachChunk(ids, async (chunk) => {
           const placeholders = toPlaceholders(chunk.length);
 
@@ -615,6 +652,8 @@ export async function deleteSources(ids: string[]): Promise<void> {
           );
           await tx.runAsync(`DELETE FROM book_sources WHERE id IN (${placeholders})`, chunk);
         });
+
+        await clearSourceHealth(repositories.settings, ids);
       });
     } catch (error) {
       throw toAppError(error, 'DATABASE_QUERY_FAILED', '删除书源失败');
@@ -705,17 +744,68 @@ export async function updateSourceWeights(
   });
 }
 
-/** 记录书源最近一次解析错误，成功时传 null 清空 */
-export async function recordSourceError(sourceId: string, message: string | null): Promise<void> {
+export interface RecordSourceErrorOptions {
+  /** 是否允许连续失败达到阈值时自动停用书源，默认允许 */
+  autoDisable?: boolean;
+}
+
+/**
+ * 记录书源最近一次解析错误，成功时传 null 清空。
+ *
+ * 失败会在 app_settings（`source.health`）累计连续失败次数；书源启用中、允许自动停用且达到
+ * SOURCE_HEALTH_AUTO_DISABLE_THRESHOLD 次时自动关闭 enabled 并保留错误信息。
+ * 成功一次清空最近错误并把连续失败次数归零，自动停用标记保留到用户手动重新启用。
+ */
+export async function recordSourceError(
+  sourceId: string,
+  message: string | null,
+  options: RecordSourceErrorOptions = {},
+): Promise<void> {
   return enqueueBookSourceWrite(async () => {
     try {
       const db = await getDatabase();
       const now = Date.now();
 
-      await db.runAsync(
-        'UPDATE book_sources SET last_error = ?, last_error_at = ?, updated_at = ? WHERE id = ?',
-        [message, message ? now : null, now, sourceId],
-      );
+      await db.withExclusiveTransactionAsync(async (tx) => {
+        const repositories = createRepositories(tx);
+        const source = await repositories.sources.getById(sourceId);
+
+        if (!source) {
+          return;
+        }
+
+        if (!message) {
+          await tx.runAsync(
+            'UPDATE book_sources SET last_error = NULL, last_error_at = NULL, updated_at = ? WHERE id = ?',
+            [now, sourceId],
+          );
+          await updateSourceHealth(repositories.settings, sourceId, (previous) =>
+            previous ? { ...previous, consecutiveFailures: 0 } : null,
+          );
+          return;
+        }
+
+        const health = await readSourceHealth(repositories.settings);
+        const previous = health[sourceId];
+        const consecutiveFailures = (previous?.consecutiveFailures ?? 0) + 1;
+        const shouldAutoDisable =
+          options.autoDisable !== false &&
+          source.enabled &&
+          consecutiveFailures >= SOURCE_HEALTH_AUTO_DISABLE_THRESHOLD;
+
+        await tx.runAsync(
+          shouldAutoDisable
+            ? 'UPDATE book_sources SET last_error = ?, last_error_at = ?, enabled = 0, updated_at = ? WHERE id = ?'
+            : 'UPDATE book_sources SET last_error = ?, last_error_at = ?, updated_at = ? WHERE id = ?',
+          [message, now, now, sourceId],
+        );
+
+        await updateSourceHealth(repositories.settings, sourceId, () => ({
+          consecutiveFailures,
+          lastFailureAt: now,
+          autoDisabled: previous?.autoDisabled === true || shouldAutoDisable,
+        }));
+      });
     } catch (error) {
       throw toAppError(error, 'DATABASE_QUERY_FAILED', '更新书源错误状态失败');
     }

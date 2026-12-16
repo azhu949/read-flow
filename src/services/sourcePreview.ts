@@ -29,10 +29,30 @@ interface PreviewRuntime {
   runner: ReturnType<typeof createRuleRunner>;
 }
 
-async function loadPreviewRuntime(sourceId: string): Promise<PreviewRuntime> {
+async function loadPreviewRuntime(
+  sourceId: string,
+  options: SourcePreviewOptions = {},
+): Promise<PreviewRuntime> {
   const runtime = await loadSourceRuntime(sourceId);
 
-  return { runtime, runner: createRuleRunner(runtime) };
+  return { runtime, runner: createRuleRunner(runtime, { signal: options.signal }) };
+}
+
+export interface SourcePreviewOptions {
+  /** 外部取消信号，用于批量测源停止时中止在途请求 */
+  signal?: AbortSignal;
+  /** 批量任务停止检查，返回 true 时不再发起后续请求 */
+  shouldStop?: () => boolean;
+}
+
+function isCancelled(options: SourcePreviewOptions): boolean {
+  return options.shouldStop?.() === true || options.signal?.aborted === true;
+}
+
+function throwIfCancelled(options: SourcePreviewOptions): void {
+  if (isCancelled(options)) {
+    throw new AppError('CANCELLED', '已停止测试');
+  }
 }
 
 export interface SourceCatalogPreview {
@@ -44,16 +64,22 @@ export interface SourceCatalogPreview {
 export async function loadSourceCatalog(
   sourceId: string,
   bookUrl: string,
+  options: SourcePreviewOptions = {},
 ): Promise<SourceCatalogPreview> {
   let requestUrl = bookUrl;
   let preview: PreviewRuntime | null = null;
 
   try {
-    preview = await loadPreviewRuntime(sourceId);
+    preview = await loadPreviewRuntime(sourceId, options);
     const { runner } = preview;
     const config = preview.runtime.config;
     const context = { runner };
-    const detailResponse = await requestSourceContent(bookUrl, { headers: config.header });
+    throwIfCancelled(options);
+    const detailResponse = await requestSourceContent(bookUrl, {
+      headers: config.header,
+      signal: options.signal,
+    });
+    throwIfCancelled(options);
     const detail = await parseBookDetail(detailResponse.text, config, detailResponse.url, context);
 
     const tocUrl = detail.tocUrl
@@ -61,11 +87,19 @@ export async function loadSourceCatalog(
       : detailResponse.url;
     requestUrl = tocUrl;
 
-    const tocHtml =
-      tocUrl === detailResponse.url
-        ? detailResponse.text
-        : (await requestSourceContent(tocUrl, { headers: config.header })).text;
+    let tocHtml = detailResponse.text;
 
+    if (tocUrl !== detailResponse.url) {
+      throwIfCancelled(options);
+      tocHtml = (
+        await requestSourceContent(tocUrl, {
+          headers: config.header,
+          signal: options.signal,
+        })
+      ).text;
+    }
+
+    throwIfCancelled(options);
     const chapters = await parseCatalog(tocHtml, config, tocUrl, context);
     const chapterCount = chapters.filter((chapter) => !chapter.isVolume).length;
 
@@ -81,6 +115,10 @@ export async function loadSourceCatalog(
 
     return { detail, chapters, requestUrl: tocUrl };
   } catch (error) {
+    if (error instanceof AppError && error.code === 'CANCELLED') {
+      throw error;
+    }
+
     const message = getErrorMessage(error);
 
     await appendSourceDebugLog({
@@ -106,14 +144,18 @@ export interface SourceContentPreview {
 export async function loadSourceContent(
   sourceId: string,
   chapterUrl: string,
+  options: SourcePreviewOptions = {},
 ): Promise<SourceContentPreview> {
   let preview: PreviewRuntime | null = null;
 
   try {
-    preview = await loadPreviewRuntime(sourceId);
+    preview = await loadPreviewRuntime(sourceId, options);
+    throwIfCancelled(options);
     const response = await requestSourceContent(chapterUrl, {
       headers: preview.runtime.config.header,
+      signal: options.signal,
     });
+    throwIfCancelled(options);
     // 正文里的内联标签标记只服务于阅读页着色，预览显示前要剥离
     const text = stripTagMarks(
       await parseContent(response.text, preview.runtime.config, response.url, {
@@ -130,6 +172,10 @@ export async function loadSourceContent(
 
     return { text, requestUrl: response.url };
   } catch (error) {
+    if (error instanceof AppError && error.code === 'CANCELLED') {
+      throw error;
+    }
+
     const message = getErrorMessage(error);
 
     await appendSourceDebugLog({

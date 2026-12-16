@@ -70,7 +70,7 @@ export default function SourcesScreen() {
         ? null
         : activeGroup;
 
-  const { status, sources, groups, total, enabledCount, error, reload } = useSourcesData({
+  const { status, sources, groups, total, enabledCount, health, error, reload } = useSourcesData({
     keyword,
     groupId: groupFilter,
   });
@@ -524,6 +524,7 @@ export default function SourcesScreen() {
                 <View key={source.id} style={{ paddingHorizontal: theme.layout.cardPadding }}>
                   <SourceListItem
                     source={source}
+                    health={health[source.id] ?? null}
                     groupName={source.groupId ? (groupNames.get(source.groupId) ?? null) : null}
                     showDivider={index < sources.length - 1}
                     selectable={selectMode}

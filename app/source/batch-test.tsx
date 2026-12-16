@@ -25,6 +25,7 @@ import { IconButton } from '@/components/ui/IconButton';
 import { ProgressBar } from '@/components/ui/ProgressBar';
 import { Screen } from '@/components/ui/Screen';
 import { SearchInput } from '@/components/ui/SearchInput';
+import { SegmentedControl } from '@/components/ui/SegmentedControl';
 import { SourceListItem } from '@/features/source/components/SourceListItem';
 import {
   loadSourceOptions,
@@ -32,15 +33,21 @@ import {
   type BookSourceOption,
 } from '@/services/bookSources';
 import { getNetworkSettings } from '@/services/networkSettings';
-import { testSourcesBatch, type SourceBatchTestItem } from '@/services/sourceTest';
+import {
+  testSourcesBatch,
+  type SourceBatchStepResult,
+  type SourceBatchTestDepth,
+  type SourceBatchTestItem,
+} from '@/services/sourceTest';
 import { useAppTheme } from '@/theme';
 import { getErrorMessage } from '@/utils/errors';
 
 /**
  * 批量测源。
  *
- * 一次用一个关键词把所有选中书源跑一遍搜索，展示成功条数、耗时与失败原因；
- * 失败或没有结果的书源可以一键停用。
+ * 一次用一个关键词把所有选中书源跑一遍，测试深度可选仅搜索 / 含目录 / 含正文；
+ * 搜索成功后按需抓取详情、目录与首个非分卷章节正文，按步展示数量、耗时与失败原因。
+ * 首个未通过步骤失败或为空的书源可以一键停用。
  *
  * 选择列表只读 id / name / url / enabled 的轻量投影，并用 FlatList 虚拟化渲染，
  * 避免书源上千条时把规则全文读进内存、一次性挂载全部行。
@@ -85,15 +92,60 @@ function rowKey(row: BatchRow): string {
   return 'selection';
 }
 
-/** 单条测试结果的说明文案 */
-function describeResult(result: SourceBatchTestItem): string {
-  if (result.status === 'failed') {
-    return result.message ?? '请求失败';
+const DEPTH_OPTIONS: readonly { value: SourceBatchTestDepth; label: string }[] = [
+  { value: 'search', label: '仅搜索' },
+  { value: 'catalog', label: '含目录' },
+  { value: 'content', label: '含正文' },
+];
+
+const STEP_LABELS: Record<SourceBatchStepResult['key'], string> = {
+  search: '搜索',
+  catalog: '目录',
+  content: '正文',
+};
+
+const STEP_UNITS: Record<SourceBatchStepResult['key'], string> = {
+  search: '条',
+  catalog: '章',
+  content: '字',
+};
+
+/** 单步测试结果的说明文案 */
+function describeStep(step: SourceBatchStepResult): string {
+  const label = STEP_LABELS[step.key];
+
+  if (step.status === 'skipped') {
+    return `${label}：${step.message ?? '未执行'}`;
   }
 
-  const base = `${result.total} 条 · ${result.elapsedMs} ms`;
+  if (step.status === 'failed') {
+    return `${label}：失败 · ${step.message ?? '请求失败'} · ${step.elapsedMs} ms`;
+  }
 
-  return result.message ? `${base} · ${result.message}` : base;
+  if (step.status === 'empty') {
+    return `${label}：无结果 · ${step.message ?? '没有解析到内容'} · ${step.elapsedMs} ms`;
+  }
+
+  const extra = step.message ? ` · ${step.message}` : '';
+  return `${label}：${step.count} ${STEP_UNITS[step.key]}${extra} · ${step.elapsedMs} ms`;
+}
+
+function stepColor(
+  status: SourceBatchStepResult['status'],
+): 'secondaryLabel' | 'warning' | 'danger' | 'tertiaryLabel' {
+  if (status === 'failed') {
+    return 'danger';
+  }
+
+  if (status === 'empty') {
+    return 'warning';
+  }
+
+  if (status === 'skipped') {
+    return 'tertiaryLabel';
+  }
+
+  return 'secondaryLabel';
 }
 
 export default function SourceBatchTestScreen() {
@@ -105,6 +157,7 @@ export default function SourceBatchTestScreen() {
   const [loading, setLoading] = useState(true);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [keyword, setKeyword] = useState('');
+  const [depth, setDepth] = useState<SourceBatchTestDepth>('content');
   const [running, setRunning] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [stopped, setStopped] = useState(false);
@@ -205,16 +258,20 @@ export default function SourceBatchTestScreen() {
   const resultList = useMemo(() => {
     return runSources
       .map((source) => ({ source, result: results.get(source.id) }))
-      .filter(
-        (entry): entry is { source: BookSourceOption; result: SourceBatchTestItem } =>
-          Boolean(entry.result),
+      .filter((entry): entry is { source: BookSourceOption; result: SourceBatchTestItem } =>
+        Boolean(entry.result),
       );
   }, [results, runSources]);
 
   const problemIds = useMemo(
     () =>
       resultList
-        .filter((entry) => entry.source.enabled && entry.result.status !== 'success')
+        .filter(
+          (entry) =>
+            entry.source.enabled &&
+            entry.result.status !== 'success' &&
+            entry.result.status !== 'cancelled',
+        )
         .map((entry) => entry.source.id),
     [resultList],
   );
@@ -222,6 +279,25 @@ export default function SourceBatchTestScreen() {
   const successCount = resultList.filter((entry) => entry.result.status === 'success').length;
   const emptyCount = resultList.filter((entry) => entry.result.status === 'empty').length;
   const failedCount = resultList.filter((entry) => entry.result.status === 'failed').length;
+  const cancelledCount = resultList.filter((entry) => entry.result.status === 'cancelled').length;
+
+  const stepPassCounts = useMemo(() => {
+    const counts: Record<SourceBatchStepResult['key'], number> = {
+      search: 0,
+      catalog: 0,
+      content: 0,
+    };
+
+    resultList.forEach(({ result }) => {
+      result.steps.forEach((step) => {
+        if (step.status === 'success') {
+          counts[step.key] += 1;
+        }
+      });
+    });
+
+    return counts;
+  }, [resultList]);
 
   const start = async () => {
     if (running) {
@@ -255,6 +331,7 @@ export default function SourceBatchTestScreen() {
         selectedSources.map((source) => source.id),
         keyword,
         {
+          depth,
           onProgress: (item, currentDone) => {
             if (runId !== runIdRef.current) {
               return;
@@ -385,7 +462,11 @@ export default function SourceBatchTestScreen() {
             </Pressable>
           </View>
 
-          <AppText variant="caption1" color="secondaryLabel" style={{ marginTop: theme.spacing.xs }}>
+          <AppText
+            variant="caption1"
+            color="secondaryLabel"
+            style={{ marginTop: theme.spacing.xs }}
+          >
             已选 {selectedSources.length} 个 · 共 {sources.length} 个
           </AppText>
 
@@ -449,6 +530,8 @@ export default function SourceBatchTestScreen() {
       >
         {result.status === 'success' ? (
           <CheckCircle2 size={18} color={theme.colors.accent} strokeWidth={2} />
+        ) : result.status === 'cancelled' ? (
+          <Square size={16} color={theme.colors.tertiaryLabel} strokeWidth={2} />
         ) : (
           <AlertCircle
             size={18}
@@ -462,20 +545,18 @@ export default function SourceBatchTestScreen() {
             {item.name}
           </AppText>
 
-          <AppText
-            variant="caption1"
-            color={
-              result.status === 'success'
-                ? 'secondaryLabel'
-                : result.status === 'empty'
-                  ? 'warning'
-                  : 'danger'
-            }
-            numberOfLines={2}
-            style={{ marginTop: 2 }}
-          >
-            {describeResult(result)}
-          </AppText>
+          <View style={{ marginTop: 2, gap: 2 }}>
+            {result.steps.map((step) => (
+              <AppText
+                key={step.key}
+                variant="caption1"
+                color={stepColor(step.status)}
+                numberOfLines={2}
+              >
+                {describeStep(step)}
+              </AppText>
+            ))}
+          </View>
         </View>
       </View>
     );
@@ -497,6 +578,30 @@ export default function SourceBatchTestScreen() {
 
       <Card style={{ marginTop: theme.spacing.lg, gap: theme.spacing.md }}>
         <SearchInput value={keyword} placeholder="输入用于测试的关键词" onChangeText={setKeyword} />
+
+        <View style={{ gap: theme.spacing.xs }}>
+          <AppText variant="footnote" color="secondaryLabel">
+            测试深度
+          </AppText>
+
+          <SegmentedControl
+            options={DEPTH_OPTIONS}
+            value={depth}
+            onChange={(value) => {
+              if (!running) {
+                setDepth(value);
+              }
+            }}
+          />
+
+          <AppText variant="caption1" color="tertiaryLabel">
+            {depth === 'search'
+              ? '只请求搜索规则并统计解析条数。'
+              : depth === 'catalog'
+                ? '搜索成功后用第一个可用的结果抓取详情与目录，统计章节数。'
+                : '搜索与目录通过后，再抓取首个非分卷章节的正文并统计字数。'}
+          </AppText>
+        </View>
 
         <View style={styles.actionRow}>
           <AppButton
@@ -530,8 +635,17 @@ export default function SourceBatchTestScreen() {
 
             <AppText variant="caption1" color="secondaryLabel">
               成功 {successCount} · 无结果 {emptyCount} · 失败 {failedCount}
+              {cancelledCount > 0 ? ` · 已停止 ${cancelledCount}` : ''}
             </AppText>
           </View>
+
+          <AppText variant="caption1" color="tertiaryLabel">
+            {depth === 'search'
+              ? `搜索通过 ${stepPassCounts.search}`
+              : depth === 'catalog'
+                ? `搜索通过 ${stepPassCounts.search} · 目录通过 ${stepPassCounts.catalog}`
+                : `搜索通过 ${stepPassCounts.search} · 目录通过 ${stepPassCounts.catalog} · 正文通过 ${stepPassCounts.content}`}
+          </AppText>
 
           <ProgressBar ratio={total === 0 ? 0 : done / total} />
 

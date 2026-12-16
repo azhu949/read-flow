@@ -18,6 +18,7 @@ import {
 } from '@/services/bookSources';
 import { useAppTheme } from '@/theme';
 import { getErrorMessage } from '@/utils/errors';
+import { isLegadoDeepLink, readLegadoDeepLinkSource } from '@/utils/legadoDeepLink';
 
 /**
  * 扫码导入书源。
@@ -41,33 +42,6 @@ function describeResult(result: SourceImportResult): string {
   }
 
   return parts.join(' · ');
-}
-
-/** 从 legado:// 分享链接里取出 src 参数 */
-function readDeepLinkSource(raw: string): string | null {
-  const queryIndex = raw.indexOf('?');
-
-  if (queryIndex < 0) {
-    return null;
-  }
-
-  const query = raw.slice(queryIndex + 1);
-  const match = /(?:^|&)src=([^&]+)/i.exec(query);
-
-  if (match?.[1]) {
-    try {
-      return decodeURIComponent(match[1]);
-    } catch {
-      return match[1];
-    }
-  }
-
-  // 少数分享链接直接把地址放在 ? 之后
-  if (/^https?:\/\//i.test(query)) {
-    return query;
-  }
-
-  return null;
 }
 
 /** 取出可直接下载的远程地址；内容不是地址时返回 null */
@@ -120,7 +94,7 @@ export default function SourceScanScreen() {
     setError(null);
 
     try {
-      const target = /^legado:/i.test(value) ? readDeepLinkSource(value) : null;
+      const target = isLegadoDeepLink(value) ? readLegadoDeepLinkSource(value) : null;
       const remoteUrl = readRemoteUrl(target ?? value);
 
       if (remoteUrl) {

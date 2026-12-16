@@ -2,11 +2,15 @@ import { AppError } from '@/utils/errors';
 
 import { resolveRuleUrl, resolveUrl } from '../network/url';
 import {
+  extractFieldAsync,
   parseScriptRule,
   scriptValueToText,
   selectItemsAsync,
-  extractFieldAsync,
+  tracedExtractField,
+  tracedSelectItems,
+  type RuleEvaluationContext,
   type RuleScriptRunner,
+  type RuleTraceRecorder,
 } from '../rule/script';
 import { parseSourceHeaders, readLegadoSourceConfig } from './legadoConfig';
 
@@ -154,9 +158,13 @@ export async function parseSearchResults(
   config: LegadoSearchConfig,
   baseUrl: string,
   runner: RuleScriptRunner,
+  trace?: RuleTraceRecorder,
 ): Promise<SourceSearchBook[]> {
-  return parseBookList(content, config.rules, baseUrl, runner, 'ruleSearch');
+  return parseBookList(content, config.rules, baseUrl, runner, 'ruleSearch', trace);
 }
+
+/** 调试时每个阶段最多记录前两条目的字段结果，避免步骤列表过长 */
+const TRACE_ITEM_LIMIT = 2;
 
 /**
  * 按字段规则解析书籍列表。
@@ -170,6 +178,7 @@ export async function parseBookList(
   baseUrl: string,
   runner: RuleScriptRunner,
   scope = 'ruleSearch',
+  trace?: RuleTraceRecorder,
 ): Promise<SourceSearchBook[]> {
   const listRule = rules.bookList;
 
@@ -177,14 +186,28 @@ export async function parseBookList(
     throw new AppError('RULE_UNSUPPORTED', `书源没有配置书籍列表规则 ${scope}.bookList`);
   }
 
-  const items = await selectItemsAsync(content, listRule, { runner, baseUrl });
-  const context = { runner, baseUrl };
+  const context: RuleEvaluationContext = { runner, baseUrl, trace };
+  const items = trace
+    ? await tracedSelectItems(content, listRule, `${scope}.bookList`, context)
+    : await selectItemsAsync(content, listRule, context);
   const books: SourceSearchBook[] = [];
 
-  for (const item of items) {
-    const name = await extractFieldAsync(item, rules.name ?? '', context);
-    const bookUrlRaw = await extractFieldAsync(item, rules.bookUrl ?? '', context);
-    const coverRaw = await extractFieldAsync(item, rules.coverUrl ?? '', context);
+  for (let index = 0; index < items.length; index += 1) {
+    const item = items[index];
+
+    if (!item) {
+      continue;
+    }
+
+    const shouldTrace = Boolean(trace) && index < TRACE_ITEM_LIMIT;
+    const extract = (field: string, rule: string): Promise<string | null> =>
+      shouldTrace
+        ? tracedExtractField(item, rule, `${scope}.${field}`, context, index)
+        : extractFieldAsync(item, rule, context);
+
+    const name = await extract('name', rules.name ?? '');
+    const bookUrlRaw = await extract('bookUrl', rules.bookUrl ?? '');
+    const coverRaw = await extract('coverUrl', rules.coverUrl ?? '');
 
     if (!name || isPlaceholderBookName(name)) {
       continue;
@@ -192,13 +215,13 @@ export async function parseBookList(
 
     books.push({
       name,
-      author: await extractFieldAsync(item, rules.author ?? '', context),
+      author: await extract('author', rules.author ?? ''),
       bookUrl: bookUrlRaw ? resolveRuleUrl(baseUrl, bookUrlRaw) : null,
       coverUrl: coverRaw ? resolveRuleUrl(baseUrl, coverRaw) : null,
-      intro: await extractFieldAsync(item, rules.intro ?? '', context),
-      kind: await extractFieldAsync(item, rules.kind ?? '', context),
-      latestChapter: await extractFieldAsync(item, rules.lastChapter ?? '', context),
-      wordCount: await extractFieldAsync(item, rules.wordCount ?? '', context),
+      intro: await extract('intro', rules.intro ?? ''),
+      kind: await extract('kind', rules.kind ?? ''),
+      latestChapter: await extract('lastChapter', rules.lastChapter ?? ''),
+      wordCount: await extract('wordCount', rules.wordCount ?? ''),
     });
   }
 

@@ -10,6 +10,12 @@ import { FormField } from '@/components/ui/FormField';
 import { IconButton } from '@/components/ui/IconButton';
 import { Screen } from '@/components/ui/Screen';
 import { SegmentedControl, type SegmentOption } from '@/components/ui/SegmentedControl';
+import { RuleCodeField } from '@/features/source/components/RuleCodeField';
+import {
+  ruleFieldKey,
+  validateSourceRuleValues,
+  type RuleEditorTabKey,
+} from '@/features/source/ruleValidation';
 import { loadBookSource } from '@/services/bookSources';
 import {
   SOURCE_RULE_GROUPS,
@@ -30,7 +36,7 @@ const TABS: readonly SegmentOption<TabKey>[] = [
   ...SOURCE_RULE_GROUPS.map((group) => ({ value: group.key, label: group.title })),
 ];
 
-/** 表达式类字段用多行输入，短字段保持单行 */
+/** 表达式类字段用较高输入框，短字段保持较矮 */
 const MULTILINE_FIELDS = new Set(['bookList', 'init', 'content', 'chapterList', 'updateTime']);
 
 /**
@@ -38,6 +44,7 @@ const MULTILINE_FIELDS = new Set(['bookList', 'init', 'content', 'chapterList', 
  *
  * 只编辑引擎真正会读取的常用字段：地址、请求头与五类规则。
  * 其余字段（书源变量、段评、发现按钮等）保存在原始 JSON 里，保存时原样保留。
+ * 规则类输入框带轻量语法高亮，每个字段失焦或保存时独立校验。
  */
 export default function SourceRulesScreen() {
   const theme = useAppTheme();
@@ -49,8 +56,11 @@ export default function SourceRulesScreen() {
   const [error, setError] = useState<string | null>(null);
   const [sourceName, setSourceName] = useState('');
   const [values, setValues] = useState<SourceRuleValues | null>(null);
+  const [baseline, setBaseline] = useState<SourceRuleValues | null>(null);
   const [tab, setTab] = useState<TabKey>('base');
   const [saving, setSaving] = useState(false);
+  const [touched, setTouched] = useState<Record<string, boolean>>({});
+  const [showAllErrors, setShowAllErrors] = useState(false);
 
   const load = useCallback(async () => {
     if (!sourceId) {
@@ -63,8 +73,12 @@ export default function SourceRulesScreen() {
 
     try {
       const detail = await loadBookSource(sourceId);
+      const nextValues = readSourceRuleValues(detail.source.rawConfig);
       setSourceName(detail.source.name);
-      setValues(readSourceRuleValues(detail.source.rawConfig));
+      setValues(nextValues);
+      setBaseline(nextValues);
+      setTouched({});
+      setShowAllErrors(false);
       setError(null);
       setStatus('success');
     } catch (loadError) {
@@ -89,6 +103,36 @@ export default function SourceRulesScreen() {
   };
 
   const filledCount = useMemo(() => (values ? countFilledRuleFields(values) : 0), [values]);
+
+  const issues = useMemo(
+    () =>
+      values ? validateSourceRuleValues(values, { originalValues: baseline ?? undefined }) : [],
+    [values, baseline],
+  );
+
+  const issueMap = useMemo(() => {
+    const map: Record<string, string> = {};
+
+    issues.forEach((issue) => {
+      map[ruleFieldKey(issue.tab, issue.field)] = issue.message;
+    });
+
+    return map;
+  }, [issues]);
+
+  const markTouched = useCallback((key: string) => {
+    setTouched((current) => (current[key] ? current : { ...current, [key]: true }));
+  }, []);
+
+  const errorFor = (fieldTab: RuleEditorTabKey, field: string): string | null => {
+    const key = ruleFieldKey(fieldTab, field);
+
+    if (!showAllErrors && !touched[key]) {
+      return null;
+    }
+
+    return issueMap[key] ?? null;
+  };
 
   const patchBase = (patch: Partial<SourceRuleValues>) => {
     setValues((current) => (current ? { ...current, ...patch } : current));
@@ -115,11 +159,30 @@ export default function SourceRulesScreen() {
       return;
     }
 
+    if (issues.length > 0) {
+      setShowAllErrors(true);
+      const first = issues[0];
+
+      if (first) {
+        setTab(first.tab);
+        Alert.alert(
+          '无法保存',
+          `有 ${issues.length} 个字段校验未通过：\n${first.label}：${first.message}`,
+        );
+      }
+
+      return;
+    }
+
     setSaving(true);
 
     try {
       const next = await saveSourceRuleValues(sourceId, values);
-      setValues(readSourceRuleValues(next.rawConfig));
+      const nextValues = readSourceRuleValues(next.rawConfig);
+      setValues(nextValues);
+      setBaseline(nextValues);
+      setTouched({});
+      setShowAllErrors(false);
       Alert.alert('已保存', '规则已写入书源，下次搜索与阅读立即生效。');
     } catch (saveError) {
       Alert.alert('保存失败', getErrorMessage(saveError));
@@ -196,22 +259,28 @@ export default function SourceRulesScreen() {
 
           {tab === 'base' ? (
             <Card style={{ marginTop: theme.spacing.md, gap: theme.spacing.lg }}>
-              <FormField
+              <RuleCodeField
                 label="搜索地址 searchUrl"
                 value={values.searchUrl}
                 onChangeText={(searchUrl) => patchBase({ searchUrl })}
+                mode="url"
                 placeholder="/search?q={{key}}"
                 hint={'支持 {{key}} / {{page}} 占位，也可带 ,{"method":"POST"} 选项或 @js: 脚本'}
-                autoCapitalize="none"
+                minHeight={64}
+                error={errorFor('base', 'searchUrl')}
+                onEndEditing={() => markTouched(ruleFieldKey('base', 'searchUrl'))}
               />
 
-              <FormField
+              <RuleCodeField
                 label="发现地址 exploreUrl"
                 value={values.exploreUrl}
                 onChangeText={(exploreUrl) => patchBase({ exploreUrl })}
+                mode="url"
                 placeholder="发现页脚本，返回分类数组"
-                multiline
-                autoCapitalize="none"
+                hint="通常为 <js>...</js> 或 @js: 脚本"
+                minHeight={110}
+                error={errorFor('base', 'exploreUrl')}
+                onEndEditing={() => markTouched(ruleFieldKey('base', 'exploreUrl'))}
               />
 
               <FormField
@@ -220,16 +289,20 @@ export default function SourceRulesScreen() {
                 onChangeText={(charset) => patchBase({ charset })}
                 placeholder="留空表示自动识别，例如 gbk"
                 autoCapitalize="none"
+                error={errorFor('base', 'charset')}
+                onEndEditing={() => markTouched(ruleFieldKey('base', 'charset'))}
               />
 
-              <FormField
+              <RuleCodeField
                 label="请求头 header"
                 value={values.headerText}
                 onChangeText={(headerText) => patchBase({ headerText })}
+                mode="json"
                 placeholder={'{\n  "User-Agent": "Mozilla/5.0 ..."\n}'}
                 hint="JSON 对象；留空表示删除自定义请求头"
-                multiline
-                autoCapitalize="none"
+                minHeight={110}
+                error={errorFor('base', 'headerText')}
+                onEndEditing={() => markTouched(ruleFieldKey('base', 'headerText'))}
               />
 
               <FormField
@@ -239,6 +312,8 @@ export default function SourceRulesScreen() {
                 placeholder="https://example.com/login"
                 hint="填写后书源详情页可用「登录书源」保存凭证"
                 autoCapitalize="none"
+                error={errorFor('base', 'loginUrl')}
+                onEndEditing={() => markTouched(ruleFieldKey('base', 'loginUrl'))}
               />
             </Card>
           ) : null}
@@ -250,15 +325,17 @@ export default function SourceRulesScreen() {
               </AppText>
 
               {activeGroup.fields.map((field) => (
-                <FormField
+                <RuleCodeField
                   key={`${activeGroup.key}-${field.key}`}
                   label={field.label}
                   value={values.rules[activeGroup.key][field.key] ?? ''}
                   onChangeText={(value) => patchRule(activeGroup.key, field.key, value)}
+                  mode="rule"
                   placeholder={`${activeGroup.key}.${field.key}`}
                   hint={field.hint}
-                  multiline={MULTILINE_FIELDS.has(field.key)}
-                  autoCapitalize="none"
+                  minHeight={MULTILINE_FIELDS.has(field.key) ? 96 : 48}
+                  error={errorFor(activeGroup.key, field.key)}
+                  onEndEditing={() => markTouched(ruleFieldKey(activeGroup.key, field.key))}
                 />
               ))}
             </Card>

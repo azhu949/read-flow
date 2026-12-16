@@ -1,9 +1,16 @@
 import { loadBookSource } from '@/services/bookSources';
 import { appendSourceDebugLog } from '@/services/sourceDebugLogs';
-import { loadSourceSession, saveSourceSession } from '@/services/sourceSession';
+import { loadSourceSession, persistRuntimeSession } from '@/services/sourceSession';
 import { AppError, getErrorMessage, toAppError } from '@/utils/errors';
 
-import { fetchHttpSender, maskCookieHeader } from '@/engine/legado-js/transport';
+import {
+  fetchHttpSender,
+  maskCookieHeader,
+  maskSensitiveBody,
+  maskSensitiveResponse,
+  maskSensitiveUrl,
+  sanitizeRequestHeaders,
+} from '@/engine/legado-js/transport';
 import type {
   LegadoBrowserRequest,
   LegadoHttpSender,
@@ -11,7 +18,7 @@ import type {
   LegadoScriptValues,
   LegadoSessionState,
 } from '@/engine/legado-js/types';
-import { runLegadoScript } from '@/engine/legado-js/interpreter';
+import { cloneSessionState, runLegadoScript } from '@/engine/legado-js/interpreter';
 import type { RuleScriptRunner } from '@/engine/rule/script';
 import { readLegadoSourceConfig, type LegadoSourceConfig } from '@/engine/source/legadoConfig';
 import type { BookSource } from '@/domain';
@@ -27,6 +34,8 @@ export interface SourceRuntime {
   source: BookSource;
   config: LegadoSourceConfig;
   state: LegadoSessionState;
+  /** 创建运行时的会话基线，结束时只把相对基线真正改动的条目合并回数据库 */
+  initialSession: LegadoSessionState;
 }
 
 export async function loadSourceRuntime(sourceId: string): Promise<SourceRuntime> {
@@ -40,35 +49,105 @@ export async function createSourceRuntime(source: BookSource): Promise<SourceRun
   const config = readLegadoSourceConfig(source.rawConfig);
   const state = await loadSourceSession(source.id);
 
-  return { source, config, state };
+  return { source, config, state, initialSession: cloneSessionState(state) };
+}
+
+/** 脚本内部一次 HTTP 请求/响应的原始调试记录，由调试页出口统一脱敏展示 */
+export interface SourceScriptHttpExchange {
+  request: {
+    method: 'GET' | 'POST';
+    url: string;
+    headers: Record<string, string>;
+    body: string | null;
+  };
+  response: {
+    status: number;
+    url: string;
+    text: string;
+    setCookie: string[];
+  } | null;
+  error: string | null;
+  elapsedMs: number;
+}
+
+export interface RuleRunnerHooks {
+  onHttpExchange?: (exchange: SourceScriptHttpExchange) => void;
+  /** 外部取消信号，用于批量测源停止时中止脚本执行与脚本内部请求 */
+  signal?: AbortSignal;
+}
+
+function throwIfCancelled(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw new AppError('CANCELLED', '已停止测试');
+  }
 }
 
 /** 把运行时包装成规则层可直接调用的脚本执行器 */
-export function createRuleRunner(runtime: SourceRuntime): RuleScriptRunner {
-  return async (code, values) => {
+export function createRuleRunner(
+  runtime: SourceRuntime,
+  hooks?: RuleRunnerHooks,
+): RuleScriptRunner {
+  const pendingErrors: string[] = [];
+
+  const runner: RuleScriptRunner = async (code, values) => {
+    throwIfCancelled(hooks?.signal);
+
     // 一次搜索会连续执行多条规则，过程中只更新内存状态，由调用方在流程结束时统一写回。
     try {
-      const result = await runSourceScript(runtime, code, { values, persist: false });
+      const result = await runSourceScript(runtime, code, {
+        values,
+        persist: false,
+        onHttpExchange: hooks?.onHttpExchange,
+        signal: hooks?.signal,
+      });
+
+      throwIfCancelled(hooks?.signal);
 
       return result.value;
     } catch (error) {
+      if (error instanceof AppError && error.code === 'CANCELLED') {
+        throw error;
+      }
+
+      if (hooks?.signal?.aborted) {
+        throw new AppError('CANCELLED', '已停止测试');
+      }
+
       // 单个字段的脚本异常不能中断整本书的解析。书源里常见对空字段直接调用
       // split / 下标访问的写法，Legado 对字段规则同样容错，否则详情与目录会整体打不开。
+      const message = getErrorMessage(error);
+      pendingErrors.push(message);
       await appendSourceDebugLog({
         sourceId: runtime.source.id,
         level: 'error',
-        message: `字段脚本执行失败：${getErrorMessage(error)}`,
+        message: `字段脚本执行失败：${message}`,
         detail: code.trim().slice(0, 800),
       }).catch(() => undefined);
 
       return '';
     }
   };
+
+  // 规则按顺序串行求值，这里按调用边界缓存错误，由调试轨迹在 traced* 中消费。
+  runner.takeErrors = () => pendingErrors.splice(0, pendingErrors.length);
+
+  return runner;
 }
 
-/** 把运行时状态写回数据库，供规则流程结束后调用 */
+/** 把运行时状态按基线差异合并回数据库，供规则流程结束后调用 */
 export async function flushSourceRuntime(runtime: SourceRuntime): Promise<void> {
-  await saveSourceSession(runtime.source.id, runtime.state);
+  await saveRuntimeSession(runtime);
+}
+
+async function saveRuntimeSession(runtime: SourceRuntime): Promise<void> {
+  const next = await persistRuntimeSession(
+    runtime.source.id,
+    runtime.initialSession,
+    runtime.state,
+  );
+
+  runtime.initialSession = cloneSessionState(next);
+  runtime.state = next;
 }
 
 /** 最近一次登录响应里的 key，用于核对 Cookie 是否被书源脚本截断 */
@@ -110,6 +189,31 @@ function truncateLogText(text: string, limit: number): string {
   return text.length > limit ? `${text.slice(0, limit)}…` : text;
 }
 
+const RESPONSE_LOG_LIMIT = 1200;
+/** 超过该长度的 JSON 响应不再整体解析脱敏，只记录长度摘要，避免阅读热路径卡顿 */
+const RESPONSE_LOG_MASK_MAX_LENGTH = 4000;
+
+function formatResponseForLog(text: string): string {
+  if (!text) {
+    return '（空）';
+  }
+
+  if (text.length > RESPONSE_LOG_MASK_MAX_LENGTH) {
+    const trimmed = text.trimStart();
+
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      return `（JSON 响应共 ${text.length} 字符，内容过大已省略）`;
+    }
+
+    return truncateLogText(
+      maskSensitiveResponse(text.slice(0, RESPONSE_LOG_MASK_MAX_LENGTH)),
+      RESPONSE_LOG_LIMIT,
+    );
+  }
+
+  return truncateLogText(maskSensitiveResponse(text), RESPONSE_LOG_LIMIT) || '（空）';
+}
+
 /**
  * 请求体可能带着账号与密码，日志里把敏感字段的值替换掉。
  */
@@ -118,24 +222,7 @@ function maskRequestBody(body: string | null): string {
     return '（空）';
   }
 
-  try {
-    const parsed: unknown = JSON.parse(body);
-
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      const masked: Record<string, unknown> = {};
-
-      Object.entries(parsed as Record<string, unknown>).forEach(([key, value]) => {
-        masked[key] =
-          typeof value === 'string' && /pass|pwd|token|secret|mail/i.test(key) ? '***' : value;
-      });
-
-      return truncateLogText(JSON.stringify(masked), 400);
-    }
-  } catch {
-    // 非 JSON 请求体按原文截断记录
-  }
-
-  return truncateLogText(body, 400);
+  return truncateLogText(maskSensitiveBody(body), 400);
 }
 
 /**
@@ -144,13 +231,24 @@ function maskRequestBody(body: string | null): string {
  * 书源脚本自己拼的 Cookie、请求地址与服务端响应在界面上不可见，
  * 排查「登录成功但接口仍报错」这类问题时只能靠这些记录。
  */
-function createLoggedSender(sourceId: string): LegadoHttpSender {
+function createLoggedSender(
+  sourceId: string,
+  onExchange?: (exchange: SourceScriptHttpExchange) => void,
+  signal?: AbortSignal,
+): LegadoHttpSender {
   return async (request) => {
+    throwIfCancelled(signal);
+
+    const startedAt = Date.now();
     const cookie = maskCookieHeader(request.headers);
-    const target = `${request.method} ${truncateLogText(request.url, 300)}`;
+    const target = `${request.method} ${truncateLogText(maskSensitiveUrl(request.url), 300)}`;
 
     try {
-      const response = await fetchHttpSender(request);
+      const response = await fetchHttpSender(request, { signal });
+      const elapsedMs = Date.now() - startedAt;
+      const headerLines = Object.entries(sanitizeRequestHeaders(request.headers)).map(
+        ([name, value]) => `  ${name}: ${truncateLogText(value, 240)}`,
+      );
 
       const loginKey = readLoginKey(response.text);
 
@@ -191,20 +289,56 @@ function createLoggedSender(sourceId: string): LegadoHttpSender {
         message: `${target} → HTTP ${response.status}${needsLogin ? '（服务端要求重新登录）' : ''}`,
         detail: [
           ...checks,
+          `请求头：${headerLines.length > 0 ? `\n${headerLines.join('\n')}` : '（无）'}`,
           `Cookie：${cookie}`,
           `请求体：${maskRequestBody(request.body)}`,
-          `响应：${truncateLogText(response.text, 800) || '（空）'}`,
+          `响应：${formatResponseForLog(response.text)}`,
         ].join('\n'),
       }).catch(() => undefined);
 
+      onExchange?.({
+        request: {
+          method: request.method,
+          url: request.url,
+          headers: request.headers,
+          body: request.body,
+        },
+        response: {
+          status: response.status,
+          url: response.url,
+          text: response.text,
+          setCookie: response.setCookie ?? [],
+        },
+        error: null,
+        elapsedMs,
+      });
+
       return response;
     } catch (error) {
+      if (error instanceof AppError && error.code === 'CANCELLED') {
+        throw error;
+      }
+
+      const elapsedMs = Date.now() - startedAt;
+
       await appendSourceDebugLog({
         sourceId,
         level: 'error',
         message: `${target} → 请求失败`,
         detail: [`Cookie：${cookie}`, `错误：${getErrorMessage(error)}`].join('\n'),
       }).catch(() => undefined);
+
+      onExchange?.({
+        request: {
+          method: request.method,
+          url: request.url,
+          headers: request.headers,
+          body: request.body,
+        },
+        response: null,
+        error: getErrorMessage(error),
+        elapsedMs,
+      });
 
       throw error;
     }
@@ -218,6 +352,10 @@ export interface RunSourceScriptOptions {
   onOpenUrl?: (url: string, title?: string) => void;
   /** 打开书源网页并取回最终 HTML */
   openBrowser?: (request: LegadoBrowserRequest) => Promise<string>;
+  /** 调试用：记录脚本内部发出的每次 HTTP 请求与响应 */
+  onHttpExchange?: (exchange: SourceScriptHttpExchange) => void;
+  /** 外部取消信号，用于批量测源停止时中止脚本内部请求 */
+  signal?: AbortSignal;
   /** 是否在脚本结束后写回会话状态，默认为 true */
   persist?: boolean;
 }
@@ -237,6 +375,8 @@ export async function runSourceScript(
     throw new AppError('VALIDATION_FAILED', '脚本内容为空');
   }
 
+  throwIfCancelled(options.signal);
+
   const scriptOptions: LegadoScriptOptions = {
     input: {
       lib: runtime.config.jsLib,
@@ -247,7 +387,7 @@ export async function runSourceScript(
       loginUi: runtime.config.loginUi,
     },
     state: runtime.state,
-    send: createLoggedSender(runtime.source.id),
+    send: createLoggedSender(runtime.source.id, options.onHttpExchange, options.signal),
     // 书源声明了 enabledCookieJar 时，响应里的 Set-Cookie 要被保存并在后续
     // 请求中自动带上，与 Legado 的 CookieJar 行为一致。
     enabledCookieJar: runtime.config.enabledCookieJar,
@@ -260,15 +400,17 @@ export async function runSourceScript(
   try {
     const result = await runLegadoScript(scriptOptions);
 
+    throwIfCancelled(options.signal);
+
     // 会话状态必须立刻回写到运行时，后续规则（例如目录写 book_id、正文读取）
     // 依赖它；persist 只控制是否落库。
     runtime.state = result.state;
 
     if (options.persist !== false) {
-      await saveSourceSession(runtime.source.id, result.state);
+      await saveRuntimeSession(runtime);
     }
 
-    return result;
+    return { ...result, state: runtime.state };
   } catch (error) {
     if (error instanceof AppError) {
       throw error;

@@ -43,6 +43,259 @@ export function maskCookieHeader(headers: Record<string, string>): string {
     .join(' ');
 }
 
+const SENSITIVE_HEADER_PATTERN =
+  /authoriz|authenticat|api[-_]?key|access[-_]?key|accesskey|session|token|secret|signature|cookie|(?:^|[-_])(?:auth|sid|sign)(?:$|[-_])/i;
+const SENSITIVE_BODY_KEY_PATTERN =
+  /pass|pwd|token|secret|mail|session|authoriz|authenticat|api[-_]?key|access[-_]?key|accesskey|cookie|signature|credential|ticket|(?:^|[-_])(?:auth|sign|sid|key)(?:$|[-_])/i;
+
+function maskSecretValue(value: string): string {
+  const trimmed = value.trim();
+
+  if (!trimmed) {
+    return '空';
+  }
+
+  const head = trimmed.slice(0, 4);
+  const tail = trimmed.length > 8 ? trimmed.slice(-4) : '';
+
+  return `${head}…${tail}(共${trimmed.length}位)`;
+}
+
+/**
+ * 给调试界面展示用的请求头副本：Cookie 与鉴权类头只保留长度与首尾，
+ * 其余请求头（User-Agent、Referer 等）原样保留。
+ */
+export function sanitizeRequestHeaders(
+  headers: Record<string, string> = {},
+): Record<string, string> {
+  const sanitized: Record<string, string> = {};
+
+  Object.entries(headers).forEach(([name, value]) => {
+    const lower = name.toLowerCase();
+
+    if (lower === 'cookie') {
+      sanitized[name] = maskCookieHeader({ cookie: value });
+      return;
+    }
+
+    if (SENSITIVE_HEADER_PATTERN.test(name)) {
+      sanitized[name] = maskSecretValue(value);
+      return;
+    }
+
+    sanitized[name] = value;
+  });
+
+  return sanitized;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function maskJsonValue(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map((item) => maskJsonValue(item));
+  }
+
+  if (!isPlainRecord(value)) {
+    return value;
+  }
+
+  const masked: Record<string, unknown> = {};
+
+  Object.entries(value).forEach(([key, item]) => {
+    if (SENSITIVE_BODY_KEY_PATTERN.test(key)) {
+      masked[key] = '***';
+      return;
+    }
+
+    masked[key] = maskJsonValue(item);
+  });
+
+  return masked;
+}
+
+function safeDecodeURIComponent(text: string): string {
+  try {
+    return decodeURIComponent(text);
+  } catch {
+    return text;
+  }
+}
+
+function maskFormBody(body: string): string {
+  return body
+    .split(/(\r?\n)/)
+    .map((line) => {
+      if (!line.includes('=')) {
+        return line;
+      }
+
+      return line
+        .split('&')
+        .map((part) => {
+          const index = part.indexOf('=');
+
+          if (index <= 0) {
+            return part;
+          }
+
+          const key = part.slice(0, index);
+
+          if (SENSITIVE_BODY_KEY_PATTERN.test(safeDecodeURIComponent(key.trim()))) {
+            return `${key}=***`;
+          }
+
+          return part;
+        })
+        .join('&');
+    })
+    .join('');
+}
+
+/**
+ * 请求体脱敏：JSON 或表单字段里名字像密码、令牌的键值替换成 ***。
+ * 表单支持单行与多行（每行一个 key=value）；找不到敏感字段时原样返回，方便调试时看到真实参数格式。
+ */
+export function maskSensitiveBody(body: string | null | undefined): string {
+  if (!body) {
+    return '';
+  }
+
+  const trimmed = body.trim();
+
+  if (!trimmed) {
+    return '';
+  }
+
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    return JSON.stringify(maskJsonValue(parsed));
+  } catch {
+    // 非 JSON 请求体按表单或原文处理
+  }
+
+  if (trimmed.includes('=')) {
+    return maskFormBody(body);
+  }
+
+  return body;
+}
+
+const NON_JSON_HEADER_PATTERN =
+  /\b(authorization|proxy-authorization|cookie|set-cookie)\s*:\s*([^\r\n<>]+)/gi;
+const NON_JSON_QUOTED_FIELD_PATTERN = /(["'])([A-Za-z0-9_-]+)\1(\s*:\s*)(["'])([^"']*)\4/g;
+const NON_JSON_ASSIGNMENT_PATTERN = /([A-Za-z0-9_%.-]+)=([^&\s"'<>]*)/g;
+
+/**
+ * 非 JSON 文本里的敏感字段脱敏：覆盖 JSONP、HTML 表单回显与纯文本中的
+ * Authorization/Cookie 头、key=value 以及引号包裹的键值。
+ */
+function maskNonJsonText(text: string): string {
+  const withHeadersMasked = text.replace(
+    NON_JSON_HEADER_PATTERN,
+    (_match, name: string, value: string) => {
+      const lower = name.toLowerCase();
+
+      if (lower === 'authorization' || lower === 'proxy-authorization') {
+        return `${name}: ${maskSecretValue(value)}`;
+      }
+
+      return `${name}: ${maskCookieHeader({ cookie: value })}`;
+    },
+  );
+
+  const withQuotedFieldsMasked = withHeadersMasked.replace(
+    NON_JSON_QUOTED_FIELD_PATTERN,
+    (match, keyQuote: string, key: string, separator: string, valueQuote: string) => {
+      if (!SENSITIVE_BODY_KEY_PATTERN.test(key)) {
+        return match;
+      }
+
+      return `${keyQuote}${key}${separator}${valueQuote}***${valueQuote}`;
+    },
+  );
+
+  return withQuotedFieldsMasked.replace(NON_JSON_ASSIGNMENT_PATTERN, (match, key: string, value: string) => {
+    if (!value || !SENSITIVE_BODY_KEY_PATTERN.test(safeDecodeURIComponent(key))) {
+      return match;
+    }
+
+    return `${key}=***`;
+  });
+}
+
+/**
+ * URL 查询参数脱敏：只替换名字像令牌、签名、密码等敏感参数的值，
+ * 保留协议、路径、非敏感参数与锚点，不改变实际请求地址。
+ */
+export function maskSensitiveUrl(url: string): string {
+  if (!url || /^data:/i.test(url)) {
+    return url;
+  }
+
+  const hashIndex = url.indexOf('#');
+  const hash = hashIndex >= 0 ? url.slice(hashIndex) : '';
+  const withoutHash = hashIndex >= 0 ? url.slice(0, hashIndex) : url;
+  const queryIndex = withoutHash.indexOf('?');
+
+  if (queryIndex < 0) {
+    return url;
+  }
+
+  const base = withoutHash.slice(0, queryIndex);
+  const query = withoutHash.slice(queryIndex + 1);
+
+  if (!query) {
+    return url;
+  }
+
+  const maskedQuery = query
+    .split('&')
+    .map((part) => {
+      const index = part.indexOf('=');
+
+      if (index <= 0) {
+        return part;
+      }
+
+      const key = part.slice(0, index);
+
+      if (!SENSITIVE_BODY_KEY_PATTERN.test(safeDecodeURIComponent(key.trim()))) {
+        return part;
+      }
+
+      return `${key}=***`;
+    })
+    .join('&');
+
+  return `${base}?${maskedQuery}${hash}`;
+}
+
+/**
+ * 响应体脱敏：合法 JSON 里的敏感字段替换成 ***，HTML、纯文本等非 JSON 内容
+ * 按常见头与键值模式脱敏。只用于调试日志与调试页展示，不影响业务解析。
+ */
+export function maskSensitiveResponse(text: string | null | undefined): string {
+  if (!text) {
+    return '';
+  }
+
+  const trimmed = text.trim();
+
+  if (!trimmed) {
+    return text;
+  }
+
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    return JSON.stringify(maskJsonValue(parsed));
+  } catch {
+    return maskNonJsonText(text);
+  }
+}
+
 /**
  * 把书源脚本里的网络请求交给应用统一网络层。
  *
@@ -50,12 +303,13 @@ export function maskCookieHeader(headers: Record<string, string>): string {
  * Content-Type 等任意请求头，与 Legado 的 java.ajax 行为一致：
  * 4xx/5xx 也把响应体交给脚本判断，不当作网络异常。
  */
-export const fetchHttpSender: LegadoHttpSender = async (request) => {
+export const fetchHttpSender: LegadoHttpSender = async (request, options) => {
   const response = await requestText(request.url, {
     method: request.method,
     headers: request.headers,
     body: request.body,
     throwOnHttpError: false,
+    signal: options?.signal,
   });
 
   return {

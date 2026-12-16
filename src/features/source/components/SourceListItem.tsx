@@ -3,11 +3,18 @@ import { Pressable, StyleSheet, Switch, View } from 'react-native';
 
 import { AppText } from '@/components/ui/AppText';
 import type { BookSource } from '@/domain';
+import {
+  describeSourceHealthLevel,
+  getSourceHealthLevel,
+  type SourceHealthRecord,
+} from '@/services/sourceHealth';
 import { useAppTheme } from '@/theme';
 
 interface SourceListItemProps {
-  /** 只用到名称、地址与启用状态，轻量选择列表的书源投影也能直接传入 */
-  source: Pick<BookSource, 'id' | 'name' | 'url' | 'enabled'>;
+  /** 只用到名称、地址、启用状态与最近错误，轻量选择列表的书源投影也能直接传入 */
+  source: Pick<BookSource, 'id' | 'name' | 'url' | 'enabled'> & { lastError?: string | null };
+  /** 连续失败次数与自动停用标记；不传时只按最近错误显示等级 */
+  health?: SourceHealthRecord | null;
   groupName: string | null;
   showDivider?: boolean;
   onPress?: () => void;
@@ -26,6 +33,7 @@ function stripScheme(url: string): string {
  */
 export function SourceListItem({
   source,
+  health = null,
   groupName,
   showDivider = false,
   onPress,
@@ -35,13 +43,22 @@ export function SourceListItem({
 }: SourceListItemProps) {
   const theme = useAppTheme();
   const subtitle = `${stripScheme(source.url)} · ${groupName ?? '未分组'}`;
+  const healthLevel = getSourceHealthLevel(
+    { lastError: source.lastError ?? null },
+    health ?? undefined,
+  );
+  const healthLabel = healthLevel === 'healthy' ? null : describeSourceHealthLevel(healthLevel);
+  const healthColor = healthLevel === 'failed' ? 'danger' : 'warning';
+  const isAutoDisabled = Boolean(health?.autoDisabled) && !source.enabled;
 
   return (
     <Pressable
       disabled={!onPress}
       onPress={onPress}
       accessibilityRole={onPress ? 'button' : undefined}
-      accessibilityLabel={`${source.name}，${source.enabled ? '已启用' : '已停用'}`}
+      accessibilityLabel={`${source.name}，${source.enabled ? '已启用' : '已停用'}${
+        healthLabel ? `，状态${healthLabel}` : ''
+      }${isAutoDisabled ? '，已自动停用' : ''}`}
       accessibilityState={selectable ? { selected } : undefined}
       style={({ pressed }) => [
         styles.container,
@@ -68,13 +85,37 @@ export function SourceListItem({
       ) : null}
 
       <View style={styles.info}>
-        <AppText variant="body" numberOfLines={1} style={styles.name}>
-          {source.name}
-        </AppText>
+        <View style={styles.nameRow}>
+          <AppText variant="body" numberOfLines={1} style={styles.name}>
+            {source.name}
+          </AppText>
+
+          {healthLabel ? (
+            <View
+              style={[
+                styles.healthTag,
+                {
+                  borderColor: theme.colors[healthColor],
+                  borderRadius: theme.radius.xs,
+                },
+              ]}
+            >
+              <AppText variant="caption2" color={healthColor}>
+                {healthLabel}
+              </AppText>
+            </View>
+          ) : null}
+        </View>
 
         <AppText variant="caption1" color="tertiaryLabel" numberOfLines={1}>
           {subtitle}
         </AppText>
+
+        {isAutoDisabled ? (
+          <AppText variant="caption1" color="danger" numberOfLines={1}>
+            已自动停用，可手动重新启用
+          </AppText>
+        ) : null}
       </View>
 
       {selectable ? null : (
@@ -109,7 +150,18 @@ const styles = StyleSheet.create({
     flex: 1,
     gap: 2,
   },
+  nameRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
   name: {
     fontWeight: '600',
+    flexShrink: 1,
+  },
+  healthTag: {
+    borderWidth: 1,
+    paddingHorizontal: 4,
+    paddingVertical: 1,
   },
 });

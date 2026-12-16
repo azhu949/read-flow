@@ -1,0 +1,87 @@
+import type { LegadoSessionState } from '@/engine/legado-js/types';
+import { AppError } from '@/utils/errors';
+
+import { loadSourceSession, updateSourceSession } from './sourceSession';
+
+/**
+ * 书源 Cookie 管理。
+ *
+ * Cookie 由脚本通过 java.ajax / CookieJar 写入会话状态的 cookies 字段，
+ * 按域名保存为 "name=value; name2=value2"（app_settings 的 source.session.<书源 id>）。
+ * 这里提供查看与清空全部 Cookie，只改动 cookies，不改登录信息、变量与 java.put 临时数据。
+ */
+
+export interface SourceCookieEntry {
+  name: string;
+  value: string;
+}
+
+export interface SourceCookieGroup {
+  host: string;
+  raw: string;
+  cookies: SourceCookieEntry[];
+}
+
+function parseCookies(raw: string): SourceCookieEntry[] {
+  return raw
+    .split(';')
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0)
+    .map((part) => {
+      const index = part.indexOf('=');
+
+      if (index < 0) {
+        return { name: part, value: '' };
+      }
+
+      return {
+        name: part.slice(0, index).trim(),
+        value: part.slice(index + 1),
+      };
+    });
+}
+
+function toGroups(cookies: Record<string, string>): SourceCookieGroup[] {
+  const groups: SourceCookieGroup[] = [];
+
+  Object.keys(cookies)
+    .sort()
+    .forEach((host) => {
+      const raw = cookies[host] ?? '';
+
+      if (!raw.trim()) {
+        return;
+      }
+
+      groups.push({
+        host,
+        raw,
+        cookies: parseCookies(raw),
+      });
+    });
+
+  return groups;
+}
+
+export async function loadSourceCookies(sourceId: string): Promise<SourceCookieGroup[]> {
+  try {
+    const state = await loadSourceSession(sourceId);
+
+    return toGroups(state.cookies);
+  } catch (error) {
+    throw new AppError('DATABASE_QUERY_FAILED', '读取书源 Cookie 失败', error);
+  }
+}
+
+export async function clearSourceCookies(sourceId: string): Promise<SourceCookieGroup[]> {
+  try {
+    const next: LegadoSessionState = await updateSourceSession(sourceId, (state) => ({
+      ...state,
+      cookies: {},
+    }));
+
+    return toGroups(next.cookies);
+  } catch (error) {
+    throw new AppError('DATABASE_QUERY_FAILED', '清除书源 Cookie 失败', error);
+  }
+}

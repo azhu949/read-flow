@@ -5,9 +5,11 @@ import { resolveRuleUrl } from '../network/url';
 import { parseHtml } from '../rule/html';
 import { parseRuleJson, type RuleItem } from '../rule';
 import {
-  evaluateContentAsync,
   extractFieldAsync,
   selectItemsAsync,
+  tracedEvaluateContent,
+  tracedExtractField,
+  tracedSelectItems,
   type RuleEvaluationContext,
 } from '../rule/script';
 import type { LegadoSourceConfig } from './legadoConfig';
@@ -124,6 +126,9 @@ export function createPageItem(content: string): RuleItem {
   return { kind: 'html', node: parseHtml(content) };
 }
 
+/** 调试时每个阶段最多记录前两条目的字段结果 */
+const TRACE_ITEM_LIMIT = 2;
+
 export async function parseBookDetail(
   content: string,
   config: LegadoSourceConfig,
@@ -135,22 +140,27 @@ export async function parseBookDetail(
   let pageContent = content;
 
   if (initRule) {
-    pageContent = await evaluateContentAsync(content, initRule, { ...context, baseUrl });
+    pageContent = await tracedEvaluateContent(content, initRule, 'ruleBookInfo.init', {
+      ...context,
+      baseUrl,
+    });
   }
 
   const item = createPageItem(pageContent);
   const itemContext = { ...context, baseUrl };
-  const coverRaw = await extractFieldAsync(item, rules.coverUrl ?? '', itemContext);
-  const tocRaw = await extractFieldAsync(item, rules.tocUrl ?? '', itemContext);
+  const field = (name: string, rule: string) =>
+    tracedExtractField(item, rule, `ruleBookInfo.${name}`, itemContext);
+  const coverRaw = await field('coverUrl', rules.coverUrl ?? '');
+  const tocRaw = await field('tocUrl', rules.tocUrl ?? '');
 
   return {
-    name: await extractFieldAsync(item, rules.name ?? '', itemContext),
-    author: await extractFieldAsync(item, rules.author ?? '', itemContext),
-    intro: await extractFieldAsync(item, rules.intro ?? '', itemContext),
-    kind: await extractFieldAsync(item, rules.kind ?? '', itemContext),
-    lastChapter: await extractFieldAsync(item, rules.lastChapter ?? '', itemContext),
+    name: await field('name', rules.name ?? ''),
+    author: await field('author', rules.author ?? ''),
+    intro: await field('intro', rules.intro ?? ''),
+    kind: await field('kind', rules.kind ?? ''),
+    lastChapter: await field('lastChapter', rules.lastChapter ?? ''),
     coverUrl: coverRaw ? resolveRuleUrl(baseUrl, coverRaw) : null,
-    wordCount: await extractFieldAsync(item, rules.wordCount ?? '', itemContext),
+    wordCount: await field('wordCount', rules.wordCount ?? ''),
     tocUrl: tocRaw ? resolveRuleUrl(baseUrl, tocRaw) : null,
   };
 }
@@ -169,28 +179,38 @@ export async function parseCatalog(
   }
 
   const itemContext = { ...context, baseUrl };
-  const items = await selectItemsAsync(content, listRule, itemContext);
+  const items = context.trace
+    ? await tracedSelectItems(content, listRule, 'ruleToc.chapterList', itemContext)
+    : await selectItemsAsync(content, listRule, itemContext);
   const chapters: SourceChapter[] = [];
 
-  for (const item of items) {
-    const name = await extractFieldAsync(item, rules.chapterName ?? '', itemContext);
+  for (let index = 0; index < items.length; index += 1) {
+    const item = items[index];
+
+    if (!item) {
+      continue;
+    }
+
+    const shouldTrace = Boolean(context.trace) && index < TRACE_ITEM_LIMIT;
+    const extract = (field: string, rule: string): Promise<string | null> =>
+      shouldTrace
+        ? tracedExtractField(item, rule, `ruleToc.${field}`, itemContext, index)
+        : extractFieldAsync(item, rule, itemContext);
+
+    const name = await extract('chapterName', rules.chapterName ?? '');
 
     if (!name) {
       continue;
     }
 
     const isVolume = isVolumeItem(item);
-    const urlRaw = isVolume
-      ? ''
-      : await extractFieldAsync(item, rules.chapterUrl ?? '', itemContext);
+    const urlRaw = isVolume ? '' : await extract('chapterUrl', rules.chapterUrl ?? '');
 
     if (!isVolume && !urlRaw) {
       continue;
     }
 
-    const updateRaw = rules.updateTime
-      ? await extractFieldAsync(item, rules.updateTime, itemContext)
-      : null;
+    const updateRaw = rules.updateTime ? await extract('updateTime', rules.updateTime) : null;
     const meta = splitChapterMeta(updateRaw, item);
 
     chapters.push({
@@ -269,7 +289,10 @@ export async function parseContent(
     throw new AppError('RULE_UNSUPPORTED', '书源没有配置正文规则 ruleContent.content');
   }
 
-  const raw = await evaluateContentAsync(content, rule, { ...context, baseUrl });
+  const raw = await tracedEvaluateContent(content, rule, 'ruleContent.content', {
+    ...context,
+    baseUrl,
+  });
 
   if (!raw) {
     throw new AppError('VALIDATION_FAILED', '没有解析到正文，请检查 ruleContent 配置');

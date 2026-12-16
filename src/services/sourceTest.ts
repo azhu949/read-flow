@@ -1,4 +1,4 @@
-import { requestSourceContent } from '@/engine/legado-js/transport';
+import { maskSensitiveUrl, requestSourceContent } from '@/engine/legado-js/transport';
 import {
   buildSearchRequest,
   parseSearchResults,
@@ -7,6 +7,7 @@ import {
 } from '@/engine/source/legadoSearch';
 import { loadBookSource, recordSourceError } from '@/services/bookSources';
 import { getNetworkSettings } from '@/services/networkSettings';
+import { loadSourceCatalog, loadSourceContent } from '@/services/sourcePreview';
 import {
   createRuleRunner,
   flushSourceRuntime,
@@ -33,14 +34,26 @@ export interface SourceSearchTestResult {
   books: SourceSearchBook[];
 }
 
+export interface SourceSearchTestOptions {
+  /** 批量测源会在汇总后统一写入健康状态，搜索步骤不单独清空或累计 */
+  skipErrorRecord?: boolean;
+  /** 批量测源停止时中止在途搜索请求 */
+  signal?: AbortSignal;
+}
+
 export async function testSourceSearch(
   sourceId: string,
   keyword: string,
+  options: SourceSearchTestOptions = {},
 ): Promise<SourceSearchTestResult> {
   const trimmed = keyword.trim();
 
   if (!trimmed) {
     throw new AppError('VALIDATION_FAILED', '请输入搜索关键词');
+  }
+
+  if (options.signal?.aborted) {
+    throw new AppError('CANCELLED', '已停止测试');
   }
 
   const startedAt = Date.now();
@@ -53,7 +66,7 @@ export async function testSourceSearch(
     sourceName = source.name;
 
     runtime = await loadSourceRuntime(sourceId);
-    const runner = createRuleRunner(runtime);
+    const runner = createRuleRunner(runtime, { signal: options.signal });
     const config = readLegadoSearchConfig(source.rawConfig);
     const request = await buildSearchRequest(source.url, config, trimmed, runner);
     requestUrl = request.url;
@@ -62,17 +75,21 @@ export async function testSourceSearch(
       method: request.method,
       headers: request.headers,
       body: request.body,
+      signal: options.signal,
     });
 
     const books = await parseSearchResults(response.text, config, response.url, runner);
     const elapsedMs = Date.now() - startedAt;
 
-    await recordSourceError(sourceId, null).catch(() => undefined);
+    if (!options.skipErrorRecord && books.length > 0) {
+      await recordSourceError(sourceId, null).catch(() => undefined);
+    }
+
     await appendSourceDebugLog({
       sourceId,
       level: 'info',
       message: `搜索「${trimmed}」成功，解析到 ${books.length} 条结果`,
-      detail: requestUrl,
+      detail: maskSensitiveUrl(requestUrl),
     }).catch(() => undefined);
 
     return {
@@ -85,14 +102,25 @@ export async function testSourceSearch(
       books,
     };
   } catch (error) {
+    if (error instanceof AppError && error.code === 'CANCELLED') {
+      throw error;
+    }
+
+    if (options.signal?.aborted) {
+      throw new AppError('CANCELLED', '已停止测试');
+    }
+
     const message = getErrorMessage(error);
 
-    await recordSourceError(sourceId, message).catch(() => undefined);
+    if (!options.skipErrorRecord) {
+      await recordSourceError(sourceId, message).catch(() => undefined);
+    }
+
     await appendSourceDebugLog({
       sourceId,
       level: 'error',
       message: `搜索「${trimmed}」失败：${message}`,
-      detail: requestUrl || null,
+      detail: requestUrl ? maskSensitiveUrl(requestUrl) : null,
     }).catch(() => undefined);
 
     throw error instanceof AppError ? error : new AppError('UNKNOWN', message, error);
@@ -103,49 +131,342 @@ export async function testSourceSearch(
   }
 }
 
+/** 批量测源的检查深度：越深越能发现目录与正文规则问题，耗时也越长 */
+export type SourceBatchTestDepth = 'search' | 'catalog' | 'content';
+
+export type SourceBatchStepKey = 'search' | 'catalog' | 'content';
+
+export type SourceBatchStepStatus = 'success' | 'empty' | 'failed' | 'skipped';
+
+export interface SourceBatchStepResult {
+  key: SourceBatchStepKey;
+  /** skipped 表示前置步骤未通过、本步没有执行 */
+  status: SourceBatchStepStatus;
+  /** 搜索条数 / 目录章节数 / 正文字数，未执行或失败为 0 */
+  count: number;
+  elapsedMs: number;
+  /** 失败原因、空结果说明，成功时为目标书名或章节名 */
+  message: string | null;
+}
+
 export interface SourceBatchTestItem {
   sourceId: string;
   /** 失败时可能为空，页面用书源列表里的名称兜底 */
   sourceName: string;
-  /** success 有解析结果；empty 请求成功但没解析到结果；failed 请求失败 */
-  status: 'success' | 'empty' | 'failed';
-  /** 解析到的结果条数，失败时为 0 */
+  /** success 所有已执行步骤成功；empty 首个未通过步骤为空结果；failed 首个未通过步骤请求失败；cancelled 测试被停止或取消 */
+  status: 'success' | 'empty' | 'failed' | 'cancelled';
+  /** 搜索结果条数，失败时为 0 */
   total: number;
   elapsedMs: number;
-  /** 失败原因，或「请求成功但没有结果」这类提示 */
+  /** 首个未通过步骤的原因 */
   message: string | null;
+  steps: SourceBatchStepResult[];
 }
 
 export interface SourceBatchTestOptions {
+  /** 测试深度，默认完整链路（搜索 + 目录 + 正文） */
+  depth?: SourceBatchTestDepth;
   /** 并发数，默认取「网络设置」里的搜索并发 */
   concurrency?: number;
   onProgress?: (item: SourceBatchTestItem, done: number, total: number) => void;
   shouldStop?: () => boolean;
 }
 
-async function runBatchItem(sourceId: string, keyword: string): Promise<SourceBatchTestItem> {
-  try {
-    const result = await testSourceSearch(sourceId, keyword);
-    const hasResults = result.total > 0;
+function skippedStep(key: SourceBatchStepKey, message: string): SourceBatchStepResult {
+  return { key, status: 'skipped', count: 0, elapsedMs: 0, message };
+}
 
-    return {
+interface BatchItemCancel {
+  shouldStop?: () => boolean;
+  signal?: AbortSignal;
+}
+
+function isCancelledError(error: unknown): boolean {
+  return error instanceof AppError && error.code === 'CANCELLED';
+}
+
+async function runBatchItem(
+  sourceId: string,
+  keyword: string,
+  depth: SourceBatchTestDepth,
+  cancel: BatchItemCancel = {},
+): Promise<SourceBatchTestItem> {
+  const startedAt = Date.now();
+  const stopped = (): boolean =>
+    cancel.shouldStop?.() === true || cancel.signal?.aborted === true;
+  const skippedByStop = (key: SourceBatchStepKey): SourceBatchStepResult =>
+    skippedStep(key, '已停止测试');
+  const steps: SourceBatchStepResult[] = [];
+  let sourceName = '';
+  let total = 0;
+  let status: SourceBatchTestItem['status'] = 'success';
+  let failureMessage: string | null = null;
+
+  const addStep = (step: SourceBatchStepResult) => {
+    steps.push(step);
+
+    if (status === 'success' && step.status !== 'success' && step.status !== 'skipped') {
+      status = step.status === 'failed' ? 'failed' : 'empty';
+      failureMessage = step.message;
+    }
+  };
+
+  const finish = async (recordResult = true): Promise<SourceBatchTestItem> => {
+    const item: SourceBatchTestItem = {
       sourceId,
-      sourceName: result.sourceName,
-      status: hasResults ? 'success' : 'empty',
-      total: result.total,
-      elapsedMs: result.elapsedMs,
-      message: hasResults ? null : '请求成功但没有解析到结果',
+      sourceName,
+      status,
+      total,
+      elapsedMs: Date.now() - startedAt,
+      message: failureMessage,
+      steps,
     };
-  } catch (error) {
-    return {
-      sourceId,
-      sourceName: '',
-      status: 'failed',
-      total: 0,
-      elapsedMs: 0,
-      message: getErrorMessage(error),
-    };
+
+    if (recordResult) {
+      if (status === 'success') {
+        await recordSourceError(sourceId, null).catch(() => undefined);
+      } else if (status === 'failed') {
+        await recordSourceError(sourceId, failureMessage ?? '测源未通过').catch(() => undefined);
+      }
+    }
+
+    return item;
+  };
+
+  const finishCancelled = (): Promise<SourceBatchTestItem> => {
+    if (status === 'success') {
+      status = 'cancelled';
+      failureMessage = '已停止测试';
+    }
+
+    return finish(false);
+  };
+
+  if (stopped()) {
+    addStep(skippedByStop('search'));
+
+    if (depth !== 'search') {
+      addStep(skippedByStop('catalog'));
+    }
+
+    if (depth === 'content') {
+      addStep(skippedByStop('content'));
+    }
+
+    return finishCancelled();
   }
+
+  const searchStartedAt = Date.now();
+  let bookUrl: string | null = null;
+
+  try {
+    const result = await testSourceSearch(sourceId, keyword, {
+      skipErrorRecord: true,
+      signal: cancel.signal,
+    });
+    sourceName = result.sourceName;
+    total = result.total;
+
+    if (result.total > 0) {
+      bookUrl = result.books.find((book) => Boolean(book.bookUrl))?.bookUrl?.trim() ?? null;
+      addStep({
+        key: 'search',
+        status: 'success',
+        count: result.total,
+        elapsedMs: result.elapsedMs,
+        message: null,
+      });
+    } else {
+      addStep({
+        key: 'search',
+        status: 'empty',
+        count: 0,
+        elapsedMs: result.elapsedMs,
+        message: '请求成功但没有解析到结果',
+      });
+    }
+  } catch (error) {
+    if (stopped() || isCancelledError(error)) {
+      addStep(skippedByStop('search'));
+
+      if (depth !== 'search') {
+        addStep(skippedByStop('catalog'));
+      }
+
+      if (depth === 'content') {
+        addStep(skippedByStop('content'));
+      }
+
+      return finishCancelled();
+    }
+
+    addStep({
+      key: 'search',
+      status: 'failed',
+      count: 0,
+      elapsedMs: Date.now() - searchStartedAt,
+      message: getErrorMessage(error),
+    });
+  }
+
+  if (depth === 'search') {
+    return finish();
+  }
+
+  if (stopped()) {
+    addStep(skippedByStop('catalog'));
+
+    if (depth === 'content') {
+      addStep(skippedByStop('content'));
+    }
+
+    return finishCancelled();
+  }
+
+  if (status !== 'success') {
+    addStep(skippedStep('catalog', '前置搜索未通过'));
+
+    if (depth === 'content') {
+      addStep(skippedStep('content', '前置搜索未通过'));
+    }
+
+    return finish();
+  }
+
+  if (!bookUrl) {
+    addStep({
+      key: 'catalog',
+      status: 'empty',
+      count: 0,
+      elapsedMs: 0,
+      message: '搜索结果缺少可用的书籍地址',
+    });
+
+    if (depth === 'content') {
+      addStep(skippedStep('content', '前置目录未通过'));
+    }
+
+    return finish();
+  }
+
+  const catalogStartedAt = Date.now();
+  let chapterUrl: string | null = null;
+  let chapterName: string | null = null;
+
+  try {
+    const catalog = await loadSourceCatalog(sourceId, bookUrl, {
+      signal: cancel.signal,
+      shouldStop: cancel.shouldStop,
+    });
+    const chapters = catalog.chapters.filter((chapter) => !chapter.isVolume);
+    const firstChapter = chapters.find((chapter) => Boolean(chapter.url?.trim()));
+    chapterUrl = firstChapter?.url.trim() ?? null;
+    chapterName = firstChapter?.name ?? null;
+
+    if (chapters.length > 0) {
+      addStep({
+        key: 'catalog',
+        status: 'success',
+        count: chapters.length,
+        elapsedMs: Date.now() - catalogStartedAt,
+        message: catalog.detail.name,
+      });
+    } else {
+      addStep({
+        key: 'catalog',
+        status: 'empty',
+        count: 0,
+        elapsedMs: Date.now() - catalogStartedAt,
+        message: '详情解析成功但目录为空',
+      });
+    }
+  } catch (error) {
+    if (stopped() || isCancelledError(error)) {
+      addStep(skippedByStop('catalog'));
+
+      if (depth === 'content') {
+        addStep(skippedByStop('content'));
+      }
+
+      return finishCancelled();
+    }
+
+    addStep({
+      key: 'catalog',
+      status: 'failed',
+      count: 0,
+      elapsedMs: Date.now() - catalogStartedAt,
+      message: getErrorMessage(error),
+    });
+  }
+
+  if (depth !== 'content') {
+    return finish();
+  }
+
+  if (stopped()) {
+    addStep(skippedByStop('content'));
+    return finishCancelled();
+  }
+
+  if (status !== 'success') {
+    addStep(skippedStep('content', '前置目录未通过'));
+    return finish();
+  }
+
+  if (!chapterUrl) {
+    addStep({
+      key: 'content',
+      status: 'failed',
+      count: 0,
+      elapsedMs: 0,
+      message: '目录中没有可用的章节地址',
+    });
+    return finish();
+  }
+
+  const contentStartedAt = Date.now();
+
+  try {
+    const content = await loadSourceContent(sourceId, chapterUrl, {
+      signal: cancel.signal,
+      shouldStop: cancel.shouldStop,
+    });
+    const length = content.text.trim().length;
+
+    if (length > 0) {
+      addStep({
+        key: 'content',
+        status: 'success',
+        count: length,
+        elapsedMs: Date.now() - contentStartedAt,
+        message: chapterName,
+      });
+    } else {
+      addStep({
+        key: 'content',
+        status: 'empty',
+        count: 0,
+        elapsedMs: Date.now() - contentStartedAt,
+        message: '请求成功但正文为空',
+      });
+    }
+  } catch (error) {
+    if (stopped() || isCancelledError(error)) {
+      addStep(skippedByStop('content'));
+      return finishCancelled();
+    }
+
+    addStep({
+      key: 'content',
+      status: 'failed',
+      count: 0,
+      elapsedMs: Date.now() - contentStartedAt,
+      message: getErrorMessage(error),
+    });
+  }
+
+  return finish();
 }
 
 /**
@@ -153,6 +474,9 @@ async function runBatchItem(sourceId: string, keyword: string): Promise<SourceBa
  *
  * 逐个复用单源测试（同样的请求、解析与日志），用固定数量的 worker 控制并发，
  * 避免一次对几十上百个书源同时发起请求。结果按传入顺序返回。
+ *
+ * 测试深度为 catalog / content 时，搜索成功后继续用第一个可用的搜索结果
+ * 抓详情与目录，再取首个非分卷章节抓正文，每一步单独记录耗时与结果。
  */
 export async function testSourcesBatch(
   sourceIds: readonly string[],
@@ -169,15 +493,26 @@ export async function testSourcesBatch(
     return [];
   }
 
+  const depth = options.depth ?? 'content';
   const configured = options.concurrency ?? getNetworkSettings().searchConcurrency;
   const workerCount = Math.max(1, Math.min(configured, sourceIds.length));
   const results: SourceBatchTestItem[] = [];
+  const controller = new AbortController();
   let cursor = 0;
   let done = 0;
 
+  const checkStop = () => {
+    if (options.shouldStop?.() && !controller.signal.aborted) {
+      controller.abort();
+    }
+  };
+  const stopWatcher = options.shouldStop !== undefined ? setInterval(checkStop, 100) : null;
+
   const runWorker = async (): Promise<void> => {
     while (true) {
-      if (options.shouldStop?.()) {
+      checkStop();
+
+      if (controller.signal.aborted) {
         return;
       }
 
@@ -194,14 +529,23 @@ export async function testSourcesBatch(
         continue;
       }
 
-      const item = await runBatchItem(sourceId, trimmed);
+      const item = await runBatchItem(sourceId, trimmed, depth, {
+        shouldStop: options.shouldStop,
+        signal: controller.signal,
+      });
       results.push(item);
       done += 1;
       options.onProgress?.(item, done, sourceIds.length);
     }
   };
 
-  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+  try {
+    await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+  } finally {
+    if (stopWatcher !== null) {
+      clearInterval(stopWatcher);
+    }
+  }
 
   const order = new Map(sourceIds.map((id, index) => [id, index]));
 

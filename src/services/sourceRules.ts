@@ -202,7 +202,7 @@ export function countFilledRuleFields(values: SourceRuleValues): number {
 }
 
 /** 解析并校验请求头 JSON：空文本表示删除 header */
-function parseHeaderText(text: string): Record<string, string> | null {
+export function parseHeaderText(text: string): Record<string, string> | null {
   const trimmed = text.trim();
 
   if (!trimmed) {

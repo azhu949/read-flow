@@ -3,23 +3,41 @@ import {
   BookOpen,
   ChevronLeft,
   Compass,
+  Cookie,
   ListChecks,
   LogIn,
   Pencil,
+  QrCode,
   ScrollText,
   Search,
   Server,
+  Variable,
 } from 'lucide-react-native';
 import { useCallback, useMemo, useState } from 'react';
 import { ActivityIndicator, Alert, Platform, StyleSheet, Switch, View } from 'react-native';
 
-import { AppText } from '@/components/ui/AppText';
+import { AppText, type TextColorRole } from '@/components/ui/AppText';
 import { Card } from '@/components/ui/Card';
 import { EmptyState } from '@/components/ui/EmptyState';
 import { IconButton } from '@/components/ui/IconButton';
 import { ListRow } from '@/components/ui/ListRow';
 import { Screen } from '@/components/ui/Screen';
-import { loadBookSource, updateSourceFlags, type BookSourceDetail } from '@/services/bookSources';
+import { SourceCookiesModal } from '@/features/source/components/SourceCookiesModal';
+import { SourceQrShareModal } from '@/features/source/components/SourceQrShareModal';
+import { SourceVariablesModal } from '@/features/source/components/SourceVariablesModal';
+import {
+  buildLegadoSourceJson,
+  loadBookSource,
+  updateSourceFlags,
+  type BookSourceDetail,
+} from '@/services/bookSources';
+import {
+  describeSourceHealthLevel,
+  getSourceHealthLevel,
+  loadSourceHealth,
+  SOURCE_HEALTH_AUTO_DISABLE_THRESHOLD,
+  type SourceHealthRecord,
+} from '@/services/sourceHealth';
 import { useAppTheme } from '@/theme';
 import type { AsyncStatus } from '@/types';
 import { getErrorMessage } from '@/utils/errors';
@@ -32,7 +50,11 @@ export default function SourceDetailScreen() {
 
   const [status, setStatus] = useState<AsyncStatus>('idle');
   const [detail, setDetail] = useState<BookSourceDetail | null>(null);
+  const [health, setHealth] = useState<SourceHealthRecord | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [qrVisible, setQrVisible] = useState(false);
+  const [variablesVisible, setVariablesVisible] = useState(false);
+  const [cookiesVisible, setCookiesVisible] = useState(false);
 
   const load = useCallback(async () => {
     if (!sourceId) {
@@ -44,8 +66,9 @@ export default function SourceDetailScreen() {
     setStatus((previous) => (previous === 'success' ? previous : 'loading'));
 
     try {
-      const data = await loadBookSource(sourceId);
+      const [data, healthMap] = await Promise.all([loadBookSource(sourceId), loadSourceHealth()]);
       setDetail(data);
+      setHealth(healthMap[sourceId] ?? null);
       setError(null);
       setStatus('success');
     } catch (loadError) {
@@ -70,6 +93,10 @@ export default function SourceDetailScreen() {
   };
 
   const source = detail?.source ?? null;
+  const healthLevel = source ? getSourceHealthLevel(source, health ?? undefined) : 'healthy';
+  const healthColor: TextColorRole =
+    healthLevel === 'failed' ? 'danger' : healthLevel === 'warning' ? 'warning' : 'label';
+  const isAutoDisabled = Boolean(health?.autoDisabled) && source !== null && !source.enabled;
 
   const handleToggle = useCallback(
     async (patch: { enabled?: boolean; enabledSearch?: boolean; enabledExplore?: boolean }) => {
@@ -79,7 +106,9 @@ export default function SourceDetailScreen() {
 
       try {
         const next = await updateSourceFlags(sourceId, patch);
+        const healthMap = await loadSourceHealth();
         setDetail((previous) => (previous ? { ...previous, source: next } : previous));
+        setHealth(healthMap[sourceId] ?? null);
       } catch (toggleError) {
         Alert.alert('更新失败', getErrorMessage(toggleError));
       }
@@ -98,6 +127,14 @@ export default function SourceDetailScreen() {
       return source.rawConfig;
     }
   }, [source]);
+
+  const qrValue = useMemo(() => {
+    if (!qrVisible || !source) {
+      return '';
+    }
+
+    return buildLegadoSourceJson(source, detail?.groupName ?? null, false);
+  }, [qrVisible, source, detail?.groupName]);
 
   return (
     <Screen scroll>
@@ -150,8 +187,51 @@ export default function SourceDetailScreen() {
           <Card padded={false} style={{ marginTop: theme.spacing.xl }}>
             <InfoRow label="分组" value={detail?.groupName ?? '未分组'} showDivider />
             <InfoRow label="权重" value={String(source.weight)} showDivider />
-            <InfoRow label="书源地址" value={source.url} />
+            <InfoRow label="书源地址" value={source.url} showDivider />
+            <InfoRow
+              label="失效等级"
+              value={describeSourceHealthLevel(healthLevel)}
+              valueColor={healthColor}
+            />
           </Card>
+
+          {source.lastError ? (
+            <Card style={{ marginTop: theme.spacing.md, gap: theme.spacing.xs }}>
+              <AppText variant="footnote" color="secondaryLabel">
+                最近错误
+              </AppText>
+
+              <AppText
+                variant="footnote"
+                color={healthLevel === 'failed' ? 'danger' : 'warning'}
+                selectable
+              >
+                {source.lastError}
+              </AppText>
+
+              {source.lastErrorAt ? (
+                <AppText variant="caption1" color="tertiaryLabel">
+                  {formatHealthTime(source.lastErrorAt)}
+                  {health && health.consecutiveFailures > 0
+                    ? ` · 连续失败 ${health.consecutiveFailures} 次`
+                    : ''}
+                </AppText>
+              ) : null}
+            </Card>
+          ) : null}
+
+          {isAutoDisabled ? (
+            <Card style={{ marginTop: theme.spacing.md, gap: theme.spacing.xs }}>
+              <AppText variant="footnote" color="secondaryLabel">
+                自动停用
+              </AppText>
+
+              <AppText variant="caption1" color="danger">
+                已连续失败达到阈值并自动停用；打开下方「启用书源」会重置失败计数，连续失败{' '}
+                {SOURCE_HEALTH_AUTO_DISABLE_THRESHOLD} 次会再次自动停用。
+              </AppText>
+            </Card>
+          ) : null}
 
           <View style={{ marginTop: theme.spacing.md }}>
             <Card padded={false}>
@@ -174,9 +254,23 @@ export default function SourceDetailScreen() {
                 showDivider
               />
               <ListRow
+                icon={Variable}
+                title="书源变量"
+                subtitle="查看脚本读写的源变量并清除"
+                onPress={() => setVariablesVisible(true)}
+                showDivider
+              />
+              <ListRow
+                icon={Cookie}
+                title="Cookie 管理"
+                subtitle="查看当前书源保存的 Cookie 并清除"
+                onPress={() => setCookiesVisible(true)}
+                showDivider
+              />
+              <ListRow
                 icon={Search}
-                title="测试搜索"
-                subtitle="用关键词验证搜索地址与规则是否可用"
+                title="书源调试"
+                subtitle="测试搜索并查看请求头、响应体与规则逐步结果"
                 onPress={() =>
                   router.push({ pathname: '/source/test/[id]', params: { id: sourceId } })
                 }
@@ -198,6 +292,13 @@ export default function SourceDetailScreen() {
                 onPress={() =>
                   router.push({ pathname: '/source/explore/[id]', params: { id: sourceId } })
                 }
+                showDivider
+              />
+              <ListRow
+                icon={QrCode}
+                title="二维码分享"
+                subtitle="把当前书源 JSON 生成二维码，供其它设备扫码导入"
+                onPress={() => setQrVisible(true)}
                 showDivider
               />
               <ListRow
@@ -258,6 +359,29 @@ export default function SourceDetailScreen() {
           </View>
         </>
       )}
+
+      <SourceQrShareModal
+        visible={qrVisible && source !== null}
+        sourceName={source?.name ?? ''}
+        value={qrValue}
+        onClose={() => setQrVisible(false)}
+      />
+
+      {variablesVisible && source ? (
+        <SourceVariablesModal
+          sourceId={sourceId}
+          sourceName={source.name}
+          onClose={() => setVariablesVisible(false)}
+        />
+      ) : null}
+
+      {cookiesVisible && source ? (
+        <SourceCookiesModal
+          sourceId={sourceId}
+          sourceName={source.name}
+          onClose={() => setCookiesVisible(false)}
+        />
+      ) : null}
     </Screen>
   );
 }
@@ -265,10 +389,12 @@ export default function SourceDetailScreen() {
 function InfoRow({
   label,
   value,
+  valueColor = 'label',
   showDivider = false,
 }: {
   label: string;
   value: string;
+  valueColor?: TextColorRole;
   showDivider?: boolean;
 }) {
   const theme = useAppTheme();
@@ -289,11 +415,20 @@ function InfoRow({
         {label}
       </AppText>
 
-      <AppText variant="body" numberOfLines={1} style={styles.rowValue}>
+      <AppText variant="body" color={valueColor} numberOfLines={1} style={styles.rowValue}>
         {value}
       </AppText>
     </View>
   );
+}
+
+function formatHealthTime(timestamp: number): string {
+  const date = new Date(timestamp);
+  const pad = (value: number) => `${value}`.padStart(2, '0');
+
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(
+    date.getHours(),
+  )}:${pad(date.getMinutes())}`;
 }
 
 function SwitchRow({

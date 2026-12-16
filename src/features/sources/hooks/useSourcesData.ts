@@ -3,6 +3,7 @@ import { useCallback, useRef, useState } from 'react';
 
 import type { BookSource, BookSourceGroup } from '@/domain';
 import { loadSources } from '@/services/bookSources';
+import { loadSourceHealth, type SourceHealthMap } from '@/services/sourceHealth';
 import { useAppStore } from '@/stores/appStore';
 import type { AsyncStatus } from '@/types';
 import { getErrorMessage } from '@/utils/errors';
@@ -19,6 +20,8 @@ export interface SourcesDataState {
   groups: BookSourceGroup[];
   total: number;
   enabledCount: number;
+  /** 按书源 id 索引的连续失败次数与自动停用标记 */
+  health: SourceHealthMap;
   error: string | null;
 }
 
@@ -28,6 +31,7 @@ const initialState: SourcesDataState = {
   groups: [],
   total: 0,
   enabledCount: 0,
+  health: {},
   error: null,
 };
 
@@ -46,10 +50,13 @@ export function useSourcesData({ keyword, groupId }: UseSourcesDataInput) {
     setState((previous) => ({ ...previous, status: 'loading', error: null }));
 
     try {
-      const data = await loadSources({
-        keyword: keyword.trim() || undefined,
-        groupId,
-      });
+      const [data, health] = await Promise.all([
+        loadSources({
+          keyword: keyword.trim() || undefined,
+          groupId,
+        }),
+        loadSourceHealth(),
+      ]);
 
       if (requestRef.current !== requestId) {
         return;
@@ -61,6 +68,7 @@ export function useSourcesData({ keyword, groupId }: UseSourcesDataInput) {
         groups: data.groups,
         total: data.total,
         enabledCount: data.enabledCount,
+        health,
         error: null,
       });
     } catch (error) {
@@ -72,6 +80,7 @@ export function useSourcesData({ keyword, groupId }: UseSourcesDataInput) {
         ...previous,
         status: 'error',
         sources: [],
+        health: {},
         error: getErrorMessage(error),
       }));
     }

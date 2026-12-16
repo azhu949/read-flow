@@ -9,18 +9,64 @@ import { Card } from '@/components/ui/Card';
 import { IconButton } from '@/components/ui/IconButton';
 import { Screen } from '@/components/ui/Screen';
 import { SearchInput } from '@/components/ui/SearchInput';
+import { SegmentedControl, type SegmentOption } from '@/components/ui/SegmentedControl';
 import type { SourceSearchBook } from '@/engine/source/legadoSearch';
-import { testSourceSearch, type SourceSearchTestResult } from '@/services/sourceTest';
+import {
+  SourceDebugExchangeCard,
+  SourceDebugStepList,
+} from '@/features/source/components/SourceDebugPanels';
+import {
+  SOURCE_DEBUG_RESPONSE_LIMIT,
+  debugSource,
+  type SourceDebugDepth,
+  type SourceDebugResult,
+} from '@/services/sourceDebug';
 import { useAppTheme } from '@/theme';
 import { getErrorMessage } from '@/utils/errors';
 
 const MAX_VISIBLE_RESULTS = 50;
 
+const DEPTH_OPTIONS: readonly SegmentOption<SourceDebugDepth>[] = [
+  { value: 'search', label: '仅搜索' },
+  { value: 'catalog', label: '含目录' },
+  { value: 'content', label: '含正文' },
+];
+
+function resultStatusMeta(result: SourceDebugResult): {
+  title: string;
+  color: 'success' | 'warning' | 'danger';
+} {
+  if (result.status === 'failed') {
+    return { title: '调试失败', color: 'danger' };
+  }
+
+  if (result.status === 'empty') {
+    return { title: '未得到完整结果', color: 'warning' };
+  }
+
+  return { title: '调试通过', color: 'success' };
+}
+
+function describeResultSummary(result: SourceDebugResult): string {
+  const parts = [`搜索 ${result.total} 条`];
+
+  if (result.depth !== 'search') {
+    parts.push(`目录 ${result.chapterCount} 章`);
+  }
+
+  if (result.depth === 'content') {
+    parts.push(`正文 ${result.contentLength} 字`);
+  }
+
+  return parts.join(' · ');
+}
+
 /**
- * 书源搜索调试。
+ * 书源调试。
  *
- * 输入关键词后按书源的 searchUrl 与 ruleSearch 请求一次，
- * 展示解析结果、耗时与错误，便于定位书源规则问题。
+ * 按书源配置执行搜索，可选继续抓取详情、目录与首个章节正文；
+ * 记录每次请求的请求头/请求体与响应体，并逐步展示规则字段的提取结果，
+ * 便于定位搜索地址、请求头或某条规则的问题。不会保存任何书籍。
  */
 export default function SourceTestScreen() {
   const theme = useAppTheme();
@@ -29,8 +75,9 @@ export default function SourceTestScreen() {
   const sourceId = typeof params.id === 'string' ? params.id : '';
 
   const [keyword, setKeyword] = useState('');
+  const [depth, setDepth] = useState<SourceDebugDepth>('search');
   const [running, setRunning] = useState(false);
-  const [result, setResult] = useState<SourceSearchTestResult | null>(null);
+  const [result, setResult] = useState<SourceDebugResult | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const goBack = () => {
@@ -67,7 +114,7 @@ export default function SourceTestScreen() {
     setError(null);
 
     try {
-      const data = await testSourceSearch(sourceId, value);
+      const data = await debugSource(sourceId, value, { depth });
       setResult(data);
     } catch (runError) {
       setResult(null);
@@ -75,15 +122,16 @@ export default function SourceTestScreen() {
     } finally {
       setRunning(false);
     }
-  }, [keyword, running, sourceId]);
+  }, [depth, keyword, running, sourceId]);
 
   const visibleBooks = result?.books.slice(0, MAX_VISIBLE_RESULTS) ?? [];
+  const statusMeta = result ? resultStatusMeta(result) : null;
 
   return (
     <Screen scroll>
       <View style={[styles.header, { paddingTop: theme.spacing.sm }]}>
         <IconButton icon={ChevronLeft} label="返回" onPress={goBack} />
-        <AppText variant="headline">测试搜索</AppText>
+        <AppText variant="headline">书源调试</AppText>
         <View style={styles.headerSpacer} />
       </View>
 
@@ -97,13 +145,25 @@ export default function SourceTestScreen() {
           }}
         />
 
+        <View style={{ marginTop: theme.spacing.md }}>
+          <SegmentedControl
+            options={DEPTH_OPTIONS}
+            value={depth}
+            onChange={(next) => {
+              if (!running) {
+                setDepth(next);
+              }
+            }}
+          />
+        </View>
+
         <AppText variant="caption1" color="tertiaryLabel" style={{ marginTop: theme.spacing.sm }}>
-          按书源配置的 searchUrl 与 ruleSearch 请求一次，不会保存任何书籍。
+          仅搜索只请求搜索页；含目录会继续抓取详情与目录；含正文再抓首章正文。本页保留每次请求的请求头、响应体与规则步骤，不会保存任何书籍。
         </AppText>
 
         <View style={{ marginTop: theme.spacing.md }}>
           <AppButton
-            label={running ? '正在测试' : '开始测试'}
+            label={running ? '正在调试' : '开始调试'}
             icon={Search}
             onPress={() => {
               void run();
@@ -125,7 +185,7 @@ export default function SourceTestScreen() {
       {error ? (
         <Card style={{ marginTop: theme.spacing.lg }}>
           <AppText variant="subheadline" color="danger">
-            测试失败
+            调试失败
           </AppText>
 
           <AppText variant="footnote" color="secondaryLabel" style={{ marginTop: 6 }}>
@@ -133,58 +193,128 @@ export default function SourceTestScreen() {
           </AppText>
 
           <AppText variant="caption1" color="tertiaryLabel" style={{ marginTop: theme.spacing.sm }}>
-            请检查 searchUrl、header 与 ruleSearch 配置；当前版本不支持 XPath 与 JavaScript 规则。
+            请检查搜索地址、请求头与搜索规则配置。
           </AppText>
         </Card>
       ) : null}
 
-      {result ? (
-        <View style={{ marginTop: theme.layout.sectionGap }}>
-          <View style={styles.sectionHeader}>
-            <AppText variant="headline">搜索结果</AppText>
-            <AppText variant="caption1" color="secondaryLabel">
-              {result.total} 条 · {result.elapsedMs} ms
-            </AppText>
+      {result && statusMeta ? (
+        <>
+          <View style={{ marginTop: theme.layout.sectionGap }}>
+            <View style={styles.sectionHeader}>
+              <AppText variant="headline">调试结果</AppText>
+              <AppText variant="caption1" color="secondaryLabel">
+                {result.elapsedMs} ms
+              </AppText>
+            </View>
+
+            <Card style={{ marginTop: theme.spacing.md }}>
+              <AppText variant="subheadline" color={statusMeta.color}>
+                {statusMeta.title}
+              </AppText>
+
+              <AppText variant="footnote" color="secondaryLabel" style={{ marginTop: 4 }}>
+                {describeResultSummary(result)}
+              </AppText>
+
+              {result.error ? (
+                <AppText variant="footnote" color="danger" style={{ marginTop: 6 }}>
+                  {result.error}
+                </AppText>
+              ) : null}
+            </Card>
           </View>
 
-          <AppText
-            variant="caption1"
-            color="tertiaryLabel"
-            numberOfLines={1}
-            style={{ marginTop: theme.spacing.xs }}
-          >
-            {result.requestUrl}
-          </AppText>
+          {result.exchanges.length > 0 ? (
+            <View style={{ marginTop: theme.layout.sectionGap }}>
+              <View style={styles.sectionHeader}>
+                <AppText variant="headline">请求与响应</AppText>
+                <AppText variant="caption1" color="tertiaryLabel">
+                  {result.exchanges.length} 次
+                </AppText>
+              </View>
 
-          {result.total === 0 ? (
-            <Card style={{ marginTop: theme.spacing.md }}>
-              <AppText variant="footnote" color="secondaryLabel">
-                请求成功但没有解析到书籍。通常是 ruleSearch.bookList 或字段规则与页面结构不匹配。
+              <AppText
+                variant="caption1"
+                color="tertiaryLabel"
+                style={{ marginTop: theme.spacing.xs }}
+              >
+                请求头、请求体与 JSON 响应体里的敏感字段已脱敏；响应最多显示前{' '}
+                {SOURCE_DEBUG_RESPONSE_LIMIT} 个字符。
               </AppText>
-            </Card>
-          ) : (
-            <Card padded={false} style={{ marginTop: theme.spacing.md }}>
-              {visibleBooks.map((book, index) => (
-                <TestResultRow
-                  key={`${book.name}-${index}`}
-                  book={book}
-                  showDivider={index < visibleBooks.length - 1}
-                  onPress={book.bookUrl ? () => openPreview(book) : undefined}
+
+              {result.exchanges.map((exchange, index) => (
+                <SourceDebugExchangeCard
+                  key={`${result.elapsedMs}-${exchange.stage}-${index}`}
+                  exchange={exchange}
+                  initiallyExpanded={index === 0}
                 />
               ))}
-            </Card>
-          )}
-
-          {result.total > MAX_VISIBLE_RESULTS ? (
-            <AppText
-              variant="caption1"
-              color="tertiaryLabel"
-              style={{ marginTop: theme.spacing.sm, textAlign: 'center' }}
-            >
-              仅展示前 {MAX_VISIBLE_RESULTS} 条
-            </AppText>
+            </View>
           ) : null}
-        </View>
+
+          {result.steps.length > 0 ? (
+            <View style={{ marginTop: theme.layout.sectionGap }}>
+              <View style={styles.sectionHeader}>
+                <AppText variant="headline">规则步骤</AppText>
+                <AppText variant="caption1" color="tertiaryLabel">
+                  {result.steps.length} 步
+                </AppText>
+              </View>
+
+              <AppText
+                variant="caption1"
+                color="tertiaryLabel"
+                style={{ marginTop: theme.spacing.xs }}
+              >
+                按执行顺序列出每个字段的规则与输出；列表类阶段只记录前两条条目的字段结果。
+              </AppText>
+
+              <SourceDebugStepList steps={result.steps} />
+            </View>
+          ) : null}
+
+          {result.total > 0 ? (
+            <View style={{ marginTop: theme.layout.sectionGap }}>
+              <View style={styles.sectionHeader}>
+                <AppText variant="headline">搜索结果</AppText>
+                <AppText variant="caption1" color="secondaryLabel">
+                  {result.total} 条
+                </AppText>
+              </View>
+
+              <AppText
+                variant="caption1"
+                color="tertiaryLabel"
+                numberOfLines={1}
+                style={{ marginTop: theme.spacing.xs }}
+              >
+                {result.searchRequestUrl}
+              </AppText>
+
+              <Card padded={false} style={{ marginTop: theme.spacing.md }}>
+                {visibleBooks.map((book, index) => (
+                  <TestResultRow
+                    key={`${book.name}-${index}`}
+                    book={book}
+                    showDivider={index < visibleBooks.length - 1}
+                    onPress={book.bookUrl ? () => openPreview(book) : undefined}
+                  />
+                ))}
+              </Card>
+
+              {result.total > MAX_VISIBLE_RESULTS ? (
+                <AppText
+                  variant="caption1"
+                  color="tertiaryLabel"
+                  style={{ marginTop: theme.spacing.sm, textAlign: 'center' }}
+                >
+                  仅展示前 {MAX_VISIBLE_RESULTS} 条
+                </AppText>
+              ) : null}
+            </View>
+          ) : null}
+        </>
       ) : null}
     </Screen>
   );

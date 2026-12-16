@@ -4,6 +4,8 @@ import { AppError, toAppError } from '@/utils/errors';
 import { cloneSessionState, createEmptySessionState } from '@/engine/legado-js/interpreter';
 import type { LegadoSessionState } from '@/engine/legado-js/types';
 
+import { enqueueBookSourceWrite } from './bookSourceWriteQueue';
+
 /**
  * 书源运行时状态的持久化。
  *
@@ -82,32 +84,135 @@ export async function saveSourceSession(
   sourceId: string,
   state: LegadoSessionState,
 ): Promise<void> {
-  try {
-    const db = await getDatabase();
-    const repositories = createRepositories(db);
+  return enqueueBookSourceWrite(async () => {
+    try {
+      const db = await getDatabase();
+      const repositories = createRepositories(db);
 
-    await repositories.settings.set(settingKey(sourceId), JSON.stringify(cloneSessionState(state)));
-  } catch (error) {
-    throw toAppError(error, 'DATABASE_QUERY_FAILED', '保存书源登录状态失败');
-  }
+      await repositories.settings.set(
+        settingKey(sourceId),
+        JSON.stringify(cloneSessionState(state)),
+      );
+    } catch (error) {
+      throw toAppError(error, 'DATABASE_QUERY_FAILED', '保存书源登录状态失败');
+    }
+  });
+}
+
+/**
+ * 原子更新会话状态：在串行队列与 SQLite 独占事务里完成读取、修改与写回，
+ * 避免并发清理 Cookie、变量或脚本写回互相覆盖。
+ */
+export async function updateSourceSession(
+  sourceId: string,
+  update: (state: LegadoSessionState) => LegadoSessionState,
+): Promise<LegadoSessionState> {
+  return enqueueBookSourceWrite(async () => {
+    try {
+      const db = await getDatabase();
+      let next = createEmptySessionState();
+
+      await db.withExclusiveTransactionAsync(async (tx) => {
+        const repositories = createRepositories(tx);
+        const value = await repositories.settings.get(settingKey(sourceId));
+        const current = parseSessionState(value);
+        next = cloneSessionState(update(current));
+        await repositories.settings.set(settingKey(sourceId), JSON.stringify(next));
+      });
+
+      return next;
+    } catch (error) {
+      throw toAppError(error, 'DATABASE_QUERY_FAILED', '更新书源登录状态失败');
+    }
+  });
 }
 
 export async function resetSourceSession(sourceId: string): Promise<LegadoSessionState> {
+  return enqueueBookSourceWrite(async () => {
+    try {
+      const db = await getDatabase();
+      const repositories = createRepositories(db);
+      const state = createEmptySessionState();
+
+      await repositories.settings.set(settingKey(sourceId), JSON.stringify(state));
+
+      return state;
+    } catch (error) {
+      if (error instanceof AppError) {
+        throw error;
+      }
+
+      throw toAppError(error, 'DATABASE_QUERY_FAILED', '清除书源登录状态失败');
+    }
+  });
+}
+
+function sameSessionValue(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) {
+    return true;
+  }
+
+  if (typeof a !== 'object' || typeof b !== 'object' || a === null || b === null) {
+    return false;
+  }
+
   try {
-    const db = await getDatabase();
-    const repositories = createRepositories(db);
-    const state = createEmptySessionState();
+    return JSON.stringify(a) === JSON.stringify(b);
+  } catch {
+    return false;
+  }
+}
 
-    await repositories.settings.set(settingKey(sourceId), JSON.stringify(state));
+/** 按条目合并：只有运行时相对基线真正改动的条目才覆盖最新持久化值 */
+function mergeChangedEntries<T>(
+  base: Record<string, T>,
+  current: Record<string, T>,
+  latest: Record<string, T>,
+): Record<string, T> {
+  const next: Record<string, T> = { ...latest };
+  const keys = new Set([...Object.keys(base), ...Object.keys(current)]);
 
-    return state;
-  } catch (error) {
-    if (error instanceof AppError) {
-      throw error;
+  keys.forEach((key) => {
+    const inBase = Object.prototype.hasOwnProperty.call(base, key);
+    const inCurrent = Object.prototype.hasOwnProperty.call(current, key);
+    const unchanged =
+      inBase === inCurrent && (!inBase || sameSessionValue(base[key], current[key]));
+
+    if (unchanged) {
+      return;
     }
 
-    throw toAppError(error, 'DATABASE_QUERY_FAILED', '清除书源登录状态失败');
-  }
+    if (inCurrent) {
+      next[key] = current[key] as T;
+    } else {
+      delete next[key];
+    }
+  });
+
+  return next;
+}
+
+/** 把运行时相对基线的改动合并进最新会话状态，避免旧快照复活并发清理的数据 */
+export function mergeSessionChanges(
+  base: LegadoSessionState,
+  current: LegadoSessionState,
+  latest: LegadoSessionState,
+): LegadoSessionState {
+  return {
+    variables: mergeChangedEntries(base.variables, current.variables, latest.variables),
+    loginInfo: mergeChangedEntries(base.loginInfo, current.loginInfo, latest.loginInfo),
+    cookies: mergeChangedEntries(base.cookies, current.cookies, latest.cookies),
+    locals: mergeChangedEntries(base.locals, current.locals, latest.locals),
+    deviceId: current.deviceId !== base.deviceId ? current.deviceId : latest.deviceId,
+  };
+}
+
+export async function persistRuntimeSession(
+  sourceId: string,
+  base: LegadoSessionState,
+  current: LegadoSessionState,
+): Promise<LegadoSessionState> {
+  return updateSourceSession(sourceId, (latest) => mergeSessionChanges(base, current, latest));
 }
 
 /** 登录信息为空意味着用户还没有填写过登录表单 */

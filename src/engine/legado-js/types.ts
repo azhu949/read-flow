@@ -74,7 +74,10 @@ export interface LegadoScriptInput {
   loginUi: string;
 }
 
-export type LegadoHttpSender = (request: LegadoHttpRequest) => Promise<LegadoHttpResponse>;
+export type LegadoHttpSender = (
+  request: LegadoHttpRequest,
+  options?: { signal?: AbortSignal },
+) => Promise<LegadoHttpResponse>;
 
 /** 书源要求打开的网页（java.startBrowserAwait / java.startBrowser） */
 export interface LegadoBrowserRequest {

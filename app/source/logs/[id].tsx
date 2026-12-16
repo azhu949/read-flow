@@ -155,8 +155,8 @@ export default function SourceLogsScreen() {
       </View>
 
       <AppText variant="caption1" color="tertiaryLabel" style={{ marginTop: theme.spacing.sm }}>
-        记录书源脚本发出的请求与响应，最多保留最近 {LOG_LIMIT} 条。Cookie
-        已脱敏，只保留长度与首尾四位。
+        记录书源脚本与规则流程发出的请求与响应，最多保留最近 {LOG_LIMIT} 条。请求头与 Cookie
+        已脱敏，只保留长度与首尾四位；需要查看完整请求头、响应体或规则逐步结果时，请使用书源详情里的「书源调试」。
       </AppText>
 
       {loading ? (
