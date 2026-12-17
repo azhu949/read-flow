@@ -170,6 +170,11 @@ body {
   max-height: 62vh;
   height: auto;
   border-radius: 4px;
+  cursor: pointer;
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-user-drag: none;
 }
 .block-table {
   margin: 0 var(--pad-x) var(--para-gap);
@@ -531,9 +536,12 @@ body {
    * 绘制使用独立的 #marks 图层，正文 DOM 始终保持一个纯文本节点。
    */
   var HIGHLIGHT_COLORS = {
-    yellow: 'rgba(240, 196, 70, 0.30)',
-    green: 'rgba(96, 190, 132, 0.26)',
-    blue: 'rgba(96, 156, 232, 0.26)'
+    yellow: { background: 'rgba(240, 196, 70, 0.30)', line: '#E0A800' },
+    orange: { background: 'rgba(249, 115, 22, 0.24)', line: '#F97316' },
+    green: { background: 'rgba(96, 190, 132, 0.26)', line: '#22C55E' },
+    blue: { background: 'rgba(96, 156, 232, 0.26)', line: '#3B82F6' },
+    purple: { background: 'rgba(168, 85, 247, 0.24)', line: '#A855F7' },
+    pink: { background: 'rgba(236, 72, 153, 0.24)', line: '#EC4899' }
   };
   var SELECTION_COLOR = 'rgba(64, 140, 224, 0.20)';
   var MARK_LINE_LIMIT = 600;
@@ -686,7 +694,7 @@ body {
   }
 
   /**
-   * 图片用 data URL 内联，解码完成前测量出的列数会偏少。
+   * 正文插图加载完成前测量出的列数可能偏少（EPUB 图片为 data URL，在线图片为远程地址）。
    * 等本章图片全部加载或失败后重排一次，避免后续页留白。
    */
   function watchImages() {
@@ -1575,7 +1583,17 @@ body {
     return range.getClientRects();
   }
 
-  function appendMarkLine(rect, color) {
+  function wavyLineImage(color) {
+    var svg =
+      '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="4" viewBox="0 0 8 4">' +
+      '<path d="M0 3 Q2 0 4 3 T8 3" fill="none" stroke="' +
+      color +
+      '" stroke-width="1.3" stroke-linecap="round"/></svg>';
+
+    return 'url("data:image/svg+xml,' + encodeURIComponent(svg) + '")';
+  }
+
+  function appendMarkLine(rect, colors, style) {
     if (!rect || rect.height < 1 || rect.width < 1) {
       return false;
     }
@@ -1587,10 +1605,35 @@ body {
     var line = document.createElement('div');
     line.className = 'mark-line';
     line.style.left = Math.round(rect.left) + 'px';
-    line.style.top = Math.round(rect.top) + 'px';
     line.style.width = Math.ceil(rect.width) + 'px';
-    line.style.height = Math.ceil(rect.height) + 'px';
-    line.style.backgroundColor = color;
+
+    var mode = style || 'background';
+    var background = colors && colors.background ? colors.background : HIGHLIGHT_COLORS.yellow.background;
+    var lineColor = colors && colors.line ? colors.line : HIGHLIGHT_COLORS.yellow.line;
+
+    if (mode === 'underline') {
+      line.style.top = Math.round(rect.bottom - 2) + 'px';
+      line.style.height = '2px';
+      line.style.backgroundColor = lineColor;
+      line.style.borderRadius = '1px';
+    } else if (mode === 'wavy') {
+      line.style.top = Math.round(rect.bottom - 5) + 'px';
+      line.style.height = '4px';
+      line.style.backgroundImage = wavyLineImage(lineColor);
+      line.style.backgroundRepeat = 'repeat-x';
+      line.style.backgroundSize = '8px 4px';
+      line.style.borderRadius = '0';
+    } else if (mode === 'strike') {
+      line.style.top = Math.round(rect.top + rect.height / 2 - 1) + 'px';
+      line.style.height = '2px';
+      line.style.backgroundColor = lineColor;
+      line.style.borderRadius = '1px';
+    } else {
+      line.style.top = Math.round(rect.top) + 'px';
+      line.style.height = Math.ceil(rect.height) + 'px';
+      line.style.backgroundColor = background;
+    }
+
     lineLayer.appendChild(line);
 
     return true;
@@ -1724,11 +1767,11 @@ body {
         }
       }
 
-      var color = HIGHLIGHT_COLORS[item.color] || HIGHLIGHT_COLORS.yellow;
+      var colors = HIGHLIGHT_COLORS[item.color] || HIGHLIGHT_COLORS.yellow;
       var rects = rectsOfRange(node, item.start, item.end);
 
       for (var j = 0; j < rects.length; j++) {
-        if (!appendMarkLine(rects[j], color)) {
+        if (!appendMarkLine(rects[j], colors, item.style)) {
           break;
         }
       }
@@ -1762,7 +1805,13 @@ body {
       var segmentRects = rectsOfRange(segmentNode, segment.start, segment.end);
 
       for (var r = 0; r < segmentRects.length; r++) {
-        if (!appendMarkLine(segmentRects[r], SELECTION_COLOR)) {
+        if (
+          !appendMarkLine(
+            segmentRects[r],
+            { background: SELECTION_COLOR, line: SELECTION_COLOR },
+            'background'
+          )
+        ) {
           break;
         }
 
@@ -2180,6 +2229,10 @@ body {
         return;
       }
 
+      if (isImageTarget(touch.target)) {
+        return;
+      }
+
       if (state.longPressAction === 'selection') {
         beginSelection(touch.clientX, touch.clientY);
         return;
@@ -2311,6 +2364,30 @@ body {
 
     state.drag = limited;
     renderDuringDrag(limited);
+  }
+
+  function findBlockImage(node) {
+    var current = node;
+
+    while (current && current !== stage) {
+      if (current.tagName === 'IMG') {
+        var parent = current.parentNode;
+
+        if (parent && parent.classList && parent.classList.contains('block-image')) {
+          return current;
+        }
+
+        return null;
+      }
+
+      current = current.parentNode;
+    }
+
+    return null;
+  }
+
+  function isImageTarget(node) {
+    return findBlockImage(node) !== null;
   }
 
   function isBubbleTarget(node) {
@@ -2536,8 +2613,8 @@ body {
       return;
     }
 
-    // 段评与本章说交给 click 处理，不触发翻页或工具栏
-    if (event && isBubbleTarget(event.target)) {
+    // 段评、本章说与正文图片交给 click 处理，不触发翻页或工具栏
+    if (event && (isBubbleTarget(event.target) || isImageTarget(event.target))) {
       clearPendingTap();
       return;
     }
@@ -2634,12 +2711,37 @@ body {
   stage.addEventListener(
     'click',
     function (event) {
+      var image = findBlockImage(event.target);
+
+      if (image) {
+        event.preventDefault();
+        event.stopPropagation();
+        var figure = image.parentNode;
+        var blockAttr =
+          figure && figure.getAttribute ? figure.getAttribute('data-block-index') : null;
+        var blockIndex = blockAttr === null ? -1 : parseInt(blockAttr, 10);
+        var rawSrc = image.getAttribute('src') || '';
+
+        post({
+          type: 'image',
+          // data URL 体积大，不跨桥传递，RN 侧按 block 下标回查原图地址
+          src: rawSrc.indexOf('data:') === 0 ? '' : rawSrc,
+          alt: image.getAttribute('alt') || '',
+          block: isNaN(blockIndex) ? -1 : blockIndex,
+        });
+        return;
+      }
+
       var node = event.target;
       while (node && node !== stage) {
         if (node.getAttribute && node.getAttribute('data-url')) {
           event.preventDefault();
           event.stopPropagation();
-          post({ type: 'review', url: node.getAttribute('data-url') });
+          post({
+            type: 'review',
+            url: node.getAttribute('data-url'),
+            kind: node.getAttribute('data-kind') === 'chapter' ? 'chapter' : 'para',
+          });
           return;
         }
         node = node.parentNode;
@@ -3006,6 +3108,7 @@ body {
             start: Math.max(0, item.start || 0),
             end: Math.max(0, item.end || 0),
             color: item.color || 'yellow',
+            style: typeof item.style === 'string' ? item.style : 'background',
             text: typeof item.text === 'string' ? item.text : null
           });
         }

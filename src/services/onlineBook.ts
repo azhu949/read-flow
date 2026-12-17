@@ -528,9 +528,11 @@ export async function checkBookshelfUpdates(
 export interface ClearOnlineBookContentResult {
   /** 清除的正文条数 */
   removedCount: number;
+  /** 保留的手动编辑正文条数 */
+  preservedCount: number;
 }
 
-/** 清除一本书的全部正文缓存，下次阅读时重新请求 */
+/** 清除一本书的全部正文缓存，下次阅读时重新请求；手动编辑过的章节保留 */
 export async function clearOnlineBookContent(
   bookId: string,
 ): Promise<ClearOnlineBookContentResult> {
@@ -543,8 +545,13 @@ export async function clearOnlineBookContent(
       throw new AppError('NOT_FOUND', '书籍不存在或已被删除');
     }
 
+    if (book.format !== 'online') {
+      throw new AppError('VALIDATION_FAILED', '只有在线书籍支持清除正文缓存');
+    }
+
+    const preservedCount = await repositories.chapters.countEditedContents(bookId);
     const removedCount = await repositories.chapters.clearContents(bookId);
-    return { removedCount };
+    return { removedCount, preservedCount };
   } catch (error) {
     if (error instanceof AppError) {
       throw error;
@@ -664,6 +671,13 @@ async function runCacheOnlineBookContent(
 
       try {
         const content = await fetchOnlineChapter(sourceId, chapter.url);
+        const state = await repositories.chapters.getContentState(chapter.id);
+
+        // 抓取期间读者可能已手改本章，手改正文优先，跳过保存
+        if (state?.editedByUser) {
+          continue;
+        }
+
         await repositories.chapters.saveContent(chapter.id, content);
         cached += 1;
       } catch {

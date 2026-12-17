@@ -40,6 +40,17 @@ export interface SourceResponse {
   setCookie: string[];
 }
 
+export interface SourceBytesResponse {
+  url: string;
+  status: number;
+  bytes: Uint8Array;
+  contentType: string | null;
+}
+
+interface SourceRawResponse extends SourceBytesResponse {
+  setCookie: string[];
+}
+
 /** UA 与超时由「网络设置」决定，这里只放与站点无关的默认请求头 */
 const DEFAULT_HEADERS: Record<string, string> = {
   Accept: 'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8',
@@ -71,10 +82,10 @@ function normalizeUserAgentHeader(headers: Record<string, string>): void {
   });
 }
 
-export async function requestText(
+async function requestSource(
   url: string,
   options: SourceRequestOptions = {},
-): Promise<SourceResponse> {
+): Promise<SourceRawResponse> {
   const settings = await loadNetworkSettings();
   const method = options.method === 'POST' ? 'POST' : 'GET';
 
@@ -144,13 +155,14 @@ export async function requestText(
       );
     }
 
-    const decoded = decodeTextFile(new Uint8Array(buffer));
+    const bytes = new Uint8Array(buffer);
     const setCookieHeader = response.headers.get('set-cookie');
 
     return {
       url: response.url || url,
       status: response.status,
-      text: decoded.text,
+      bytes,
+      contentType: response.headers.get('content-type'),
       setCookie: setCookieHeader ? [setCookieHeader] : [],
     };
   } catch (error) {
@@ -171,4 +183,35 @@ export async function requestText(
     clearTimeout(timer);
     externalSignal?.removeEventListener('abort', abortFromExternal);
   }
+}
+
+export async function requestText(
+  url: string,
+  options: SourceRequestOptions = {},
+): Promise<SourceResponse> {
+  const response = await requestSource(url, options);
+  // 204 和空响应没有可解码内容，不能按文件导入的空内容规则报错
+  const decoded = response.bytes.byteLength === 0 ? null : decodeTextFile(response.bytes);
+
+  return {
+    url: response.url,
+    status: response.status,
+    text: decoded?.text ?? '',
+    setCookie: response.setCookie,
+  };
+}
+
+/** 请求二进制资源（如正文图片），返回原始字节与 Content-Type */
+export async function requestBytes(
+  url: string,
+  options: SourceRequestOptions = {},
+): Promise<SourceBytesResponse> {
+  const response = await requestSource(url, options);
+
+  return {
+    url: response.url,
+    status: response.status,
+    bytes: response.bytes,
+    contentType: response.contentType,
+  };
 }

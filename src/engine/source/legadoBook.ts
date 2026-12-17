@@ -1,7 +1,7 @@
-import { htmlToTextWithTagMarks } from '@/features/local-books/epub/html';
+import { decodeHtmlEntities, htmlToTextWithTagMarks } from '@/features/local-books/epub/html';
 import { AppError } from '@/utils/errors';
 
-import { resolveRuleUrl } from '../network/url';
+import { resolveRuleUrl, resolveUrl } from '../network/url';
 import { parseHtml } from '../rule/html';
 import { parseRuleJson, type RuleItem } from '../rule';
 import {
@@ -240,9 +240,88 @@ const BUBBLE_IMAGE = /<img\b[^>]*src="data:image\/svg\+xml;base64,([A-Za-z0-9+/=
  * 书源把它写成外链图片并附带点击脚本：
  * `<img src="https://.../chapter_review_svg?...&img=1,{'type':'qtbzs','click':
  * "showCmt('/get_review?...','番茄','本章说')",'style':'FULL'}">`。
- * 正文不渲染图片，这里转成和段评一样的占位符，由阅读页显示成可点的「本章说」。
+ * 识别出点击脚本的图片转成和段评一样的占位符，由阅读页显示成可点的「本章说」；
+ * 普通正文配图保留给 extractContentImages 转成图片块。
  */
 const REVIEW_IMAGE = /<img\b[^>]*src="(https?:\/\/[^"]*)"[^>]*>/gi;
+
+const CONTENT_IMAGE_TAG = /<img\b[^>]*>/gi;
+
+/** 透明占位图或无效地址，懒加载站点常把它放在 src 上，真实地址在 data-src 等属性里 */
+const PLACEHOLDER_IMAGE =
+  /^(?:about:blank|data:image\/(?:gif|png);base64,(?:R0lGODlhAQAB|iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB))/i;
+
+function readImageAttribute(tag: string, name: string): string {
+  const pattern = new RegExp(`(?:^|\\s)${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'>]+))`, 'i');
+  const match = pattern.exec(tag);
+  const value = match?.[1] ?? match?.[2] ?? match?.[3] ?? '';
+
+  return decodeHtmlEntities(value.trim());
+}
+
+function resolveContentImageUrl(rawSrc: string, baseUrl: string): string | null {
+  const src = rawSrc.trim();
+
+  if (!src || PLACEHOLDER_IMAGE.test(src)) {
+    return null;
+  }
+
+  if (/^data:image\//i.test(src)) {
+    return src;
+  }
+
+  if (/^https?:\/\//i.test(src) || /^\/\//.test(src)) {
+    const resolved = resolveUrl(baseUrl, src);
+    return /^https?:\/\//i.test(resolved) ? resolved : null;
+  }
+
+  const resolved = resolveUrl(baseUrl, src);
+  return /^https?:\/\//i.test(resolved) ? resolved : null;
+}
+
+/**
+ * 把正文里的普通 `<img>` 换成图片块占位符，保留相对地址、协议相对地址与 data URL。
+ * 地址已在此处拼成绝对地址并编码，避免正文转纯文本时被剥掉。
+ */
+function extractContentImages(html: string, baseUrl: string): string {
+  const cleaned = html
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<(script|style|head)\b[\s\S]*?<\/\1\s*>/gi, ' ');
+
+  return cleaned.replace(CONTENT_IMAGE_TAG, (tag: string) => {
+    const width = Number.parseFloat(readImageAttribute(tag, 'width'));
+    const height = Number.parseFloat(readImageAttribute(tag, 'height'));
+
+    // 1x1 追踪像素不参与正文排版
+    if (
+      Number.isFinite(width) &&
+      Number.isFinite(height) &&
+      width > 0 &&
+      height > 0 &&
+      width <= 2 &&
+      height <= 2
+    ) {
+      return '';
+    }
+
+    const srcAttr = readImageAttribute(tag, 'src');
+    const lazySrc =
+      readImageAttribute(tag, 'data-src') ||
+      readImageAttribute(tag, 'data-original') ||
+      readImageAttribute(tag, 'data-lazy-src') ||
+      readImageAttribute(tag, 'data-actualsrc');
+    const rawSrc = srcAttr && !PLACEHOLDER_IMAGE.test(srcAttr) ? srcAttr : lazySrc || srcAttr;
+    const resolved = resolveContentImageUrl(rawSrc, baseUrl);
+
+    if (!resolved) {
+      return '';
+    }
+
+    const alt = readImageAttribute(tag, 'alt');
+
+    return `\n{{IMG|${encodeURIComponent(resolved)}|${encodeURIComponent(alt)}}}\n`;
+  });
+}
 
 function extractBubbles(html: string, origin: string): string {
   const base = /^https?:\/\//i.test(origin) ? origin.replace(/\/+$/, '') : '';
@@ -250,12 +329,13 @@ function extractBubbles(html: string, origin: string): string {
   const resolve = (path: string): string =>
     base && path.startsWith('/') ? `${base}${path}` : path;
 
-  return html
+  const withBubbles = html
+
     .replace(BUBBLE_IMAGE, (tag: string, payload: string) => {
       const path = /showCmt\('([^']+)'/.exec(tag)?.[1] ?? '';
 
       if (!path) {
-        return '';
+        return tag;
       }
 
       // 保留书源按「段评设置」生成的原始 SVG（样式、颜色、自定义模板都在其中），
@@ -266,8 +346,8 @@ function extractBubbles(html: string, origin: string): string {
       const path = /showCmt\('([^']+)'/.exec(tag)?.[1] ?? '';
 
       if (!path) {
-        // 普通正文配图，交给 htmlToText 剥掉
-        return '';
+        // 普通正文配图，保留给 extractContentImages 处理
+        return tag;
       }
 
       // 本章说是一张服务端生成的 SVG，取 src 里逗号前的图片地址
@@ -275,6 +355,8 @@ function extractBubbles(html: string, origin: string): string {
 
       return `{{MS|${resolve(path)}|${image}}}`;
     });
+
+  return extractContentImages(withBubbles, origin);
 }
 
 export async function parseContent(
@@ -298,8 +380,8 @@ export async function parseContent(
     throw new AppError('VALIDATION_FAILED', '没有解析到正文，请检查 ruleContent 配置');
   }
 
-  // 先把段评气泡替换成占位符，再由 htmlToText 去掉其余标签，
-  // 否则气泡会随 <img> 一起被剥掉。内联标签转成不可见标记，
+  // 先把段评气泡与正文图片替换成占位符，再由 htmlToText 去掉其余标签，
+  // 否则图片会随 <img> 一起被剥掉。内联标签转成不可见标记，
   // 阅读页据此按高亮标签规则给指定内容着色。
   const marked = extractBubbles(raw, baseUrl);
   const text = marked.includes('<') ? htmlToTextWithTagMarks(marked) : marked;

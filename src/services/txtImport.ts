@@ -180,6 +180,7 @@ export async function rebuildTxtChapters(
         paragraphIndex: 0,
         characterOffset: 0,
         percent: chapterCount > 0 ? (nextIndex + 1) / chapterCount : 0,
+        scrollRatio: 0,
         updatedAt: now,
       });
     }

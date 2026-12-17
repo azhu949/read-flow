@@ -7,6 +7,7 @@ import {
   type SourceBookDetail,
   type SourceChapter,
 } from '@/engine/source/legadoBook';
+import { stripReaderImageMarkers } from '@/features/reader/utils/formatChapter';
 import { stripTagMarks } from '@/features/reader/utils/tagMarks';
 import {
   createRuleRunner,
@@ -156,11 +157,14 @@ export async function loadSourceContent(
       signal: options.signal,
     });
     throwIfCancelled(options);
-    // 正文里的内联标签标记只服务于阅读页着色，预览显示前要剥离
-    const text = stripTagMarks(
-      await parseContent(response.text, preview.runtime.config, response.url, {
-        runner: preview.runner,
-      }),
+    // 正文里的内联标签标记只服务于阅读页着色，图片占位符也只用于阅读页渲染；
+    // 预览显示前统一转成纯文本，避免露出标记与图片地址
+    const text = stripReaderImageMarkers(
+      stripTagMarks(
+        await parseContent(response.text, preview.runtime.config, response.url, {
+          runner: preview.runner,
+        }),
+      ),
     );
 
     await appendSourceDebugLog({

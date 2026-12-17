@@ -99,7 +99,8 @@ CREATE TABLE IF NOT EXISTS chapter_contents (
   chapter_id TEXT PRIMARY KEY NOT NULL REFERENCES chapters(id) ON DELETE CASCADE,
   content TEXT NOT NULL,
   byte_size INTEGER,
-  cached_at INTEGER NOT NULL
+  cached_at INTEGER NOT NULL,
+  edited_by_user INTEGER NOT NULL DEFAULT 0
 );`;
 
 const readingProgress = `
@@ -110,6 +111,7 @@ CREATE TABLE IF NOT EXISTS reading_progress (
   paragraph_index INTEGER NOT NULL DEFAULT 0,
   character_offset INTEGER NOT NULL DEFAULT 0,
   percent REAL NOT NULL DEFAULT 0,
+  scroll_ratio REAL NOT NULL DEFAULT 0,
   updated_at INTEGER NOT NULL
 );`;
 
@@ -137,6 +139,7 @@ CREATE TABLE IF NOT EXISTS bookmarks (
   character_offset INTEGER NOT NULL DEFAULT 0,
   excerpt TEXT,
   note TEXT,
+  style TEXT NOT NULL DEFAULT 'yellow',
   created_at INTEGER NOT NULL
 );`;
 
@@ -161,6 +164,8 @@ CREATE TABLE IF NOT EXISTS chapter_highlights (
   end_offset INTEGER NOT NULL,
   text TEXT NOT NULL,
   color TEXT NOT NULL DEFAULT 'yellow',
+  style TEXT NOT NULL DEFAULT 'background',
+  note TEXT,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );`;

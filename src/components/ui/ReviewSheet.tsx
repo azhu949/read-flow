@@ -1,29 +1,11 @@
 import { X } from 'lucide-react-native';
-import type { ComponentType } from 'react';
-import {
-  Modal,
-  Pressable,
-  StyleSheet,
-  useWindowDimensions,
-  View,
-  type StyleProp,
-  type ViewStyle,
-} from 'react-native';
+import { Modal, Pressable, StyleSheet, useWindowDimensions, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import RawWebView from 'react-native-webview';
 
 import { useAppTheme } from '@/theme';
 
 import { AppText } from './AppText';
-
-interface WebViewProps {
-  source: { uri: string };
-  startInLoadingState?: boolean;
-  style?: StyleProp<ViewStyle>;
-}
-
-/** react-native-webview 在 React 19 下的 props 声明会收窄成 never，按用到的能力收窄 */
-const WebView = RawWebView as unknown as ComponentType<WebViewProps>;
+import { ReviewWebView } from './ReviewWebView';
 
 export interface ReviewSheetProps {
   /** 段评页面地址，null 时关闭 */
@@ -37,6 +19,7 @@ export interface ReviewSheetProps {
  *
  * 从底部滑入的网页面板，替代跳出应用打开浏览器：
  * 阅读时不打断当前页面，关闭后回到原来的阅读位置。
+ * 加载失败时在面板内重试，不直接关掉整个面板。
  */
 export function ReviewSheet({ url, title = '段评', onClose }: ReviewSheetProps) {
   const theme = useAppTheme();
@@ -76,7 +59,7 @@ export function ReviewSheet({ url, title = '段评', onClose }: ReviewSheetProps
             </Pressable>
           </View>
 
-          <WebView style={styles.web} source={{ uri: url }} startInLoadingState />
+          <ReviewWebView key={url} uri={url} style={styles.web} />
         </View>
       </View>
     </Modal>
@@ -102,6 +85,5 @@ const styles = StyleSheet.create({
   },
   web: {
     flex: 1,
-    backgroundColor: '#FFFFFF',
   },
 });

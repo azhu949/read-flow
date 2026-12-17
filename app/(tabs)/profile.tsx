@@ -1,6 +1,7 @@
 import Constants from 'expo-constants';
 import { useRouter } from 'expo-router';
 import {
+  Bookmark,
   BookOpen,
   CircleUserRound,
   Clock,
@@ -292,7 +293,21 @@ export default function ProfileScreen() {
             icon={Clock}
             title="阅读历史"
             subtitle="按最近阅读时间查看各本书的记录"
+            showDivider
             onPress={() => router.push('/reading-history')}
+          />
+          <ListRow
+            icon={Bookmark}
+            title="书签"
+            subtitle="全部书籍的书签、原文摘录与备注"
+            showDivider
+            onPress={() => router.push('/bookmarks')}
+          />
+          <ListRow
+            icon={Highlighter}
+            title="划线"
+            subtitle="全部书籍的划线、样式与备注"
+            onPress={() => router.push('/highlights')}
           />
         </Card>
       </View>

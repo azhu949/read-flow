@@ -1,6 +1,10 @@
+import { bookmarkStyleMigration } from './bookmark-style';
 import { chapterByteSizeMigration } from './data-byte-size';
+import { chapterContentEditMigration } from './chapter-content-edit';
+import { highlightStyleNoteMigration } from './highlight-style-note';
 import { initialSchemaMigration } from './initial-schema';
 import { readingHistoryUniqueMigration } from './reading-history-unique';
+import { readingScrollRatioMigration } from './reading-scroll-ratio';
 import type { Migration } from './types';
 
 /**
@@ -15,6 +19,10 @@ export const MIGRATIONS: readonly Migration[] = [
   initialSchemaMigration,
   chapterByteSizeMigration,
   readingHistoryUniqueMigration,
+  bookmarkStyleMigration,
+  highlightStyleNoteMigration,
+  readingScrollRatioMigration,
+  chapterContentEditMigration,
 ];
 
 export function getLatestSchemaVersion(migrations: readonly Migration[] = MIGRATIONS): number {

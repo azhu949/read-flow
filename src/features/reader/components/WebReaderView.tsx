@@ -18,6 +18,7 @@ import {
 import { StyleSheet, View } from 'react-native';
 import { WebView, type WebViewMessageEvent } from 'react-native-webview';
 
+import type { HighlightColor, HighlightStyle } from '@/domain';
 import type { ChapterBlock } from '@/features/reader/utils/formatChapter';
 import {
   READER_CLICK_ACTION_DEFAULT,
@@ -39,6 +40,16 @@ import { buildBlocksHtml, measureBlocksTextLength } from '../web/buildBlocksHtml
 import { READER_DOCUMENT } from '../web/readerDocument';
 
 export type WebPageTurnMode = 'slide' | 'cover' | 'simulation' | 'scroll';
+
+/** 正文里可点击的评论气泡类型：段评或本章说 */
+export type ReaderReviewKind = 'para' | 'chapter';
+
+/** 正文图片点击信息；data URL 不跨 WebView 桥传递，改由 block 下标在 RN 侧回查 */
+export interface ReaderImageInfo {
+  src: string;
+  alt: string;
+  block: number;
+}
 
 export interface ReaderLayoutInfo {
   total: number;
@@ -84,7 +95,8 @@ export interface ReaderSearchInfo {
   items: ReaderSearchMatch[];
 }
 
-export type ReaderHighlightColor = 'yellow' | 'green' | 'blue';
+export type ReaderHighlightColor = HighlightColor;
+export type ReaderHighlightStyle = HighlightStyle;
 
 /** 交给 Web 绘制的一条划线，字符区间左闭右开；text 用于校验锚点 */
 export interface ReaderHighlightMark {
@@ -92,6 +104,7 @@ export interface ReaderHighlightMark {
   start: number;
   end: number;
   color: ReaderHighlightColor;
+  style: ReaderHighlightStyle;
   text: string;
 }
 
@@ -237,7 +250,8 @@ interface WebReaderViewProps {
   /** 滚动模式下用户主动翻屏成功（非边界），携带翻屏后的视口顶部段落 */
   onUserTurn?: (info: WebUserTurnInfo) => void;
   onToggleChrome: () => void;
-  onOpenReview: (url: string) => void;
+  onOpenReview: (url: string, kind: ReaderReviewKind) => void;
+  onOpenImage?: (info: ReaderImageInfo) => void;
   /** 点击区域配置为非翻页/菜单动作时的回调 */
   onTapAction?: (action: ReaderClickAction) => void;
   onReady?: () => void;
@@ -289,6 +303,7 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
     onUserTurn,
     onToggleChrome,
     onOpenReview,
+    onOpenImage,
     onTapAction,
     onReady,
     tagMarks = [],
@@ -654,6 +669,7 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
           start: item.start,
           end: item.end,
           color: item.color,
+          style: item.style,
           text: item.text,
         }));
         sendHighlights();
@@ -893,12 +909,23 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
       }
 
       if (type === 'review' && typeof payload.url === 'string') {
-        onOpenReview(payload.url);
+        const kind: ReaderReviewKind = payload.kind === 'chapter' ? 'chapter' : 'para';
+        onOpenReview(payload.url, kind);
+        return;
+      }
+
+      if (type === 'image') {
+        onOpenImage?.({
+          src: typeof payload.src === 'string' ? payload.src : '',
+          alt: typeof payload.alt === 'string' ? payload.alt : '',
+          block: typeof payload.block === 'number' ? payload.block : -1,
+        });
       }
     },
     [
       onBoundary,
       onLayoutInfo,
+      onOpenImage,
       onOpenReview,
       onReady,
       onScrollInfo,

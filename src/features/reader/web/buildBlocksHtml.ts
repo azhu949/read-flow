@@ -35,7 +35,7 @@ function renderBubble(bubble: ChapterBubble): string {
   // 本章说是书源标记为 FULL 的横幅，独占整行；段评跟在段落末尾
   const className = bubble.kind === 'chapter' ? 'bubble bubble-full' : 'bubble';
 
-  return `<span class="${className}" data-url="${escapeAttribute(bubble.url)}">${inner}</span>`;
+  return `<span class="${className}" data-url="${escapeAttribute(bubble.url)}" data-kind="${bubble.kind}">${inner}</span>`;
 }
 
 export function buildBlocksHtml(title: string, blocks: readonly ChapterBlock[]): string {
@@ -66,7 +66,7 @@ export function buildBlocksHtml(title: string, blocks: readonly ChapterBlock[]):
       parts.push(
         `<figure class="block-image" data-block-index="${index}"><img src="${escapeAttribute(
           block.imageSrc,
-        )}" alt="${escapeAttribute(block.imageAlt ?? '')}"></figure>`,
+        )}" alt="${escapeAttribute(block.imageAlt ?? '')}" referrerpolicy="no-referrer" draggable="false"></figure>`,
       );
       return;
     }

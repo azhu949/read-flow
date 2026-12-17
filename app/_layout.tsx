@@ -161,6 +161,8 @@ function RootNavigator() {
         <Stack.Screen name="webdav" />
         <Stack.Screen name="network" />
         <Stack.Screen name="bookshelf-settings" />
+        <Stack.Screen name="bookmarks" />
+        <Stack.Screen name="highlights" />
       </Stack>
     </NavigationThemeProvider>
   );

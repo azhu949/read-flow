@@ -2,16 +2,20 @@
  * SQLite 行（snake_case）与领域模型（camelCase）之间的映射。
  */
 
-import type {
-  Book,
-  BookGroup,
-  Bookmark,
-  BookSource,
-  BookSourceGroup,
-  BookWithProgress,
-  ChapterHighlight,
-  ReadingProgress,
-  SourceDebugLog,
+import {
+  normalizeBookmarkStyle,
+  normalizeHighlightColor,
+  normalizeHighlightStyle,
+  normalizeScrollRatio,
+  type Book,
+  type BookGroup,
+  type Bookmark,
+  type BookSource,
+  type BookSourceGroup,
+  type BookWithProgress,
+  type ChapterHighlight,
+  type ReadingProgress,
+  type SourceDebugLog,
 } from '@/domain';
 import type { SqlParams } from '../sqlite';
 import type { BookSourceOption } from './types';
@@ -76,6 +80,7 @@ export interface ReadingProgressRow {
   paragraph_index: number;
   character_offset: number;
   percent: number;
+  scroll_ratio: number | null;
   updated_at: number;
 }
 
@@ -218,6 +223,7 @@ export function mapReadingProgressRow(row: ReadingProgressRow): ReadingProgress 
     paragraphIndex: row.paragraph_index,
     characterOffset: row.character_offset,
     percent: row.percent,
+    scrollRatio: normalizeScrollRatio(row.scroll_ratio),
     updatedAt: row.updated_at,
   };
 }
@@ -230,6 +236,7 @@ export function mapReadingProgressToParams(progress: ReadingProgress): SqlParams
     progress.paragraphIndex,
     progress.characterOffset,
     progress.percent,
+    progress.scrollRatio,
     progress.updatedAt,
   ];
 }
@@ -243,6 +250,7 @@ export interface BookmarkRow {
   character_offset: number;
   excerpt: string | null;
   note: string | null;
+  style: string | null;
   created_at: number;
 }
 
@@ -256,6 +264,7 @@ export function mapBookmarkRow(row: BookmarkRow): Bookmark {
     characterOffset: row.character_offset,
     excerpt: row.excerpt,
     note: row.note,
+    style: normalizeBookmarkStyle(row.style),
     createdAt: row.created_at,
   };
 }
@@ -270,6 +279,7 @@ export function mapBookmarkToParams(bookmark: Bookmark): SqlParams {
     bookmark.characterOffset,
     bookmark.excerpt,
     bookmark.note,
+    bookmark.style,
     bookmark.createdAt,
   ];
 }
@@ -284,6 +294,8 @@ export interface ChapterHighlightRow {
   end_offset: number;
   text: string;
   color: string;
+  style: string | null;
+  note: string | null;
   created_at: number;
   updated_at: number;
 }
@@ -298,7 +310,9 @@ export function mapChapterHighlightRow(row: ChapterHighlightRow): ChapterHighlig
     startOffset: row.start_offset,
     endOffset: row.end_offset,
     text: row.text,
-    color: row.color as ChapterHighlight['color'],
+    color: normalizeHighlightColor(row.color),
+    style: normalizeHighlightStyle(row.style),
+    note: row.note,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -315,6 +329,8 @@ export function mapChapterHighlightToParams(highlight: ChapterHighlight): SqlPar
     highlight.endOffset,
     highlight.text,
     highlight.color,
+    highlight.style,
+    highlight.note,
     highlight.createdAt,
     highlight.updatedAt,
   ];

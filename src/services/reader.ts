@@ -1,5 +1,11 @@
 import { createRepositories, getDatabase, type Repositories } from '@/database';
-import type { Book, Bookmark, Chapter, ReadingProgress } from '@/domain';
+import {
+  normalizeScrollRatio,
+  type Book,
+  type Bookmark,
+  type Chapter,
+  type ReadingProgress,
+} from '@/domain';
 import { fetchOnlineChapter } from '@/services/onlineBook';
 import { resolveRssChapterBody } from '@/services/rss';
 import { findRssSourceByUrl } from '@/services/rssSources';
@@ -53,6 +59,8 @@ export interface ReaderSession extends BookDetailData {
   initialChapterIndex: number;
   /** 分页模式下打开时定位到的页码 */
   initialParagraphIndex: number;
+  /** 滚动模式下打开时定位到的滚动比例 */
+  initialScrollRatio: number;
 }
 
 /** 阅读器启动数据：在书籍详情基础上补齐合法的起始章节 */
@@ -65,6 +73,7 @@ export async function loadReaderSession(bookId: string): Promise<ReaderSession> 
     ...detail,
     initialChapterIndex: Math.min(Math.max(savedIndex, 0), lastIndex),
     initialParagraphIndex: detail.progress?.paragraphIndex ?? 0,
+    initialScrollRatio: detail.progress?.scrollRatio ?? 0,
   };
 }
 
@@ -78,11 +87,13 @@ export interface LoadChapterInput {
 
 export async function loadChapterContent(input: LoadChapterInput): Promise<string | null> {
   try {
-    const cached = await withRepositories((repositories) =>
-      repositories.chapters.getContent(input.chapter.id),
+    const record = await withRepositories((repositories) =>
+      repositories.chapters.getContentState(input.chapter.id),
     );
+    const cached = record?.content ?? null;
 
-    if (cached !== null && !input.forceRefresh) {
+    // 手动编辑过的章节即使强制刷新也保留手改内容，需要先恢复原文
+    if (cached !== null && (!input.forceRefresh || record?.editedByUser)) {
       return cached;
     }
 
@@ -135,6 +146,8 @@ export interface SaveProgressInput {
   totalChapters: number;
   /** 分页模式下的页码，滚动模式为 0 */
   paragraphIndex?: number;
+  /** 滚动模式下的滚动比例 0-1，分页模式传 0 */
+  scrollRatio?: number;
   /** 当前章节标题，写入阅读历史 */
   chapterTitle?: string | null;
   /** 本次新增的前台阅读秒数，累加到阅读历史时长 */
@@ -178,6 +191,7 @@ async function saveReadingProgressInternal(input: SaveProgressInput): Promise<vo
   const now = Date.now();
   const percent =
     input.totalChapters > 0 ? Math.min(1, (input.chapterIndex + 1) / input.totalChapters) : 0;
+  const scrollRatio = normalizeScrollRatio(input.scrollRatio);
 
   try {
     const db = await getDatabase();
@@ -194,6 +208,7 @@ async function saveReadingProgressInternal(input: SaveProgressInput): Promise<vo
             paragraphIndex: input.paragraphIndex ?? 0,
             characterOffset: 0,
             percent,
+            scrollRatio,
             updatedAt: now,
           });
 

@@ -323,19 +323,37 @@ export default function BackupScreen() {
     try {
       const backup = await createBackupFile();
       const available = await Sharing.isAvailableAsync();
+      const warningText = backup.warnings.join('\n');
+      const share = async () => {
+        try {
+          if (!available) {
+            Alert.alert(
+              '备份已生成',
+              `已保存为 ${backup.fileName}。当前设备不支持系统分享，可通过文件应用从应用文档目录取出。${
+                warningText ? `\n\n${warningText}` : ''
+              }`,
+            );
+            return;
+          }
 
-      if (!available) {
-        Alert.alert(
-          '备份已生成',
-          `已保存为 ${backup.fileName}。当前设备不支持系统分享，可通过文件应用从应用文档目录取出。`,
-        );
+          await Sharing.shareAsync(backup.uri, {
+            mimeType: 'application/zip',
+            dialogTitle: '备份文件',
+          });
+        } catch (error) {
+          Alert.alert('备份失败', getErrorMessage(error));
+        }
+      };
+
+      if (backup.warnings.length > 0) {
+        Alert.alert('部分内容未写入备份', `${warningText}\n\n备份已生成，是否继续分享？`, [
+          { text: '取消', style: 'cancel' },
+          { text: '继续分享', onPress: () => void share() },
+        ]);
         return;
       }
 
-      await Sharing.shareAsync(backup.uri, {
-        mimeType: 'application/zip',
-        dialogTitle: '备份文件',
-      });
+      await share();
     } catch (error) {
       Alert.alert('备份失败', getErrorMessage(error));
     } finally {
@@ -574,7 +592,10 @@ export default function BackupScreen() {
       const backup = await createBackupFile();
 
       await uploadBackupToWebDav(backup);
-      Alert.alert('上传完成', `${backup.fileName} 已保存到 WebDAV。`);
+      Alert.alert(
+        '上传完成',
+        [`${backup.fileName} 已保存到 WebDAV。`, ...backup.warnings].join('\n'),
+      );
     } catch (error) {
       Alert.alert('上传失败', getErrorMessage(error));
     } finally {

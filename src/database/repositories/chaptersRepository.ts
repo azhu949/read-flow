@@ -1,6 +1,11 @@
 import type { Chapter } from '@/domain';
 import type { SqlDatabase } from '../sqlite';
-import type { ChapterInput, ChapterCatalogMeta, ChapterRepository } from './types';
+import type {
+  ChapterCatalogMeta,
+  ChapterContentState,
+  ChapterInput,
+  ChapterRepository,
+} from './types';
 
 interface ChapterRow {
   id: string;
@@ -13,6 +18,10 @@ interface ChapterRow {
   is_cached: number;
   created_at: number;
   updated_at: number;
+}
+
+function normalizeChapterTitle(title: string): string {
+  return title.replace(/\s+/g, ' ').trim();
 }
 
 function mapChapterRow(row: ChapterRow): Chapter {
@@ -107,11 +116,40 @@ export function createChapterRepository(db: SqlDatabase): ChapterRepository {
       return row?.content ?? null;
     },
 
+    async getContentState(chapterId: string): Promise<ChapterContentState | null> {
+      const row = await db.getFirstAsync<{ content: string; edited_by_user: number }>(
+        'SELECT content, edited_by_user FROM chapter_contents WHERE chapter_id = ? LIMIT 1',
+        [chapterId],
+      );
+
+      if (!row) {
+        return null;
+      }
+
+      return { content: row.content, editedByUser: row.edited_by_user === 1 };
+    },
+
     async replaceChapters(bookId: string, chapters: readonly ChapterInput[]): Promise<number> {
       const now = Date.now();
       let inserted = 0;
 
       await db.withTransactionAsync(async () => {
+        // 先暂存手改正文：章节 id 按序号生成，重建后仅在序号、标题与地址都一致时回填，避免错绑到新章
+        const preservedEdited = await db.getAllAsync<{
+          id: string;
+          title: string;
+          url: string | null;
+          content: string;
+          cached_at: number;
+        }>(
+          `SELECT c.id, c.title, c.url, cc.content, cc.cached_at
+             FROM chapter_contents cc
+             JOIN chapters c ON c.id = cc.chapter_id
+            WHERE c.book_id = ? AND cc.edited_by_user = 1`,
+          [bookId],
+        );
+        const preservedById = new Map(preservedEdited.map((row) => [row.id, row]));
+
         // 显式清理正文缓存，避免依赖连接级外键开关
         await db.runAsync(
           'DELETE FROM chapter_contents WHERE chapter_id IN (SELECT id FROM chapters WHERE book_id = ?)',
@@ -126,6 +164,13 @@ export function createChapterRepository(db: SqlDatabase): ChapterRepository {
             continue;
           }
 
+          const id = `${bookId}-c${index + 1}`;
+          const preserved = preservedById.get(id);
+          const sameChapter =
+            preserved !== undefined &&
+            normalizeChapterTitle(preserved.title) === normalizeChapterTitle(chapter.title) &&
+            (preserved.url ?? null) === (chapter.url ?? null);
+
           await insertChapter(db, {
             bookId,
             index,
@@ -136,6 +181,20 @@ export function createChapterRepository(db: SqlDatabase): ChapterRepository {
             content: chapter.content,
             now,
           });
+
+          if (sameChapter && preserved) {
+            await db.runAsync(
+              `INSERT INTO chapter_contents (chapter_id, content, byte_size, cached_at, edited_by_user)
+               VALUES (?, ?, LENGTH(CAST(? AS BLOB)), ?, 1)
+               ON CONFLICT(chapter_id) DO UPDATE SET
+                 content = excluded.content,
+                 byte_size = excluded.byte_size,
+                 cached_at = excluded.cached_at,
+                 edited_by_user = 1`,
+              [id, preserved.content, preserved.content, preserved.cached_at],
+            );
+            await db.runAsync('UPDATE chapters SET is_cached = 1 WHERE id = ?', [id]);
+          }
 
           inserted += 1;
         }
@@ -229,7 +288,8 @@ export function createChapterRepository(db: SqlDatabase): ChapterRepository {
       await db.withTransactionAsync(async () => {
         const row = await db.getFirstAsync<{ count: number }>(
           `SELECT COUNT(*) AS count FROM chapter_contents
-           WHERE chapter_id IN (SELECT id FROM chapters WHERE book_id = ?)`,
+           WHERE edited_by_user = 0
+             AND chapter_id IN (SELECT id FROM chapters WHERE book_id = ?)`,
           [bookId],
         );
 
@@ -237,28 +297,56 @@ export function createChapterRepository(db: SqlDatabase): ChapterRepository {
 
         await db.runAsync(
           `DELETE FROM chapter_contents
-           WHERE chapter_id IN (SELECT id FROM chapters WHERE book_id = ?)`,
+           WHERE edited_by_user = 0
+             AND chapter_id IN (SELECT id FROM chapters WHERE book_id = ?)`,
           [bookId],
         );
-        await db.runAsync('UPDATE chapters SET is_cached = 0 WHERE book_id = ?', [bookId]);
+        await db.runAsync(
+          `UPDATE chapters
+              SET is_cached = CASE WHEN EXISTS (
+                    SELECT 1 FROM chapter_contents cc WHERE cc.chapter_id = chapters.id
+                  ) THEN 1 ELSE 0 END
+            WHERE book_id = ?`,
+          [bookId],
+        );
       });
 
       return removed;
     },
 
-    async saveContent(chapterId: string, content: string): Promise<void> {
+    async countEditedContents(bookId: string): Promise<number> {
+      const row = await db.getFirstAsync<{ count: number }>(
+        `SELECT COUNT(*) AS count FROM chapter_contents
+         WHERE edited_by_user = 1
+           AND chapter_id IN (SELECT id FROM chapters WHERE book_id = ?)`,
+        [bookId],
+      );
+
+      return row?.count ?? 0;
+    },
+
+    async saveContent(
+      chapterId: string,
+      content: string,
+      options?: { editedByUser?: boolean; overwriteEdited?: boolean },
+    ): Promise<void> {
       const now = Date.now();
+      const editedByUser = options?.editedByUser === true ? 1 : 0;
+      // 手改正文优先：非用户编辑写入默认不覆盖已手改行，「恢复原文」等场景显式放行
+      const allowOverwrite = editedByUser === 1 || options?.overwriteEdited === true ? 1 : 0;
 
       await db.withTransactionAsync(async () => {
         // byte_size 按 UTF-8 字节数记录，供存储统计直接累加而不用读正文
         await db.runAsync(
-          `INSERT INTO chapter_contents (chapter_id, content, byte_size, cached_at)
-           VALUES (?, ?, LENGTH(CAST(? AS BLOB)), ?)
+          `INSERT INTO chapter_contents (chapter_id, content, byte_size, cached_at, edited_by_user)
+           VALUES (?, ?, LENGTH(CAST(? AS BLOB)), ?, ?)
            ON CONFLICT(chapter_id) DO UPDATE SET
              content = excluded.content,
              byte_size = excluded.byte_size,
-             cached_at = excluded.cached_at`,
-          [chapterId, content, content, now],
+             cached_at = excluded.cached_at,
+             edited_by_user = excluded.edited_by_user
+           WHERE ? = 1 OR chapter_contents.edited_by_user = 0`,
+          [chapterId, content, content, now, editedByUser, allowOverwrite],
         );
 
         await db.runAsync('UPDATE chapters SET is_cached = 1, updated_at = ? WHERE id = ?', [

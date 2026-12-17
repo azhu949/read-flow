@@ -152,7 +152,7 @@ export default function StorageScreen() {
 
     Alert.alert(
       '清理正文缓存',
-      `将删除 ${chapters} 章在线书的已缓存正文（约 ${formatFileSize(bytes)}），下次阅读时重新下载。导入的 TXT / EPUB 正文属于用户数据，RSS 文章正文在订阅源轮换后可能已无法重新获取，两者都不会被删除。\n\n书架、目录、阅读进度、书签与划线不受影响；当前打开的阅读页可能仍保留内存中的正文，重新进入后生效。`,
+      `将删除 ${chapters} 章在线书的已缓存正文（约 ${formatFileSize(bytes)}），下次阅读时重新下载；手动编辑过的章节会保留。导入的 TXT / EPUB 正文属于用户数据，RSS 文章正文在订阅源轮换后可能已无法重新获取，两者都不会被删除。\n\n书架、目录、阅读进度、书签与划线不受影响；当前打开的阅读页可能仍保留内存中的正文，重新进入后生效。`,
       [
         { text: '取消', style: 'cancel' },
         {
@@ -312,7 +312,7 @@ export default function StorageScreen() {
 
     Alert.alert(
       '一键清理',
-      `将清理正文缓存（${overview.chapterCache.chapters} 章，仅在线书）、TTS 音频与网页缓存，并删除最新一份之外的本地备份。导入的 TXT / EPUB 正文（${overview.chapterCache.localChapters} 章，约 ${formatFileSize(overview.chapterCache.localBytes)}）与 RSS 文章正文不会被删除。\n\n书架、书源、目录、阅读进度、书签与划线不受影响；导入的书籍与字体需要到各自页面删除。`,
+      `将清理正文缓存（${overview.chapterCache.chapters} 章，仅在线书，手动编辑过的章节会保留）、TTS 音频与网页缓存，并删除最新一份之外的本地备份。导入的 TXT / EPUB 正文（${overview.chapterCache.localChapters} 章，约 ${formatFileSize(overview.chapterCache.localBytes)}）与 RSS 文章正文不会被删除。\n\n书架、书源、目录、阅读进度、书签与划线不受影响；导入的书籍与字体需要到各自页面删除。`,
       [
         { text: '取消', style: 'cancel' },
         {

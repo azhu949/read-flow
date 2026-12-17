@@ -21,14 +21,15 @@ export function createReadingProgressRepository(db: SqlDatabase): ReadingProgres
     async save(progress: ReadingProgress): Promise<void> {
       await db.runAsync(
         `INSERT INTO reading_progress (
-          book_id, chapter_id, chapter_index, paragraph_index, character_offset, percent, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+          book_id, chapter_id, chapter_index, paragraph_index, character_offset, percent, scroll_ratio, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(book_id) DO UPDATE SET
           chapter_id = excluded.chapter_id,
           chapter_index = excluded.chapter_index,
           paragraph_index = excluded.paragraph_index,
           character_offset = excluded.character_offset,
           percent = excluded.percent,
+          scroll_ratio = excluded.scroll_ratio,
           updated_at = excluded.updated_at`,
         mapReadingProgressToParams(progress),
       );

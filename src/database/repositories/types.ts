@@ -157,12 +157,29 @@ export interface ReadingHistoryRepository {
   clear(): Promise<void>;
 }
 
+/** 跨书书签列表的一行：书签本身 + 书籍与章节信息 */
+export interface BookmarkWithBook extends Bookmark {
+  bookTitle: string;
+  bookAuthor: string | null;
+  bookCoverUrl: string | null;
+  chapterTitle: string | null;
+}
+
 export interface BookmarkRepository {
   /** 按章节顺序返回一本书的全部书签 */
   listByBook(bookId: string): Promise<Bookmark[]>;
+  /** 返回全部书籍的书签，按创建时间倒序 */
+  listAll(): Promise<BookmarkWithBook[]>;
   save(bookmark: Bookmark): Promise<void>;
   remove(id: string): Promise<void>;
   countByBook(bookId: string): Promise<number>;
+}
+
+export interface ChapterHighlightWithBook extends ChapterHighlight {
+  bookTitle: string;
+  bookAuthor: string | null;
+  bookCoverUrl: string | null;
+  chapterTitle: string | null;
 }
 
 export interface ChapterHighlightRepository {
@@ -170,6 +187,8 @@ export interface ChapterHighlightRepository {
   listByChapter(chapterId: string): Promise<ChapterHighlight[]>;
   /** 返回一本书的全部划线，按章节顺序排列 */
   listByBook(bookId: string): Promise<ChapterHighlight[]>;
+  /** 返回全部书籍的划线，按创建时间倒序 */
+  listAll(): Promise<ChapterHighlightWithBook[]>;
   save(highlight: ChapterHighlight): Promise<void>;
   remove(id: string): Promise<void>;
 }
@@ -209,21 +228,35 @@ export interface ChapterCatalogMeta {
   chapterUpdatedAt: string | null;
 }
 
+export interface ChapterContentState {
+  content: string;
+  /** 是否由读者手动编辑，刷新章节时不覆盖 */
+  editedByUser: boolean;
+}
+
 export interface ChapterRepository {
   listByBook(bookId: string): Promise<Chapter[]>;
   countByBook(bookId: string): Promise<number>;
   /** 读取章节正文缓存，未缓存时返回 null */
   getContent(chapterId: string): Promise<string | null>;
-  /** 整体替换一本书的章节与正文缓存，返回写入的章节数 */
+  /** 读取章节正文缓存及手动编辑标记，未缓存时返回 null */
+  getContentState(chapterId: string): Promise<ChapterContentState | null>;
+  /** 整体替换一本书的章节与正文缓存，返回写入的章节数；标题与地址一致时保留手改正文 */
   replaceChapters(bookId: string, chapters: readonly ChapterInput[]): Promise<number>;
   /** 在现有目录末尾追加章节（保留已有正文缓存），返回新增章节数 */
   appendChapters(bookId: string, chapters: readonly ChapterInput[]): Promise<number>;
   /** 按章节地址回填分卷与更新时间，返回更新的章节数 */
   updateCatalogMeta(bookId: string, metas: readonly ChapterCatalogMeta[]): Promise<number>;
-  /** 清除一本书的全部正文缓存，返回清除的章节数 */
+  /** 清除一本书的正文缓存（保留手动编辑的章节），返回清除的章节数 */
   clearContents(bookId: string): Promise<number>;
-  /** 写入单章正文并标记已缓存，用于在线阅读按需加载 */
-  saveContent(chapterId: string, content: string): Promise<void>;
+  /** 统计一本书中手动编辑过的正文条数 */
+  countEditedContents(bookId: string): Promise<number>;
+  /** 写入单章正文并标记已缓存；非用户编辑写入默认不覆盖已手改正文 */
+  saveContent(
+    chapterId: string,
+    content: string,
+    options?: { editedByUser?: boolean; overwriteEdited?: boolean },
+  ): Promise<void>;
 }
 
 export interface SourceDebugLogRepository {

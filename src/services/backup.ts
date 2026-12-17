@@ -13,7 +13,15 @@ import {
   type Repositories,
   type SqlDatabase,
 } from '@/database';
-import type { Book, Bookmark, ChapterHighlight, ReadingProgress } from '@/domain';
+import {
+  normalizeHighlightColor,
+  normalizeHighlightStyle,
+  normalizeScrollRatio,
+  type Book,
+  type Bookmark,
+  type ChapterHighlight,
+  type ReadingProgress,
+} from '@/domain';
 import {
   LEGADO_FILE_NAMES,
   LEGACY_HIGHLIGHT_TAG_RULE_FILE_NAME,
@@ -43,6 +51,7 @@ import {
   type LegacyBookmarkItem,
   type LegacyReadRecordItem,
   type ReadflowBackupBook,
+  type ReadflowBackupEditedChapter,
 } from '@/features/backup/legado';
 import { buildLegadoExport, importLegadoSources } from '@/services/bookSources';
 import { parseLegadoSources } from '@/features/sources/legado/importer';
@@ -85,6 +94,9 @@ const MAX_ZIP_ENTRIES = 64;
 const MAX_JSON_FILE_BYTES = 32 * 1024 * 1024;
 const MAX_JSON_TOTAL_BYTES = 64 * 1024 * 1024;
 const MAX_JSON_TEXT_CHARS = 32 * 1024 * 1024;
+/** 手改章节正文导出上限：条数与累计字节（按 JSON 转义后估算），超出部分跳过并提示 */
+const MAX_EXPORTED_EDITED_CHAPTERS = 500;
+const MAX_EXPORTED_EDITED_CHAPTER_BYTES = 8 * 1024 * 1024;
 const ALLOWED_JSON_FILE_NAMES = new Set(
   [...Object.values(LEGADO_FILE_NAMES), LEGACY_HIGHLIGHT_TAG_RULE_FILE_NAME].map((name) =>
     name.toLowerCase(),
@@ -122,6 +134,7 @@ export interface BackupFileResult {
   size: number;
   createdAt: number;
   summary: BackupSummary;
+  warnings: string[];
 }
 
 export interface LocalBackupFile {
@@ -182,6 +195,7 @@ interface ChapterContentRow {
   content: string;
   byte_size: number | null;
   cached_at: number;
+  edited_by_user: number;
 }
 
 function emptyRestoreResult(): RestoreResult {
@@ -337,6 +351,7 @@ export async function buildBackupArchive(): Promise<{
   bytes: Uint8Array;
   summary: BackupSummary;
   createdAt: number;
+  warnings: string[];
 }> {
   const db = await getDatabase();
   const repositories = createRepositories(db);
@@ -365,6 +380,19 @@ export async function buildBackupArchive(): Promise<{
        FROM chapters c
        JOIN bookmarks b
          ON b.book_id = c.book_id AND b.chapter_index = c.chapter_index`,
+  );
+  const editedChapterRows = await db.getAllAsync<{
+    book_id: string;
+    chapter_index: number;
+    title: string;
+    content: string;
+    cached_at: number;
+  }>(
+    `SELECT c.book_id, c.chapter_index, c.title, cc.content, cc.cached_at
+       FROM chapter_contents cc
+       JOIN chapters c ON c.id = cc.chapter_id
+      WHERE cc.edited_by_user = 1
+      ORDER BY c.book_id ASC, c.chapter_index ASC`,
   );
 
   let replaceRules: Awaited<ReturnType<typeof loadReplaceRules>> = [];
@@ -433,6 +461,43 @@ export async function buildBackupArchive(): Promise<{
   });
 
   const bookById = new Map(books.map((book) => [book.id, book]));
+  const editedChapters: ReadflowBackupEditedChapter[] = [];
+  const warnings: string[] = [];
+  let skippedEditedChapters = 0;
+  let editedChapterBytes = 0;
+
+  for (const row of editedChapterRows) {
+    const book = bookById.get(row.book_id);
+
+    if (!book || book.format !== 'online') {
+      continue;
+    }
+
+    const contentBytes = strToU8(JSON.stringify(row.content)).byteLength;
+
+    if (
+      editedChapters.length >= MAX_EXPORTED_EDITED_CHAPTERS ||
+      editedChapterBytes + contentBytes > MAX_EXPORTED_EDITED_CHAPTER_BYTES
+    ) {
+      skippedEditedChapters += 1;
+      continue;
+    }
+
+    editedChapterBytes += contentBytes;
+    editedChapters.push({
+      bookUrl: legadoBookUrl(book),
+      chapterIndex: row.chapter_index,
+      chapterTitle: row.title,
+      content: row.content,
+      cachedAt: row.cached_at,
+    });
+  }
+
+  if (skippedEditedChapters > 0) {
+    warnings.push(
+      `有 ${skippedEditedChapters} 章手动编辑的正文超出备份上限，未写入本次备份；这些章节在换机恢复时不会自动还原`,
+    );
+  }
   const sourceById = new Map(sources.map((source) => [source.id, source]));
   const groupById = new Map(groups.map((group) => [group.id, group]));
   const progressByBook = new Map<string, ReadingProgress>(
@@ -525,6 +590,7 @@ export async function buildBackupArchive(): Promise<{
     status: book.status,
     favorite: book.isFavorite,
     paragraphIndex: progressByBook.get(book.id)?.paragraphIndex ?? null,
+    scrollRatio: progressByBook.get(book.id)?.scrollRatio ?? null,
     createdAt: book.createdAt,
   }));
   const rssUrlById = new Map(rssSources.map((source) => [source.id, source.sourceUrl]));
@@ -550,6 +616,7 @@ export async function buildBackupArchive(): Promise<{
       readflowBooks,
       highlightItems,
       createdAt,
+      editedChapters,
     ),
   };
 
@@ -600,14 +667,14 @@ export async function buildBackupArchive(): Promise<{
     throw new AppError('VALIDATION_FAILED', '备份文件过大');
   }
 
-  return { bytes, summary, createdAt };
+  return { bytes, summary, createdAt, warnings };
 }
 
 /** 生成备份并写入应用文档目录的 backups/，返回可分享的文件地址 */
 export async function createBackupFile(
   options: { preserveUri?: string } = {},
 ): Promise<BackupFileResult> {
-  const { bytes, summary, createdAt } = await buildBackupArchive();
+  const { bytes, summary, createdAt, warnings } = await buildBackupArchive();
   const directory = new Directory(Paths.document, BACKUP_DIRECTORY);
   directory.create({ idempotent: true, intermediates: true });
 
@@ -619,7 +686,7 @@ export async function createBackupFile(
 
   await pruneLocalBackups(options.preserveUri);
 
-  return { uri: file.uri, fileName, size: bytes.byteLength, createdAt, summary };
+  return { uri: file.uri, fileName, size: bytes.byteLength, createdAt, summary, warnings };
 }
 
 /** 备份文件名是否属于本应用生成的备份包 */
@@ -936,6 +1003,10 @@ function normalizeBookStatus(value: string | null | undefined): Book['status'] {
   }
 }
 
+function normalizeChapterTitle(title: string): string {
+  return title.replace(/\s+/g, ' ').trim();
+}
+
 async function restoreShelf(
   db: SqlDatabase,
   repositories: Repositories,
@@ -1075,6 +1146,20 @@ async function restoreShelf(
   const preservedRssBookIds = existingBooks
     .filter((book) => book.format === 'rss' && matchedRssBookIds.has(book.id))
     .map((book) => book.id);
+  // 匹配到的在线书沿用原 id 重建，先暂存其手改正文，避免恢复备份时把手改内容直接删除
+  const matchedOnlineBookIds = new Set<string>();
+
+  items.forEach((item, index) => {
+    const match = itemMatches[index];
+
+    if (!item.isLocal && match.format === 'online' && match.existingId) {
+      matchedOnlineBookIds.add(match.existingId);
+    }
+  });
+
+  const preservedOnlineBookIds = existingBooks
+    .filter((book) => book.format === 'online' && matchedOnlineBookIds.has(book.id))
+    .map((book) => book.id);
 
   // 备份里没有可恢复的非本地书时不能执行删除，否则会把现有在线书与 RSS 书清空
   if (!items.some((item) => !item.isLocal)) {
@@ -1090,6 +1175,7 @@ async function restoreShelf(
   let updated = 0;
   let localSkipped = 0;
   let unresolvedGroups = 0;
+  let droppedOnlineEditedCount = 0;
   const hasGroupMapping = groupNamesById.size > 0 && groupIdByName.size > 0;
 
   // 覆盖在线书与 RSS 书；本地导入的书保留文件与书架条目。
@@ -1116,6 +1202,45 @@ async function restoreShelf(
             preservedRssBookIds,
           )
         : [];
+    const preservedOnlinePlaceholders = preservedOnlineBookIds.map(() => '?').join(', ');
+    const preservedOnlineChapters =
+      preservedOnlineBookIds.length > 0
+        ? await db.getAllAsync<ChapterRow>(
+            `SELECT c.* FROM chapters c
+              WHERE c.book_id IN (${preservedOnlinePlaceholders})
+                AND EXISTS (
+                  SELECT 1 FROM chapter_contents cc
+                   WHERE cc.chapter_id = c.id AND cc.edited_by_user = 1
+                )
+              ORDER BY c.book_id ASC, c.chapter_index ASC`,
+            preservedOnlineBookIds,
+          )
+        : [];
+    const preservedOnlineContents =
+      preservedOnlineBookIds.length > 0
+        ? await db.getAllAsync<ChapterContentRow>(
+            `SELECT cc.* FROM chapter_contents cc
+               JOIN chapters c ON c.id = cc.chapter_id
+              WHERE c.book_id IN (${preservedOnlinePlaceholders})
+                AND cc.edited_by_user = 1`,
+            preservedOnlineBookIds,
+          )
+        : [];
+    const droppedOnlineBookIds = existingBooks
+      .filter((book) => book.format === 'online' && !matchedOnlineBookIds.has(book.id))
+      .map((book) => book.id);
+
+    if (droppedOnlineBookIds.length > 0) {
+      const droppedRow = await db.getFirstAsync<{ count: number }>(
+        `SELECT COUNT(*) AS count FROM chapter_contents cc
+           JOIN chapters c ON c.id = cc.chapter_id
+          WHERE cc.edited_by_user = 1
+            AND c.book_id IN (${droppedOnlineBookIds.map(() => '?').join(', ')})`,
+        droppedOnlineBookIds,
+      );
+
+      droppedOnlineEditedCount = droppedRow?.count ?? 0;
+    }
     // 未提供划线数据的备份（例如安卓 Legado 备份）不能清空已有划线；
     // 删书会触发 ON DELETE CASCADE，所以先把要保留的划线暂存，重建书籍后回插。
     const stashedHighlights = replaceHighlights
@@ -1202,12 +1327,14 @@ async function restoreShelf(
       }
 
       const paragraphIndex = meta?.paragraphIndex ?? 0;
+      const scrollRatio = normalizeScrollRatio(meta?.scrollRatio);
 
       if (
         item.totalChapterNum > 0 &&
         (item.durChapterIndex > 0 ||
           item.durChapterPos > 0 ||
           paragraphIndex > 0 ||
+          scrollRatio > 0 ||
           item.durChapterTime > 0)
       ) {
         const chapterIndex = Math.min(item.durChapterIndex, item.totalChapterNum - 1);
@@ -1219,6 +1346,7 @@ async function restoreShelf(
           paragraphIndex,
           characterOffset: item.durChapterPos,
           percent: Math.min(1, (chapterIndex + 1) / item.totalChapterNum),
+          scrollRatio,
           updatedAt: item.durChapterTime || now,
         });
       }
@@ -1247,9 +1375,40 @@ async function restoreShelf(
 
     for (const row of preservedRssContents) {
       await db.runAsync(
-        `INSERT OR IGNORE INTO chapter_contents (chapter_id, content, byte_size, cached_at)
-         VALUES (?, ?, LENGTH(CAST(? AS BLOB)), ?)`,
-        [row.chapter_id, row.content, row.content, row.cached_at],
+        `INSERT OR IGNORE INTO chapter_contents
+           (chapter_id, content, byte_size, cached_at, edited_by_user)
+         VALUES (?, ?, LENGTH(CAST(? AS BLOB)), ?, ?)`,
+        [row.chapter_id, row.content, row.content, row.cached_at, row.edited_by_user ?? 0],
+      );
+    }
+
+    for (const row of preservedOnlineChapters) {
+      await db.runAsync(
+        `INSERT OR IGNORE INTO chapters (
+          id, book_id, chapter_index, title, url, volume, chapter_updated_at,
+          is_cached, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          row.id,
+          row.book_id,
+          row.chapter_index,
+          row.title,
+          row.url,
+          row.volume,
+          row.chapter_updated_at,
+          row.is_cached,
+          row.created_at,
+          row.updated_at,
+        ],
+      );
+    }
+
+    for (const row of preservedOnlineContents) {
+      await db.runAsync(
+        `INSERT OR IGNORE INTO chapter_contents
+           (chapter_id, content, byte_size, cached_at, edited_by_user)
+         VALUES (?, ?, LENGTH(CAST(? AS BLOB)), ?, ?)`,
+        [row.chapter_id, row.content, row.content, row.cached_at, row.edited_by_user ?? 0],
       );
     }
 
@@ -1264,8 +1423,8 @@ async function restoreShelf(
         await db.runAsync(
           `INSERT OR IGNORE INTO chapter_highlights (
             id, book_id, chapter_id, chapter_index, block_index, start_offset, end_offset,
-            text, color, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            text, color, style, note, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           [
             row.id,
             row.book_id,
@@ -1276,6 +1435,8 @@ async function restoreShelf(
             row.end_offset,
             row.text,
             row.color,
+            row.style ?? 'background',
+            row.note,
             row.created_at,
             row.updated_at,
           ],
@@ -1293,6 +1454,12 @@ async function restoreShelf(
       hasGroupMapping
         ? `有 ${unresolvedGroups} 本书无法匹配备份里的分组，已跳过分组赋值`
         : '备份缺少可用的分组信息，已有书籍保留原分组，新书籍暂不分组',
+    );
+  }
+
+  if (droppedOnlineEditedCount > 0) {
+    result.warnings.push(
+      `有 ${droppedOnlineEditedCount} 章手动编辑的正文随未在备份中的在线书一并移除`,
     );
   }
 
@@ -1386,6 +1553,7 @@ async function restoreBookmarks(
           characterOffset: item.chapterPos,
           excerpt: item.bookText || null,
           note: item.content || null,
+          style: item.style,
           createdAt: item.time,
         };
 
@@ -1563,7 +1731,10 @@ async function restoreHighlights(
         continue;
       }
 
-      const color = ['yellow', 'green', 'blue'].includes(item.color) ? item.color : 'yellow';
+      const color = normalizeHighlightColor(item.color);
+      const style = normalizeHighlightStyle(item.style);
+      const note =
+        typeof item.note === 'string' && item.note.trim().length > 0 ? item.note.trim() : null;
 
       await db.runAsync(
         `DELETE FROM chapter_highlights
@@ -1573,8 +1744,8 @@ async function restoreHighlights(
       await db.runAsync(
         `INSERT INTO chapter_highlights (
           id, book_id, chapter_id, chapter_index, block_index, start_offset, end_offset,
-          text, color, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          text, color, style, note, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           createId('highlight'),
           bookId,
@@ -1585,6 +1756,8 @@ async function restoreHighlights(
           item.endOffset,
           item.text,
           color,
+          style,
+          note,
           item.createdAt,
           item.updatedAt,
         ],
@@ -1595,6 +1768,66 @@ async function restoreHighlights(
 
   result.highlights += restored;
   result.skipped += skipped;
+}
+
+/** 恢复备份中保存的在线书手改正文：章节标题一致时才写回，避免错绑 */
+async function restoreEditedChapters(
+  db: SqlDatabase,
+  books: readonly Book[],
+  payload: NonNullable<ReturnType<typeof parseReadflowJson>>,
+  result: RestoreResult,
+): Promise<void> {
+  if (payload.editedChapters.length === 0) {
+    return;
+  }
+
+  const bookByUrl = new Map<string, Book>();
+
+  books.forEach((book) => {
+    bookByUrl.set(legadoBookUrl(book), book);
+  });
+
+  let skipped = 0;
+
+  await db.withTransactionAsync(async () => {
+    for (const item of payload.editedChapters) {
+      const book = bookByUrl.get(item.bookUrl);
+
+      if (!book) {
+        skipped += 1;
+        continue;
+      }
+
+      const chapter = await db.getFirstAsync<{ id: string; title: string }>(
+        'SELECT id, title FROM chapters WHERE book_id = ? AND chapter_index = ?',
+        [book.id, item.chapterIndex],
+      );
+
+      if (
+        !chapter ||
+        normalizeChapterTitle(item.chapterTitle) !== normalizeChapterTitle(chapter.title)
+      ) {
+        skipped += 1;
+        continue;
+      }
+
+      await db.runAsync(
+        `INSERT INTO chapter_contents (chapter_id, content, byte_size, cached_at, edited_by_user)
+         VALUES (?, ?, LENGTH(CAST(? AS BLOB)), ?, 1)
+         ON CONFLICT(chapter_id) DO UPDATE SET
+           content = excluded.content,
+           byte_size = excluded.byte_size,
+           cached_at = excluded.cached_at,
+           edited_by_user = 1`,
+        [chapter.id, item.content, item.content, item.cachedAt],
+      );
+      await db.runAsync('UPDATE chapters SET is_cached = 1 WHERE id = ?', [chapter.id]);
+    }
+  });
+
+  if (skipped > 0) {
+    result.warnings.push(`有 ${skipped} 章手动编辑的正文因章节目录不匹配未恢复`);
+  }
 }
 
 /** 恢复替换规则时会生成新 ID，按顺序映射旧 ID 并重写按书停用映射 */
@@ -2017,6 +2250,12 @@ export async function restoreBackupBytes(bytes: Uint8Array): Promise<RestoreResu
       await restoreHighlights(db, restoredBooks, readflow, replaceHighlights, result);
     } catch (error) {
       result.warnings.push(`划线恢复失败：${getErrorMessage(error)}`);
+    }
+
+    try {
+      await restoreEditedChapters(db, restoredBooks, readflow, result);
+    } catch (error) {
+      result.warnings.push(`手动编辑正文恢复失败：${getErrorMessage(error)}`);
     }
   }
 

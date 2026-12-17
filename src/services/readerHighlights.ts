@@ -1,5 +1,10 @@
-import { createRepositories, getDatabase, type Repositories } from '@/database';
-import type { ChapterHighlight, HighlightColor } from '@/domain';
+import {
+  createRepositories,
+  getDatabase,
+  type ChapterHighlightWithBook,
+  type Repositories,
+} from '@/database';
+import type { ChapterHighlight, HighlightColor, HighlightStyle } from '@/domain';
 import { toAppError } from '@/utils/errors';
 import { createId } from '@/utils/id';
 
@@ -10,9 +15,16 @@ import { createId } from '@/utils/id';
  * 不保存渲染出的 HTML，重新排版或切换字号后仍能恢复。
  */
 
+export type { ChapterHighlightWithBook };
+
 async function withRepositories<T>(task: (repositories: Repositories) => Promise<T>): Promise<T> {
   const db = await getDatabase();
   return task(createRepositories(db));
+}
+
+function normalizeNote(note: string | null | undefined): string | null {
+  const trimmed = note?.trim() ?? '';
+  return trimmed.length > 0 ? trimmed : null;
 }
 
 /** 读取一章的全部划线 */
@@ -35,6 +47,15 @@ export async function loadBookHighlights(bookId: string): Promise<ChapterHighlig
   }
 }
 
+/** 读取全部书籍的划线，按创建时间倒序 */
+export async function loadAllHighlights(): Promise<ChapterHighlightWithBook[]> {
+  try {
+    return await withRepositories((repositories) => repositories.highlights.listAll());
+  } catch (error) {
+    throw toAppError(error, 'DATABASE_QUERY_FAILED', '读取划线失败');
+  }
+}
+
 export interface AddHighlightInput {
   bookId: string;
   chapterId: string;
@@ -44,9 +65,11 @@ export interface AddHighlightInput {
   endOffset: number;
   text: string;
   color?: HighlightColor;
+  style?: HighlightStyle;
+  note?: string | null;
 }
 
-/** 新增一条划线；区间相同且颜色未变时直接返回已有记录 */
+/** 新增一条划线；区间相同且颜色、样式、备注都未变时直接返回已有记录 */
 export async function addHighlight(input: AddHighlightInput): Promise<ChapterHighlight> {
   try {
     return await withRepositories(async (repositories) => {
@@ -59,6 +82,23 @@ export async function addHighlight(input: AddHighlightInput): Promise<ChapterHig
       );
 
       if (found) {
+        const nextColor = input.color ?? found.color;
+        const nextStyle = input.style ?? found.style;
+        const nextNote = input.note === undefined ? found.note : normalizeNote(input.note);
+
+        if (nextColor !== found.color || nextStyle !== found.style || nextNote !== found.note) {
+          const updated: ChapterHighlight = {
+            ...found,
+            color: nextColor,
+            style: nextStyle,
+            note: nextNote,
+            updatedAt: Date.now(),
+          };
+
+          await repositories.highlights.save(updated);
+          return updated;
+        }
+
         return found;
       }
 
@@ -73,6 +113,8 @@ export async function addHighlight(input: AddHighlightInput): Promise<ChapterHig
         endOffset: input.endOffset,
         text: input.text,
         color: input.color ?? 'yellow',
+        style: input.style ?? 'background',
+        note: normalizeNote(input.note),
         createdAt: now,
         updatedAt: now,
       };
@@ -81,6 +123,34 @@ export async function addHighlight(input: AddHighlightInput): Promise<ChapterHig
 
       return highlight;
     });
+  } catch (error) {
+    throw toAppError(error, 'DATABASE_QUERY_FAILED', '保存划线失败');
+  }
+}
+
+export interface UpdateHighlightInput {
+  color: HighlightColor;
+  style: HighlightStyle;
+  note: string | null;
+}
+
+/** 更新划线的颜色、样式与备注，锚点位置保持不变 */
+export async function updateHighlight(
+  highlight: ChapterHighlight,
+  input: UpdateHighlightInput,
+): Promise<ChapterHighlight> {
+  try {
+    const updated: ChapterHighlight = {
+      ...highlight,
+      color: input.color,
+      style: input.style,
+      note: normalizeNote(input.note),
+      updatedAt: Date.now(),
+    };
+
+    await withRepositories((repositories) => repositories.highlights.save(updated));
+
+    return updated;
   } catch (error) {
     throw toAppError(error, 'DATABASE_QUERY_FAILED', '保存划线失败');
   }

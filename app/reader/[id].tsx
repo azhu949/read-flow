@@ -18,6 +18,7 @@ import {
   Highlighter,
   List,
   MoreVertical,
+  Pencil,
   RotateCcw,
   Search,
   Star,
@@ -47,15 +48,27 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { ActionSheet } from '@/components/ui/ActionSheet';
 import { AppText } from '@/components/ui/AppText';
-import { ReviewSheet } from '@/components/ui/ReviewSheet';
 import { SegmentedControl } from '@/components/ui/SegmentedControl';
 import type { Bookmark, ChapterHighlight } from '@/domain';
 import { BookCover } from '@/features/bookshelf/components/BookCover';
 import { coverToneIndex } from '@/features/bookshelf/utils/coverTone';
+import { BookmarkEditPanel } from '@/features/bookmarks/BookmarkEditPanel';
+import { getBookmarkStyleColor } from '@/features/bookmarks/bookmarkStyles';
+import {
+  HighlightEditPanel,
+  type HighlightEditInput,
+} from '@/features/highlights/HighlightEditPanel';
+import {
+  getHighlightColorValue,
+  getHighlightStyleLabel,
+} from '@/features/highlights/highlightStyles';
 import { AutoReadPanel } from '@/features/reader/components/AutoReadPanel';
 import { AutoReadProgressBar } from '@/features/reader/components/AutoReadProgressBar';
+import { ChapterCommentsPanel } from '@/features/reader/components/ChapterCommentsPanel';
+import { ChapterContentEditor } from '@/features/reader/components/ChapterContentEditor';
 import { ChapterProgressBar } from '@/features/reader/components/ChapterProgressBar';
 import { ReaderPageStatus } from '@/features/reader/components/ReaderPageStatus';
+import { ReaderImageViewer } from '@/features/reader/components/ReaderImageViewer';
 import { ReaderSettingsPanel } from '@/features/reader/components/ReaderSettingsPanel';
 import { ReplaceHitsPanel } from '@/features/reader/components/ReplaceHitsPanel';
 import { TtsBar } from '@/features/reader/components/TtsBar';
@@ -63,6 +76,7 @@ import { TtsPanel } from '@/features/reader/components/TtsPanel';
 import {
   WebReaderView,
   type ReaderLayoutInfo,
+  type ReaderReviewKind,
   type ReaderSearchInfo,
   type ReaderSelectionInfo,
   type ReaderTagMark,
@@ -84,6 +98,12 @@ import { matchTagRule, toMarkColor } from '@/features/reader/utils/tagMarks';
 import { computeTocScrollRuler } from '@/features/reader/utils/tocScrollRuler';
 import { addChapterBookmark, loadBookmarks, removeBookmark } from '@/services/bookmarks';
 import { setBookFavorite } from '@/services/bookshelf';
+import {
+  canEditChapterContent,
+  isChapterContentEdited,
+  restoreChapterContent,
+  saveChapterEdit,
+} from '@/services/chapterEdit';
 import { buildDictQueryUrl, type DictRule } from '@/services/dictRules';
 import {
   clearOnlineBookContent,
@@ -107,6 +127,7 @@ import {
   loadBookHighlights,
   loadChapterHighlights,
   removeHighlight,
+  updateHighlight,
 } from '@/services/readerHighlights';
 import { readReaderFontDataUrl } from '@/services/readerFonts';
 import { readReaderBackgroundDataUrl } from '@/services/readerBackgroundImage';
@@ -208,6 +229,18 @@ function highlightOverlapsSelection(
 function showHighlightMissingAlert(): void {
   Alert.alert('无法定位划线', '该划线在当前排版或正文中已不存在，可删除后重新划线。');
 }
+
+/** 正在编辑的划线：新建来自当前选区，编辑可来自选区或目录列表 */
+type HighlightEditorState =
+  | {
+      mode: 'create';
+      surface: 'reader';
+      selection: ReaderSelectionInfo;
+      chapterId: string;
+      chapterIndex: number;
+      chapterTitle: string;
+    }
+  | { mode: 'edit'; surface: 'reader' | 'catalog'; highlight: ChapterHighlight };
 
 /** 从格式化后的章节生成朗读队列：只读正文，段首缩进不参与 */
 function buildTtsParagraphs(formatted: FormattedChapterText): ReaderTtsParagraph[] {
@@ -359,7 +392,15 @@ export default function ReaderScreen() {
     uri: string;
     data: string;
   } | null>(null);
-  const [reviewUrl, setReviewUrl] = useState<string | null>(null);
+  const [reviewState, setReviewState] = useState<{
+    uri: string;
+    kind: ReaderReviewKind;
+  } | null>(null);
+  const [viewerImage, setViewerImage] = useState<{
+    uri: string;
+    alt: string;
+    referer: string | null;
+  } | null>(null);
 
   // 字体数据与文件地址绑定，地址一变旧数据自动失效，无需在 effect 里同步清空
   const customFontData =
@@ -443,6 +484,8 @@ export default function ReaderScreen() {
   const [catalogMenuOpen, setCatalogMenuOpen] = useState(false);
   /** 目录抽屉内的章节名过滤关键词 */
   const [catalogKeyword, setCatalogKeyword] = useState('');
+  /** 正在编辑备注与样式的书签 */
+  const [editingBookmark, setEditingBookmark] = useState<Bookmark | null>(null);
   /** 目录列表内容与视口高度，用于计算右侧滚动条滑块长度 */
   const [catalogContentHeight, setCatalogContentHeight] = useState(0);
   const [catalogViewportHeight, setCatalogViewportHeight] = useState(0);
@@ -462,6 +505,15 @@ export default function ReaderScreen() {
     [homeIndicatorHidden],
   );
   const [refreshing, setRefreshing] = useState(false);
+  /** 正文编辑面板：打开时锁定当前章节与打开时的正文 */
+  const [editorTarget, setEditorTarget] = useState<{
+    chapterId: string;
+    chapterTitle: string;
+    content: string;
+    editedByUser: boolean;
+  } | null>(null);
+  const [editorSaving, setEditorSaving] = useState(false);
+  const [editorRestoring, setEditorRestoring] = useState(false);
   const [catalogBusy, setCatalogBusy] = useState(false);
   const [cacheBusy, setCacheBusy] = useState(false);
   const [cacheProgress, setCacheProgress] = useState<string | null>(null);
@@ -501,7 +553,7 @@ export default function ReaderScreen() {
     chapterId: string;
     items: ChapterHighlight[];
   } | null>(null);
-  const [highlightBusy, setHighlightBusy] = useState(false);
+  const [highlightEditor, setHighlightEditor] = useState<HighlightEditorState | null>(null);
   const [highlightListState, setHighlightListState] = useState<{
     bookId: string;
     items: ChapterHighlight[];
@@ -611,6 +663,7 @@ export default function ReaderScreen() {
         chapterIndex: chapterIndexRef.current,
         totalChapters: current.chapters.length,
         paragraphIndex: modeRef.current === 'scroll' ? 0 : pageIndexRef.current,
+        scrollRatio: modeRef.current === 'scroll' ? scrollRatioRef.current : 0,
         readingSeconds,
       }).catch(() => undefined);
     },
@@ -774,10 +827,18 @@ export default function ReaderScreen() {
             ? clamp(requestedChapter, 0, lastIndex)
             : data.initialChapterIndex;
 
+        const resumeScrollRatio =
+          modeRef.current === 'scroll' && initialChapterIndex === data.initialChapterIndex
+            ? data.initialScrollRatio
+            : 0;
+
         sessionRef.current = data;
         chapterIndexRef.current = initialChapterIndex;
         setWebStartPage(data.initialParagraphIndex ?? 0);
-        setWebStartRatio(0);
+        setWebStartRatio(resumeScrollRatio);
+        scrollRatioRef.current = resumeScrollRatio;
+        scrollPercentRef.current = Math.round(resumeScrollRatio * 100);
+        setScrollPercent(scrollPercentRef.current);
         setSessionState({ bookId, data });
         setChapterIndex(initialChapterIndex);
         resumeReadingTimer();
@@ -1122,6 +1183,7 @@ export default function ReaderScreen() {
         start: item.startOffset,
         end: item.endOffset,
         color: item.color,
+        style: item.style,
         text: item.text,
       })),
     );
@@ -1223,6 +1285,7 @@ export default function ReaderScreen() {
       setChapterContent({ chapterId: chapter.id, text, error: null });
       setWebStartPage(0);
       setWebStartRatio(0);
+      scrollRatioRef.current = 0;
       scrollPercentRef.current = 0;
       setScrollPercent(0);
       chapterIndexRef.current = nextIndex;
@@ -1235,6 +1298,7 @@ export default function ReaderScreen() {
         chapterIndex: nextIndex,
         totalChapters: current.chapters.length,
         paragraphIndex: 0,
+        scrollRatio: 0,
         readingSeconds: takeReadingSeconds(false),
       }).catch(() => undefined);
 
@@ -1329,7 +1393,10 @@ export default function ReaderScreen() {
     dictSheetOpen ||
     autoReadOpen ||
     ttsOpen ||
-    reviewUrl !== null;
+    reviewState !== null ||
+    viewerImage !== null ||
+    editorTarget !== null ||
+    highlightEditor !== null;
 
   useFocusEffect(
     useCallback(() => {
@@ -1374,6 +1441,9 @@ export default function ReaderScreen() {
       if (next === chapterIndexRef.current) {
         if (modeRef.current === 'scroll') {
           webReaderRef.current?.goToParagraph(0);
+          scrollRatioRef.current = 0;
+          scrollPercentRef.current = 0;
+          setScrollPercent(0);
         } else if (typeof targetPage === 'number') {
           webReaderRef.current?.goToPage(targetPage);
         }
@@ -1415,8 +1485,10 @@ export default function ReaderScreen() {
         targetPage === 'last' ? 'last' : typeof targetPage === 'number' ? targetPage : 0,
       );
       setWebStartRatio(targetPage === 'last' ? 1 : 0);
-      scrollPercentRef.current = 0;
-      setScrollPercent(0);
+      scrollRatioRef.current = targetPage === 'last' ? 1 : 0;
+      const nextScrollPercent = targetPage === 'last' ? 100 : 0;
+      scrollPercentRef.current = nextScrollPercent;
+      setScrollPercent(nextScrollPercent);
       chapterIndexRef.current = next;
       setChapterIndex(next);
 
@@ -1427,6 +1499,7 @@ export default function ReaderScreen() {
         chapterIndex: next,
         totalChapters: current.chapters.length,
         paragraphIndex: 0,
+        scrollRatio: modeRef.current === 'scroll' && targetPage === 'last' ? 1 : 0,
         readingSeconds: takeReadingSeconds(false),
       }).catch(() => undefined);
     },
@@ -1459,6 +1532,7 @@ export default function ReaderScreen() {
         chapterIndex: chapterIndexRef.current,
         totalChapters: current.chapters.length,
         paragraphIndex: modeRef.current === 'scroll' ? 0 : pageIndexRef.current,
+        scrollRatio: modeRef.current === 'scroll' ? scrollRatioRef.current : 0,
         readingSeconds: takeReadingSeconds(false),
       }).catch(() => undefined);
     }
@@ -1721,6 +1795,43 @@ export default function ReaderScreen() {
     [bookId],
   );
 
+  /** 编辑面板保存后同步本书书签列表 */
+  const handleBookmarkSaved = useCallback(
+    (updated: Bookmark) => {
+      setBookmarkState((previous) => {
+        const base = previous?.bookId === bookId ? previous.items : [];
+        const exists = base.some((item) => item.id === updated.id);
+        const merged = exists
+          ? base.map((item) => (item.id === updated.id ? updated : item))
+          : [...base, updated];
+
+        return {
+          bookId,
+          items: [...merged].sort(
+            (left, right) =>
+              left.chapterIndex - right.chapterIndex || left.createdAt - right.createdAt,
+          ),
+        };
+      });
+      setEditingBookmark(null);
+    },
+    [bookId],
+  );
+
+  /** 编辑面板删除后同步本书书签列表 */
+  const handleBookmarkDeleted = useCallback(
+    (bookmark: Bookmark) => {
+      setBookmarkState((previous) => ({
+        bookId,
+        items: (previous?.bookId === bookId ? previous.items : []).filter(
+          (item) => item.id !== bookmark.id,
+        ),
+      }));
+      setEditingBookmark(null);
+    },
+    [bookId],
+  );
+
   const goBack = () => {
     if (router.canGoBack()) {
       router.back();
@@ -1747,6 +1858,18 @@ export default function ReaderScreen() {
 
     if (!current || !chapter || chapterLoadingRef.current) {
       return;
+    }
+
+    try {
+      if (current.book.format === 'online' && (await isChapterContentEdited(chapter.id))) {
+        Alert.alert(
+          '本章已编辑',
+          '当前章节正文经过手动编辑，刷新不会覆盖。如需恢复原文，请从目录右上角菜单打开「编辑正文」后选择「恢复原文」。',
+        );
+        return;
+      }
+    } catch {
+      // 读取编辑状态失败时继续按原有流程刷新
     }
 
     const restorePage = pageIndexRef.current;
@@ -1784,6 +1907,140 @@ export default function ReaderScreen() {
       setRefreshing(false);
     }
   }, [isPaged, stopSpeech]);
+
+  /** 保存或恢复正文后重新注入 WebView，并尽量保持当前阅读位置 */
+  const applyEditedContent = useCallback(
+    (chapterId: string, text: string) => {
+      chapterCacheRef.current.set(chapterId, text);
+
+      const currentChapterId = sessionRef.current?.chapters[chapterIndexRef.current]?.id ?? null;
+
+      if (currentChapterId !== chapterId) {
+        return;
+      }
+
+      const restorePage = pageIndexRef.current;
+      const restoreRatio = scrollRatioRef.current;
+
+      if (isPaged) {
+        setWebStartPage(restorePage);
+        setWebStartRatio(0);
+      } else {
+        setWebStartPage(0);
+        setWebStartRatio(restoreRatio);
+      }
+
+      setChapterContent({ chapterId, text, error: null });
+      setContentToken((token) => token + 1);
+    },
+    [isPaged],
+  );
+
+  /** 打开当前章节的正文编辑面板 */
+  const openContentEditor = useCallback(async () => {
+    const current = sessionRef.current;
+    const chapter = current?.chapters[chapterIndexRef.current];
+
+    if (!current || !chapter || !canEditChapterContent(current.book)) {
+      return;
+    }
+
+    if (contentText === null || chapterContent?.chapterId !== chapter.id) {
+      Alert.alert('暂无可编辑正文', '本章正文尚未加载完成，请稍后再试。');
+      return;
+    }
+
+    setCatalogMenuOpen(false);
+    setCatalogOpen(false);
+    stopSpeech();
+    setAutoReading(false);
+
+    let editedByUser = false;
+
+    try {
+      editedByUser = await isChapterContentEdited(chapter.id);
+    } catch {
+      editedByUser = false;
+    }
+
+    // 查询期间可能已切换章节，确认仍停留在打开面板时的章节
+    const latest = sessionRef.current;
+    const latestChapter = latest?.chapters[chapterIndexRef.current];
+
+    if (!latest || !latestChapter || latestChapter.id !== chapter.id) {
+      return;
+    }
+
+    setEditorTarget({
+      chapterId: chapter.id,
+      chapterTitle: chapter.title,
+      content: contentText,
+      editedByUser,
+    });
+  }, [chapterContent, contentText, stopSpeech]);
+
+  /** 保存正文编辑，写入章节缓存并打上编辑标记 */
+  const handleEditorSave = useCallback(
+    async (value: string) => {
+      const target = editorTarget;
+      const current = sessionRef.current;
+
+      if (!target || !current || editorSaving || editorRestoring) {
+        return;
+      }
+
+      const chapter = current.chapters.find((item) => item.id === target.chapterId);
+
+      if (!chapter || !canEditChapterContent(current.book)) {
+        setEditorTarget(null);
+        Alert.alert('保存失败', '原章节已不存在，无法保存本次编辑。');
+        return;
+      }
+
+      setEditorSaving(true);
+
+      try {
+        await saveChapterEdit(target.chapterId, value);
+        applyEditedContent(target.chapterId, value);
+        setEditorTarget(null);
+      } catch (error) {
+        Alert.alert('保存失败', getErrorMessage(error));
+      } finally {
+        setEditorSaving(false);
+      }
+    },
+    [applyEditedContent, editorRestoring, editorSaving, editorTarget],
+  );
+
+  /** 恢复原文：在线书籍重新抓取，本地 TXT 重新从原文件解析 */
+  const handleEditorRestore = useCallback(async () => {
+    const target = editorTarget;
+    const current = sessionRef.current;
+
+    if (!target || !current || editorSaving || editorRestoring) {
+      return;
+    }
+
+    const chapter = current.chapters.find((item) => item.id === target.chapterId);
+
+    if (!chapter || !canEditChapterContent(current.book)) {
+      setEditorTarget(null);
+      Alert.alert('恢复原文失败', '原章节已不存在，无法恢复本章原文。');
+      return;
+    }
+
+    setEditorRestoring(true);
+
+    try {
+      const text = await restoreChapterContent({ book: current.book, chapter });
+      applyEditedContent(target.chapterId, text);
+      setEditorTarget(null);
+    } catch (error) {
+      Alert.alert('恢复原文失败', getErrorMessage(error));
+    } finally {
+      setEditorRestoring(false);
+    }
+  }, [applyEditedContent, editorRestoring, editorSaving, editorTarget]);
 
   /** 从数据库重新读取会话，刷新目录里的缓存状态 */
   const refreshSessionFromDatabase = useCallback(async () => {
@@ -1847,7 +2104,12 @@ export default function ReaderScreen() {
       chapterCacheRef.current.clear();
       await refreshSessionFromDatabase();
 
-      Alert.alert('缓存已清除', `共清除 ${result.removedCount} 章正文缓存，下次阅读时重新下载。`);
+      Alert.alert(
+        '缓存已清除',
+        result.preservedCount > 0
+          ? `共清除 ${result.removedCount} 章正文缓存，${result.preservedCount} 章手动编辑的正文已保留，下次阅读时重新下载未编辑章节。`
+          : `共清除 ${result.removedCount} 章正文缓存，下次阅读时重新下载。`,
+      );
     } catch (error) {
       Alert.alert('清除缓存失败', getErrorMessage(error));
     } finally {
@@ -2089,93 +2351,165 @@ export default function ReaderScreen() {
     setDictSheetOpen(true);
   }, [enabledDictRules, runDictQuery, selection]);
 
-  const handleHighlightSelection = useCallback(async () => {
-    const target = selection;
-
-    if (!target || !currentChapter || highlightBusy || target.parts.length === 0) {
+  /** 打开新建划线面板：颜色、样式与备注在面板中选择 */
+  const handleOpenCreateHighlight = useCallback(() => {
+    if (!selection || !currentChapter || selection.parts.length === 0) {
       return;
     }
 
-    setHighlightBusy(true);
+    setHighlightEditor({
+      mode: 'create',
+      surface: 'reader',
+      selection,
+      chapterId: currentChapter.id,
+      chapterIndex,
+      chapterTitle: currentChapter.title,
+    });
+  }, [chapterIndex, currentChapter, selection]);
 
-    try {
-      const created: ChapterHighlight[] = [];
+  /** 从选区命中的已有划线打开编辑面板，保留原始锚点避免改写定位 */
+  const handleOpenSelectionHighlightEditor = useCallback(
+    (highlight: ChapterHighlight) => {
+      const original = highlights.find((item) => item.id === highlight.id) ?? highlight;
+      setHighlightEditor({ mode: 'edit', surface: 'reader', highlight: original });
+    },
+    [highlights],
+  );
 
-      for (const part of target.parts) {
-        const item = await addHighlight({
-          bookId,
-          chapterId: currentChapter.id,
-          chapterIndex,
-          blockIndex: part.block,
-          startOffset: part.start,
-          endOffset: part.end,
-          text: part.text,
-        });
+  /** 从本书划线列表打开编辑面板 */
+  const handleOpenCatalogHighlightEditor = useCallback((highlight: ChapterHighlight) => {
+    setHighlightEditor({ mode: 'edit', surface: 'catalog', highlight });
+  }, []);
 
-        created.push(item);
+  const handleHighlightEditorSave = useCallback(
+    async (input: HighlightEditInput) => {
+      const editor = highlightEditor;
+
+      if (!editor) {
+        return;
       }
 
-      setHighlightState((previous) => {
-        const merged = previous?.chapterId === currentChapter.id ? [...previous.items] : [];
+      if (editor.mode === 'create') {
+        const target = editor.selection;
 
-        created.forEach((item) => {
-          if (!merged.some((entry) => entry.id === item.id)) {
-            merged.push(item);
+        if (!editor.chapterId || target.parts.length === 0) {
+          throw new Error('当前选区无法划线');
+        }
+
+        const created: ChapterHighlight[] = [];
+
+        for (let index = 0; index < target.parts.length; index += 1) {
+          const part = target.parts[index];
+          const item = await addHighlight({
+            bookId,
+            chapterId: editor.chapterId,
+            chapterIndex: editor.chapterIndex,
+            blockIndex: part.block,
+            startOffset: part.start,
+            endOffset: part.end,
+            text: part.text,
+            color: input.color,
+            style: input.style,
+            note: index === 0 ? input.note : undefined,
+          });
+
+          created.push(item);
+        }
+
+        setHighlightState((previous) => {
+          const merged = previous?.chapterId === editor.chapterId ? [...previous.items] : [];
+
+          created.forEach((item) => {
+            if (!merged.some((entry) => entry.id === item.id)) {
+              merged.push(item);
+            }
+          });
+
+          return { chapterId: editor.chapterId, items: merged };
+        });
+        setHighlightListState((previous) => {
+          if (previous?.bookId !== bookId) {
+            return previous;
           }
+
+          const next = [...previous.items];
+
+          created.forEach((item) => {
+            const index = next.findIndex((entry) => entry.id === item.id);
+
+            if (index >= 0) {
+              next[index] = item;
+            } else {
+              next.push(item);
+            }
+          });
+
+          return { bookId, items: next };
         });
-
-        return { chapterId: currentChapter.id, items: merged };
-      });
-      webReaderRef.current?.clearSelection();
-      setSelection(null);
-    } catch (error) {
-      Alert.alert('保存划线失败', getErrorMessage(error));
-    } finally {
-      setHighlightBusy(false);
-    }
-  }, [bookId, chapterIndex, currentChapter, highlightBusy, selection]);
-
-  const handleRemoveSelectionHighlight = useCallback(async () => {
-    const target = selection;
-
-    if (!target || highlightBusy) {
-      return;
-    }
-
-    // 跨段划线按段存储，删除时要把与选区相交的记录一起清掉；按重定位后的坐标判断命中
-    const targets = highlightResolution.resolved.filter((item) =>
-      highlightOverlapsSelection(item, target),
-    );
-
-    if (targets.length === 0) {
-      return;
-    }
-
-    setHighlightBusy(true);
-
-    try {
-      for (const item of targets) {
-        await removeHighlight(item.id);
+        webReaderRef.current?.clearSelection();
+        setSelection(null);
+        setHighlightEditor(null);
+        return;
       }
 
-      const removed = new Set(targets.map((item) => item.id));
+      const updated = await updateHighlight(editor.highlight, input);
 
-      setHighlightState((previous) =>
-        previous?.chapterId === (currentChapter?.id ?? null)
+      setHighlightListState((previous) =>
+        previous?.bookId === bookId
           ? {
-              chapterId: previous.chapterId,
-              items: previous.items.filter((item) => !removed.has(item.id)),
+              bookId,
+              items: previous.items.map((item) => (item.id === updated.id ? updated : item)),
             }
           : previous,
       );
+      setHighlightState((previous) =>
+        previous?.chapterId === updated.chapterId
+          ? {
+              chapterId: previous.chapterId,
+              items: previous.items.map((item) => (item.id === updated.id ? updated : item)),
+            }
+          : previous,
+      );
+      setHighlightEditor(null);
+
+      if (editor.surface === 'reader') {
+        webReaderRef.current?.clearSelection();
+        setSelection(null);
+      }
+    },
+    [bookId, highlightEditor],
+  );
+
+  const handleHighlightEditorDelete = useCallback(async () => {
+    const editor = highlightEditor;
+
+    if (!editor || editor.mode !== 'edit') {
+      return;
+    }
+
+    const target = editor.highlight;
+
+    await removeHighlight(target.id);
+    setHighlightListState((previous) =>
+      previous?.bookId === bookId
+        ? { bookId, items: previous.items.filter((item) => item.id !== target.id) }
+        : previous,
+    );
+    setHighlightState((previous) =>
+      previous?.chapterId === target.chapterId
+        ? {
+            chapterId: previous.chapterId,
+            items: previous.items.filter((item) => item.id !== target.id),
+          }
+        : previous,
+    );
+    setHighlightEditor(null);
+
+    if (editor.surface === 'reader') {
       webReaderRef.current?.clearSelection();
       setSelection(null);
-    } catch (error) {
-      Alert.alert('删除划线失败', getErrorMessage(error));
-    } finally {
-      setHighlightBusy(false);
     }
-  }, [currentChapter?.id, highlightBusy, highlightResolution, selection]);
+  }, [bookId, highlightEditor]);
 
   /** 跳到划线所在段落：同章直接定位，跨章等正文注入后再定位 */
   const handleSelectHighlight = useCallback(
@@ -2341,6 +2675,8 @@ export default function ReaderScreen() {
   );
 
   const isOnlineBook = session?.book.format === 'online';
+  const isTxtBook = session?.book.format === 'txt';
+  const canEditBookContent = session ? canEditChapterContent(session.book) : false;
 
   /** 自动阅读方式决定排版：滚动用滚动布局，覆盖 / 直接翻页用分页布局 */
   const handleAutoReadModeChange = useCallback(
@@ -2876,7 +3212,23 @@ export default function ReaderScreen() {
               onBoundary={handleWebBoundary}
               onToggleChrome={toggleChrome}
               onTapAction={handleTapAction}
-              onOpenReview={setReviewUrl}
+              onOpenReview={(url, kind) => setReviewState({ uri: url, kind })}
+              onOpenImage={(info) => {
+                const block = info.block >= 0 ? displayFormatted?.blocks[info.block] : undefined;
+                const uri = block?.imageSrc ?? info.src;
+
+                if (!uri) {
+                  return;
+                }
+
+                setAutoReading(false);
+                const chapter = sessionRef.current?.chapters[chapterIndexRef.current];
+                setViewerImage({
+                  uri,
+                  alt: block?.imageAlt ?? info.alt,
+                  referer: chapter?.url ?? null,
+                });
+              }}
               onReady={() => {
                 // 滚动方式的自动阅读在换章后由 Web 侧停下，新正文就绪时重新启动
                 if (autoReading && autoReadMode === 'scroll') {
@@ -2923,6 +3275,23 @@ export default function ReaderScreen() {
                 );
               }}
             />
+
+            {isPaged && currentBookmark && pageIndex === 0 ? (
+              <View
+                pointerEvents="none"
+                style={[
+                  styles.bookmarkBadge,
+                  { right: Math.max(paddingHorizontal - 4, 4), top: 2 },
+                ]}
+              >
+                <BookmarkIcon
+                  size={24}
+                  color={getBookmarkStyleColor(currentBookmark.style)}
+                  fill={getBookmarkStyleColor(currentBookmark.style)}
+                  strokeWidth={0}
+                />
+              </View>
+            ) : null}
 
             <View style={{ paddingHorizontal: paddingHorizontal }}>
               <ReaderPageStatus
@@ -3026,24 +3395,18 @@ export default function ReaderScreen() {
 
             {selectionHighlight ? (
               <Pressable
-                onPress={() => {
-                  void handleRemoveSelectionHighlight();
-                }}
-                disabled={highlightBusy}
+                onPress={() => handleOpenSelectionHighlightEditor(selectionHighlight)}
                 hitSlop={6}
                 style={styles.selectionAction}
                 accessibilityRole="button"
-                accessibilityLabel="取消划线"
+                accessibilityLabel="编辑划线"
               >
-                <Highlighter size={18} color={theme.colors.accent} strokeWidth={2} />
-                <AppText style={{ color: theme.colors.accent, fontSize: 12 }}>取消划线</AppText>
+                <Pencil size={18} color={theme.colors.accent} strokeWidth={2} />
+                <AppText style={{ color: theme.colors.accent, fontSize: 12 }}>编辑</AppText>
               </Pressable>
             ) : (
               <Pressable
-                onPress={() => {
-                  void handleHighlightSelection();
-                }}
-                disabled={highlightBusy}
+                onPress={handleOpenCreateHighlight}
                 hitSlop={6}
                 style={styles.selectionAction}
                 accessibilityRole="button"
@@ -3084,6 +3447,39 @@ export default function ReaderScreen() {
         </View>
       ) : null}
 
+      {highlightEditor?.surface === 'reader' ? (
+        <HighlightEditPanel
+          key={
+            highlightEditor.mode === 'edit'
+              ? highlightEditor.highlight.id
+              : `${highlightEditor.chapterId}-${highlightEditor.selection.startBlock}-${highlightEditor.selection.startOffset}-${highlightEditor.selection.endBlock}-${highlightEditor.selection.endOffset}`
+          }
+          title={highlightEditor.mode === 'edit' ? '编辑划线' : '新建划线'}
+          chapterTitle={
+            highlightEditor.mode === 'create'
+              ? highlightEditor.chapterTitle
+              : (chapterTitles.get(highlightEditor.highlight.chapterId) ??
+                currentChapter?.title ??
+                '')
+          }
+          excerpt={
+            highlightEditor.mode === 'edit'
+              ? highlightEditor.highlight.text
+              : highlightEditor.selection.text
+          }
+          initialColor={
+            highlightEditor.mode === 'edit' ? highlightEditor.highlight.color : 'yellow'
+          }
+          initialStyle={
+            highlightEditor.mode === 'edit' ? highlightEditor.highlight.style : 'background'
+          }
+          initialNote={highlightEditor.mode === 'edit' ? highlightEditor.highlight.note : null}
+          onClose={() => setHighlightEditor(null)}
+          onSave={handleHighlightEditorSave}
+          onDelete={highlightEditor.mode === 'edit' ? handleHighlightEditorDelete : undefined}
+        />
+      ) : null}
+
       <ActionSheet<string>
         visible={dictSheetOpen}
         title="选择词典"
@@ -3100,7 +3496,25 @@ export default function ReaderScreen() {
         onClose={() => setDictSheetOpen(false)}
       />
 
-      <ReviewSheet url={reviewUrl} onClose={() => setReviewUrl(null)} />
+      {reviewState ? (
+        <ChapterCommentsPanel
+          key={`${reviewState.kind}:${reviewState.uri}:${currentChapter?.id ?? ''}`}
+          uri={reviewState.uri}
+          kind={reviewState.kind}
+          sourceId={session?.book.format === 'online' ? session.book.sourceId : null}
+          bookTitle={session?.book.title ?? null}
+          bookAuthor={session?.book.author ?? null}
+          bookUrl={session?.book.originUrl ?? null}
+          chapterTitle={currentChapter?.title ?? null}
+          chapterUrl={currentChapter?.url ?? null}
+          chapterIndex={currentChapter?.index ?? null}
+          onClose={() => setReviewState(null)}
+        />
+      ) : null}
+
+      {viewerImage ? (
+        <ReaderImageViewer image={viewerImage} onClose={() => setViewerImage(null)} />
+      ) : null}
 
       {chromeVisible ? (
         <View
@@ -3483,6 +3897,8 @@ export default function ReaderScreen() {
         statusBarTranslucent
         onRequestClose={() => {
           setCatalogMenuOpen(false);
+          setEditingBookmark(null);
+          setHighlightEditor(null);
           setCatalogOpen(false);
         }}
       >
@@ -3491,6 +3907,8 @@ export default function ReaderScreen() {
             style={StyleSheet.absoluteFill}
             onPress={() => {
               setCatalogMenuOpen(false);
+              setEditingBookmark(null);
+              setHighlightEditor(null);
               setCatalogOpen(false);
             }}
             accessibilityLabel="关闭目录"
@@ -3520,7 +3938,7 @@ export default function ReaderScreen() {
                   <ActivityIndicator size="small" color={palette.mutedText} />
                 ) : null}
 
-                {isOnlineBook ? (
+                {isOnlineBook || isTxtBook ? (
                   <Pressable
                     onPress={() => setCatalogMenuOpen((open) => !open)}
                     hitSlop={10}
@@ -3535,6 +3953,8 @@ export default function ReaderScreen() {
                 <Pressable
                   onPress={() => {
                     setCatalogMenuOpen(false);
+                    setEditingBookmark(null);
+                    setHighlightEditor(null);
                     setCatalogOpen(false);
                   }}
                   hitSlop={10}
@@ -3859,49 +4279,87 @@ export default function ReaderScreen() {
                   data={bookmarks}
                   keyExtractor={(item) => item.id}
                   contentContainerStyle={{ paddingBottom: insets.bottom + theme.spacing.md }}
-                  renderItem={({ item }) => (
-                    <View
-                      style={[
-                        styles.bookmarkRow,
-                        {
-                          borderBottomColor: palette.separator,
-                          paddingHorizontal: theme.layout.cardPadding,
-                        },
-                      ]}
-                    >
-                      <Pressable
-                        style={styles.bookmarkInfo}
-                        onPress={() => {
-                          void goToChapter(item.chapterIndex, 0);
-                        }}
-                        accessibilityRole="button"
-                        accessibilityLabel={`跳转到 ${chapterTitles.get(item.chapterId ?? '') ?? `第 ${item.chapterIndex + 1} 章`}`}
-                      >
-                        <AppText numberOfLines={1} style={{ color: palette.text, fontSize: 15 }}>
-                          {chapterTitles.get(item.chapterId ?? '') ??
-                            `第 ${item.chapterIndex + 1} 章`}
-                        </AppText>
+                  renderItem={({ item }) => {
+                    const chapterTitle =
+                      chapterTitles.get(item.chapterId ?? '') ?? `第 ${item.chapterIndex + 1} 章`;
 
-                        <AppText
-                          numberOfLines={1}
-                          style={{ color: palette.mutedText, fontSize: 11, marginTop: 2 }}
+                    return (
+                      <View
+                        style={[
+                          styles.bookmarkRow,
+                          {
+                            borderBottomColor: palette.separator,
+                            paddingHorizontal: theme.layout.cardPadding,
+                          },
+                        ]}
+                      >
+                        <View
+                          style={[
+                            styles.bookmarkStyleBar,
+                            { backgroundColor: getBookmarkStyleColor(item.style) },
+                          ]}
+                        />
+
+                        <Pressable
+                          style={styles.bookmarkInfo}
+                          onPress={() => {
+                            void goToChapter(item.chapterIndex, 0);
+                          }}
+                          accessibilityRole="button"
+                          accessibilityLabel={`跳转到 ${chapterTitle}`}
                         >
-                          {formatRelativeTime(item.createdAt)}
-                        </AppText>
-                      </Pressable>
+                          <AppText numberOfLines={1} style={{ color: palette.text, fontSize: 15 }}>
+                            {chapterTitle}
+                          </AppText>
 
-                      <Pressable
-                        onPress={() => {
-                          void handleRemoveBookmark(item);
-                        }}
-                        hitSlop={10}
-                        accessibilityRole="button"
-                        accessibilityLabel="删除书签"
-                      >
-                        <Trash size={18} color={palette.mutedText} strokeWidth={2} />
-                      </Pressable>
-                    </View>
-                  )}
+                          {item.excerpt ? (
+                            <AppText
+                              numberOfLines={1}
+                              style={{ color: palette.mutedText, fontSize: 12, marginTop: 2 }}
+                            >
+                              {item.excerpt}
+                            </AppText>
+                          ) : null}
+
+                          {item.note ? (
+                            <AppText
+                              numberOfLines={2}
+                              style={{ color: palette.text, fontSize: 12, marginTop: 2 }}
+                            >
+                              备注：{item.note}
+                            </AppText>
+                          ) : null}
+
+                          <AppText
+                            numberOfLines={1}
+                            style={{ color: palette.mutedText, fontSize: 11, marginTop: 2 }}
+                          >
+                            {formatRelativeTime(item.createdAt)}
+                          </AppText>
+                        </Pressable>
+
+                        <Pressable
+                          onPress={() => setEditingBookmark(item)}
+                          hitSlop={10}
+                          accessibilityRole="button"
+                          accessibilityLabel="编辑书签"
+                        >
+                          <Pencil size={17} color={palette.mutedText} strokeWidth={2} />
+                        </Pressable>
+
+                        <Pressable
+                          onPress={() => {
+                            void handleRemoveBookmark(item);
+                          }}
+                          hitSlop={10}
+                          accessibilityRole="button"
+                          accessibilityLabel="删除书签"
+                        >
+                          <Trash size={18} color={palette.mutedText} strokeWidth={2} />
+                        </Pressable>
+                      </View>
+                    );
+                  }}
                 />
               )
             ) : highlightList.length === 0 ? (
@@ -3925,6 +4383,8 @@ export default function ReaderScreen() {
                 contentContainerStyle={{ paddingBottom: insets.bottom + theme.spacing.md }}
                 renderItem={({ item }) => {
                   const anchorInvalid = highlightResolution.invalidIds.has(item.id);
+                  const chapterTitle =
+                    chapterTitles.get(item.chapterId) ?? `第 ${item.chapterIndex + 1} 章`;
 
                   return (
                     <View
@@ -3936,14 +4396,21 @@ export default function ReaderScreen() {
                         },
                       ]}
                     >
+                      <View
+                        style={[
+                          styles.bookmarkStyleBar,
+                          { backgroundColor: getHighlightColorValue(item.color) },
+                        ]}
+                      />
+
                       <Pressable
                         style={styles.bookmarkInfo}
                         onPress={() => handleSelectHighlight(item)}
                         accessibilityRole="button"
-                        accessibilityLabel={`跳转到 ${chapterTitles.get(item.chapterId) ?? `第 ${item.chapterIndex + 1} 章`}`}
+                        accessibilityLabel={`跳转到 ${chapterTitle}`}
                       >
                         <AppText numberOfLines={1} style={{ color: palette.text, fontSize: 15 }}>
-                          {chapterTitles.get(item.chapterId) ?? `第 ${item.chapterIndex + 1} 章`}
+                          {chapterTitle}
                         </AppText>
 
                         <AppText
@@ -3953,11 +4420,28 @@ export default function ReaderScreen() {
                           {item.text}
                         </AppText>
 
-                        {anchorInvalid ? (
-                          <AppText style={{ color: palette.mutedText, fontSize: 11, marginTop: 2 }}>
-                            当前排版下无法定位
+                        {item.note ? (
+                          <AppText
+                            numberOfLines={2}
+                            style={{ color: palette.text, fontSize: 12, marginTop: 2 }}
+                          >
+                            备注：{item.note}
                           </AppText>
                         ) : null}
+
+                        <AppText style={{ color: palette.mutedText, fontSize: 11, marginTop: 2 }}>
+                          {getHighlightStyleLabel(item.style)}
+                          {anchorInvalid ? ' · 当前排版下无法定位' : ''}
+                        </AppText>
+                      </Pressable>
+
+                      <Pressable
+                        onPress={() => handleOpenCatalogHighlightEditor(item)}
+                        hitSlop={10}
+                        accessibilityRole="button"
+                        accessibilityLabel="编辑划线"
+                      >
+                        <Pencil size={17} color={palette.mutedText} strokeWidth={2} />
                       </Pressable>
 
                       <Pressable
@@ -3995,77 +4479,159 @@ export default function ReaderScreen() {
                     },
                   ]}
                 >
-                  <Pressable
-                    onPress={() => {
-                      setCatalogMenuOpen(false);
-                      void handleCacheAll();
-                    }}
-                    disabled={catalogBusy || cacheBusy}
-                    style={styles.catalogMenuItem}
-                    accessibilityRole="button"
-                    accessibilityLabel="缓存全部章节"
-                  >
-                    <AppText
-                      style={{
-                        color: catalogBusy || cacheBusy ? palette.mutedText : palette.text,
-                        fontSize: 14,
-                      }}
-                    >
-                      {cacheBusy ? (cacheProgress ?? '缓存中') : '缓存全部'}
-                    </AppText>
-                  </Pressable>
+                  {canEditBookContent ? (
+                    <>
+                      <Pressable
+                        onPress={() => {
+                          setCatalogMenuOpen(false);
+                          void openContentEditor();
+                        }}
+                        disabled={contentText === null}
+                        style={styles.catalogMenuItem}
+                        accessibilityRole="button"
+                        accessibilityLabel="编辑本章正文"
+                      >
+                        <AppText
+                          style={{
+                            color: contentText === null ? palette.mutedText : palette.text,
+                            fontSize: 14,
+                          }}
+                        >
+                          编辑正文
+                        </AppText>
+                      </Pressable>
 
-                  <View
-                    style={[styles.catalogMenuDivider, { backgroundColor: palette.separator }]}
-                  />
+                      {isOnlineBook ? (
+                        <View
+                          style={[
+                            styles.catalogMenuDivider,
+                            { backgroundColor: palette.separator },
+                          ]}
+                        />
+                      ) : null}
+                    </>
+                  ) : null}
 
-                  <Pressable
-                    onPress={() => {
-                      setCatalogMenuOpen(false);
-                      void handleRefreshCatalog();
-                    }}
-                    disabled={catalogBusy || cacheBusy}
-                    style={styles.catalogMenuItem}
-                    accessibilityRole="button"
-                    accessibilityLabel="更新目录"
-                  >
-                    <AppText
-                      style={{
-                        color: catalogBusy || cacheBusy ? palette.mutedText : palette.text,
-                        fontSize: 14,
-                      }}
-                    >
-                      更新目录
-                    </AppText>
-                  </Pressable>
+                  {isOnlineBook ? (
+                    <>
+                      <Pressable
+                        onPress={() => {
+                          setCatalogMenuOpen(false);
+                          void handleCacheAll();
+                        }}
+                        disabled={catalogBusy || cacheBusy}
+                        style={styles.catalogMenuItem}
+                        accessibilityRole="button"
+                        accessibilityLabel="缓存全部章节"
+                      >
+                        <AppText
+                          style={{
+                            color: catalogBusy || cacheBusy ? palette.mutedText : palette.text,
+                            fontSize: 14,
+                          }}
+                        >
+                          {cacheBusy ? (cacheProgress ?? '缓存中') : '缓存全部'}
+                        </AppText>
+                      </Pressable>
 
-                  <View
-                    style={[styles.catalogMenuDivider, { backgroundColor: palette.separator }]}
-                  />
+                      <View
+                        style={[styles.catalogMenuDivider, { backgroundColor: palette.separator }]}
+                      />
 
-                  <Pressable
-                    onPress={() => {
-                      setCatalogMenuOpen(false);
-                      void handleClearContentCache();
-                    }}
-                    disabled={catalogBusy || cacheBusy}
-                    style={styles.catalogMenuItem}
-                    accessibilityRole="button"
-                    accessibilityLabel="清除正文缓存"
-                  >
-                    <AppText
-                      style={{
-                        color: catalogBusy || cacheBusy ? palette.mutedText : palette.text,
-                        fontSize: 14,
-                      }}
-                    >
-                      清除缓存
-                    </AppText>
-                  </Pressable>
+                      <Pressable
+                        onPress={() => {
+                          setCatalogMenuOpen(false);
+                          void handleRefreshCatalog();
+                        }}
+                        disabled={catalogBusy || cacheBusy}
+                        style={styles.catalogMenuItem}
+                        accessibilityRole="button"
+                        accessibilityLabel="更新目录"
+                      >
+                        <AppText
+                          style={{
+                            color: catalogBusy || cacheBusy ? palette.mutedText : palette.text,
+                            fontSize: 14,
+                          }}
+                        >
+                          更新目录
+                        </AppText>
+                      </Pressable>
+
+                      <View
+                        style={[styles.catalogMenuDivider, { backgroundColor: palette.separator }]}
+                      />
+
+                      <Pressable
+                        onPress={() => {
+                          setCatalogMenuOpen(false);
+                          Alert.alert(
+                            '清除缓存',
+                            '将清除在线书未手动编辑的正文缓存，下次阅读时重新下载；手动编辑过的章节会保留。',
+                            [
+                              { text: '取消', style: 'cancel' },
+                              {
+                                text: '清除',
+                                style: 'destructive',
+                                onPress: () => {
+                                  void handleClearContentCache();
+                                },
+                              },
+                            ],
+                          );
+                        }}
+                        disabled={catalogBusy || cacheBusy}
+                        style={styles.catalogMenuItem}
+                        accessibilityRole="button"
+                        accessibilityLabel="清除正文缓存"
+                      >
+                        <AppText
+                          style={{
+                            color: catalogBusy || cacheBusy ? palette.mutedText : palette.text,
+                            fontSize: 14,
+                          }}
+                        >
+                          清除缓存
+                        </AppText>
+                      </Pressable>
+                    </>
+                  ) : null}
                 </View>
               </>
             ) : null}
           </View>
+
+          {editingBookmark ? (
+            <BookmarkEditPanel
+              key={editingBookmark.id}
+              bookmark={editingBookmark}
+              chapterTitle={
+                chapterTitles.get(editingBookmark.chapterId ?? '') ??
+                `第 ${editingBookmark.chapterIndex + 1} 章`
+              }
+              onClose={() => setEditingBookmark(null)}
+              onSaved={handleBookmarkSaved}
+              onDeleted={handleBookmarkDeleted}
+            />
+          ) : null}
+
+          {highlightEditor?.surface === 'catalog' && highlightEditor.mode === 'edit' ? (
+            <HighlightEditPanel
+              key={highlightEditor.highlight.id}
+              title="编辑划线"
+              chapterTitle={
+                chapterTitles.get(highlightEditor.highlight.chapterId) ??
+                `第 ${highlightEditor.highlight.chapterIndex + 1} 章`
+              }
+              excerpt={highlightEditor.highlight.text}
+              initialColor={highlightEditor.highlight.color}
+              initialStyle={highlightEditor.highlight.style}
+              initialNote={highlightEditor.highlight.note}
+              onClose={() => setHighlightEditor(null)}
+              onSave={handleHighlightEditorSave}
+              onDelete={handleHighlightEditorDelete}
+            />
+          ) : null}
         </View>
       </Modal>
 
@@ -4418,6 +4984,28 @@ export default function ReaderScreen() {
         }}
         onClose={() => setReplacePanelOpen(false)}
       />
+
+      {editorTarget ? (
+        <ChapterContentEditor
+          key={editorTarget.chapterId}
+          chapterTitle={editorTarget.chapterTitle}
+          initialContent={editorTarget.content}
+          editedByUser={editorTarget.editedByUser}
+          saving={editorSaving}
+          restoring={editorRestoring}
+          onCancel={() => {
+            if (!editorSaving && !editorRestoring) {
+              setEditorTarget(null);
+            }
+          }}
+          onSave={(value) => {
+            void handleEditorSave(value);
+          }}
+          onRestore={() => {
+            void handleEditorRestore();
+          }}
+        />
+      ) : null}
     </View>
   );
 }
@@ -4626,8 +5214,17 @@ const styles = StyleSheet.create({
     paddingVertical: 10,
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
+  bookmarkStyleBar: {
+    width: 3,
+    alignSelf: 'stretch',
+    borderRadius: 2,
+  },
   bookmarkInfo: {
     flex: 1,
+  },
+  bookmarkBadge: {
+    position: 'absolute',
+    zIndex: 2,
   },
   bookmarkEmpty: {
     flex: 1,

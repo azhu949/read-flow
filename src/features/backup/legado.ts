@@ -9,7 +9,18 @@
  * Legado 恢复时会忽略这个文件，本应用恢复时用它补齐 Legado 没有的字段。
  */
 
-import type { Book, BookGroup, Bookmark, ChapterHighlight, ReadingProgress } from '@/domain';
+import {
+  normalizeBookmarkStyle,
+  normalizeHighlightColor,
+  normalizeHighlightStyle,
+  normalizeScrollRatio,
+  type Book,
+  type BookGroup,
+  type Bookmark,
+  type BookmarkStyle,
+  type ChapterHighlight,
+  type ReadingProgress,
+} from '@/domain';
 import type { TxtTocRule } from '@/features/local-books/txt/tocRules';
 import type { DictRule } from '@/services/dictRules';
 import type { HighlightTagRule } from '@/services/highlightTagRules';
@@ -362,6 +373,7 @@ export interface LegacyBookmarkItem {
   bookText: string;
   content: string;
   time: number;
+  style: BookmarkStyle;
 }
 
 export function buildBookmarksJson(items: readonly BackupBookmark[]): string {
@@ -375,6 +387,7 @@ export function buildBookmarksJson(items: readonly BackupBookmark[]): string {
     chapterName: chapterTitle ?? '',
     bookText: bookmark.excerpt ?? '',
     content: bookmark.note ?? '',
+    style: bookmark.style,
   }));
 
   return JSON.stringify(payload, null, 2);
@@ -406,6 +419,7 @@ export function parseBookmarksJson(raw: string): LegacyBookmarkItem[] {
         bookText: readString(record.bookText),
         content: readString(record.content),
         time: Math.max(0, Math.round(readNumber(record.time, Date.now()))),
+        style: normalizeBookmarkStyle(readString(record.style)),
       },
     ];
   });
@@ -706,8 +720,18 @@ export interface ReadflowBackupHighlight {
   endOffset: number;
   text: string;
   color: string;
+  style: string;
+  note: string | null;
   createdAt: number;
   updatedAt: number;
+}
+
+export interface ReadflowBackupEditedChapter {
+  bookUrl: string;
+  chapterIndex: number;
+  chapterTitle: string;
+  content: string;
+  cachedAt: number;
 }
 
 export interface ReadflowBackupBook {
@@ -720,6 +744,8 @@ export interface ReadflowBackupBook {
   favorite: boolean | null;
   /** 分页模式下当前章节的页码；滚动阅读或旧备份没有该字段时为 null */
   paragraphIndex: number | null;
+  /** 滚动模式下当前章节的滚动比例；分页阅读或旧备份没有该字段时为 null */
+  scrollRatio: number | null;
   /** 添加时间；旧备份没有该字段时为 null */
   createdAt: number | null;
 }
@@ -733,6 +759,7 @@ export interface ReadflowBackupPayload {
   settings: Record<string, string>;
   books: ReadflowBackupBook[];
   highlights: ReadflowBackupHighlight[];
+  editedChapters: ReadflowBackupEditedChapter[];
 }
 
 export interface BackupHighlight {
@@ -745,6 +772,7 @@ export function buildReadflowJson(
   books: readonly ReadflowBackupBook[],
   highlights: readonly BackupHighlight[],
   createdAt: number,
+  editedChapters: readonly ReadflowBackupEditedChapter[] = [],
 ): string {
   const payload: ReadflowBackupPayload = {
     format: 'readflow-backup',
@@ -758,6 +786,7 @@ export function buildReadflowJson(
       status: book.status,
       favorite: book.favorite,
       paragraphIndex: book.paragraphIndex,
+      scrollRatio: book.scrollRatio,
       createdAt: book.createdAt,
     })),
     highlights: highlights.map(({ highlight, bookUrl }) => ({
@@ -768,8 +797,17 @@ export function buildReadflowJson(
       endOffset: highlight.endOffset,
       text: highlight.text,
       color: highlight.color,
+      style: highlight.style,
+      note: highlight.note,
       createdAt: highlight.createdAt,
       updatedAt: highlight.updatedAt,
+    })),
+    editedChapters: editedChapters.map((chapter) => ({
+      bookUrl: chapter.bookUrl,
+      chapterIndex: chapter.chapterIndex,
+      chapterTitle: chapter.chapterTitle,
+      content: chapter.content,
+      cachedAt: chapter.cachedAt,
     })),
   };
 
@@ -825,9 +863,38 @@ export function parseReadflowJson(raw: string): ReadflowBackupPayload | null {
             startOffset: Math.max(0, Math.round(readNumber(highlight.startOffset, 0))),
             endOffset: Math.max(0, Math.round(readNumber(highlight.endOffset, 0))),
             text,
-            color: readString(highlight.color, 'yellow'),
+            color: normalizeHighlightColor(readString(highlight.color)),
+            style: normalizeHighlightStyle(readString(highlight.style)),
+            note: readOptionalString(highlight.note),
             createdAt: Math.max(0, Math.round(readNumber(highlight.createdAt, Date.now()))),
             updatedAt: Math.max(0, Math.round(readNumber(highlight.updatedAt, Date.now()))),
+          },
+        ];
+      })
+    : [];
+
+  const editedChapters = Array.isArray(record.editedChapters)
+    ? record.editedChapters.flatMap((item): ReadflowBackupEditedChapter[] => {
+        const chapter = asRecord(item);
+
+        if (!chapter) {
+          return [];
+        }
+
+        const bookUrl = readString(chapter.bookUrl).trim();
+        const content = readString(chapter.content);
+
+        if (!bookUrl || content.length === 0) {
+          return [];
+        }
+
+        return [
+          {
+            bookUrl,
+            chapterIndex: Math.max(0, Math.round(readNumber(chapter.chapterIndex, 0))),
+            chapterTitle: readString(chapter.chapterTitle),
+            content,
+            cachedAt: Math.max(0, Math.round(readNumber(chapter.cachedAt, Date.now()))),
           },
         ];
       })
@@ -855,6 +922,10 @@ export function parseReadflowJson(raw: string): ReadflowBackupPayload | null {
                   readNumber(book.paragraphIndex, -1) >= 0
                     ? Math.max(0, Math.round(readNumber(book.paragraphIndex, 0)))
                     : null,
+                scrollRatio:
+                  readNumber(book.scrollRatio, -1) >= 0
+                    ? normalizeScrollRatio(book.scrollRatio)
+                    : null,
                 createdAt:
                   readNumber(book.createdAt, -1) >= 0
                     ? Math.max(0, Math.round(readNumber(book.createdAt, 0)))
@@ -874,5 +945,6 @@ export function parseReadflowJson(raw: string): ReadflowBackupPayload | null {
     settings,
     books,
     highlights,
+    editedChapters,
   };
 }

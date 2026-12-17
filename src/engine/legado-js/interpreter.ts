@@ -465,7 +465,7 @@ function removeCookie(state: LegadoSessionState, tag: string, key?: string): voi
 }
 
 /** 按域名从宽到窄合并 Cookie，子域里的同名字段优先 */
-function jarCookieFor(state: LegadoSessionState, host: string): string {
+export function jarCookieFor(state: LegadoSessionState, host: string): string {
   const target = host.trim().toLowerCase();
 
   if (!target) {
@@ -496,7 +496,7 @@ function jarCookieFor(state: LegadoSessionState, host: string): string {
 }
 
 /** 合并两段 Cookie 串，override 中的同名字段覆盖 base */
-function mergeCookieStrings(base: string, override: string): string {
+export function mergeCookieStrings(base: string, override: string): string {
   const merged = new Map<string, string>();
 
   const ingest = (text: string) => {
@@ -517,7 +517,7 @@ function mergeCookieStrings(base: string, override: string): string {
 }
 
 /** 去掉值为空的 Cookie 字段，避免把 `deviceId=` 这类空字段发给服务端 */
-function compactCookieHeader(value: string): string {
+export function compactCookieHeader(value: string): string {
   return value
     .split(';')
     .map((part) => part.trim())

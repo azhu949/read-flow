@@ -16,6 +16,8 @@ export interface LegadoSourceConfig {
   ruleBookInfo: Record<string, string>;
   ruleToc: Record<string, string>;
   ruleContent: Record<string, string>;
+  /** 段评/本章说评论规则，字段与 Legado 的 ruleReview 对齐 */
+  ruleReview: Record<string, string>;
   /** 书源公共函数库，脚本规则会先加载它 */
   jsLib: string;
   /** 登录 JS 或登录说明，存在时说明书源支持登录 */
@@ -102,6 +104,7 @@ export function readLegadoSourceConfig(rawConfig: string): LegadoSourceConfig {
     ruleBookInfo: readRuleSet(parsed.ruleBookInfo),
     ruleToc: readRuleSet(parsed.ruleToc),
     ruleContent: readRuleSet(parsed.ruleContent),
+    ruleReview: readRuleSet(parsed.ruleReview),
     jsLib: typeof parsed.jsLib === 'string' ? parsed.jsLib : '',
     loginUrl: typeof parsed.loginUrl === 'string' ? parsed.loginUrl : '',
     loginUi: readLoginUi(parsed.loginUi),

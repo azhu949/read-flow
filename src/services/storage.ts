@@ -254,9 +254,11 @@ export async function getStorageOverview(): Promise<StorageOverview> {
       localBooks: number;
       localBytes: number;
     }>(
-      `SELECT COALESCE(SUM(CASE WHEN books.format = 'online' THEN 1 ELSE 0 END), 0) AS chapters,
-              COUNT(DISTINCT CASE WHEN books.format = 'online' THEN books.id END) AS books,
-              COALESCE(SUM(CASE WHEN books.format = 'online'
+      `SELECT COALESCE(SUM(CASE WHEN books.format = 'online' AND chapter_contents.edited_by_user = 0
+                               THEN 1 ELSE 0 END), 0) AS chapters,
+              COUNT(DISTINCT CASE WHEN books.format = 'online' AND chapter_contents.edited_by_user = 0
+                                  THEN books.id END) AS books,
+              COALESCE(SUM(CASE WHEN books.format = 'online' AND chapter_contents.edited_by_user = 0
                                 THEN COALESCE(chapter_contents.byte_size, 0) ELSE 0 END), 0) AS bytes,
               COALESCE(SUM(CASE WHEN books.format IN ('txt', 'epub') THEN 1 ELSE 0 END), 0) AS localChapters,
               COUNT(DISTINCT CASE WHEN books.format IN ('txt', 'epub') THEN books.id END) AS localBooks,
@@ -303,6 +305,7 @@ export async function getStorageOverview(): Promise<StorageOverview> {
  * RSS 文章正文来自订阅源 feed 或文章页，没有 ruleContent 的源在 feed 轮换掉旧文章后
  * 只能回落到摘要，而摘要不会写入缓存，因此 RSS 正文属于不可恢复数据，不参与清理。
  * 导入的 TXT / EPUB 正文是唯一副本（EPUB 也没有重建入口），同样必须保留。
+ * 读者手动编辑过的在线书正文同样不可重新下载，清理时保留。
  *
  * 用 `= 'online'` 而不是排除法，未来新增的 format 默认不可清理。
  */
@@ -317,7 +320,7 @@ const CLEARABLE_CHAPTER_WHERE = `book_id IN (
   SELECT id FROM books WHERE format = 'online'
 )`;
 
-/** 清空可重新下载的在线书章节正文，返回删除的章节数；RSS 与导入书正文保留 */
+/** 清空可重新下载的在线书章节正文（保留手改章节），返回删除的章节数；RSS 与导入书正文保留 */
 export async function clearChapterCache(): Promise<number> {
   try {
     const db = await getDatabase();
@@ -325,13 +328,22 @@ export async function clearChapterCache(): Promise<number> {
 
     await db.withTransactionAsync(async () => {
       const row = await db.getFirstAsync<{ count: number }>(
-        `SELECT COUNT(*) AS count FROM chapter_contents WHERE ${CLEARABLE_CONTENT_WHERE}`,
+        `SELECT COUNT(*) AS count FROM chapter_contents
+          WHERE ${CLEARABLE_CONTENT_WHERE} AND edited_by_user = 0`,
       );
 
       removed = row?.count ?? 0;
 
-      await db.runAsync(`DELETE FROM chapter_contents WHERE ${CLEARABLE_CONTENT_WHERE}`);
-      await db.runAsync(`UPDATE chapters SET is_cached = 0 WHERE ${CLEARABLE_CHAPTER_WHERE}`);
+      await db.runAsync(
+        `DELETE FROM chapter_contents WHERE ${CLEARABLE_CONTENT_WHERE} AND edited_by_user = 0`,
+      );
+      await db.runAsync(
+        `UPDATE chapters
+            SET is_cached = CASE WHEN EXISTS (
+                  SELECT 1 FROM chapter_contents cc WHERE cc.chapter_id = chapters.id
+                ) THEN 1 ELSE 0 END
+          WHERE ${CLEARABLE_CHAPTER_WHERE}`,
+      );
     });
 
     invalidateStorageOverview();

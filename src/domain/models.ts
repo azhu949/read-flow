@@ -118,9 +118,16 @@ export const readingProgressSchema = z.object({
   paragraphIndex: z.number().int().nonnegative(),
   characterOffset: z.number().int().nonnegative(),
   percent: z.number().min(0).max(1),
+  /** 滚动模式下当前章节的滚动比例，分页模式为 0 */
+  scrollRatio: z.number().min(0).max(1),
   updatedAt: z.number().int().nonnegative(),
 });
 export type ReadingProgress = z.infer<typeof readingProgressSchema>;
+
+/** 滚动比例统一限制在 0 到 1 之间，非法值回退为 0 */
+export function normalizeScrollRatio(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) ? Math.min(1, Math.max(0, value)) : 0;
+}
 
 export const readingHistorySchema = z.object({
   id: z.string().min(1),
@@ -132,6 +139,17 @@ export const readingHistorySchema = z.object({
 });
 export type ReadingHistory = z.infer<typeof readingHistorySchema>;
 
+export const BOOKMARK_STYLES = ['yellow', 'orange', 'green', 'blue', 'purple', 'pink'] as const;
+export const bookmarkStyleSchema = z.enum(BOOKMARK_STYLES);
+export type BookmarkStyle = z.infer<typeof bookmarkStyleSchema>;
+
+/** 兼容旧数据与外部导入：无效样式回退为黄色 */
+export function normalizeBookmarkStyle(value: unknown): BookmarkStyle {
+  return typeof value === 'string' && (BOOKMARK_STYLES as readonly string[]).includes(value)
+    ? (value as BookmarkStyle)
+    : 'yellow';
+}
+
 export const bookmarkSchema = z.object({
   id: z.string().min(1),
   bookId: z.string().min(1),
@@ -141,12 +159,32 @@ export const bookmarkSchema = z.object({
   characterOffset: z.number().int().nonnegative(),
   excerpt: z.string().nullable(),
   note: z.string().nullable(),
+  style: bookmarkStyleSchema,
   createdAt: z.number().int().nonnegative(),
 });
 export type Bookmark = z.infer<typeof bookmarkSchema>;
 
-export const highlightColorSchema = z.enum(['yellow', 'green', 'blue']);
+export const HIGHLIGHT_COLORS = ['yellow', 'orange', 'green', 'blue', 'purple', 'pink'] as const;
+export const highlightColorSchema = z.enum(HIGHLIGHT_COLORS);
 export type HighlightColor = z.infer<typeof highlightColorSchema>;
+
+/** 兼容旧数据与外部导入：无效颜色回退为黄色 */
+export function normalizeHighlightColor(value: unknown): HighlightColor {
+  return typeof value === 'string' && (HIGHLIGHT_COLORS as readonly string[]).includes(value)
+    ? (value as HighlightColor)
+    : 'yellow';
+}
+
+export const HIGHLIGHT_STYLES = ['background', 'underline', 'wavy', 'strike'] as const;
+export const highlightStyleSchema = z.enum(HIGHLIGHT_STYLES);
+export type HighlightStyle = z.infer<typeof highlightStyleSchema>;
+
+/** 兼容旧数据与外部导入：无效样式回退为底色 */
+export function normalizeHighlightStyle(value: unknown): HighlightStyle {
+  return typeof value === 'string' && (HIGHLIGHT_STYLES as readonly string[]).includes(value)
+    ? (value as HighlightStyle)
+    : 'background';
+}
 
 /**
  * 正文划线。
@@ -164,6 +202,8 @@ export const chapterHighlightSchema = z.object({
   endOffset: z.number().int().nonnegative(),
   text: z.string(),
   color: highlightColorSchema,
+  style: highlightStyleSchema,
+  note: z.string().nullable(),
   createdAt: z.number().int().nonnegative(),
   updatedAt: z.number().int().nonnegative(),
 });

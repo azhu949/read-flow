@@ -37,7 +37,7 @@ export interface ChapterBlock {
   kind?: ChapterBlockKind;
   /** 标题级别 1-6 */
   headingLevel?: number;
-  /** 图片 data URL */
+  /** 图片地址：EPUB 为 data URL，在线正文为远程地址 */
   imageSrc?: string;
   imageAlt?: string;
   /** 表格表头与数据行 */
@@ -70,6 +70,24 @@ export function splitParagraphIndent(text: string): { indent: string; body: stri
 
 /** 与 legadoBook.parseContent 里的占位符保持一致 */
 const BUBBLE_MARKER = /\{\{(DP|MS)\|([^|}]*)\|([^}]*)\}\}/g;
+/** 正文图片占位符：地址与替代文字已经过 encodeURIComponent，避免分隔符冲突 */
+const IMAGE_MARKER = /\{\{IMG\|([^|}]*)\|([^}]*)\}\}/g;
+
+function decodeMarkerPart(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+/** 把缓存正文里的图片占位符换成可读文本（书源正文预览等纯文本场景使用） */
+export function stripReaderImageMarkers(input: string): string {
+  return input.replace(IMAGE_MARKER, (_match, _src: string, alt: string) => {
+    const text = decodeMarkerPart(alt).trim();
+    return text.length > 0 ? `[${text}]` : '';
+  });
+}
 
 /**
  * 书源给出的 SVG 常常带 XML 声明、注释或零散文本，
@@ -202,9 +220,9 @@ function normalizeChineseLines(raw: string): string {
     .join('');
 }
 
-/** 解析 <usehtml> 片段：按标题、段落、引用、列表与表格结构生成阅读块 */
+/** 解析 <usehtml> 片段：按标题、段落、引用、列表、表格与图片结构生成阅读块 */
 function parseUseHtmlBlocks(html: string): ChapterBlock[] {
-  const parsed = parseEpubChapterContent(html, { chapterPath: '' });
+  const parsed = parseEpubChapterContent(html, { chapterPath: '', allowRemoteImages: true });
 
   return parsed.blocks.map((block) => ({
     text:
@@ -272,11 +290,36 @@ export function formatChapterContent(
   const pushPlainBlocks = (text: string, baseOffset: number): void => {
     let lineStart = 0;
 
+    const pushTextLine = (rawLine: string, lineOffset: number): void => {
+      const trimmedLine = rawLine.trim();
+
+      if (trimmedLine.length === 0) {
+        return;
+      }
+
+      const leading = rawLine.length - rawLine.trimStart().length;
+      const block = splitBubbles(trimmedLine);
+
+      if (block.text.length === 0 && block.bubbles.length === 0) {
+        return;
+      }
+
+      const tagMarks = collectBlockMarks(
+        contentMarks,
+        lineOffset + leading,
+        trimmedLine,
+        block.text,
+      );
+      blocks.push(tagMarks.length > 0 ? { ...block, tagMarks } : block);
+    };
+
     for (const line of text.split('\n')) {
       const lineOffset = baseOffset + lineStart;
       lineStart += line.length + 1;
 
       const trimmed = line.trim();
+      const lineLeading = line.length - line.trimStart().length;
+      const trimmedStart = lineOffset + lineLeading;
 
       if (trimmed.length === 0) {
         continue;
@@ -287,16 +330,37 @@ export function formatChapterContent(
         continue;
       }
 
-      const leading = line.length - line.trimStart().length;
-      const block = splitBubbles(trimmed);
-
-      if (block.text.length === 0 && block.bubbles.length === 0) {
+      if (!trimmed.includes('{{IMG|')) {
+        pushTextLine(line, lineOffset);
         continue;
       }
 
-      const tagMarks = collectBlockMarks(contentMarks, lineOffset + leading, trimmed, block.text);
+      let cursor = 0;
+      let match: RegExpExecArray | null;
+      IMAGE_MARKER.lastIndex = 0;
 
-      blocks.push(tagMarks.length > 0 ? { ...block, tagMarks } : block);
+      while ((match = IMAGE_MARKER.exec(trimmed)) !== null) {
+        const before = trimmed.slice(cursor, match.index);
+
+        if (before.trim().length > 0) {
+          pushTextLine(before, trimmedStart + cursor);
+        }
+
+        const imageSrc = decodeMarkerPart(match[1] ?? '');
+        const imageAlt = decodeMarkerPart(match[2] ?? '');
+
+        if (imageSrc.length > 0) {
+          blocks.push({ text: '', bubbles: [], kind: 'image', imageSrc, imageAlt });
+        }
+
+        cursor = match.index + match[0].length;
+      }
+
+      const after = trimmed.slice(cursor);
+
+      if (after.trim().length > 0) {
+        pushTextLine(after, trimmedStart + cursor);
+      }
     }
   };
 

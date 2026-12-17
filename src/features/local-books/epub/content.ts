@@ -22,7 +22,7 @@ export interface EpubContentBlock {
   text: string;
   /** 标题级别 1-6 */
   level?: number;
-  /** 图片 data URL */
+  /** 图片 data URL，或 usehtml 片段的远程图片地址 */
   imageSrc?: string;
   imageAlt?: string;
   /** 表格表头 */
@@ -50,6 +50,8 @@ export interface EpubContentOptions {
   resolveImage?: (zipPath: string) => string | null;
   /** 全书图片 data URL 总预算（跨章节共享），用于控制导入时的内存峰值 */
   imageBudget?: { remaining: number };
+  /** 是否保留远程图片地址（仅 usehtml 片段启用，EPUB 离线导入仍只处理书内资源） */
+  allowRemoteImages?: boolean;
 }
 
 /** 单张图片 data URL 长度上限，约 675KB 原图 */
@@ -190,7 +192,12 @@ function pushImage(element: HTMLElement, state: ParseState): void {
 
   if (/^data:/i.test(rawSrc)) {
     dataUrl = rawSrc;
-  } else if (!/^(?:https?:)?\/\//i.test(rawSrc)) {
+  } else if (/^(?:https?:)?\/\//i.test(rawSrc)) {
+    if (state.options.allowRemoteImages) {
+      // 协议相对地址补全为 https:，避免查看器与保存链路拒绝非 http(s) 地址
+      dataUrl = rawSrc.startsWith('//') ? `https:${rawSrc}` : rawSrc;
+    }
+  } else {
     // 只处理书内相对路径，远程图片在离线阅读时不可靠
     const path = resolveZipPath(dirname(state.options.chapterPath), rawSrc);
     dataUrl = state.options.resolveImage?.(path) ?? null;
