@@ -260,7 +260,10 @@ function resolveRawRange(
     return null;
   }
 
-  if (normalized.slice(0, normalizedStart) + anchorNormalized !== normalized.slice(0, normalizedEnd)) {
+  if (
+    normalized.slice(0, normalizedStart) + anchorNormalized !==
+    normalized.slice(0, normalizedEnd)
+  ) {
     return null;
   }
 
@@ -306,13 +309,7 @@ function resolveNormalizedText(
       scanned += 1;
 
       const normalizedEnd = index + anchorNormalized.length;
-      const resolved = resolveRawRange(
-        block,
-        normalized,
-        index,
-        normalizedEnd,
-        anchorNormalized,
-      );
+      const resolved = resolveRawRange(block, normalized, index, normalizedEnd, anchorNormalized);
 
       if (resolved) {
         const candidate: AnchorCandidate = {

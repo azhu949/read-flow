@@ -220,11 +220,7 @@ export default function AutoGroupScreen() {
           >
             <View style={styles.ruleText}>
               <AppText variant="body">{AUTO_GROUP_RULE_LABELS[rule]}</AppText>
-              <AppText
-                variant="caption1"
-                color="secondaryLabel"
-                style={{ marginTop: 2 }}
-              >
+              <AppText variant="caption1" color="secondaryLabel" style={{ marginTop: 2 }}>
                 {AUTO_GROUP_RULE_DESCRIPTIONS[rule]}
               </AppText>
             </View>

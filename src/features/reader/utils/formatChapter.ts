@@ -196,9 +196,7 @@ function normalizeChineseLines(raw: string): string {
         ? part
         : part
             .split('\n')
-            .map((line) =>
-              line.trim() === '[newpage]' ? line : normalizeChinesePunctuation(line),
-            )
+            .map((line) => (line.trim() === '[newpage]' ? line : normalizeChinesePunctuation(line)))
             .join('\n'),
     )
     .join('');
@@ -231,7 +229,8 @@ export function formatChapterContent(
   options: FormatChapterOptions = {},
 ): FormattedChapterText {
   const chineseTypography = options.chineseTypography === true;
-  const normalize = (text: string) => (chineseTypography ? normalizeChinesePunctuation(text) : text);
+  const normalize = (text: string) =>
+    chineseTypography ? normalizeChinesePunctuation(text) : text;
 
   // EPUB 章节以结构化块存储，直接还原为渲染块
   const stored = parseStoredEpubContent(rawContent);

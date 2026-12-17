@@ -7,16 +7,7 @@
  */
 
 export type ReaderThemeKey =
-  | 'paper'
-  | 'sepia'
-  | 'night'
-  | 'green'
-  | 'wechat'
-  | 'blue'
-  | 'purple'
-  | 'brown'
-  | 'ink'
-  | 'custom';
+  'paper' | 'sepia' | 'night' | 'green' | 'wechat' | 'blue' | 'purple' | 'brown' | 'ink' | 'custom';
 
 export interface ReaderPalette {
   /** 正文区域背景 */

@@ -195,8 +195,7 @@ export async function pickReaderBackgroundFromLibrary(): Promise<PickReaderBackg
     const directory = getBackgroundsDirectory();
     await FileSystem.makeDirectoryAsync(directory, { intermediates: true }).catch(() => undefined);
 
-    const extension =
-      extensionFromMimeType(asset.mimeType) ?? extensionFromUri(asset.uri) ?? 'jpg';
+    const extension = extensionFromMimeType(asset.mimeType) ?? extensionFromUri(asset.uri) ?? 'jpg';
     const targetUri = `${directory}reader-background-${Date.now()}.${extension}`;
 
     await FileSystem.copyAsync({ from: asset.uri, to: targetUri });

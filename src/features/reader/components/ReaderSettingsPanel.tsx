@@ -533,9 +533,7 @@ export function ReaderSettingsPanel({
 
             <Pressable
               onPress={() => toggleToolbarAction(group, action)}
-              disabled={
-                group === 'bottom' && (actions.length <= 1 || action === 'typesetting')
-              }
+              disabled={group === 'bottom' && (actions.length <= 1 || action === 'typesetting')}
               hitSlop={8}
               accessibilityRole="button"
               accessibilityLabel={`隐藏${READER_TOOLBAR_ACTION_LABELS[action]}`}

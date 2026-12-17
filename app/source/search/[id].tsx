@@ -32,9 +32,7 @@ export default function SourceSearchScreen() {
 
   const [source, setSource] = useState<BookSource | null>(null);
   const [loadingSource, setLoadingSource] = useState(sourceId.length > 0);
-  const [loadError, setLoadError] = useState<string | null>(
-    sourceId ? null : '缺少书源参数',
-  );
+  const [loadError, setLoadError] = useState<string | null>(sourceId ? null : '缺少书源参数');
   const [reloadToken, setReloadToken] = useState(0);
 
   const [keyword, setKeyword] = useState('');
@@ -167,7 +165,11 @@ export default function SourceSearchScreen() {
       {loadingSource ? (
         <View style={[styles.center, { paddingVertical: theme.spacing.huge }]}>
           <ActivityIndicator color={theme.colors.accent} />
-          <AppText variant="footnote" color="secondaryLabel" style={{ marginTop: theme.spacing.sm }}>
+          <AppText
+            variant="footnote"
+            color="secondaryLabel"
+            style={{ marginTop: theme.spacing.sm }}
+          >
             正在读取书源
           </AppText>
         </View>
@@ -287,8 +289,9 @@ export default function SourceSearchScreen() {
                         numberOfLines={1}
                         style={{ marginTop: 2 }}
                       >
-                        {[item.author, item.latestChapter].filter((value) => Boolean(value)).join(' · ') ||
-                          '无附加信息'}
+                        {[item.author, item.latestChapter]
+                          .filter((value) => Boolean(value))
+                          .join(' · ') || '无附加信息'}
                       </AppText>
                     </View>
                   </Pressable>

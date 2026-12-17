@@ -165,9 +165,7 @@ export default function ReadingHistoryScreen() {
         <EmptyState
           icon={Clock}
           title="还没有阅读记录"
-          description={
-            error ?? '开始阅读后，这里会按最近阅读时间列出每本书的阅读进度与累计时长。'
-          }
+          description={error ?? '开始阅读后，这里会按最近阅读时间列出每本书的阅读进度与累计时长。'}
           actionLabel={error ? '重试' : undefined}
           onActionPress={error ? () => void loadHistory() : undefined}
         />

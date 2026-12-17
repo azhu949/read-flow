@@ -5,8 +5,7 @@
  * 原样保留，避免破坏段评插入、高亮区间和朗读定位。
  */
 
-const PROTECTED_SEGMENT =
-  /(\{\{(?:DP|MS)\|[^}]*\}\}|\uE000[^\uE002]{0,120}\uE002|\uE001)/g;
+const PROTECTED_SEGMENT = /(\{\{(?:DP|MS)\|[^}]*\}\}|\uE000[^\uE002]{0,120}\uE002|\uE001)/g;
 
 const HALF_TO_FULL: Record<string, string> = {
   ',': '，',

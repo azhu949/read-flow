@@ -192,8 +192,7 @@ async function runBatchItem(
   cancel: BatchItemCancel = {},
 ): Promise<SourceBatchTestItem> {
   const startedAt = Date.now();
-  const stopped = (): boolean =>
-    cancel.shouldStop?.() === true || cancel.signal?.aborted === true;
+  const stopped = (): boolean => cancel.shouldStop?.() === true || cancel.signal?.aborted === true;
   const skippedByStop = (key: SourceBatchStepKey): SourceBatchStepResult =>
     skippedStep(key, '已停止测试');
   const steps: SourceBatchStepResult[] = [];

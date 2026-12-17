@@ -121,9 +121,7 @@ function normalizeCachedGroup(value: unknown): SourceSearchGroup | null {
   }
 
   const books = Array.isArray(value.books)
-    ? value.books
-        .map(normalizeBook)
-        .filter((book): book is SourceSearchBook => Boolean(book))
+    ? value.books.map(normalizeBook).filter((book): book is SourceSearchBook => Boolean(book))
     : [];
 
   return {
@@ -229,9 +227,7 @@ export async function loadSearchCache(keyword: string): Promise<SourceSearchGrou
 
     const now = Date.now();
 
-    return entry.sources
-      .filter((item) => isFresh(item.cachedAt, now))
-      .map((item) => item.group);
+    return entry.sources.filter((item) => isFresh(item.cachedAt, now)).map((item) => item.group);
   } catch {
     return [];
   }

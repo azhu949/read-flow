@@ -217,13 +217,16 @@ function maskNonJsonText(text: string): string {
     },
   );
 
-  return withQuotedFieldsMasked.replace(NON_JSON_ASSIGNMENT_PATTERN, (match, key: string, value: string) => {
-    if (!value || !SENSITIVE_BODY_KEY_PATTERN.test(safeDecodeURIComponent(key))) {
-      return match;
-    }
+  return withQuotedFieldsMasked.replace(
+    NON_JSON_ASSIGNMENT_PATTERN,
+    (match, key: string, value: string) => {
+      if (!value || !SENSITIVE_BODY_KEY_PATTERN.test(safeDecodeURIComponent(key))) {
+        return match;
+      }
 
-    return `${key}=***`;
-  });
+      return `${key}=***`;
+    },
+  );
 }
 
 /**

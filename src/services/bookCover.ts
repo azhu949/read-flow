@@ -13,9 +13,7 @@ import { AppError, toAppError } from '@/utils/errors';
  */
 
 export type PickBookCoverResult =
-  | { status: 'picked'; uri: string }
-  | { status: 'canceled' }
-  | { status: 'denied' };
+  { status: 'picked'; uri: string } | { status: 'canceled' } | { status: 'denied' };
 
 const COVER_EXTENSIONS = ['jpg', 'jpeg', 'png', 'webp', 'gif', 'heic', 'heif'] as const;
 
@@ -71,12 +69,14 @@ function buildCoverUri(bookId: string, extension: string): string {
   return `${getCoversDirectory()}${safeBookId}-${Date.now()}-${suffix}.${extension}`;
 }
 
-async function persistPickedCover(bookId: string, asset: ImagePicker.ImagePickerAsset): Promise<string> {
+async function persistPickedCover(
+  bookId: string,
+  asset: ImagePicker.ImagePickerAsset,
+): Promise<string> {
   const directory = getCoversDirectory();
   await FileSystem.makeDirectoryAsync(directory, { intermediates: true }).catch(() => undefined);
 
-  const extension =
-    extensionFromMimeType(asset.mimeType) ?? extensionFromUri(asset.uri) ?? 'jpg';
+  const extension = extensionFromMimeType(asset.mimeType) ?? extensionFromUri(asset.uri) ?? 'jpg';
   const targetUri = buildCoverUri(bookId, extension);
 
   await FileSystem.copyAsync({ from: asset.uri, to: targetUri });
