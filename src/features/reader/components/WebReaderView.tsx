@@ -38,6 +38,7 @@ import {
 import type { ReaderPalette } from '@/theme/readerTheme';
 import { buildBlocksHtml, measureBlocksTextLength } from '../web/buildBlocksHtml';
 import { READER_DOCUMENT } from '../web/readerDocument';
+import type { ReaderPageStart } from '../tts/pageSpeech';
 
 export type WebPageTurnMode = 'slide' | 'cover' | 'simulation' | 'scroll';
 
@@ -60,6 +61,24 @@ export interface ReaderLayoutInfo {
   startOffset: number;
   /** 用户手动翻页（不是朗读/程序定位） */
   user: boolean;
+  /** 每页页首位置（仅排版回传，供按页朗读切分；翻页消息沿用上次排版结果） */
+  pageStarts?: ReaderPageStart[];
+}
+
+/** 解析 Web 回传的页首位置列表 */
+function parsePageStarts(value: unknown): ReaderPageStart[] | undefined {
+  if (!Array.isArray(value)) {
+    return undefined;
+  }
+
+  return value.map((item) => {
+    const record = (item ?? {}) as Record<string, unknown>;
+
+    return {
+      block: typeof record.block === 'number' ? record.block : -1,
+      offset: typeof record.offset === 'number' ? record.offset : 0,
+    };
+  });
 }
 
 export interface WebScrollInfo {
@@ -809,6 +828,7 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
           startBlock: typeof payload.startBlock === 'number' ? payload.startBlock : -1,
           startOffset: typeof payload.startOffset === 'number' ? payload.startOffset : 0,
           user: payload.user === true,
+          pageStarts: parsePageStarts(payload.pageStarts),
         });
         return;
       }

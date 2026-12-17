@@ -19,6 +19,7 @@ import {
   Rss,
   RefreshCw,
   Type,
+  Volume2,
 } from 'lucide-react-native';
 import { useEffect, useState } from 'react';
 import { Alert, StyleSheet, View } from 'react-native';
@@ -273,6 +274,13 @@ export default function ProfileScreen() {
             trailing={`${enabledDictCount} 个`}
             showDivider
             onPress={() => router.push('/dict-rules')}
+          />
+          <ListRow
+            icon={Volume2}
+            title="朗读引擎"
+            subtitle="Edge 在线语音与自定义 HTTP TTS 引擎"
+            showDivider
+            onPress={() => router.push('/tts-engines')}
           />
           <ListRow
             icon={Rss}

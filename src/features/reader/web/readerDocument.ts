@@ -883,6 +883,64 @@ body {
     return { block: -1, offset: 0 };
   }
 
+  /**
+   * 收集每页页首的段落与段内偏移，供 RN 侧按页切分朗读队列。
+   * 从上一页命中的段落继续向后查找，避免每页都从头遍历所有段落。
+   */
+  function collectPageStarts() {
+    var nodes = track.querySelectorAll('.para[data-block-index]');
+    var trackRect = track.getBoundingClientRect();
+    var starts = [];
+    var cursor = 0;
+
+    for (var page = 0; page < state.total; page++) {
+      var found = null;
+      var nextCursor = cursor;
+
+      for (var i = cursor; i < nodes.length; i++) {
+        var node = nodes[i];
+        var textNode = node.querySelector('.para-text');
+        var blockIndex = parseInt(node.getAttribute('data-block-index'), 10);
+
+        if (!textNode || !textNode.textContent || isNaN(blockIndex)) {
+          continue;
+        }
+
+        var len = textNode.textContent.length;
+
+        if (len === 0) {
+          continue;
+        }
+
+        var endRange = rangeBetweenOffsets(textNode, Math.max(0, len - 1), len);
+
+        if (!endRange) {
+          continue;
+        }
+
+        var endRect = endRange.getBoundingClientRect();
+        var endPage = Math.floor((endRect.left - trackRect.left) / state.width);
+
+        if (endPage < page) {
+          nextCursor = i + 1;
+          continue;
+        }
+
+        found = {
+          block: blockIndex,
+          offset: Math.min(firstCharOnPage(textNode, len, page, trackRect), len)
+        };
+        nextCursor = endPage === page ? i + 1 : i;
+        break;
+      }
+
+      cursor = nextCursor;
+      starts.push(found || { block: -1, offset: 0 });
+    }
+
+    return starts;
+  }
+
   function measure() {
     state.width = Math.max(1, stage.clientWidth || window.innerWidth || 1);
     document.documentElement.style.setProperty('--page-width', state.width + 'px');
@@ -2260,7 +2318,8 @@ body {
       total: state.total,
       page: state.page,
       startBlock: pageStart.block,
-      startOffset: pageStart.offset
+      startOffset: pageStart.offset,
+      pageStarts: collectPageStarts()
     });
     scheduleMarks();
   }

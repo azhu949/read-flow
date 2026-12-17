@@ -2,10 +2,21 @@ import { create } from 'zustand';
 
 import {
   DEFAULT_HTTP_TTS_BODY,
+  HTTP_TTS_ENGINE_LIMIT,
   queueReaderSettingsSave,
+  type HttpTtsEngineDraft,
+  type PersistedHttpTtsEngine,
   type PersistedHttpTtsMethod,
   type PersistedSpeechEngine,
 } from '@/services/preferences';
+import { createId } from '@/utils/id';
+import { DEFAULT_EDGE_VOICE_ID } from '@/features/reader/tts/edgeVoices';
+import {
+  READER_BGM_DEFAULT_VOLUME,
+  READER_BGM_TRACK_LIMIT,
+  READER_BGM_VOLUME_RANGE,
+  type ReaderBgmTrack,
+} from '@/theme/readerBgm';
 import {
   READER_FONT_LIMIT,
   READER_SYSTEM_FONT_ID,
@@ -105,11 +116,14 @@ export const SPEECH_RATE_RANGE = { min: 0.5, max: 2, step: 0.05 } as const;
 
 export type SpeechEngine = PersistedSpeechEngine;
 export type HttpTtsMethod = PersistedHttpTtsMethod;
+export type HttpTtsEngineRecord = PersistedHttpTtsEngine;
+export type HttpTtsEngineInput = HttpTtsEngineDraft;
 
-export const SPEECH_ENGINE_ORDER: readonly SpeechEngine[] = ['system', 'http'];
+export const SPEECH_ENGINE_ORDER: readonly SpeechEngine[] = ['system', 'edge', 'http'];
 
 export const SPEECH_ENGINE_LABELS: Record<SpeechEngine, string> = {
   system: '系统语音',
+  edge: 'Edge 在线',
   http: 'HTTP 接口',
 };
 
@@ -187,17 +201,26 @@ export interface ReaderSettingsState {
   /** 阅读背景图本地地址，空串表示未设置 */
   backgroundImageUri: string;
   speechRate: number;
-  /** 朗读引擎：系统语音或用户配置的 HTTP 接口 */
+  /** 分页模式下按页切分朗读，读完当前页自动翻页并停顿一下 */
+  readAloudByPage: boolean;
+  /** 朗读时循环播放背景音乐 */
+  bgmEnabled: boolean;
+  /** 背景音乐音量 0~1 */
+  bgmVolume: number;
+  /** 用户导入的背景音乐列表 */
+  bgmTracks: ReaderBgmTrack[];
+  /** 当前选中的背景音乐 id，空串表示未选择 */
+  bgmTrackId: string;
+  /** 朗读引擎：系统语音、Edge 在线语音或自定义 HTTP 接口 */
   speechEngine: SpeechEngine;
   /** 选中的系统音色标识，空串表示自动选择中文音色 */
   speechVoiceId: string;
-  /** HTTP TTS 接口地址模板 */
-  httpTtsUrl: string;
-  httpTtsMethod: HttpTtsMethod;
-  /** 请求头 JSON 文本 */
-  httpTtsHeaders: string;
-  /** POST 请求体模板 */
-  httpTtsBody: string;
+  /** Edge 在线语音音色标识 */
+  edgeVoiceId: string;
+  /** 自定义 HTTP TTS 引擎列表 */
+  httpTtsEngines: HttpTtsEngineRecord[];
+  /** 当前选中的 HTTP TTS 引擎 id，空串表示未选择 */
+  httpTtsEngineId: string;
   /** 阅读时自动缓存后续章节 */
   autoCacheEnabled: boolean;
   /** 自动缓存的后文章节数 */
@@ -274,12 +297,23 @@ export interface ReaderSettingsState {
   setFollowSystemAppearance: (enabled: boolean) => void;
   setBackgroundImageUri: (uri: string) => void;
   setSpeechRate: (rate: number) => void;
+  setReadAloudByPage: (enabled: boolean) => void;
+  setBgmEnabled: (enabled: boolean) => void;
+  setBgmVolume: (volume: number) => void;
+  setBgmTrackId: (trackId: string) => void;
+  /** 追加导入的背景音乐并立即选中，同时开启背景音乐 */
+  addBgmTrack: (track: ReaderBgmTrack) => void;
+  /** 移除导入的背景音乐；删掉当前选中曲目时回退到剩余第一首 */
+  removeBgmTrack: (id: string) => void;
   setSpeechEngine: (engine: SpeechEngine) => void;
   setSpeechVoiceId: (voiceId: string) => void;
-  setHttpTtsUrl: (url: string) => void;
-  setHttpTtsMethod: (method: HttpTtsMethod) => void;
-  setHttpTtsHeaders: (headers: string) => void;
-  setHttpTtsBody: (body: string) => void;
+  setEdgeVoiceId: (voiceId: string) => void;
+  setHttpTtsEngineId: (engineId: string) => void;
+  /** 新增一条 HTTP TTS 引擎；达到上限时不生效 */
+  addHttpTtsEngine: (draft: HttpTtsEngineInput) => void;
+  updateHttpTtsEngine: (id: string, draft: HttpTtsEngineInput) => void;
+  /** 删除 HTTP TTS 引擎；删掉当前选中的引擎时回退到剩余第一条 */
+  removeHttpTtsEngine: (id: string) => void;
   setAutoCacheEnabled: (enabled: boolean) => void;
   setAutoCacheCount: (count: number) => void;
   setAutoReadMode: (mode: AutoReadMode) => void;
@@ -333,12 +367,16 @@ const defaultSettings = {
   followSystemAppearance: false,
   backgroundImageUri: '',
   speechRate: 1,
+  readAloudByPage: false,
+  bgmEnabled: false,
+  bgmVolume: READER_BGM_DEFAULT_VOLUME,
+  bgmTracks: [] as ReaderBgmTrack[],
+  bgmTrackId: '',
   speechEngine: 'system' as SpeechEngine,
   speechVoiceId: '',
-  httpTtsUrl: '',
-  httpTtsMethod: 'GET' as HttpTtsMethod,
-  httpTtsHeaders: '',
-  httpTtsBody: DEFAULT_HTTP_TTS_BODY,
+  edgeVoiceId: DEFAULT_EDGE_VOICE_ID,
+  httpTtsEngines: [] as HttpTtsEngineRecord[],
+  httpTtsEngineId: '',
   autoCacheEnabled: true,
   autoCacheCount: 5,
   autoReadMode: 'scroll' as AutoReadMode,
@@ -591,17 +629,110 @@ export const useReaderSettingsStore = create<ReaderSettingsState>((set) => ({
       speechRate: clamp(roundTwoDecimals(speechRate), SPEECH_RATE_RANGE.min, SPEECH_RATE_RANGE.max),
     }),
 
+  setReadAloudByPage: (readAloudByPage) => set({ readAloudByPage }),
+
+  setBgmEnabled: (bgmEnabled) => set({ bgmEnabled }),
+
+  setBgmVolume: (bgmVolume) =>
+    set({
+      bgmVolume: clamp(
+        roundTwoDecimals(bgmVolume),
+        READER_BGM_VOLUME_RANGE.min,
+        READER_BGM_VOLUME_RANGE.max,
+      ),
+    }),
+
+  setBgmTrackId: (bgmTrackId) => set({ bgmTrackId }),
+
+  addBgmTrack: (track) =>
+    set((state) => ({
+      bgmTracks: [...state.bgmTracks.filter((item) => item.id !== track.id), track].slice(
+        -READER_BGM_TRACK_LIMIT,
+      ),
+      bgmTrackId: track.id,
+      bgmEnabled: true,
+    })),
+
+  removeBgmTrack: (id) =>
+    set((state) => {
+      const bgmTracks = state.bgmTracks.filter((item) => item.id !== id);
+
+      if (bgmTracks.length === state.bgmTracks.length) {
+        return {};
+      }
+
+      return {
+        bgmTracks,
+        bgmTrackId: state.bgmTrackId === id ? (bgmTracks[0]?.id ?? '') : state.bgmTrackId,
+        bgmEnabled: bgmTracks.length === 0 ? false : state.bgmEnabled,
+      };
+    }),
+
   setSpeechEngine: (speechEngine) => set({ speechEngine }),
 
   setSpeechVoiceId: (speechVoiceId) => set({ speechVoiceId }),
 
-  setHttpTtsUrl: (httpTtsUrl) => set({ httpTtsUrl: httpTtsUrl.slice(0, 2000) }),
+  setEdgeVoiceId: (edgeVoiceId) => set({ edgeVoiceId }),
 
-  setHttpTtsMethod: (httpTtsMethod) => set({ httpTtsMethod }),
+  setHttpTtsEngineId: (httpTtsEngineId) => set({ httpTtsEngineId }),
 
-  setHttpTtsHeaders: (httpTtsHeaders) => set({ httpTtsHeaders: httpTtsHeaders.slice(0, 4000) }),
+  addHttpTtsEngine: (draft) =>
+    set((state) => {
+      if (state.httpTtsEngines.length >= HTTP_TTS_ENGINE_LIMIT) {
+        return {};
+      }
 
-  setHttpTtsBody: (httpTtsBody) => set({ httpTtsBody: httpTtsBody.slice(0, 4000) }),
+      const engine: HttpTtsEngineRecord = {
+        id: createId('tts'),
+        name: draft.name.trim().slice(0, 40) || '未命名接口',
+        url: draft.url.trim().slice(0, 2000),
+        method: draft.method === 'POST' ? 'POST' : 'GET',
+        headers: draft.headers.slice(0, 4000),
+        body: draft.body.slice(0, 4000) || DEFAULT_HTTP_TTS_BODY,
+      };
+
+      return {
+        httpTtsEngines: [...state.httpTtsEngines, engine],
+        httpTtsEngineId: state.httpTtsEngineId || engine.id,
+      };
+    }),
+
+  updateHttpTtsEngine: (id, draft) =>
+    set((state) => {
+      if (!state.httpTtsEngines.some((engine) => engine.id === id)) {
+        return {};
+      }
+
+      return {
+        httpTtsEngines: state.httpTtsEngines.map((engine) =>
+          engine.id === id
+            ? {
+                ...engine,
+                name: draft.name.trim().slice(0, 40) || '未命名接口',
+                url: draft.url.trim().slice(0, 2000),
+                method: draft.method === 'POST' ? 'POST' : 'GET',
+                headers: draft.headers.slice(0, 4000),
+                body: draft.body.slice(0, 4000) || DEFAULT_HTTP_TTS_BODY,
+              }
+            : engine,
+        ),
+      };
+    }),
+
+  removeHttpTtsEngine: (id) =>
+    set((state) => {
+      const httpTtsEngines = state.httpTtsEngines.filter((engine) => engine.id !== id);
+
+      if (httpTtsEngines.length === state.httpTtsEngines.length) {
+        return {};
+      }
+
+      return {
+        httpTtsEngines,
+        httpTtsEngineId:
+          state.httpTtsEngineId === id ? (httpTtsEngines[0]?.id ?? '') : state.httpTtsEngineId,
+      };
+    }),
 
   setAutoCacheEnabled: (autoCacheEnabled) => set({ autoCacheEnabled }),
 
@@ -805,12 +936,16 @@ useReaderSettingsStore.subscribe((state, previous) => {
     state.backgroundImageUri === previous.backgroundImageUri &&
     state.customFonts === previous.customFonts &&
     state.speechRate === previous.speechRate &&
+    state.readAloudByPage === previous.readAloudByPage &&
+    state.bgmEnabled === previous.bgmEnabled &&
+    state.bgmVolume === previous.bgmVolume &&
+    state.bgmTracks === previous.bgmTracks &&
+    state.bgmTrackId === previous.bgmTrackId &&
     state.speechEngine === previous.speechEngine &&
     state.speechVoiceId === previous.speechVoiceId &&
-    state.httpTtsUrl === previous.httpTtsUrl &&
-    state.httpTtsMethod === previous.httpTtsMethod &&
-    state.httpTtsHeaders === previous.httpTtsHeaders &&
-    state.httpTtsBody === previous.httpTtsBody &&
+    state.edgeVoiceId === previous.edgeVoiceId &&
+    state.httpTtsEngines === previous.httpTtsEngines &&
+    state.httpTtsEngineId === previous.httpTtsEngineId &&
     state.autoCacheEnabled === previous.autoCacheEnabled &&
     state.autoCacheCount === previous.autoCacheCount &&
     state.autoReadMode === previous.autoReadMode &&
@@ -857,12 +992,16 @@ useReaderSettingsStore.subscribe((state, previous) => {
     backgroundImageUri: state.backgroundImageUri,
     customFonts: state.customFonts,
     speechRate: state.speechRate,
+    readAloudByPage: state.readAloudByPage,
+    bgmEnabled: state.bgmEnabled,
+    bgmVolume: state.bgmVolume,
+    bgmTracks: state.bgmTracks,
+    bgmTrackId: state.bgmTrackId,
     speechEngine: state.speechEngine,
     speechVoiceId: state.speechVoiceId,
-    httpTtsUrl: state.httpTtsUrl,
-    httpTtsMethod: state.httpTtsMethod,
-    httpTtsHeaders: state.httpTtsHeaders,
-    httpTtsBody: state.httpTtsBody,
+    edgeVoiceId: state.edgeVoiceId,
+    httpTtsEngines: state.httpTtsEngines,
+    httpTtsEngineId: state.httpTtsEngineId,
     autoCacheEnabled: state.autoCacheEnabled,
     autoCacheCount: state.autoCacheCount,
     autoReadMode: state.autoReadMode,

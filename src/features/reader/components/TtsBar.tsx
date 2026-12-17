@@ -1,4 +1,4 @@
-import { Pause, Play, SkipBack, SkipForward, X } from 'lucide-react-native';
+import { Maximize2, Pause, Play, SkipBack, SkipForward, X } from 'lucide-react-native';
 import { useState } from 'react';
 import { Pressable, StyleSheet, View } from 'react-native';
 
@@ -21,6 +21,7 @@ interface TtsBarProps {
   onPrevious: () => void;
   onNext: () => void;
   onRateChange: (rate: number) => void;
+  onOpenFullscreen: () => void;
   onOpenSettings: () => void;
   onClose: () => void;
 }
@@ -46,6 +47,7 @@ export function TtsBar({
   onPrevious,
   onNext,
   onRateChange,
+  onOpenFullscreen,
   onOpenSettings,
   onClose,
 }: TtsBarProps) {
@@ -61,14 +63,29 @@ export function TtsBar({
         <AppText numberOfLines={1} style={{ color: palette.text, fontSize: 13 }}>
           朗读中 · 第 {Math.min(index + 1, Math.max(total, 1))} / {Math.max(total, 1)} 段
         </AppText>
-        <Pressable
-          onPress={onOpenSettings}
-          hitSlop={8}
-          accessibilityRole="button"
-          accessibilityLabel="打开朗读设置"
-        >
-          <AppText style={{ color: palette.mutedText, fontSize: 11 }}>{engineLabel} · 设置</AppText>
-        </Pressable>
+        <View style={styles.progressActions}>
+          <Pressable
+            onPress={onOpenFullscreen}
+            hitSlop={8}
+            style={styles.fullscreenButton}
+            accessibilityRole="button"
+            accessibilityLabel="打开全屏听书"
+          >
+            <Maximize2 size={13} color={palette.mutedText} strokeWidth={2} />
+            <AppText style={{ color: palette.mutedText, fontSize: 11 }}>全屏</AppText>
+          </Pressable>
+
+          <Pressable
+            onPress={onOpenSettings}
+            hitSlop={8}
+            accessibilityRole="button"
+            accessibilityLabel="打开朗读设置"
+          >
+            <AppText style={{ color: palette.mutedText, fontSize: 11 }}>
+              {engineLabel} · 设置
+            </AppText>
+          </Pressable>
+        </View>
       </View>
 
       <View style={styles.controls}>
@@ -152,6 +169,16 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: 12,
+  },
+  progressActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+  },
+  fullscreenButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
   },
   controls: {
     flexDirection: 'row',

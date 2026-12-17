@@ -1,5 +1,5 @@
 /**
- * 朗读面板：引擎、系统音色、HTTP 接口配置、语速与朗读定时。
+ * 朗读面板：引擎、系统音色、HTTP 接口配置、语速、按页朗读与朗读定时。
  *
  * 面板本身不持有定时器，朗读与定时状态都交给阅读页，
  * 关闭面板后朗读继续按当前设置运行。
@@ -14,24 +14,23 @@ import {
   Pressable,
   ScrollView,
   StyleSheet,
-  TextInput,
   View,
 } from 'react-native';
 
 import { AppText } from '@/components/ui/AppText';
-import { RateSlider } from '@/features/reader/components/RateSlider';
-import { listReaderTtsVoices, type ReaderTtsVoice } from '@/features/reader/tts/useReaderTts';
+import { EDGE_VOICES } from '@/features/reader/tts/edgeVoices';
 import { HTTP_TTS_PLACEHOLDER_HINT } from '@/features/reader/tts/httpTts';
+import { RateSlider } from '@/features/reader/components/RateSlider';
+import { TtsBgmSection } from '@/features/reader/components/TtsBgmSection';
+import { listReaderTtsVoices, type ReaderTtsVoice } from '@/features/reader/tts/useReaderTts';
 import {
-  HTTP_TTS_METHOD_ORDER,
   SLEEP_TIMER_OPTIONS,
   SPEECH_ENGINE_LABELS,
   SPEECH_ENGINE_ORDER,
   SPEECH_RATE_RANGE,
-  type HttpTtsMethod,
+  type HttpTtsEngineRecord,
   type SpeechEngine,
 } from '@/stores/readerSettingsStore';
-import { DEFAULT_HTTP_TTS_BODY } from '@/services/preferences';
 import type { ReaderPalette } from '@/theme/readerTheme';
 
 interface TtsPanelProps {
@@ -42,21 +41,21 @@ interface TtsPanelProps {
   active: boolean;
   engine: SpeechEngine;
   voiceId: string;
-  httpTtsUrl: string;
-  httpTtsMethod: HttpTtsMethod;
-  httpTtsHeaders: string;
-  httpTtsBody: string;
+  edgeVoiceId: string;
+  httpTtsEngines: HttpTtsEngineRecord[];
+  httpTtsEngineId: string;
   rate: number;
+  readAloudByPage: boolean;
   sleepMinutes: number;
   sleepUntil: number | null;
   onToggle: () => void;
   onEngineChange: (engine: SpeechEngine) => void;
   onVoiceChange: (voiceId: string) => void;
-  onHttpTtsUrlChange: (url: string) => void;
-  onHttpTtsMethodChange: (method: HttpTtsMethod) => void;
-  onHttpTtsHeadersChange: (headers: string) => void;
-  onHttpTtsBodyChange: (body: string) => void;
+  onEdgeVoiceChange: (voiceId: string) => void;
+  onHttpTtsEngineChange: (engineId: string) => void;
+  onManageHttpEngines: () => void;
   onRateChange: (rate: number) => void;
+  onReadAloudByPageChange: (enabled: boolean) => void;
   onSleepChange: (minutes: number) => void;
   onClose: () => void;
 }
@@ -114,21 +113,21 @@ export function TtsPanel({
   active,
   engine,
   voiceId,
-  httpTtsUrl,
-  httpTtsMethod,
-  httpTtsHeaders,
-  httpTtsBody,
+  edgeVoiceId,
+  httpTtsEngines,
+  httpTtsEngineId,
   rate,
+  readAloudByPage,
   sleepMinutes,
   sleepUntil,
   onToggle,
   onEngineChange,
   onVoiceChange,
-  onHttpTtsUrlChange,
-  onHttpTtsMethodChange,
-  onHttpTtsHeadersChange,
-  onHttpTtsBodyChange,
+  onEdgeVoiceChange,
+  onHttpTtsEngineChange,
+  onManageHttpEngines,
   onRateChange,
+  onReadAloudByPageChange,
   onSleepChange,
   onClose,
 }: TtsPanelProps) {
@@ -229,10 +228,6 @@ export function TtsPanel({
     return [...groups.values()].slice(0, 4);
   }, [voiceId, voices]);
   const displayRate = previewRate ?? rate;
-  const inputStyle = [
-    styles.input,
-    { color: palette.text, borderColor: palette.separator, backgroundColor: 'transparent' },
-  ];
 
   return (
     <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
@@ -338,64 +333,56 @@ export function TtsPanel({
                   </>
                 )}
               </>
-            ) : (
+            ) : engine === 'edge' ? (
               <>
-                <AppText style={[styles.sectionLabel, labelStyle]}>接口地址</AppText>
-
-                <TextInput
-                  value={httpTtsUrl}
-                  onChangeText={onHttpTtsUrlChange}
-                  placeholder="https://example.com/tts?text={text}&speed={speed}"
-                  placeholderTextColor={palette.mutedText}
-                  autoCapitalize="none"
-                  autoCorrect={false}
-                  keyboardType="url"
-                  style={inputStyle}
-                />
-
-                <AppText style={[styles.sectionLabel, labelStyle]}>请求方法</AppText>
+                <AppText style={[styles.sectionLabel, labelStyle]}>音色</AppText>
 
                 <View style={styles.chipRow}>
-                  {HTTP_TTS_METHOD_ORDER.map((method) => (
+                  {EDGE_VOICES.map((voice) => (
                     <Chip
-                      key={method}
-                      label={method}
-                      selected={httpTtsMethod === method}
+                      key={voice.id}
+                      label={voice.name}
+                      selected={edgeVoiceId === voice.id}
                       palette={palette}
-                      onPress={() => onHttpTtsMethodChange(method)}
+                      onPress={() => onEdgeVoiceChange(voice.id)}
                     />
                   ))}
                 </View>
 
-                <AppText style={[styles.sectionLabel, labelStyle]}>请求头（可选）</AppText>
+                <AppText style={[styles.hint, labelStyle]}>
+                  需要联网，正文会发送给微软进行语音合成；语速由合成服务调整，朗读中切换音色或语速会重读当前段。
+                </AppText>
+              </>
+            ) : (
+              <>
+                <AppText style={[styles.sectionLabel, labelStyle]}>HTTP 引擎</AppText>
 
-                <TextInput
-                  value={httpTtsHeaders}
-                  onChangeText={onHttpTtsHeadersChange}
-                  placeholder='{"Authorization":"Bearer ..."}'
-                  placeholderTextColor={palette.mutedText}
-                  autoCapitalize="none"
-                  autoCorrect={false}
-                  multiline
-                  style={[inputStyle, styles.multilineInput]}
-                />
+                {httpTtsEngines.length === 0 ? (
+                  <AppText style={[styles.hint, labelStyle]}>
+                    还没有配置 HTTP TTS 引擎，点下方按钮添加接口地址、请求头与请求体。
+                  </AppText>
+                ) : (
+                  <View style={styles.chipRow}>
+                    {httpTtsEngines.map((item) => (
+                      <Chip
+                        key={item.id}
+                        label={item.name || '未命名接口'}
+                        selected={(httpTtsEngineId || httpTtsEngines[0]?.id) === item.id}
+                        palette={palette}
+                        onPress={() => onHttpTtsEngineChange(item.id)}
+                      />
+                    ))}
+                  </View>
+                )}
 
-                {httpTtsMethod === 'POST' ? (
-                  <>
-                    <AppText style={[styles.sectionLabel, labelStyle]}>请求体</AppText>
-
-                    <TextInput
-                      value={httpTtsBody}
-                      onChangeText={onHttpTtsBodyChange}
-                      placeholder={DEFAULT_HTTP_TTS_BODY}
-                      placeholderTextColor={palette.mutedText}
-                      autoCapitalize="none"
-                      autoCorrect={false}
-                      multiline
-                      style={[inputStyle, styles.multilineInput]}
-                    />
-                  </>
-                ) : null}
+                <Pressable
+                  onPress={onManageHttpEngines}
+                  accessibilityRole="button"
+                  accessibilityLabel="管理 HTTP TTS 引擎"
+                  style={[styles.manageButton, { borderColor: palette.separator }]}
+                >
+                  <AppText style={{ color: palette.text, fontSize: 13 }}>管理 HTTP 引擎</AppText>
+                </Pressable>
 
                 <AppText style={[styles.hint, labelStyle]}>{HTTP_TTS_PLACEHOLDER_HINT}</AppText>
                 <AppText style={[styles.hint, labelStyle]}>
@@ -426,6 +413,29 @@ export function TtsPanel({
                 {formatRate(displayRate)}
               </AppText>
             </View>
+
+            <AppText style={[styles.sectionLabel, labelStyle]}>按页朗读</AppText>
+
+            <View style={styles.chipRow}>
+              <Chip
+                label="关闭"
+                selected={!readAloudByPage}
+                palette={palette}
+                onPress={() => onReadAloudByPageChange(false)}
+              />
+              <Chip
+                label="按页"
+                selected={readAloudByPage}
+                palette={palette}
+                onPress={() => onReadAloudByPageChange(true)}
+              />
+            </View>
+
+            <AppText style={[styles.hint, labelStyle]}>
+              分页模式下每页单独朗读，读完自动翻到下一页并停顿一下；滚动模式与选择文字朗读时不生效。
+            </AppText>
+
+            <TtsBgmSection palette={palette} accent={accent} />
 
             <AppText style={[styles.sectionLabel, labelStyle]}>朗读定时</AppText>
 
@@ -499,6 +509,14 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   chip: {
+    paddingHorizontal: 14,
+    paddingVertical: 7,
+    borderRadius: 999,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  manageButton: {
+    marginTop: 10,
+    alignSelf: 'flex-start',
     paddingHorizontal: 14,
     paddingVertical: 7,
     borderRadius: 999,

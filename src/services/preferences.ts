@@ -1,8 +1,15 @@
 import { createRepositories, getDatabase } from '@/database';
+import { normalizeEdgeVoiceId } from '@/features/reader/tts/edgeVoices';
 import {
   getBackgroundFileNameFromUri,
   resolveManagedBackgroundUri,
 } from '@/services/readerBackgroundImage';
+import {
+  READER_BGM_DEFAULT_VOLUME,
+  READER_BGM_TRACK_LIMIT,
+  READER_BGM_VOLUME_RANGE,
+  type ReaderBgmTrack,
+} from '@/theme/readerBgm';
 import {
   READER_FONT_LIMIT,
   READER_SYSTEM_FONT_ID,
@@ -47,13 +54,38 @@ export type PersistedReaderMode = 'scroll' | 'slide' | 'simulation' | 'cover';
 export type PersistedReaderTheme =
   'paper' | 'sepia' | 'night' | 'green' | 'wechat' | 'blue' | 'purple' | 'brown' | 'ink' | 'custom';
 export type PersistedAutoReadMode = 'scroll' | 'cover' | 'direct';
-export type PersistedSpeechEngine = 'system' | 'http';
+export type PersistedSpeechEngine = 'system' | 'edge' | 'http';
 export type PersistedHttpTtsMethod = 'GET' | 'POST';
 export type PersistedFirstLineIndent = 0 | 2 | 4;
 export type PersistedTitleWeight = 400 | 500 | 600 | 700;
 
 /** HTTP TTS 请求体默认模板：JSON 文本与语速 */
 export const DEFAULT_HTTP_TTS_BODY = '{"text":"{jsonText}","speed":{speed}}';
+
+/** 自定义 HTTP TTS 引擎条数上限 */
+export const HTTP_TTS_ENGINE_LIMIT = 20;
+
+/** 一条自定义 HTTP TTS 引擎 */
+export interface PersistedHttpTtsEngine {
+  id: string;
+  name: string;
+  /** 接口地址模板，支持 {text} / {rawText} / {jsonText} / {speed} */
+  url: string;
+  method: PersistedHttpTtsMethod;
+  /** 请求头 JSON 文本 */
+  headers: string;
+  /** POST 请求体模板 */
+  body: string;
+}
+
+/** 新建或编辑 HTTP TTS 引擎时的输入 */
+export interface HttpTtsEngineDraft {
+  name: string;
+  url: string;
+  method: PersistedHttpTtsMethod;
+  headers: string;
+  body: string;
+}
 
 export interface PersistedReaderSettings {
   mode: PersistedReaderMode;
@@ -89,6 +121,16 @@ export interface PersistedReaderSettings {
   /** 阅读背景图本地地址（持久化时仅保存文件名），空串表示未设置 */
   backgroundImageUri: string;
   speechRate: number;
+  /** 分页模式下按页切分朗读，读完当前页自动翻页并停顿一下 */
+  readAloudByPage: boolean;
+  /** 朗读时循环播放背景音乐 */
+  bgmEnabled: boolean;
+  /** 背景音乐音量 0~1 */
+  bgmVolume: number;
+  /** 用户导入的背景音乐列表 */
+  bgmTracks: ReaderBgmTrack[];
+  /** 当前选中的背景音乐 id，空串表示未选择 */
+  bgmTrackId: string;
   autoCacheEnabled: boolean;
   autoCacheCount: number;
   autoReadMode: PersistedAutoReadMode;
@@ -126,17 +168,16 @@ export interface PersistedReaderSettings {
   pageTurnVibration: boolean;
   /** 用户主动翻页成功时播放内置翻页音效 */
   pageTurnSound: boolean;
-  /** 朗读引擎：系统语音或用户配置的 HTTP 接口 */
+  /** 朗读引擎：系统语音、Edge 在线语音或自定义 HTTP 接口 */
   speechEngine: PersistedSpeechEngine;
   /** 选中的系统音色标识，空串表示自动选择中文音色 */
   speechVoiceId: string;
-  /** HTTP TTS 接口地址模板，支持 {text} / {rawText} / {jsonText} / {speed} */
-  httpTtsUrl: string;
-  httpTtsMethod: PersistedHttpTtsMethod;
-  /** 请求头 JSON 文本 */
-  httpTtsHeaders: string;
-  /** POST 请求体模板 */
-  httpTtsBody: string;
+  /** Edge 在线语音音色标识 */
+  edgeVoiceId: string;
+  /** 自定义 HTTP TTS 引擎列表 */
+  httpTtsEngines: PersistedHttpTtsEngine[];
+  /** 当前选中的 HTTP TTS 引擎 id，空串表示未选择 */
+  httpTtsEngineId: string;
 }
 
 export type PersistedShelfViewMode = 'grid' | 'list';
@@ -167,7 +208,7 @@ const READER_THEMES: readonly PersistedReaderTheme[] = [
 ];
 const HEX_COLOR_PATTERN = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
 const READER_AUTO_READ_MODES: readonly PersistedAutoReadMode[] = ['scroll', 'cover', 'direct'];
-const SPEECH_ENGINES: readonly PersistedSpeechEngine[] = ['system', 'http'];
+const SPEECH_ENGINES: readonly PersistedSpeechEngine[] = ['system', 'edge', 'http'];
 const HTTP_TTS_METHODS: readonly PersistedHttpTtsMethod[] = ['GET', 'POST'];
 const SHELF_VIEW_MODES: readonly PersistedShelfViewMode[] = ['grid', 'list'];
 const SHELF_SORT_KEYS: readonly PersistedShelfSortKey[] = [
@@ -232,6 +273,33 @@ function parseCustomFonts(value: Record<string, unknown>): ReaderFontRecord[] {
 }
 
 /**
+ * 解析导入背景音乐列表；非法记录跳过，数量限制在上限内。
+ */
+function parseBgmTracks(value: Record<string, unknown>): ReaderBgmTrack[] {
+  if (!Array.isArray(value.bgmTracks)) {
+    return [];
+  }
+
+  return value.bgmTracks
+    .flatMap((item): ReaderBgmTrack[] => {
+      const record = (item ?? {}) as Record<string, unknown>;
+
+      if (
+        typeof record.id !== 'string' ||
+        record.id.length === 0 ||
+        typeof record.name !== 'string' ||
+        typeof record.uri !== 'string' ||
+        record.uri.length === 0
+      ) {
+        return [];
+      }
+
+      return [{ id: record.id, name: record.name.slice(0, 80), uri: record.uri }];
+    })
+    .slice(0, READER_BGM_TRACK_LIMIT);
+}
+
+/**
  * 解析自定义主题列表；没有记录时由旧版单背景色迁移为一条。
  */
 function parseCustomThemes(value: Record<string, unknown>): ReaderCustomThemeRecord[] {
@@ -276,6 +344,59 @@ function parseCustomThemes(value: Record<string, unknown>): ReaderCustomThemeRec
       background: legacy,
     },
   ];
+}
+
+/**
+ * 解析 HTTP TTS 引擎列表。
+ * 旧版只保存一条接口地址，这里迁移为列表中的第一条。
+ */
+function parseHttpTtsEngines(value: Record<string, unknown>): PersistedHttpTtsEngine[] {
+  if (Array.isArray(value.httpTtsEngines)) {
+    return value.httpTtsEngines
+      .flatMap((item, index): PersistedHttpTtsEngine[] => {
+        const record = (item ?? {}) as Record<string, unknown>;
+        const url = typeof record.url === 'string' ? record.url.trim().slice(0, 2000) : '';
+
+        if (!url) {
+          return [];
+        }
+
+        return [
+          {
+            id: typeof record.id === 'string' && record.id.length > 0 ? record.id : `tts-${index}`,
+            name: typeof record.name === 'string' ? record.name.slice(0, 40) : '',
+            url,
+            method: isOneOf(HTTP_TTS_METHODS, record.method) ? record.method : 'GET',
+            headers: typeof record.headers === 'string' ? record.headers.slice(0, 4000) : '',
+            body:
+              typeof record.body === 'string' ? record.body.slice(0, 4000) : DEFAULT_HTTP_TTS_BODY,
+          },
+        ];
+      })
+      .slice(0, HTTP_TTS_ENGINE_LIMIT);
+  }
+
+  const legacyUrl =
+    typeof value.httpTtsUrl === 'string' ? value.httpTtsUrl.trim().slice(0, 2000) : '';
+
+  if (legacyUrl) {
+    return [
+      {
+        id: 'tts-legacy',
+        name: '默认接口',
+        url: legacyUrl,
+        method: isOneOf(HTTP_TTS_METHODS, value.httpTtsMethod) ? value.httpTtsMethod : 'GET',
+        headers:
+          typeof value.httpTtsHeaders === 'string' ? value.httpTtsHeaders.slice(0, 4000) : '',
+        body:
+          typeof value.httpTtsBody === 'string'
+            ? value.httpTtsBody.slice(0, 4000)
+            : DEFAULT_HTTP_TTS_BODY,
+      },
+    ];
+  }
+
+  return [];
 }
 
 function parseJson(raw: string | null): Record<string, unknown> | null {
@@ -324,6 +445,18 @@ export async function loadReaderSettings(): Promise<PersistedReaderSettings | nu
       customThemes.some((item) => item.id === value.activeCustomThemeId)
         ? value.activeCustomThemeId
         : customThemes[0].id;
+    const httpTtsEngines = parseHttpTtsEngines(value);
+    const httpTtsEngineId =
+      typeof value.httpTtsEngineId === 'string' &&
+      httpTtsEngines.some((engine) => engine.id === value.httpTtsEngineId)
+        ? value.httpTtsEngineId
+        : (httpTtsEngines[0]?.id ?? '');
+    const bgmTracks = parseBgmTracks(value);
+    const bgmTrackId =
+      typeof value.bgmTrackId === 'string' &&
+      bgmTracks.some((track) => track.id === value.bgmTrackId)
+        ? value.bgmTrackId
+        : (bgmTracks[0]?.id ?? '');
 
     return {
       mode: isOneOf(READER_MODES, value.mode) ? value.mode : 'scroll',
@@ -355,6 +488,19 @@ export async function loadReaderSettings(): Promise<PersistedReaderSettings | nu
       followSystemAppearance: value.followSystemAppearance === true,
       backgroundImageUri: parseBackgroundImageUri(value.backgroundImageUri),
       speechRate: clampNumber(value.speechRate, 0.5, 2, 1),
+      readAloudByPage: value.readAloudByPage === true,
+      bgmEnabled: value.bgmEnabled === true,
+      bgmVolume:
+        Math.round(
+          clampNumber(
+            value.bgmVolume,
+            READER_BGM_VOLUME_RANGE.min,
+            READER_BGM_VOLUME_RANGE.max,
+            READER_BGM_DEFAULT_VOLUME,
+          ) * 100,
+        ) / 100,
+      bgmTracks,
+      bgmTrackId,
       autoCacheEnabled: typeof value.autoCacheEnabled === 'boolean' ? value.autoCacheEnabled : true,
       autoCacheCount: Math.round(clampNumber(value.autoCacheCount, 1, 10, 5)),
       autoReadMode: isOneOf(READER_AUTO_READ_MODES, value.autoReadMode)
@@ -380,14 +526,9 @@ export async function loadReaderSettings(): Promise<PersistedReaderSettings | nu
       pageTurnSound: value.pageTurnSound === true,
       speechEngine: isOneOf(SPEECH_ENGINES, value.speechEngine) ? value.speechEngine : 'system',
       speechVoiceId: typeof value.speechVoiceId === 'string' ? value.speechVoiceId : '',
-      httpTtsUrl: typeof value.httpTtsUrl === 'string' ? value.httpTtsUrl.slice(0, 2000) : '',
-      httpTtsMethod: isOneOf(HTTP_TTS_METHODS, value.httpTtsMethod) ? value.httpTtsMethod : 'GET',
-      httpTtsHeaders:
-        typeof value.httpTtsHeaders === 'string' ? value.httpTtsHeaders.slice(0, 4000) : '',
-      httpTtsBody:
-        typeof value.httpTtsBody === 'string'
-          ? value.httpTtsBody.slice(0, 4000)
-          : DEFAULT_HTTP_TTS_BODY,
+      edgeVoiceId: normalizeEdgeVoiceId(value.edgeVoiceId),
+      httpTtsEngines,
+      httpTtsEngineId,
     };
   } catch {
     return null;

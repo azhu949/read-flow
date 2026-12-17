@@ -97,11 +97,11 @@ function resolveAudioExtension(contentType: string): string {
   return 'mp3';
 }
 
-async function storeAudioFile(bytes: Uint8Array, contentType: string): Promise<string> {
+/** 写入 TTS 音频缓存文件，返回本地地址；HTTP 与 Edge 引擎共用同一缓存目录 */
+export async function storeTtsAudioBytes(bytes: Uint8Array, extension: string): Promise<string> {
   const directory = new Directory(Paths.cache, AUDIO_CACHE_DIRECTORY);
   directory.create({ idempotent: true, intermediates: true });
 
-  const extension = resolveAudioExtension(contentType);
   const file = new File(
     directory,
     `tts-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.${extension}`,
@@ -111,6 +111,10 @@ async function storeAudioFile(bytes: Uint8Array, contentType: string): Promise<s
   await file.write(bytes);
 
   return file.uri;
+}
+
+async function storeAudioFile(bytes: Uint8Array, contentType: string): Promise<string> {
+  return storeTtsAudioBytes(bytes, resolveAudioExtension(contentType));
 }
 
 /** 开始新的朗读会话前清掉上一轮音频缓存，避免缓存目录无限增长 */

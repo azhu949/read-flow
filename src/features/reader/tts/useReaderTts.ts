@@ -1,4 +1,4 @@
-import { useAudioPlayer } from 'expo-audio';
+import { setAudioModeAsync, setIsAudioActiveAsync, useAudioPlayer } from 'expo-audio';
 import * as Speech from 'expo-speech';
 import type { SpeechOptions } from 'expo-speech';
 import { useCallback, useEffect, useRef, useState } from 'react';
@@ -7,12 +7,15 @@ import { Platform } from 'react-native';
 import type { SpeechEngine } from '@/stores/readerSettingsStore';
 
 import { cleanupHttpTtsCache, requestHttpTtsAudio, type HttpTtsRequestConfig } from './httpTts';
+import { requestEdgeTtsAudio } from './edgeTts';
+import { DEFAULT_EDGE_VOICE_ID } from './edgeVoices';
 
 /**
  * 阅读器朗读。
  *
- * 支持两种引擎：
+ * 支持三种引擎：
  * - 系统语音：逐段调用 expo-speech；
+ * - Edge 在线语音：按段请求微软 Edge 合成 mp3，写入缓存后播放；
  * - HTTP 接口：把段落文本套进用户模板，取回音频后逐段播放。
  *
  * 段落由阅读页从格式化后的章节里提供，按段依次朗读：
@@ -51,6 +54,8 @@ interface UseReaderTtsOptions {
   engine?: SpeechEngine;
   /** 选中的系统音色标识，空串表示自动选择中文音色 */
   voiceId?: string;
+  /** Edge 在线语音音色标识 */
+  edgeVoiceId?: string;
   /** HTTP TTS 接口配置 */
   httpTts?: HttpTtsRequestConfig;
   /** 每段开始朗读时通知调用方（用于分页模式自动定位所在页） */
@@ -174,6 +179,35 @@ async function resolveSpeechVoice(voiceId: string): Promise<{ language: string; 
   }
 }
 
+/**
+ * 朗读期间把音频会话切成后台播放模式并激活：
+ * - iOS 需要播放类别与后台音频权限，锁屏/熄屏后才不会中止朗读；
+ * - expo-audio 在 shouldPlayInBackground 为 true 时不会在退后台时暂停播放器；
+ * - 系统语音（expo-speech）也共用同一音频会话，因此同样受益。
+ */
+async function enableBackgroundSpeechAudio(): Promise<void> {
+  if (Platform.OS === 'web') {
+    return;
+  }
+
+  try {
+    await setAudioModeAsync({
+      playsInSilentMode: true,
+      shouldPlayInBackground: true,
+      interruptionMode: 'doNotMix',
+    });
+  } catch {
+    // 平台不支持或参数校验失败时忽略，朗读仍按前台模式运行
+    return;
+  }
+
+  try {
+    await setIsAudioActiveAsync(true);
+  } catch {
+    // 同上，激活失败不影响前台朗读
+  }
+}
+
 export function useReaderTts(rate: number, options?: UseReaderTtsOptions) {
   const [state, setState] = useState<TtsState>(initialState);
   const [current, setCurrent] = useState<ReaderTtsParagraph | null>(null);
@@ -191,13 +225,37 @@ export function useReaderTts(rate: number, options?: UseReaderTtsOptions) {
   const resolvedVoiceIdRef = useRef<string | null>(null);
   const engineRef = useRef<SpeechEngine>(options?.engine ?? 'system');
   const voiceIdRef = useRef(options?.voiceId ?? '');
+  const edgeVoiceIdRef = useRef(options?.edgeVoiceId ?? DEFAULT_EDGE_VOICE_ID);
   const httpTtsRef = useRef<HttpTtsRequestConfig>(options?.httpTts ?? EMPTY_HTTP_TTS);
   const startedRef = useRef(false);
   const startTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const errorReportedRef = useRef(false);
   const generationRef = useRef(0);
 
-  const player = useAudioPlayer(null, { updateInterval: 250 });
+  // 朗读逐段衔接时保持音频会话激活，在线引擎在锁屏/后台也能继续取下一段
+  const player = useAudioPlayer(null, { updateInterval: 250, keepAudioSessionActive: true });
+  /**
+   * Android 后台连续朗读依赖媒体播放前台服务：开启后熄屏/退到后台不会被系统在几分钟内切断；
+   * iOS 由后台音频权限与音频会话保证，不需要锁屏控件。
+   */
+  const setLockScreenPlayback = useCallback(
+    (active: boolean) => {
+      if (Platform.OS !== 'android') {
+        return;
+      }
+
+      try {
+        if (active) {
+          player.setActiveForLockScreen(true, { title: '正在朗读' }, { isLiveStream: true });
+        } else {
+          player.clearLockScreenControls();
+        }
+      } catch {
+        // 缺少前台服务或权限时忽略，仍按普通后台模式播放
+      }
+    },
+    [player],
+  );
   /** HTTP 音频播放完成后的推进回调 */
   const audioDoneRef = useRef<(() => void) | null>(null);
   /** 暂停时音频是否停在原位，恢复时可以直接继续播放 */
@@ -211,8 +269,9 @@ export function useReaderTts(rate: number, options?: UseReaderTtsOptions) {
   useEffect(() => {
     engineRef.current = options?.engine ?? 'system';
     voiceIdRef.current = options?.voiceId ?? '';
+    edgeVoiceIdRef.current = options?.edgeVoiceId ?? DEFAULT_EDGE_VOICE_ID;
     httpTtsRef.current = options?.httpTts ?? EMPTY_HTTP_TTS;
-  }, [options?.engine, options?.voiceId, options?.httpTts]);
+  }, [options?.edgeVoiceId, options?.engine, options?.voiceId, options?.httpTts]);
 
   useEffect(() => {
     onParagraphRef.current = options?.onParagraph;
@@ -241,13 +300,14 @@ export function useReaderTts(rate: number, options?: UseReaderTtsOptions) {
     clearStartTimer();
     audioDoneRef.current = null;
     audioPausedRef.current = false;
+    setLockScreenPlayback(false);
     setCurrent(null);
     setState(initialState);
-  }, [clearStartTimer]);
+  }, [clearStartTimer, setLockScreenPlayback]);
 
   /** 个别设备会静默忽略 speak，不触发任何回调，用超时兜底给出提示 */
   const guardStart = useCallback(() => {
-    if (Platform.OS === 'web' || engineRef.current === 'http') {
+    if (Platform.OS === 'web' || engineRef.current !== 'system') {
       return;
     }
 
@@ -292,22 +352,62 @@ export function useReaderTts(rate: number, options?: UseReaderTtsOptions) {
     return promise;
   }, []);
 
+  /** Edge 在线语音的缓存取用，与 HTTP 音频共用缓存表，key 带引擎前缀区分 */
+  const getEdgeAudio = useCallback((text: string, speed: number) => {
+    const voiceId = edgeVoiceIdRef.current || DEFAULT_EDGE_VOICE_ID;
+    const key = ['edge', voiceId, speed, text].join('\u0000');
+    const cached = audioCacheRef.current.get(key);
+
+    if (cached) {
+      return cached;
+    }
+
+    const promise = requestEdgeTtsAudio(voiceId, text, speed).catch((error: unknown) => {
+      audioCacheRef.current.delete(key);
+      throw error;
+    });
+
+    audioCacheRef.current.set(key, promise);
+
+    if (audioCacheRef.current.size > AUDIO_CACHE_LIMIT) {
+      const oldest = audioCacheRef.current.keys().next().value;
+
+      if (oldest && oldest !== key) {
+        audioCacheRef.current.delete(oldest);
+      }
+    }
+
+    return promise;
+  }, []);
+
   const prefetchNextAudio = useCallback(
     (index: number) => {
-      if (engineRef.current !== 'http') {
+      const engine = engineRef.current;
+
+      if (engine === 'system') {
         return;
       }
 
-      const config = httpTtsRef.current;
       const next = paragraphsRef.current[index + 1];
 
-      if (!config.url.trim() || !next) {
+      if (!next) {
         return;
       }
 
-      void getHttpAudio(config, next.text, rateRef.current).catch(() => undefined);
+      if (engine === 'http') {
+        const config = httpTtsRef.current;
+
+        if (!config.url.trim()) {
+          return;
+        }
+
+        void getHttpAudio(config, next.text, rateRef.current).catch(() => undefined);
+        return;
+      }
+
+      void getEdgeAudio(next.text, rateRef.current).catch(() => undefined);
     },
-    [getHttpAudio],
+    [getEdgeAudio, getHttpAudio],
   );
 
   const speakHttpAt = useCallback(
@@ -315,7 +415,7 @@ export function useReaderTts(rate: number, options?: UseReaderTtsOptions) {
       const config = httpTtsRef.current;
 
       if (!config.url.trim()) {
-        reportError('请先在朗读面板填写 HTTP TTS 接口地址。');
+        reportError('请先在朗读面板选择或配置 HTTP TTS 引擎。');
         finish();
         return;
       }
@@ -360,6 +460,48 @@ export function useReaderTts(rate: number, options?: UseReaderTtsOptions) {
     [finish, getHttpAudio, player, prefetchNextAudio, reportError],
   );
 
+  const speakEdgeAt = useCallback(
+    async (paragraph: ReaderTtsParagraph, index: number, generation: number) => {
+      let uri: string;
+
+      try {
+        uri = await getEdgeAudio(paragraph.text, rateRef.current);
+      } catch (error) {
+        if (stoppedRef.current || generation !== generationRef.current) {
+          return;
+        }
+
+        reportError(error instanceof Error ? error.message : 'Edge 在线语音合成失败。');
+        finish();
+        return;
+      }
+
+      if (stoppedRef.current || generation !== generationRef.current) {
+        return;
+      }
+
+      audioPausedRef.current = false;
+      audioDoneRef.current = () => {
+        if (!stoppedRef.current) {
+          speakRef.current(index + 1);
+        }
+      };
+
+      try {
+        player.replace({ uri });
+        player.play();
+      } catch {
+        audioDoneRef.current = null;
+        reportError('Edge 朗读播放失败，请检查音频输出。');
+        finish();
+        return;
+      }
+
+      prefetchNextAudio(index);
+    },
+    [finish, getEdgeAudio, player, prefetchNextAudio, reportError],
+  );
+
   const speakAt = useCallback(
     (index: number) => {
       const paragraphs = paragraphsRef.current;
@@ -377,6 +519,7 @@ export function useReaderTts(rate: number, options?: UseReaderTtsOptions) {
       }
 
       indexRef.current = index;
+      setLockScreenPlayback(true);
       setState({ active: true, paused: false, index, total: paragraphs.length });
       setCurrent(paragraph);
       onParagraphRef.current?.(paragraph, index);
@@ -385,6 +528,13 @@ export function useReaderTts(rate: number, options?: UseReaderTtsOptions) {
         clearStartTimer();
         startedRef.current = true;
         void speakHttpAt(paragraph, index, generationRef.current);
+        return;
+      }
+
+      if (engineRef.current === 'edge') {
+        clearStartTimer();
+        startedRef.current = true;
+        void speakEdgeAt(paragraph, index, generationRef.current);
         return;
       }
 
@@ -414,7 +564,7 @@ export function useReaderTts(rate: number, options?: UseReaderTtsOptions) {
 
       Speech.speak(paragraph.text, speechOptions);
     },
-    [clearStartTimer, finish, reportError, speakHttpAt],
+    [clearStartTimer, finish, reportError, setLockScreenPlayback, speakEdgeAt, speakHttpAt],
   );
 
   /** 队列读完后请求下一章，拿到新段落就接着读，否则收尾 */
@@ -460,7 +610,7 @@ export function useReaderTts(rate: number, options?: UseReaderTtsOptions) {
     speakRef.current = speakAt;
   }, [speakAt]);
 
-  // HTTP 音频播放完成或出错时推进队列
+  // 在线音频（HTTP / Edge）播放完成或出错时推进队列
   useEffect(() => {
     const subscription = player.addListener('playbackStatusUpdate', (status) => {
       if (stoppedRef.current) {
@@ -468,8 +618,12 @@ export function useReaderTts(rate: number, options?: UseReaderTtsOptions) {
       }
 
       if (status.error) {
-        if (engineRef.current === 'http') {
-          reportError('HTTP 朗读播放失败，请检查接口返回的音频格式。');
+        if (engineRef.current !== 'system') {
+          reportError(
+            engineRef.current === 'edge'
+              ? 'Edge 朗读播放失败，请检查音频输出。'
+              : 'HTTP 朗读播放失败，请检查接口返回的音频格式。',
+          );
           finish();
         }
 
@@ -503,7 +657,7 @@ export function useReaderTts(rate: number, options?: UseReaderTtsOptions) {
       audioPausedRef.current = false;
       audioCacheRef.current.clear();
 
-      if (engineRef.current === 'http') {
+      if (engineRef.current !== 'system') {
         cleanupHttpTtsCache();
       }
 
@@ -511,11 +665,13 @@ export function useReaderTts(rate: number, options?: UseReaderTtsOptions) {
       setState({ active: true, paused: false, index: target, total: paragraphs.length });
       onParagraphRef.current?.(paragraphs[target], target);
 
-      if (Platform.OS === 'web' && engineRef.current !== 'http') {
+      if (Platform.OS === 'web' && engineRef.current === 'system') {
         // Web 的 speak 必须在用户手势内触发，不能经过 await
         speakAt(target);
         return;
       }
+
+      await enableBackgroundSpeechAudio();
 
       // Android 上 stop 是异步的，紧接着 speak 会互相竞争，第一段容易被取消
       await Speech.stop().catch(() => undefined);
@@ -524,7 +680,7 @@ export function useReaderTts(rate: number, options?: UseReaderTtsOptions) {
         return;
       }
 
-      if (engineRef.current !== 'http') {
+      if (engineRef.current === 'system') {
         voiceRef.current = await resolveSpeechVoice(voiceIdRef.current);
         resolvedVoiceIdRef.current = voiceIdRef.current;
 
@@ -545,6 +701,7 @@ export function useReaderTts(rate: number, options?: UseReaderTtsOptions) {
     clearStartTimer();
     audioDoneRef.current = null;
     audioPausedRef.current = false;
+    setLockScreenPlayback(false);
 
     try {
       player.pause();
@@ -556,7 +713,7 @@ export function useReaderTts(rate: number, options?: UseReaderTtsOptions) {
     void Speech.stop();
     setCurrent(null);
     setState(initialState);
-  }, [clearStartTimer, player]);
+  }, [clearStartTimer, player, setLockScreenPlayback]);
 
   const pause = useCallback(() => {
     if (stoppedRef.current) {
@@ -567,8 +724,9 @@ export function useReaderTts(rate: number, options?: UseReaderTtsOptions) {
     generationRef.current += 1;
     clearStartTimer();
     audioDoneRef.current = null;
+    setLockScreenPlayback(false);
 
-    if (engineRef.current === 'http' && player.playing) {
+    if (engineRef.current !== 'system' && player.playing) {
       try {
         player.pause();
         audioPausedRef.current = true;
@@ -581,12 +739,15 @@ export function useReaderTts(rate: number, options?: UseReaderTtsOptions) {
 
     void Speech.stop();
     setState((previous) => ({ ...previous, paused: true }));
-  }, [clearStartTimer, player]);
+  }, [clearStartTimer, player, setLockScreenPlayback]);
 
   const resume = useCallback(() => {
     if (paragraphsRef.current.length === 0) {
       return;
     }
+
+    // 恢复朗读前重新确认后台音频会话（可能因来电等打断被系统收回）
+    void enableBackgroundSpeechAudio();
 
     // HTTP 音频暂停在原位：直接继续播放，避免重新请求
     if (audioPausedRef.current) {
@@ -600,6 +761,7 @@ export function useReaderTts(rate: number, options?: UseReaderTtsOptions) {
       };
 
       try {
+        setLockScreenPlayback(true);
         player.play();
         setState((previous) => ({ ...previous, paused: false }));
         return;
@@ -611,7 +773,7 @@ export function useReaderTts(rate: number, options?: UseReaderTtsOptions) {
     stoppedRef.current = false;
     guardStart();
     speakAt(indexRef.current);
-  }, [guardStart, player, speakAt]);
+  }, [guardStart, player, setLockScreenPlayback, speakAt]);
 
   const next = useCallback(async () => {
     const total = paragraphsRef.current.length;
@@ -692,7 +854,7 @@ export function useReaderTts(rate: number, options?: UseReaderTtsOptions) {
     }
 
     // 音色可能在朗读期间被修改，重读前重新解析，否则会一直用开始朗读时的音色
-    if (engineRef.current !== 'http' && resolvedVoiceIdRef.current !== voiceIdRef.current) {
+    if (engineRef.current === 'system' && resolvedVoiceIdRef.current !== voiceIdRef.current) {
       voiceRef.current = await resolveSpeechVoice(voiceIdRef.current);
       resolvedVoiceIdRef.current = voiceIdRef.current;
 
@@ -710,6 +872,7 @@ export function useReaderTts(rate: number, options?: UseReaderTtsOptions) {
       generationRef.current += 1;
       clearStartTimer();
       audioDoneRef.current = null;
+      setLockScreenPlayback(false);
 
       try {
         player.pause();
@@ -719,7 +882,7 @@ export function useReaderTts(rate: number, options?: UseReaderTtsOptions) {
 
       void Speech.stop();
     };
-  }, [clearStartTimer, player]);
+  }, [clearStartTimer, player, setLockScreenPlayback]);
 
   return {
     ...state,
