@@ -3,6 +3,7 @@ import {
   DefaultTheme,
   Stack,
   ThemeProvider as NavigationThemeProvider,
+  usePathname,
 } from 'expo-router';
 import * as SplashScreen from 'expo-splash-screen';
 import { StatusBar } from 'expo-status-bar';
@@ -14,6 +15,7 @@ import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { AppButton } from '@/components/ui/AppButton';
 import { AppText } from '@/components/ui/AppText';
 import { useDatabaseBootstrap } from '@/hooks/useDatabaseBootstrap';
+import { lockPortraitOrientation } from '@/services/screenOrientation';
 import { AppThemeProvider, useAppTheme } from '@/theme';
 
 SplashScreen.preventAutoHideAsync().catch(() => {
@@ -35,6 +37,17 @@ export default function RootLayout() {
 function RootNavigator() {
   const theme = useAppTheme();
   const { status, error, retry } = useDatabaseBootstrap();
+  const pathname = usePathname();
+  const isReaderRoute = pathname.startsWith('/reader/');
+
+  // 应用默认竖屏；阅读页在聚焦时按设置自行切换方向，离开后这里重新锁回竖屏
+  useEffect(() => {
+    if (isReaderRoute) {
+      return;
+    }
+
+    void lockPortraitOrientation();
+  }, [isReaderRoute]);
 
   useEffect(() => {
     if (status === 'ready' || status === 'error') {

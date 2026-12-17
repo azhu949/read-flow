@@ -19,6 +19,21 @@ import { StyleSheet, View } from 'react-native';
 import { WebView, type WebViewMessageEvent } from 'react-native-webview';
 
 import type { ChapterBlock } from '@/features/reader/utils/formatChapter';
+import {
+  READER_CLICK_ACTION_DEFAULT,
+  isReaderClickAction,
+  type ReaderClickAction,
+} from '@/theme/readerClickActions';
+import {
+  READER_DOUBLE_TAP_ACTION_DEFAULT,
+  READER_LONG_PRESS_ACTION_DEFAULT,
+  type ReaderLongPressAction,
+} from '@/theme/readerGestureActions';
+import { PAGE_ANIMATION_DURATION_DEFAULT } from '@/theme/readerPageAnimation';
+import {
+  SWIPE_DISTANCE_RATIO_DEFAULT,
+  SWIPE_VELOCITY_DEFAULT,
+} from '@/theme/readerGestureThresholds';
 import type { ReaderPalette } from '@/theme/readerTheme';
 import { buildBlocksHtml, measureBlocksTextLength } from '../web/buildBlocksHtml';
 import { READER_DOCUMENT } from '../web/readerDocument';
@@ -43,6 +58,12 @@ export interface WebScrollInfo {
   startBlock: number;
   atTop: boolean;
   atBottom: boolean;
+}
+
+export interface WebUserTurnInfo {
+  /** 翻屏后视口顶部段落的 block 下标，-1 表示无法确定 */
+  startBlock: number;
+  startOffset: number;
 }
 
 export interface ReaderSearchMatch {
@@ -139,6 +160,8 @@ export interface WebReaderHandle {
   stopAutoScroll: () => void;
   /** 自动阅读按指定动画翻到下一页：cover 覆盖动画，none 直接切换 */
   turnPage: (animation: 'cover' | 'none') => void;
+  /** 音量键翻页：1 下一页，-1 上一页；到章首/章尾时交给 RN 切章 */
+  flipPage: (direction: 1 | -1) => void;
   /** 跳到指定段落的指定字符位置 */
   goToParagraph: (blockIndex: number, offset?: number) => void;
   /** 高亮正在朗读的段落（block 下标） */
@@ -187,6 +210,18 @@ interface WebReaderViewProps {
   backgroundImageData?: string | null;
   palette: ReaderPalette;
   mode: WebPageTurnMode;
+  /** 点击区域 3×3 九宫格动作，按 左上→右下 顺序 */
+  clickActions?: readonly ReaderClickAction[];
+  /** 双击动作，-1 表示无动作（不启用双击判定） */
+  doubleTapAction?: ReaderClickAction;
+  /** 长按动作：'selection' 表示选词，其余复用点击动作编号 */
+  longPressAction?: ReaderLongPressAction;
+  /** 翻页动画时长（毫秒），0 表示无动画 */
+  animationDuration?: number;
+  /** 横向滑动翻页的位移阈值（屏宽比例） */
+  swipeDistanceRatio?: number;
+  /** 横向滑动翻页的速度阈值（屏宽/秒） */
+  swipeVelocityThreshold?: number;
   /** 朗读高亮只染文字，颜色按当前配色亮度选择 */
   ttsColor?: string;
   onLayoutInfo: (info: ReaderLayoutInfo) => void;
@@ -199,8 +234,12 @@ interface WebReaderViewProps {
   onSelectionChange?: (selection: ReaderSelectionInfo | null) => void;
   /** 用户在滚动模式下接管滚动，自动阅读需要停止 */
   onAutoScrollStop?: () => void;
+  /** 滚动模式下用户主动翻屏成功（非边界），携带翻屏后的视口顶部段落 */
+  onUserTurn?: (info: WebUserTurnInfo) => void;
   onToggleChrome: () => void;
   onOpenReview: (url: string) => void;
+  /** 点击区域配置为非翻页/菜单动作时的回调 */
+  onTapAction?: (action: ReaderClickAction) => void;
   onReady?: () => void;
   /** 正文标签高亮，按当前高亮标签规则算出 */
   tagMarks?: readonly ReaderTagMark[];
@@ -234,6 +273,12 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
     backgroundImageData = null,
     palette,
     mode,
+    clickActions = READER_CLICK_ACTION_DEFAULT,
+    doubleTapAction = READER_DOUBLE_TAP_ACTION_DEFAULT,
+    longPressAction = READER_LONG_PRESS_ACTION_DEFAULT,
+    animationDuration = PAGE_ANIMATION_DURATION_DEFAULT,
+    swipeDistanceRatio = SWIPE_DISTANCE_RATIO_DEFAULT,
+    swipeVelocityThreshold = SWIPE_VELOCITY_DEFAULT,
     ttsColor = '#B45309',
     onLayoutInfo,
     onBoundary,
@@ -241,8 +286,10 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
     onSearchResult,
     onSelectionChange,
     onAutoScrollStop,
+    onUserTurn,
     onToggleChrome,
     onOpenReview,
+    onTapAction,
     onReady,
     tagMarks = [],
   }: WebReaderViewProps,
@@ -376,6 +423,94 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
     sendBackgroundImage();
   }, [backgroundImageData, sendBackgroundImage]);
 
+  // 点击区域动作由 Web 端按落点换算九宫格下标，配置变化时重新下发
+  const clickActionsRef = useRef<readonly ReaderClickAction[]>(clickActions);
+
+  const sendClickActions = useCallback(() => {
+    if (!readyRef.current) {
+      return;
+    }
+
+    inject(`window.__reader.setClickActions(${toScriptArgument(clickActionsRef.current)}); true;`);
+  }, [inject]);
+
+  useEffect(() => {
+    clickActionsRef.current = clickActions;
+  }, [clickActions]);
+
+  useEffect(() => {
+    sendClickActions();
+  }, [clickActions, sendClickActions]);
+
+  // 双击与长按动作配置变化时重新下发
+  const gestureActionsRef = useRef({ doubleTapAction, longPressAction });
+
+  const sendGestureActions = useCallback(() => {
+    if (!readyRef.current) {
+      return;
+    }
+
+    inject(
+      `window.__reader.setGestureActions(${toScriptArgument(gestureActionsRef.current)}); true;`,
+    );
+  }, [inject]);
+
+  useEffect(() => {
+    gestureActionsRef.current = { doubleTapAction, longPressAction };
+  }, [doubleTapAction, longPressAction]);
+
+  useEffect(() => {
+    sendGestureActions();
+  }, [doubleTapAction, longPressAction, sendGestureActions]);
+
+  // 翻页动画时长：0 表示无动画，设置变化时立即下发
+  const animationDurationRef = useRef(animationDuration);
+
+  const sendAnimationDuration = useCallback(() => {
+    if (!readyRef.current) {
+      return;
+    }
+
+    inject(
+      `window.__reader.setAnimationDuration(${Math.max(0, Math.round(animationDurationRef.current))}); true;`,
+    );
+  }, [inject]);
+
+  useEffect(() => {
+    animationDurationRef.current = animationDuration;
+  }, [animationDuration]);
+
+  useEffect(() => {
+    sendAnimationDuration();
+  }, [animationDuration, sendAnimationDuration]);
+
+  // 横向滑动手势阈值：位移比例与速度阈值，设置变化时重新下发
+  const gestureThresholdsRef = useRef({
+    distanceRatio: swipeDistanceRatio,
+    velocity: swipeVelocityThreshold,
+  });
+
+  const sendGestureThresholds = useCallback(() => {
+    if (!readyRef.current) {
+      return;
+    }
+
+    inject(
+      `window.__reader.setGestureThresholds(${toScriptArgument(gestureThresholdsRef.current)}); true;`,
+    );
+  }, [inject]);
+
+  useEffect(() => {
+    gestureThresholdsRef.current = {
+      distanceRatio: swipeDistanceRatio,
+      velocity: swipeVelocityThreshold,
+    };
+  }, [swipeDistanceRatio, swipeVelocityThreshold]);
+
+  useEffect(() => {
+    sendGestureThresholds();
+  }, [sendGestureThresholds, swipeDistanceRatio, swipeVelocityThreshold]);
+
   // 划线在 Web 端随正文重建而清空，这里保留一份最近下发的数据用于重发
   const highlightsRef = useRef<ReaderHighlightMark[]>([]);
 
@@ -454,6 +589,13 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
         }
 
         inject(`window.__reader.turnPage(${toScriptArgument(animation)}); true;`);
+      },
+      flipPage: (direction: 1 | -1) => {
+        if (!readyRef.current) {
+          return;
+        }
+
+        inject(`window.__reader.flipPage(${direction < 0 ? -1 : 1}); true;`);
       },
       goToParagraph: (blockIndex: number, offset = 0) => {
         if (!readyRef.current) {
@@ -624,6 +766,10 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
         readyRef.current = true;
         sendCustomFont();
         sendBackgroundImage();
+        sendClickActions();
+        sendGestureActions();
+        sendAnimationDuration();
+        sendGestureThresholds();
         sendContent();
         return;
       }
@@ -728,8 +874,21 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
         return;
       }
 
+      if (type === 'userTurn') {
+        onUserTurn?.({
+          startBlock: typeof payload.startBlock === 'number' ? payload.startBlock : -1,
+          startOffset: typeof payload.startOffset === 'number' ? payload.startOffset : 0,
+        });
+        return;
+      }
+
       if (type === 'chrome') {
         onToggleChrome();
+        return;
+      }
+
+      if (type === 'tapAction' && isReaderClickAction(payload.action)) {
+        onTapAction?.(payload.action);
         return;
       }
 
@@ -746,8 +905,14 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
       onSearchResult,
       onSelectionChange,
       onAutoScrollStop,
+      onUserTurn,
       onToggleChrome,
+      onTapAction,
       sendBackgroundImage,
+      sendClickActions,
+      sendGestureActions,
+      sendAnimationDuration,
+      sendGestureThresholds,
       sendContent,
       sendCustomFont,
       sendHighlights,

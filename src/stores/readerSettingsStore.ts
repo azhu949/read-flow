@@ -19,6 +19,44 @@ import {
   type ReaderCustomThemeRecord,
   type ReaderThemeKey,
 } from '@/theme/readerTheme';
+import {
+  READER_CLICK_ACTION_DEFAULT,
+  READER_CLICK_ACTION_IDS,
+  READER_CLICK_ZONE_COUNT,
+  type ReaderClickAction,
+} from '@/theme/readerClickActions';
+import {
+  READER_DOUBLE_TAP_ACTION_DEFAULT,
+  READER_LONG_PRESS_ACTION_DEFAULT,
+  normalizeReaderDoubleTapAction,
+  normalizeReaderLongPressAction,
+  type ReaderLongPressAction,
+} from '@/theme/readerGestureActions';
+import {
+  PAGE_ANIMATION_DURATION_DEFAULT,
+  normalizePageAnimationDuration,
+} from '@/theme/readerPageAnimation';
+import {
+  SWIPE_DISTANCE_RATIO_DEFAULT,
+  SWIPE_VELOCITY_DEFAULT,
+  normalizeSwipeDistanceRatio,
+  normalizeSwipeVelocityThreshold,
+} from '@/theme/readerGestureThresholds';
+import {
+  READER_SCREEN_ORIENTATION_DEFAULT,
+  normalizeReaderScreenOrientation,
+  type ReaderScreenOrientation,
+} from '@/theme/readerScreenOrientation';
+import {
+  READER_BOTTOM_TOOLBAR_DEFAULT,
+  READER_TOP_TOOLBAR_DEFAULT,
+  isReaderBottomToolbarAction,
+  isReaderTopToolbarAction,
+  type ReaderBottomToolbarAction,
+  type ReaderToolbarAction,
+  type ReaderToolbarGroup,
+  type ReaderTopToolbarAction,
+} from '@/theme/readerToolbar';
 
 /**
  * 阅读器设置。字段与架构文档中的 ReaderConfig 保持一致，
@@ -170,6 +208,36 @@ export interface ReaderSettingsState {
   brightness: number;
   /** 护眼遮罩强度，0 表示关闭 */
   eyeCareStrength: number;
+  /** 点击区域 3×3 九宫格动作，按 左上→右下 顺序 */
+  clickActions: ReaderClickAction[];
+  /** 双击动作，-1 表示无动作（不启用双击判定） */
+  doubleTapAction: ReaderClickAction;
+  /** 长按动作：'selection' 表示选词，其余复用点击动作编号 */
+  longPressAction: ReaderLongPressAction;
+  /** 翻页动画时长（毫秒），0 表示无动画 */
+  animationDuration: number;
+  /** 横向滑动翻页的位移阈值（屏宽比例） */
+  swipeDistanceRatio: number;
+  /** 横向滑动翻页的速度阈值（屏宽/秒） */
+  swipeVelocityThreshold: number;
+  /** 音量键翻页：iOS 原生监听，音量减下一页、音量加上一页 */
+  volumeKeyPage: boolean;
+  /** 阅读页屏幕方向：跟随系统 / 竖屏 / 横屏 / 反向竖屏 / 反向横屏 */
+  screenOrientation: ReaderScreenOrientation;
+  /** 沉浸阅读（工具栏隐藏）时隐藏状态栏 */
+  hideStatusBar: boolean;
+  /** 沉浸阅读时隐藏底部横条（iOS Home Indicator） */
+  hideNavigationBar: boolean;
+  /** 阅读页底栏是否使用悬浮胶囊样式 */
+  floatingToolbar: boolean;
+  /** 顶栏按钮显示与顺序 */
+  toolbarTopActions: ReaderTopToolbarAction[];
+  /** 底栏按钮显示与顺序（排版固定保留，且至少保留一个） */
+  toolbarBottomActions: ReaderBottomToolbarAction[];
+  /** 用户主动翻页成功时触发轻触震动反馈 */
+  pageTurnVibration: boolean;
+  /** 用户主动翻页成功时播放内置翻页音效 */
+  pageTurnSound: boolean;
   setMode: (mode: ReaderMode) => void;
   setFontSize: (size: number) => void;
   increaseFontSize: () => void;
@@ -218,6 +286,29 @@ export interface ReaderSettingsState {
   setAutoReadSeconds: (seconds: number) => void;
   setBrightness: (value: number) => void;
   setEyeCareStrength: (value: number) => void;
+  setClickAction: (index: number, action: ReaderClickAction) => void;
+  resetClickActions: () => void;
+  setDoubleTapAction: (action: ReaderClickAction) => void;
+  setLongPressAction: (action: ReaderLongPressAction) => void;
+  setAnimationDuration: (value: number) => void;
+  setSwipeDistanceRatio: (value: number) => void;
+  setSwipeVelocityThreshold: (value: number) => void;
+  setVolumeKeyPage: (enabled: boolean) => void;
+  setScreenOrientation: (orientation: ReaderScreenOrientation) => void;
+  setHideStatusBar: (enabled: boolean) => void;
+  setHideNavigationBar: (enabled: boolean) => void;
+  setFloatingToolbar: (enabled: boolean) => void;
+  /** 切换顶栏/底栏按钮显示；底栏排版按钮固定保留，且移除最后一个按钮时不生效 */
+  toggleToolbarAction: (group: ReaderToolbarGroup, action: ReaderToolbarAction) => void;
+  /** 上移（-1）或下移（1）当前显示按钮 */
+  moveToolbarAction: (
+    group: ReaderToolbarGroup,
+    action: ReaderToolbarAction,
+    direction: -1 | 1,
+  ) => void;
+  resetToolbarLayout: () => void;
+  setPageTurnVibration: (enabled: boolean) => void;
+  setPageTurnSound: (enabled: boolean) => void;
   reset: () => void;
 }
 
@@ -254,6 +345,21 @@ const defaultSettings = {
   autoReadSeconds: AUTO_READ_DEFAULT_SECONDS,
   brightness: 0,
   eyeCareStrength: 0,
+  clickActions: [...READER_CLICK_ACTION_DEFAULT] as ReaderClickAction[],
+  doubleTapAction: READER_DOUBLE_TAP_ACTION_DEFAULT,
+  longPressAction: READER_LONG_PRESS_ACTION_DEFAULT,
+  animationDuration: PAGE_ANIMATION_DURATION_DEFAULT,
+  swipeDistanceRatio: SWIPE_DISTANCE_RATIO_DEFAULT,
+  swipeVelocityThreshold: SWIPE_VELOCITY_DEFAULT,
+  volumeKeyPage: false,
+  screenOrientation: READER_SCREEN_ORIENTATION_DEFAULT,
+  hideStatusBar: true,
+  hideNavigationBar: false,
+  floatingToolbar: false,
+  toolbarTopActions: [...READER_TOP_TOOLBAR_DEFAULT] as ReaderTopToolbarAction[],
+  toolbarBottomActions: [...READER_BOTTOM_TOOLBAR_DEFAULT] as ReaderBottomToolbarAction[],
+  pageTurnVibration: false,
+  pageTurnSound: false,
 };
 
 export const useReaderSettingsStore = create<ReaderSettingsState>((set) => ({
@@ -368,11 +474,7 @@ export const useReaderSettingsStore = create<ReaderSettingsState>((set) => ({
 
   setTitleScale: (titleScale) =>
     set({
-      titleScale: clamp(
-        roundTwoDecimals(titleScale),
-        TITLE_SCALE_RANGE.min,
-        TITLE_SCALE_RANGE.max,
-      ),
+      titleScale: clamp(roundTwoDecimals(titleScale), TITLE_SCALE_RANGE.min, TITLE_SCALE_RANGE.max),
     }),
 
   setTitleWeight: (titleWeight) => set({ titleWeight }),
@@ -541,7 +643,140 @@ export const useReaderSettingsStore = create<ReaderSettingsState>((set) => ({
       ),
     }),
 
-  reset: () => set({ ...defaultSettings }),
+  setClickAction: (index, action) =>
+    set((state) => {
+      if (index < 0 || index >= READER_CLICK_ZONE_COUNT) {
+        return {};
+      }
+
+      if (!(READER_CLICK_ACTION_IDS as readonly number[]).includes(action)) {
+        return {};
+      }
+
+      if (state.clickActions[index] === action) {
+        return {};
+      }
+
+      const clickActions = [...state.clickActions];
+      clickActions[index] = action;
+      return { clickActions };
+    }),
+
+  resetClickActions: () => set({ clickActions: [...READER_CLICK_ACTION_DEFAULT] }),
+
+  setDoubleTapAction: (doubleTapAction) =>
+    set({ doubleTapAction: normalizeReaderDoubleTapAction(doubleTapAction) }),
+
+  setLongPressAction: (longPressAction) =>
+    set({ longPressAction: normalizeReaderLongPressAction(longPressAction) }),
+
+  setAnimationDuration: (animationDuration) =>
+    set({ animationDuration: normalizePageAnimationDuration(animationDuration) }),
+
+  setSwipeDistanceRatio: (swipeDistanceRatio) =>
+    set({ swipeDistanceRatio: normalizeSwipeDistanceRatio(swipeDistanceRatio) }),
+
+  setSwipeVelocityThreshold: (swipeVelocityThreshold) =>
+    set({ swipeVelocityThreshold: normalizeSwipeVelocityThreshold(swipeVelocityThreshold) }),
+
+  setVolumeKeyPage: (volumeKeyPage) => set({ volumeKeyPage }),
+
+  setScreenOrientation: (screenOrientation) =>
+    set({ screenOrientation: normalizeReaderScreenOrientation(screenOrientation) }),
+
+  setHideStatusBar: (hideStatusBar) => set({ hideStatusBar }),
+
+  setHideNavigationBar: (hideNavigationBar) => set({ hideNavigationBar }),
+
+  setFloatingToolbar: (floatingToolbar) => set({ floatingToolbar }),
+
+  toggleToolbarAction: (group, action) =>
+    set((state) => {
+      if (group === 'top') {
+        if (!isReaderTopToolbarAction(action)) {
+          return {};
+        }
+
+        const current = state.toolbarTopActions;
+        const next = current.includes(action)
+          ? current.filter((item) => item !== action)
+          : [...current, action];
+        return { toolbarTopActions: next };
+      }
+
+      if (!isReaderBottomToolbarAction(action)) {
+        return {};
+      }
+
+      const current = state.toolbarBottomActions;
+
+      if (current.includes(action)) {
+        // 排版按钮是阅读设置的唯一入口，固定保留；其余按钮至少保留一个
+        if (action === 'typesetting' || current.length <= 1) {
+          return {};
+        }
+
+        return { toolbarBottomActions: current.filter((item) => item !== action) };
+      }
+
+      return { toolbarBottomActions: [...current, action] };
+    }),
+
+  moveToolbarAction: (group, action, direction) =>
+    set((state) => {
+      if (group === 'top') {
+        if (!isReaderTopToolbarAction(action)) {
+          return {};
+        }
+
+        const current = state.toolbarTopActions;
+        const index = current.indexOf(action);
+        const target = index + direction;
+
+        if (index < 0 || target < 0 || target >= current.length) {
+          return {};
+        }
+
+        const next = [...current];
+        [next[index], next[target]] = [next[target], next[index]];
+        return { toolbarTopActions: next };
+      }
+
+      if (!isReaderBottomToolbarAction(action)) {
+        return {};
+      }
+
+      const current = state.toolbarBottomActions;
+      const index = current.indexOf(action);
+      const target = index + direction;
+
+      if (index < 0 || target < 0 || target >= current.length) {
+        return {};
+      }
+
+      const next = [...current];
+      [next[index], next[target]] = [next[target], next[index]];
+      return { toolbarBottomActions: next };
+    }),
+
+  resetToolbarLayout: () =>
+    set({
+      floatingToolbar: false,
+      toolbarTopActions: [...READER_TOP_TOOLBAR_DEFAULT],
+      toolbarBottomActions: [...READER_BOTTOM_TOOLBAR_DEFAULT],
+    }),
+
+  setPageTurnVibration: (pageTurnVibration) => set({ pageTurnVibration }),
+
+  setPageTurnSound: (pageTurnSound) => set({ pageTurnSound }),
+
+  reset: () =>
+    set({
+      ...defaultSettings,
+      clickActions: [...READER_CLICK_ACTION_DEFAULT],
+      toolbarTopActions: [...READER_TOP_TOOLBAR_DEFAULT],
+      toolbarBottomActions: [...READER_BOTTOM_TOOLBAR_DEFAULT],
+    }),
 }));
 
 /**
@@ -581,7 +816,22 @@ useReaderSettingsStore.subscribe((state, previous) => {
     state.autoReadMode === previous.autoReadMode &&
     state.autoReadSeconds === previous.autoReadSeconds &&
     state.brightness === previous.brightness &&
-    state.eyeCareStrength === previous.eyeCareStrength
+    state.eyeCareStrength === previous.eyeCareStrength &&
+    state.clickActions === previous.clickActions &&
+    state.doubleTapAction === previous.doubleTapAction &&
+    state.longPressAction === previous.longPressAction &&
+    state.animationDuration === previous.animationDuration &&
+    state.swipeDistanceRatio === previous.swipeDistanceRatio &&
+    state.swipeVelocityThreshold === previous.swipeVelocityThreshold &&
+    state.volumeKeyPage === previous.volumeKeyPage &&
+    state.screenOrientation === previous.screenOrientation &&
+    state.hideStatusBar === previous.hideStatusBar &&
+    state.hideNavigationBar === previous.hideNavigationBar &&
+    state.floatingToolbar === previous.floatingToolbar &&
+    state.toolbarTopActions === previous.toolbarTopActions &&
+    state.toolbarBottomActions === previous.toolbarBottomActions &&
+    state.pageTurnVibration === previous.pageTurnVibration &&
+    state.pageTurnSound === previous.pageTurnSound
   ) {
     return;
   }
@@ -619,5 +869,20 @@ useReaderSettingsStore.subscribe((state, previous) => {
     autoReadSeconds: state.autoReadSeconds,
     brightness: state.brightness,
     eyeCareStrength: state.eyeCareStrength,
+    clickActions: state.clickActions,
+    doubleTapAction: state.doubleTapAction,
+    longPressAction: state.longPressAction,
+    animationDuration: state.animationDuration,
+    swipeDistanceRatio: state.swipeDistanceRatio,
+    swipeVelocityThreshold: state.swipeVelocityThreshold,
+    volumeKeyPage: state.volumeKeyPage,
+    screenOrientation: state.screenOrientation,
+    hideStatusBar: state.hideStatusBar,
+    hideNavigationBar: state.hideNavigationBar,
+    floatingToolbar: state.floatingToolbar,
+    toolbarTopActions: state.toolbarTopActions,
+    toolbarBottomActions: state.toolbarBottomActions,
+    pageTurnVibration: state.pageTurnVibration,
+    pageTurnSound: state.pageTurnSound,
   });
 });

@@ -436,7 +436,39 @@ body {
   'use strict';
 
   var SETTLE_MS = 210;
-  var EASING = 'transform ' + SETTLE_MS + 'ms cubic-bezier(0.22, 0.61, 0.36, 1)';
+
+  function buildEasing(ms) {
+    return 'transform ' + ms + 'ms cubic-bezier(0.22, 0.61, 0.36, 1)';
+  }
+
+  var EASING = buildEasing(SETTLE_MS);
+
+  /** 翻页动画时长（毫秒），0 表示无动画；由 RN 侧阅读设置下发 */
+  function applyAnimationDuration(value) {
+    var duration = typeof value === 'number' && isFinite(value) ? value : 210;
+    SETTLE_MS = clamp(Math.round(duration), 0, 600);
+    EASING = buildEasing(SETTLE_MS);
+  }
+
+  var SWIPE_DISTANCE_RATIO = 0.18;
+  var SWIPE_VELOCITY = 1.3;
+
+  /** 横向滑动翻页阈值：distanceRatio 为屏宽比例，velocity 单位为屏宽/秒 */
+  function applyGestureThresholds(value) {
+    if (!value || typeof value !== 'object') {
+      return;
+    }
+
+    var ratio =
+      typeof value.distanceRatio === 'number' && isFinite(value.distanceRatio)
+        ? value.distanceRatio
+        : 0.18;
+    var velocity =
+      typeof value.velocity === 'number' && isFinite(value.velocity) ? value.velocity : 1.3;
+
+    SWIPE_DISTANCE_RATIO = clamp(ratio, 0.02, 0.8);
+    SWIPE_VELOCITY = clamp(velocity, 0.05, 10);
+  }
 
   var stage = document.getElementById('stage');
   var base = document.getElementById('base');
@@ -455,6 +487,9 @@ body {
     total: 1,
     mode: 'slide',
     width: 1,
+    clickActions: [2, 0, 1, 2, 0, 1, 2, 0, 1],
+    doubleTapAction: -1,
+    longPressAction: 'selection',
     textLength: 1,
     drag: 0,
     rawDrag: 0,
@@ -526,6 +561,11 @@ body {
     text: ''
   };
   var longPressTimer = null;
+  var pendingTapTimer = null;
+  var pendingTapPoint = null;
+  var pendingTapTime = 0;
+  var DOUBLE_TAP_MS = 280;
+  var DOUBLE_TAP_DISTANCE = 48;
   var dragHandle = null;
   var handleMovePoint = null;
   var handleMoveFrame = 0;
@@ -825,6 +865,28 @@ body {
     return -1;
   }
 
+  /** 滚动模式下指定滚动位置视口顶部所在的段落，用于翻屏后同步朗读起点 */
+  function scrollStartInfoAt(top) {
+    if (!isScrollLayout()) {
+      return -1;
+    }
+
+    var nodes = track.querySelectorAll('.para[data-block-index]');
+    var stageTop = stage.getBoundingClientRect().top;
+    var currentTop = stage.scrollTop;
+
+    for (var i = 0; i < nodes.length; i++) {
+      var rect = nodes[i].getBoundingClientRect();
+      var contentBottom = rect.bottom - stageTop + currentTop;
+
+      if (contentBottom > top + 1) {
+        return parseInt(nodes[i].getAttribute('data-block-index'), 10);
+      }
+    }
+
+    return -1;
+  }
+
   function notifyScroll() {
     var metrics = scrollMetrics();
     state.scrollRatio = metrics.ratio;
@@ -1099,6 +1161,13 @@ body {
     hideMarks();
     state.animating = true;
 
+    // 无动画：直接落到目标页并立即通知页码
+    if (SETTLE_MS <= 0) {
+      settle(state.page + direction);
+      notifyPage(true);
+      return;
+    }
+
     if (state.mode === 'slide') {
       var nextPage = state.page + direction;
       state.page = nextPage;
@@ -1160,6 +1229,13 @@ body {
   }
 
   function cancelTurn() {
+    // 无动画：取消翻页时直接回到当前页
+    if (SETTLE_MS <= 0) {
+      settle(state.page);
+      state.drag = 0;
+      return;
+    }
+
     state.animating = true;
 
     if (state.mode === 'simulation') {
@@ -2090,6 +2166,11 @@ body {
       longPressTimer = null;
     }
 
+    if (pendingTapTimer) {
+      clearTimeout(pendingTapTimer);
+      pendingTapTimer = null;
+    }
+
     var touch = event.touches[0];
 
     longPressTimer = window.setTimeout(function () {
@@ -2099,7 +2180,14 @@ body {
         return;
       }
 
-      beginSelection(touch.clientX, touch.clientY);
+      if (state.longPressAction === 'selection') {
+        beginSelection(touch.clientX, touch.clientY);
+        return;
+      }
+
+      clearPendingTap();
+      state.ignoreTouch = true;
+      performTapAction(state.longPressAction);
     }, LONG_PRESS_MS);
 
     state.startX = touch.clientX;
@@ -2111,6 +2199,7 @@ body {
     state.rawDrag = 0;
 
     if (isScrollLayout()) {
+      state.ignoreTouch = false;
       state.boundaryFired = false;
       state.edgeY = null;
       state.ignoreScrollTouch = false;
@@ -2139,11 +2228,16 @@ body {
       return;
     }
 
+    if (state.ignoreTouch || state.animating) {
+      return;
+    }
+
     var dx = event.touches[0].clientX - state.startX;
     var dy = event.touches[0].clientY - state.startY;
 
     if (Math.abs(dx) > 10 || Math.abs(dy) > 10) {
       state.moved = true;
+      clearPendingTap();
 
       if (longPressTimer) {
         clearTimeout(longPressTimer);
@@ -2232,6 +2326,204 @@ body {
     return false;
   }
 
+  /** 点击区域动作按九宫格顺序（左上到右下）规范化，非法值回退默认行为 */
+  function normalizeClickActions(actions) {
+    var fallback = [2, 0, 1, 2, 0, 1, 2, 0, 1];
+    var list = [];
+
+    for (var i = 0; i < 9; i++) {
+      var value = actions && actions.length === 9 ? actions[i] : undefined;
+      list.push(typeof value === 'number' && isFinite(value) ? value : fallback[i]);
+    }
+
+    return list;
+  }
+
+  function normalizeDoubleTapAction(value) {
+    return typeof value === 'number' && isFinite(value) ? value : -1;
+  }
+
+  function normalizeLongPressAction(value) {
+    if (value === 'selection') {
+      return 'selection';
+    }
+
+    return typeof value === 'number' && isFinite(value) ? value : 'selection';
+  }
+
+  function clickActionAtPoint(x, y) {
+    var rect = stage.getBoundingClientRect();
+    var width = rect.width || state.width || 1;
+    var height = rect.height || window.innerHeight || 1;
+    var col = clamp(Math.floor(((x - rect.left) / width) * 3), 0, 2);
+    var row = clamp(Math.floor(((y - rect.top) / height) * 3), 0, 2);
+    var actions = state.clickActions || [];
+    var action = actions[row * 3 + col];
+
+    return typeof action === 'number' ? action : 0;
+  }
+
+  /**
+   * 滚动模式按一屏滚动，分页模式按当前翻页动画翻页；
+   * 到达章首或章尾时回传 boundary，由 RN 切换章节。
+   */
+  function flipPageBy(direction) {
+    var dir = direction < 0 ? -1 : 1;
+
+    if (isScrollLayout()) {
+      // 用户主动翻屏后解除换章时的位置钉住，避免平滑滚动被拉回
+      state.pinRatio = null;
+      state.pinUntil = 0;
+      // 音量键或用户翻屏先停止自动滚动，避免与平滑滚动逐帧竞争
+      endAutoScroll(true);
+
+      var metrics = scrollMetrics();
+
+      if (dir < 0 && metrics.top <= 1) {
+        post({ type: 'boundary', direction: -1 });
+        return;
+      }
+
+      if (dir > 0 && (metrics.max <= 0 || metrics.top >= metrics.max - 1)) {
+        post({ type: 'boundary', direction: 1 });
+        return;
+      }
+
+      var stride = Math.max(1, Math.round(stage.clientHeight * 0.85));
+      var target = clamp(metrics.top + dir * stride, 0, metrics.max);
+      var nextStart = scrollStartInfoAt(target);
+
+      if (stage.scrollTo) {
+        stage.scrollTo({ top: target, behavior: 'smooth' });
+      } else {
+        stage.scrollTop = target;
+      }
+
+      scheduleScrollNotify();
+      scheduleScrollStartInfo();
+      post({ type: 'userTurn', startBlock: nextStart, startOffset: 0 });
+      return;
+    }
+
+    if (state.animating) {
+      return;
+    }
+
+    var next = state.page + dir;
+
+    if (next < 0 || next >= state.total) {
+      post({ type: 'boundary', direction: dir });
+      return;
+    }
+
+    animateTurn(dir);
+  }
+
+  /**
+   * 上翻/下翻动作：分页模式保持原有 finish 行为，
+   * 滚动模式按一屏滚动，到章首/章尾自动切章。
+   */
+  function performPageAction(direction) {
+    if (isScrollLayout()) {
+      flipPageBy(direction);
+      return;
+    }
+
+    finish(
+      direction > 0 ? state.page < state.total - 1 : state.page > 0,
+      direction > 0 ? 1 : -1
+    );
+  }
+
+  /** 丢弃尚未执行的单击，双击判定或手势被打断时调用 */
+  function clearPendingTap() {
+    if (pendingTapTimer) {
+      clearTimeout(pendingTapTimer);
+      pendingTapTimer = null;
+    }
+
+    pendingTapPoint = null;
+    pendingTapTime = 0;
+  }
+
+  function performSingleTap(x, y) {
+    if (isScrollLayout()) {
+      post({ type: 'chrome' });
+      return;
+    }
+
+    performTapAction(clickActionAtPoint(x, y));
+  }
+
+  /** 单击/双击判定：仅配置了双击动作时延迟单击，等待第二次点击 */
+  function handleTapCandidate(x, y) {
+    if (state.doubleTapAction === -1) {
+      performSingleTap(x, y);
+      return;
+    }
+
+    var now = Date.now();
+
+    if (pendingTapPoint && now - pendingTapTime <= DOUBLE_TAP_MS) {
+      var offsetX = x - pendingTapPoint.x;
+      var offsetY = y - pendingTapPoint.y;
+      var previous = pendingTapPoint;
+      clearPendingTap();
+
+      if (offsetX * offsetX + offsetY * offsetY <= DOUBLE_TAP_DISTANCE * DOUBLE_TAP_DISTANCE) {
+        performTapAction(state.doubleTapAction);
+        return;
+      }
+
+      // 第二次点击离第一次太远：先补发第一次单击，再开始新的判定
+      performSingleTap(previous.x, previous.y);
+    } else if (pendingTapPoint) {
+      var stale = pendingTapPoint;
+      clearPendingTap();
+      performSingleTap(stale.x, stale.y);
+    }
+
+    pendingTapPoint = { x: x, y: y };
+    pendingTapTime = now;
+    pendingTapTimer = window.setTimeout(function () {
+      pendingTapTimer = null;
+      var point = pendingTapPoint;
+      clearPendingTap();
+
+      if (point) {
+        performSingleTap(point.x, point.y);
+      }
+    }, DOUBLE_TAP_MS);
+  }
+
+  /**
+   * 点击动作分发：
+   * 翻页与菜单在 Web 内直接处理（保证翻页动画与边界切章）；
+   * 其余动作回传给 RN，由阅读页执行章节、书签、目录、搜索与朗读操作。
+   */
+  function performTapAction(action) {
+    if (action === -1) {
+      return;
+    }
+
+    if (action === 0) {
+      post({ type: 'chrome' });
+      return;
+    }
+
+    if (action === 1) {
+      performPageAction(1);
+      return;
+    }
+
+    if (action === 2) {
+      performPageAction(-1);
+      return;
+    }
+
+    post({ type: 'tapAction', action: action });
+  }
+
   function onTouchEnd(event) {
     if (longPressTimer) {
       clearTimeout(longPressTimer);
@@ -2240,31 +2532,34 @@ body {
 
     if (state.ignoreTouch) {
       state.ignoreTouch = false;
+      clearPendingTap();
       return;
     }
 
     // 段评与本章说交给 click 处理，不触发翻页或工具栏
     if (event && isBubbleTarget(event.target)) {
+      clearPendingTap();
       return;
     }
 
     if (isScrollLayout()) {
       if (state.moved || Date.now() - state.startTime >= 360) {
+        clearPendingTap();
         return;
       }
 
-      post({ type: 'chrome' });
+      handleTapCandidate(state.startX, state.startY);
       return;
     }
 
     var dx = state.rawDrag;
     var elapsed = Math.max(1, Date.now() - state.startTime);
-    var velocity = dx / elapsed;
+    var velocity = state.width > 0 ? (dx / state.width) * (1000 / elapsed) : 0;
 
     if (state.horizontal) {
-      var threshold = state.width * 0.18;
-      var wantsNext = dx < -threshold || velocity < -0.5;
-      var wantsPrev = dx > threshold || velocity > 0.5;
+      var threshold = state.width * SWIPE_DISTANCE_RATIO;
+      var wantsNext = dx < -threshold || velocity < -SWIPE_VELOCITY;
+      var wantsPrev = dx > threshold || velocity > SWIPE_VELOCITY;
       var canNext = state.page < state.total - 1;
       var canPrev = state.page > 0;
 
@@ -2290,18 +2585,11 @@ body {
     }
 
     if (state.moved || Date.now() - state.startTime >= 360) {
+      clearPendingTap();
       return;
     }
 
-    var ratio = state.startX / state.width;
-
-    if (ratio < 0.3) {
-      finish(state.page > 0, -1);
-    } else if (ratio > 0.7) {
-      finish(state.page < state.total - 1, 1);
-    } else {
-      post({ type: 'chrome' });
-    }
+    handleTapCandidate(state.startX, state.startY);
   }
 
   stage.addEventListener(
@@ -2336,6 +2624,8 @@ body {
   stage.addEventListener(
     'touchcancel',
     function () {
+      state.ignoreTouch = false;
+      clearPendingTap();
       cancelTurn();
     },
     { passive: true }
@@ -2359,6 +2649,20 @@ body {
   );
 
   window.__reader = {
+    setAnimationDuration: function (duration) {
+      applyAnimationDuration(duration);
+    },
+    setGestureThresholds: function (value) {
+      applyGestureThresholds(value);
+    },
+    setClickActions: function (actions) {
+      state.clickActions = normalizeClickActions(actions);
+    },
+    setGestureActions: function (value) {
+      var next = value || {};
+      state.doubleTapAction = normalizeDoubleTapAction(next.doubleTapAction);
+      state.longPressAction = normalizeLongPressAction(next.longPressAction);
+    },
     setContent: function (payload) {
       if (payload.style) {
         applyStyle(payload.style);
@@ -2382,6 +2686,7 @@ body {
       searchState.matches = [];
       searchState.index = -1;
       clearSelection(false);
+      clearPendingTap();
       showMarks();
       track.innerHTML = payload.html + '<div class="track-end"></div>';
       leafTrack.innerHTML = track.innerHTML;
@@ -2424,7 +2729,7 @@ body {
         goToPage(state.total - 1, false);
       }
 
-      if (payload.animateIn) {
+      if (payload.animateIn && SETTLE_MS > 0) {
         var incoming = payload.startPage === 'last' ? -state.width : state.width;
 
         track.style.transition = 'none';
@@ -2508,6 +2813,13 @@ body {
       state.mode = animation === 'cover' ? 'cover' : previous;
       goToPage(next, true);
       state.mode = previous;
+    },
+    /**
+     * 音量键翻页：分页模式按当前动画翻一页，滚动模式按一屏滚动。
+     * 到达章首或章尾时回传 boundary，由 RN 切换章节。
+     */
+    flipPage: function (direction) {
+      flipPageBy(direction < 0 ? -1 : 1);
     },
     /** 滚动模式下按章内比例定位（0~1） */
     goToRatio: function (ratio) {

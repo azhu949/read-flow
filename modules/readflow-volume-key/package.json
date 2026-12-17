@@ -1,0 +1,9 @@
+{
+  "name": "readflow-volume-key",
+  "version": "1.0.0",
+  "description": "iOS volume button page-turn listener for ReadFlow",
+  "license": "MIT",
+  "author": "ReadFlow",
+  "homepage": "https://github.com/azhu949/read-flow",
+  "private": true
+}

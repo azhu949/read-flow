@@ -46,6 +46,28 @@ import {
   type ReaderCustomThemeRecord,
   type ReaderPalette,
 } from '@/theme/readerTheme';
+import {
+  READER_CLICK_ACTION_IDS,
+  READER_CLICK_ACTION_LABELS,
+  READER_CLICK_ZONE_LABELS,
+} from '@/theme/readerClickActions';
+import {
+  READER_LONG_PRESS_ACTION_OPTIONS,
+  getReaderLongPressActionLabel,
+} from '@/theme/readerGestureActions';
+import { PAGE_ANIMATION_DURATION_RANGE } from '@/theme/readerPageAnimation';
+import { SWIPE_DISTANCE_RATIO_RANGE, SWIPE_VELOCITY_RANGE } from '@/theme/readerGestureThresholds';
+import {
+  READER_SCREEN_ORIENTATION_LABELS,
+  READER_SCREEN_ORIENTATION_ORDER,
+} from '@/theme/readerScreenOrientation';
+import {
+  READER_BOTTOM_TOOLBAR_ACTIONS,
+  READER_TOP_TOOLBAR_ACTIONS,
+  READER_TOOLBAR_ACTION_LABELS,
+  type ReaderToolbarAction,
+  type ReaderToolbarGroup,
+} from '@/theme/readerToolbar';
 
 interface ReaderSettingsPanelProps {
   visible: boolean;
@@ -169,10 +191,18 @@ export function ReaderSettingsPanel({
   const decreaseFontSize = useReaderSettingsStore((state) => state.decreaseFontSize);
   const increaseLineHeight = useReaderSettingsStore((state) => state.increaseLineHeight);
   const decreaseLineHeight = useReaderSettingsStore((state) => state.decreaseLineHeight);
-  const increaseParagraphSpacing = useReaderSettingsStore((state) => state.increaseParagraphSpacing);
-  const decreaseParagraphSpacing = useReaderSettingsStore((state) => state.decreaseParagraphSpacing);
-  const increasePaddingHorizontal = useReaderSettingsStore((state) => state.increasePaddingHorizontal);
-  const decreasePaddingHorizontal = useReaderSettingsStore((state) => state.decreasePaddingHorizontal);
+  const increaseParagraphSpacing = useReaderSettingsStore(
+    (state) => state.increaseParagraphSpacing,
+  );
+  const decreaseParagraphSpacing = useReaderSettingsStore(
+    (state) => state.decreaseParagraphSpacing,
+  );
+  const increasePaddingHorizontal = useReaderSettingsStore(
+    (state) => state.increasePaddingHorizontal,
+  );
+  const decreasePaddingHorizontal = useReaderSettingsStore(
+    (state) => state.decreasePaddingHorizontal,
+  );
   const setFirstLineIndent = useReaderSettingsStore((state) => state.setFirstLineIndent);
   const setFullJustify = useReaderSettingsStore((state) => state.setFullJustify);
   const setLetterSpacing = useReaderSettingsStore((state) => state.setLetterSpacing);
@@ -198,6 +228,50 @@ export function ReaderSettingsPanel({
   );
   const addCustomFont = useReaderSettingsStore((state) => state.addCustomFont);
   const removeCustomFont = useReaderSettingsStore((state) => state.removeCustomFont);
+  const clickActions = useReaderSettingsStore((state) => state.clickActions);
+  const setClickAction = useReaderSettingsStore((state) => state.setClickAction);
+  const resetClickActions = useReaderSettingsStore((state) => state.resetClickActions);
+  const doubleTapAction = useReaderSettingsStore((state) => state.doubleTapAction);
+  const setDoubleTapAction = useReaderSettingsStore((state) => state.setDoubleTapAction);
+  const longPressAction = useReaderSettingsStore((state) => state.longPressAction);
+  const setLongPressAction = useReaderSettingsStore((state) => state.setLongPressAction);
+  const pageTurnVibration = useReaderSettingsStore((state) => state.pageTurnVibration);
+  const setPageTurnVibration = useReaderSettingsStore((state) => state.setPageTurnVibration);
+  const pageTurnSound = useReaderSettingsStore((state) => state.pageTurnSound);
+  const setPageTurnSound = useReaderSettingsStore((state) => state.setPageTurnSound);
+  const animationDuration = useReaderSettingsStore((state) => state.animationDuration);
+  const setAnimationDuration = useReaderSettingsStore((state) => state.setAnimationDuration);
+  const swipeDistanceRatio = useReaderSettingsStore((state) => state.swipeDistanceRatio);
+  const setSwipeDistanceRatio = useReaderSettingsStore((state) => state.setSwipeDistanceRatio);
+  const swipeVelocityThreshold = useReaderSettingsStore((state) => state.swipeVelocityThreshold);
+  const setSwipeVelocityThreshold = useReaderSettingsStore(
+    (state) => state.setSwipeVelocityThreshold,
+  );
+  const volumeKeyPage = useReaderSettingsStore((state) => state.volumeKeyPage);
+  const setVolumeKeyPage = useReaderSettingsStore((state) => state.setVolumeKeyPage);
+  const screenOrientation = useReaderSettingsStore((state) => state.screenOrientation);
+  const setScreenOrientation = useReaderSettingsStore((state) => state.setScreenOrientation);
+  const hideStatusBar = useReaderSettingsStore((state) => state.hideStatusBar);
+  const setHideStatusBar = useReaderSettingsStore((state) => state.setHideStatusBar);
+  const hideNavigationBar = useReaderSettingsStore((state) => state.hideNavigationBar);
+  const setHideNavigationBar = useReaderSettingsStore((state) => state.setHideNavigationBar);
+  const floatingToolbar = useReaderSettingsStore((state) => state.floatingToolbar);
+  const setFloatingToolbar = useReaderSettingsStore((state) => state.setFloatingToolbar);
+  const toolbarTopActions = useReaderSettingsStore((state) => state.toolbarTopActions);
+  const toolbarBottomActions = useReaderSettingsStore((state) => state.toolbarBottomActions);
+  const toggleToolbarAction = useReaderSettingsStore((state) => state.toggleToolbarAction);
+  const moveToolbarAction = useReaderSettingsStore((state) => state.moveToolbarAction);
+  const resetToolbarLayout = useReaderSettingsStore((state) => state.resetToolbarLayout);
+  /** 当前展开动作选项的九宫格下标，null 表示未选中 */
+  const [activeClickZone, setActiveClickZone] = useState<number | null>(null);
+  /** 动画时长拖动中的预览值；松手提交后清空，回到 store 值 */
+  const [animationDurationDraft, setAnimationDurationDraft] = useState<number | null>(null);
+  const displayAnimationDuration = animationDurationDraft ?? animationDuration;
+  /** 手势阈值拖动中的预览值；松手提交后清空，回到 store 值 */
+  const [swipeDistanceDraft, setSwipeDistanceDraft] = useState<number | null>(null);
+  const [swipeVelocityDraft, setSwipeVelocityDraft] = useState<number | null>(null);
+  const displaySwipeDistance = swipeDistanceDraft ?? swipeDistanceRatio;
+  const displaySwipeVelocity = swipeVelocityDraft ?? swipeVelocityThreshold;
   const [fontBusy, setFontBusy] = useState(false);
   const [backgroundBusy, setBackgroundBusy] = useState(false);
   const [renameTargetId, setRenameTargetId] = useState<string | null>(null);
@@ -218,6 +292,21 @@ export function ReaderSettingsPanel({
     setTitleScaleDraft(null);
   };
 
+  const commitAnimationDuration = (next: number) => {
+    setAnimationDuration(next);
+    setAnimationDurationDraft(null);
+  };
+
+  const commitSwipeDistance = (next: number) => {
+    setSwipeDistanceRatio(next);
+    setSwipeDistanceDraft(null);
+  };
+
+  const commitSwipeVelocity = (next: number) => {
+    setSwipeVelocityThreshold(next);
+    setSwipeVelocityDraft(null);
+  };
+
   const handleClose = () => {
     if (letterSpacingDraft !== null) {
       setLetterSpacing(letterSpacingDraft);
@@ -227,8 +316,23 @@ export function ReaderSettingsPanel({
       setTitleScale(titleScaleDraft);
     }
 
+    if (animationDurationDraft !== null) {
+      setAnimationDuration(animationDurationDraft);
+    }
+
+    if (swipeDistanceDraft !== null) {
+      setSwipeDistanceRatio(swipeDistanceDraft);
+    }
+
+    if (swipeVelocityDraft !== null) {
+      setSwipeVelocityThreshold(swipeVelocityDraft);
+    }
+
     setLetterSpacingDraft(null);
     setTitleScaleDraft(null);
+    setAnimationDurationDraft(null);
+    setSwipeDistanceDraft(null);
+    setSwipeVelocityDraft(null);
     onClose();
   };
 
@@ -375,6 +479,99 @@ export function ReaderSettingsPanel({
     ]);
   };
 
+  const renderToolbarActionList = (
+    group: ReaderToolbarGroup,
+    actions: readonly ReaderToolbarAction[],
+    pool: readonly ReaderToolbarAction[],
+  ) => {
+    const hiddenActions = pool.filter((action) => !actions.includes(action));
+
+    return (
+      <>
+        {actions.map((action, index) => (
+          <View
+            key={action}
+            style={[styles.toolbarActionRow, { borderBottomColor: palette.separator }]}
+          >
+            <AppText style={{ color: palette.text, fontSize: 13, flex: 1 }}>
+              {READER_TOOLBAR_ACTION_LABELS[action]}
+            </AppText>
+
+            <Pressable
+              onPress={() => moveToolbarAction(group, action, -1)}
+              disabled={index === 0}
+              hitSlop={8}
+              accessibilityRole="button"
+              accessibilityLabel={`上移${READER_TOOLBAR_ACTION_LABELS[action]}`}
+            >
+              <AppText
+                style={{
+                  color: index === 0 ? palette.mutedText : palette.text,
+                  fontSize: 12,
+                }}
+              >
+                上移
+              </AppText>
+            </Pressable>
+
+            <Pressable
+              onPress={() => moveToolbarAction(group, action, 1)}
+              disabled={index === actions.length - 1}
+              hitSlop={8}
+              accessibilityRole="button"
+              accessibilityLabel={`下移${READER_TOOLBAR_ACTION_LABELS[action]}`}
+            >
+              <AppText
+                style={{
+                  color: index === actions.length - 1 ? palette.mutedText : palette.text,
+                  fontSize: 12,
+                }}
+              >
+                下移
+              </AppText>
+            </Pressable>
+
+            <Pressable
+              onPress={() => toggleToolbarAction(group, action)}
+              disabled={
+                group === 'bottom' && (actions.length <= 1 || action === 'typesetting')
+              }
+              hitSlop={8}
+              accessibilityRole="button"
+              accessibilityLabel={`隐藏${READER_TOOLBAR_ACTION_LABELS[action]}`}
+            >
+              <AppText
+                style={{
+                  color:
+                    group === 'bottom' && (actions.length <= 1 || action === 'typesetting')
+                      ? palette.mutedText
+                      : palette.text,
+                  fontSize: 12,
+                }}
+              >
+                隐藏
+              </AppText>
+            </Pressable>
+          </View>
+        ))}
+
+        {hiddenActions.length > 0 ? (
+          <View style={[styles.chipRow, styles.toolbarAddRow]}>
+            {hiddenActions.map((action) => (
+              <OptionChip
+                key={action}
+                label={`添加${READER_TOOLBAR_ACTION_LABELS[action]}`}
+                selected={false}
+                palette={palette}
+                onPress={() => toggleToolbarAction(group, action)}
+              />
+            ))}
+          </View>
+        ) : null}
+      </>
+    );
+  };
+
   return (
     <Modal visible={visible} transparent animationType="fade" onRequestClose={handleClose}>
       <View style={[styles.overlay, { backgroundColor: palette.scrim }]}>
@@ -418,6 +615,379 @@ export function ReaderSettingsPanel({
                   onPress={() => setMode(key as ReaderMode)}
                 />
               ))}
+            </View>
+
+            <AppText style={[styles.sectionLabel, labelStyle]}>点击区域</AppText>
+
+            <AppText style={{ color: palette.mutedText, fontSize: 12, marginBottom: 8 }}>
+              分页模式下点击九宫格的不同区域执行对应动作，滚动模式点击仍呼出菜单
+            </AppText>
+
+            {[0, 1, 2].map((row) => (
+              <View key={row} style={styles.clickGridRow}>
+                {[0, 1, 2].map((column) => {
+                  const index = row * 3 + column;
+                  const action = clickActions[index];
+                  const actionLabel = READER_CLICK_ACTION_LABELS[action] ?? '菜单';
+                  const selected = activeClickZone === index;
+
+                  return (
+                    <Pressable
+                      key={READER_CLICK_ZONE_LABELS[index]}
+                      onPress={() => setActiveClickZone(selected ? null : index)}
+                      accessibilityRole="button"
+                      accessibilityLabel={`${READER_CLICK_ZONE_LABELS[index]}：${actionLabel}`}
+                      accessibilityState={{ selected }}
+                      style={[
+                        styles.clickCell,
+                        {
+                          borderColor: selected ? palette.text : palette.separator,
+                          backgroundColor: selected ? palette.separator : 'transparent',
+                        },
+                      ]}
+                    >
+                      <AppText style={{ color: palette.mutedText, fontSize: 11 }}>
+                        {READER_CLICK_ZONE_LABELS[index]}
+                      </AppText>
+                      <AppText
+                        numberOfLines={2}
+                        style={{
+                          color: palette.text,
+                          fontSize: 12,
+                          fontWeight: selected ? '600' : '400',
+                          textAlign: 'center',
+                        }}
+                      >
+                        {actionLabel}
+                      </AppText>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            ))}
+
+            {activeClickZone !== null ? (
+              <View style={styles.clickPicker}>
+                <AppText style={{ color: palette.mutedText, fontSize: 12 }}>
+                  {`选择「${READER_CLICK_ZONE_LABELS[activeClickZone]}」的动作`}
+                </AppText>
+
+                <View style={styles.chipRow}>
+                  {READER_CLICK_ACTION_IDS.map((option) => (
+                    <OptionChip
+                      key={option}
+                      label={READER_CLICK_ACTION_LABELS[option]}
+                      selected={clickActions[activeClickZone] === option}
+                      palette={palette}
+                      onPress={() => setClickAction(activeClickZone, option)}
+                    />
+                  ))}
+                </View>
+              </View>
+            ) : null}
+
+            <View style={styles.clickFooter}>
+              <AppText style={{ color: palette.mutedText, fontSize: 12, flex: 1 }}>
+                点击区域随阅读设置一起保存
+              </AppText>
+
+              <Pressable
+                onPress={resetClickActions}
+                hitSlop={8}
+                accessibilityRole="button"
+                accessibilityLabel="恢复默认点击区域"
+              >
+                <AppText style={{ color: palette.text, fontSize: 12 }}>恢复默认</AppText>
+              </Pressable>
+            </View>
+
+            <AppText style={[styles.sectionLabel, labelStyle]}>双击动作</AppText>
+
+            <View style={styles.chipRow}>
+              {READER_CLICK_ACTION_IDS.map((option) => (
+                <OptionChip
+                  key={option}
+                  label={READER_CLICK_ACTION_LABELS[option]}
+                  selected={doubleTapAction === option}
+                  palette={palette}
+                  onPress={() => setDoubleTapAction(option)}
+                />
+              ))}
+            </View>
+
+            <AppText style={{ color: palette.mutedText, fontSize: 12, marginTop: 6 }}>
+              默认无动作；选择具体动作后单击会延迟约 0.3 秒等待判定双击，分页与滚动模式均生效
+            </AppText>
+
+            <AppText style={[styles.sectionLabel, labelStyle]}>长按动作</AppText>
+
+            <View style={styles.chipRow}>
+              {READER_LONG_PRESS_ACTION_OPTIONS.map((option) => (
+                <OptionChip
+                  key={String(option)}
+                  label={getReaderLongPressActionLabel(option)}
+                  selected={longPressAction === option}
+                  palette={palette}
+                  onPress={() => setLongPressAction(option)}
+                />
+              ))}
+            </View>
+
+            <AppText style={{ color: palette.mutedText, fontSize: 12, marginTop: 6 }}>
+              默认「选词」维持长按选词、复制与词典；改为其他动作后长按不再触发选词，分页与滚动模式均生效
+            </AppText>
+
+            <AppText style={[styles.sectionLabel, labelStyle]}>翻页反馈</AppText>
+
+            <View style={styles.settingRow}>
+              <AppText style={labelStyle}>翻页震动</AppText>
+
+              <View style={styles.chipRow}>
+                <OptionChip
+                  label="关闭"
+                  selected={!pageTurnVibration}
+                  palette={palette}
+                  onPress={() => setPageTurnVibration(false)}
+                />
+                <OptionChip
+                  label="开启"
+                  selected={pageTurnVibration}
+                  palette={palette}
+                  onPress={() => setPageTurnVibration(true)}
+                />
+              </View>
+            </View>
+
+            <View style={styles.settingRow}>
+              <AppText style={labelStyle}>翻页音效</AppText>
+
+              <View style={styles.chipRow}>
+                <OptionChip
+                  label="关闭"
+                  selected={!pageTurnSound}
+                  palette={palette}
+                  onPress={() => setPageTurnSound(false)}
+                />
+                <OptionChip
+                  label="开启"
+                  selected={pageTurnSound}
+                  palette={palette}
+                  onPress={() => setPageTurnSound(true)}
+                />
+              </View>
+            </View>
+
+            <AppText style={{ color: palette.mutedText, fontSize: 12, marginTop: 6 }}>
+              仅用户主动翻页（点击、滑动、音量键与章节进度条切换）及滚动模式切章时触发，自动阅读与程序定位不触发；音效使用内置轻量翻页短音
+            </AppText>
+
+            <AppText style={[styles.sectionLabel, labelStyle]}>翻页动画</AppText>
+
+            <View style={styles.sliderRow}>
+              <RateSlider
+                value={displayAnimationDuration}
+                min={PAGE_ANIMATION_DURATION_RANGE.min}
+                max={PAGE_ANIMATION_DURATION_RANGE.max}
+                step={PAGE_ANIMATION_DURATION_RANGE.step}
+                accent={theme.colors.accent}
+                trackColor={palette.separator}
+                accessibilityLabel="翻页动画时长"
+                onPreview={setAnimationDurationDraft}
+                onCommit={commitAnimationDuration}
+              />
+              <AppText
+                style={{ color: palette.text, fontSize: 13, minWidth: 56, textAlign: 'right' }}
+              >
+                {displayAnimationDuration <= 0 ? '无动画' : `${displayAnimationDuration}ms`}
+              </AppText>
+            </View>
+
+            <AppText style={{ color: palette.mutedText, fontSize: 12, marginTop: 6 }}>
+              拖动滑块调整翻页动画时长，设为 0 表示无动画；对普通、覆盖、仿真翻页与自动翻页均生效
+            </AppText>
+
+            <AppText style={[styles.sectionLabel, labelStyle]}>手势阈值</AppText>
+
+            <View style={styles.sliderRow}>
+              <AppText style={[labelStyle, styles.sliderLabel]}>位移阈值</AppText>
+              <RateSlider
+                value={displaySwipeDistance}
+                min={SWIPE_DISTANCE_RATIO_RANGE.min}
+                max={SWIPE_DISTANCE_RATIO_RANGE.max}
+                step={SWIPE_DISTANCE_RATIO_RANGE.step}
+                accent={theme.colors.accent}
+                trackColor={palette.separator}
+                accessibilityLabel="横向滑动位移阈值"
+                onPreview={setSwipeDistanceDraft}
+                onCommit={commitSwipeDistance}
+              />
+              <AppText
+                style={{ color: palette.text, fontSize: 13, minWidth: 44, textAlign: 'right' }}
+              >
+                {`${Math.round(displaySwipeDistance * 100)}%`}
+              </AppText>
+            </View>
+
+            <View style={styles.sliderRow}>
+              <AppText style={[labelStyle, styles.sliderLabel]}>速度阈值</AppText>
+              <RateSlider
+                value={displaySwipeVelocity}
+                min={SWIPE_VELOCITY_RANGE.min}
+                max={SWIPE_VELOCITY_RANGE.max}
+                step={SWIPE_VELOCITY_RANGE.step}
+                accent={theme.colors.accent}
+                trackColor={palette.separator}
+                accessibilityLabel="横向滑动速度阈值"
+                onPreview={setSwipeVelocityDraft}
+                onCommit={commitSwipeVelocity}
+              />
+              <AppText
+                style={{ color: palette.text, fontSize: 13, minWidth: 68, textAlign: 'right' }}
+              >
+                {`${displaySwipeVelocity.toFixed(1)} 页/秒`}
+              </AppText>
+            </View>
+
+            <AppText style={{ color: palette.mutedText, fontSize: 12, marginTop: 6 }}>
+              横向滑动松手时，位移超过屏宽比例或速度超过阈值即翻页；仅作用于分页模式
+            </AppText>
+
+            <AppText style={[styles.sectionLabel, labelStyle]}>音量键翻页</AppText>
+
+            <View style={styles.chipRow}>
+              <OptionChip
+                label="关闭"
+                selected={!volumeKeyPage}
+                palette={palette}
+                onPress={() => setVolumeKeyPage(false)}
+              />
+              <OptionChip
+                label="开启"
+                selected={volumeKeyPage}
+                palette={palette}
+                onPress={() => setVolumeKeyPage(true)}
+              />
+            </View>
+
+            <AppText style={{ color: palette.mutedText, fontSize: 12, marginTop: 6 }}>
+              音量加键上一页、音量减键下一页，滚动模式按一屏滚动；仅 iOS
+              安装包（含原生模块）生效，Expo Go 与 Android
+              不支持。监听期间系统音量会固定在中档，切后台或停止时恢复；控制中心、耳机线控等音量变化也可能触发翻页，需要正常调音时请先关闭
+            </AppText>
+
+            <AppText style={[styles.sectionLabel, labelStyle]}>屏幕方向</AppText>
+
+            <View style={styles.chipRow}>
+              {READER_SCREEN_ORIENTATION_ORDER.map((key) => (
+                <OptionChip
+                  key={key}
+                  label={READER_SCREEN_ORIENTATION_LABELS[key]}
+                  selected={screenOrientation === key}
+                  palette={palette}
+                  onPress={() => setScreenOrientation(key)}
+                />
+              ))}
+            </View>
+
+            <AppText style={{ color: palette.mutedText, fontSize: 12, marginTop: 6 }}>
+              仅在阅读页生效，离开阅读页恢复竖屏；反向竖屏在不支持倒置的设备上不会生效
+            </AppText>
+
+            <AppText style={[styles.sectionLabel, labelStyle]}>状态栏与导航栏</AppText>
+
+            <View style={styles.settingRow}>
+              <AppText style={labelStyle}>隐藏状态栏</AppText>
+
+              <View style={styles.chipRow}>
+                <OptionChip
+                  label="关闭"
+                  selected={!hideStatusBar}
+                  palette={palette}
+                  onPress={() => setHideStatusBar(false)}
+                />
+                <OptionChip
+                  label="开启"
+                  selected={hideStatusBar}
+                  palette={palette}
+                  onPress={() => setHideStatusBar(true)}
+                />
+              </View>
+            </View>
+
+            <View style={styles.settingRow}>
+              <AppText style={labelStyle}>隐藏底部横条</AppText>
+
+              <View style={styles.chipRow}>
+                <OptionChip
+                  label="关闭"
+                  selected={!hideNavigationBar}
+                  palette={palette}
+                  onPress={() => setHideNavigationBar(false)}
+                />
+                <OptionChip
+                  label="开启"
+                  selected={hideNavigationBar}
+                  palette={palette}
+                  onPress={() => setHideNavigationBar(true)}
+                />
+              </View>
+            </View>
+
+            <AppText style={{ color: palette.mutedText, fontSize: 12, marginTop: 6 }}>
+              仅在阅读页沉浸阅读（工具栏隐藏）时隐藏，呼出工具栏或离开阅读页恢复显示；底部横条仅 iOS
+              安装包（含原生模块）生效，Expo Go 与 Android 不支持
+            </AppText>
+
+            <AppText style={[styles.sectionLabel, labelStyle]}>悬浮工具栏</AppText>
+
+            <View style={styles.chipRow}>
+              <OptionChip
+                label="关闭"
+                selected={!floatingToolbar}
+                palette={palette}
+                onPress={() => setFloatingToolbar(false)}
+              />
+              <OptionChip
+                label="开启"
+                selected={floatingToolbar}
+                palette={palette}
+                onPress={() => setFloatingToolbar(true)}
+              />
+            </View>
+
+            <AppText style={{ color: palette.mutedText, fontSize: 12, marginTop: 6 }}>
+              开启后阅读页底栏变为悬浮胶囊样式，不占满屏宽并带半透明圆角背景；顶栏保持通栏
+            </AppText>
+
+            <AppText style={[styles.sectionLabel, labelStyle]}>顶栏按钮</AppText>
+
+            <AppText style={{ color: palette.mutedText, fontSize: 12, marginBottom: 8 }}>
+              返回与书名标题固定显示；其余按钮可调整顺序，或隐藏后从下方重新添加
+            </AppText>
+
+            {renderToolbarActionList('top', toolbarTopActions, READER_TOP_TOOLBAR_ACTIONS)}
+
+            <AppText style={[styles.sectionLabel, labelStyle]}>底栏按钮</AppText>
+
+            <AppText style={{ color: palette.mutedText, fontSize: 12, marginBottom: 8 }}>
+              调整顺序或隐藏按钮；「排版」是阅读设置入口，固定保留；底栏至少保留一个按钮
+            </AppText>
+
+            {renderToolbarActionList('bottom', toolbarBottomActions, READER_BOTTOM_TOOLBAR_ACTIONS)}
+
+            <View style={styles.clickFooter}>
+              <AppText style={{ color: palette.mutedText, fontSize: 12, flex: 1 }}>
+                工具栏配置随阅读设置一起保存
+              </AppText>
+
+              <Pressable
+                onPress={resetToolbarLayout}
+                hitSlop={8}
+                accessibilityRole="button"
+                accessibilityLabel="恢复默认工具栏配置"
+              >
+                <AppText style={{ color: palette.text, fontSize: 12 }}>恢复默认</AppText>
+              </Pressable>
             </View>
 
             <View style={styles.settingRow}>
@@ -624,7 +1194,9 @@ export function ReaderSettingsPanel({
             </View>
 
             <AppText style={{ color: palette.mutedText, fontSize: 12, marginTop: 6 }}>
-              {'开启后规范化中文标点（省略号、破折号与半全角）、启用行首行尾禁则并尽量悬挂行尾标点，同时解析 [newpage] 分页与 <usehtml> HTML 片段'}
+              {
+                '开启后规范化中文标点（省略号、破折号与半全角）、启用行首行尾禁则并尽量悬挂行尾标点，同时解析 [newpage] 分页与 <usehtml> HTML 片段'
+              }
             </AppText>
 
             <AppText style={[styles.sectionLabel, labelStyle]}>标题</AppText>
@@ -1043,6 +1615,42 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'space-between',
     marginTop: 16,
+  },
+  toolbarActionRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 14,
+    paddingVertical: 8,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  toolbarAddRow: {
+    marginTop: 8,
+  },
+  clickGridRow: {
+    flexDirection: 'row',
+    gap: 6,
+    marginBottom: 6,
+  },
+  clickCell: {
+    flex: 1,
+    minHeight: 52,
+    paddingHorizontal: 4,
+    paddingVertical: 6,
+    borderRadius: 10,
+    borderWidth: StyleSheet.hairlineWidth,
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 3,
+  },
+  clickPicker: {
+    marginTop: 6,
+    gap: 8,
+  },
+  clickFooter: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    marginTop: 4,
   },
   sliderRow: {
     flexDirection: 'row',

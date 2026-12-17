@@ -3,7 +3,7 @@ import * as Brightness from 'expo-brightness';
 import * as Clipboard from 'expo-clipboard';
 import { useKeepAwake } from 'expo-keep-awake';
 import { Image } from 'expo-image';
-import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
+import { Stack, useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import {
   ArrowLeftRight,
@@ -69,6 +69,7 @@ import {
   type WebPageTurnMode,
   type WebReaderHandle,
   type WebScrollInfo,
+  type WebUserTurnInfo,
 } from '@/features/reader/components/WebReaderView';
 import { useReaderTts, type ReaderTtsParagraph } from '@/features/reader/tts/useReaderTts';
 import {
@@ -109,7 +110,18 @@ import {
 } from '@/services/readerHighlights';
 import { readReaderFontDataUrl } from '@/services/readerFonts';
 import { readReaderBackgroundDataUrl } from '@/services/readerBackgroundImage';
+import { playPageTurnFeedback } from '@/services/readerPageFeedback';
 import { applyReplaceRulesToFormatted } from '@/services/replaceRules';
+import {
+  applyReaderScreenOrientation,
+  lockPortraitOrientation,
+} from '@/services/screenOrientation';
+import {
+  isVolumeKeyPagingSupported,
+  startVolumeKeyPaging,
+  stopVolumeKeyPaging,
+  subscribeVolumeKeyPaging,
+} from '@/services/volumeKeyPaging';
 import {
   SPEECH_ENGINE_LABELS,
   useReaderSettingsStore,
@@ -128,6 +140,7 @@ import {
   resolveReaderPalette,
   useAppTheme,
 } from '@/theme';
+import type { ReaderClickAction } from '@/theme/readerClickActions';
 import type { AsyncStatus } from '@/types';
 import { getErrorMessage } from '@/utils/errors';
 import { formatPercent, formatRelativeTime } from '@/utils/format';
@@ -273,6 +286,21 @@ export default function ReaderScreen() {
   const setBrightnessSetting = useReaderSettingsStore((state) => state.setBrightness);
   const eyeCareStrength = useReaderSettingsStore((state) => state.eyeCareStrength);
   const setEyeCareStrength = useReaderSettingsStore((state) => state.setEyeCareStrength);
+  const clickActions = useReaderSettingsStore((state) => state.clickActions);
+  const doubleTapAction = useReaderSettingsStore((state) => state.doubleTapAction);
+  const longPressAction = useReaderSettingsStore((state) => state.longPressAction);
+  const pageTurnVibration = useReaderSettingsStore((state) => state.pageTurnVibration);
+  const pageTurnSound = useReaderSettingsStore((state) => state.pageTurnSound);
+  const animationDuration = useReaderSettingsStore((state) => state.animationDuration);
+  const swipeDistanceRatio = useReaderSettingsStore((state) => state.swipeDistanceRatio);
+  const swipeVelocityThreshold = useReaderSettingsStore((state) => state.swipeVelocityThreshold);
+  const volumeKeyPage = useReaderSettingsStore((state) => state.volumeKeyPage);
+  const screenOrientation = useReaderSettingsStore((state) => state.screenOrientation);
+  const hideStatusBar = useReaderSettingsStore((state) => state.hideStatusBar);
+  const hideNavigationBar = useReaderSettingsStore((state) => state.hideNavigationBar);
+  const floatingToolbar = useReaderSettingsStore((state) => state.floatingToolbar);
+  const toolbarTopActions = useReaderSettingsStore((state) => state.toolbarTopActions);
+  const toolbarBottomActions = useReaderSettingsStore((state) => state.toolbarBottomActions);
 
   const replaceRules = useReplaceRulesStore((state) => state.rules);
   const replaceDisabledMap = useReplaceRulesStore((state) => state.disabledByBook);
@@ -299,6 +327,10 @@ export default function ReaderScreen() {
   );
   const toolbarVeil = useMemo(
     () => buildReaderToolbarVeil(palette.background, 0.6),
+    [palette.background],
+  );
+  const floatingToolbarBackground = useMemo(
+    () => buildReaderToolbarVeil(palette.background, 0.86),
     [palette.background],
   );
   const toolbarBlurTint = isDarkReaderBackground(palette.background) ? 'dark' : 'light';
@@ -422,6 +454,13 @@ export default function ReaderScreen() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [replacePanelOpen, setReplacePanelOpen] = useState(false);
   const [chromeVisible, setChromeVisible] = useState(false);
+  /** 仅在沉浸阅读（工具栏隐藏）且对应开关开启时隐藏系统栏 */
+  const statusBarHidden = hideStatusBar && !chromeVisible;
+  const homeIndicatorHidden = hideNavigationBar && !chromeVisible;
+  const screenOptions = useMemo(
+    () => ({ autoHideHomeIndicator: homeIndicatorHidden }),
+    [homeIndicatorHidden],
+  );
   const [refreshing, setRefreshing] = useState(false);
   const [catalogBusy, setCatalogBusy] = useState(false);
   const [cacheBusy, setCacheBusy] = useState(false);
@@ -472,6 +511,7 @@ export default function ReaderScreen() {
   const [ttsOpen, setTtsOpen] = useState(false);
   const [sleepMinutes, setSleepMinutes] = useState(0);
   const [sleepUntil, setSleepUntil] = useState<number | null>(null);
+  const [appActive, setAppActive] = useState(AppState.currentState === 'active');
   const [systemBrightness, setSystemBrightness] = useState(1);
   /** 已拿到进入页面时的原亮度，之后才允许覆盖，避免退出时无法恢复 */
   const [brightnessReady, setBrightnessReady] = useState(false);
@@ -491,6 +531,7 @@ export default function ReaderScreen() {
   /** 从换源页返回后，等新会话加载完成再恢复正文 */
   const pendingSourceSwitchRef = useRef(false);
   const modeRef = useRef(mode);
+  const autoReadingRef = useRef(autoReading);
   const catalogListRef = useRef<FlatList<CatalogListItem>>(null);
   /** 自动缓存已经尝试过的章节，避免失败章节被反复重试 */
   const autoCacheAttemptedRef = useRef<Set<string>>(new Set());
@@ -518,6 +559,10 @@ export default function ReaderScreen() {
   const isSceneFocusedRef = useRef(false);
   /** 应用是否处于前台 */
   const isAppActiveRef = useRef(AppState.currentState === 'active');
+  /** 当前应隐藏的系统栏状态，供聚焦时立即应用 */
+  const statusBarHiddenRef = useRef(statusBarHidden);
+  /** 当前屏幕方向设置，供聚焦时立即应用 */
+  const screenOrientationRef = useRef(screenOrientation);
 
   /** 取走距上次结算的前台阅读秒数；pause 为 true 时停止计时 */
   const takeReadingSeconds = useCallback((pause: boolean): number => {
@@ -594,6 +639,7 @@ export default function ReaderScreen() {
       }
 
       isAppActiveRef.current = nextActive;
+      setAppActive(nextActive);
 
       if (nextActive) {
         resumeReadingTimer();
@@ -650,18 +696,45 @@ export default function ReaderScreen() {
     void Brightness.setBrightnessAsync(clamp(brightnessSetting, 0.05, 1)).catch(() => undefined);
   }, [brightnessReady, brightnessSetting]);
 
-  // 进入阅读页隐藏系统状态栏，离开时恢复。
+  // 进入阅读页按沉浸状态管理状态栏，离开时恢复显示。
   // 用 useFocusEffect 而不是 useEffect：栈切换或返回时页面可能重新获得焦点，
-  // 每次聚焦都要重新压一次隐藏状态。
+  // 每次聚焦都要重新应用当前设置。
   useFocusEffect(
     useCallback(() => {
-      RNStatusBar.setHidden(true, 'fade');
+      RNStatusBar.setHidden(statusBarHiddenRef.current, 'fade');
 
       return () => {
         RNStatusBar.setHidden(false, 'fade');
       };
     }, []),
   );
+
+  useEffect(() => {
+    statusBarHiddenRef.current = statusBarHidden;
+
+    if (isSceneFocusedRef.current) {
+      RNStatusBar.setHidden(statusBarHidden, 'fade');
+    }
+  }, [statusBarHidden]);
+
+  // 进入阅读页按当前设置应用屏幕方向，失焦或卸载时恢复竖屏
+  useFocusEffect(
+    useCallback(() => {
+      void applyReaderScreenOrientation(screenOrientationRef.current);
+
+      return () => {
+        void lockPortraitOrientation();
+      };
+    }, []),
+  );
+
+  useEffect(() => {
+    screenOrientationRef.current = screenOrientation;
+
+    if (isSceneFocusedRef.current) {
+      void applyReaderScreenOrientation(screenOrientation);
+    }
+  }, [screenOrientation]);
 
   // 从换源页返回：目录与书源都已变化，重新加载会话和正文
   useFocusEffect(
@@ -1246,6 +1319,43 @@ export default function ReaderScreen() {
     webReaderRef.current?.clearTtsHighlight();
   }, [tts.active]);
 
+  // 音量键翻页：仅在阅读页聚焦、应用前台、设置开启且未朗读时监听；只含原生模块的 iOS 安装包可用
+  const volumeKeyBlocked =
+    settingsOpen ||
+    catalogOpen ||
+    catalogMenuOpen ||
+    replacePanelOpen ||
+    searchOpen ||
+    dictSheetOpen ||
+    autoReadOpen ||
+    ttsOpen ||
+    reviewUrl !== null;
+
+  useFocusEffect(
+    useCallback(() => {
+      if (
+        !volumeKeyPage ||
+        !isVolumeKeyPagingSupported ||
+        !appActive ||
+        tts.active ||
+        volumeKeyBlocked
+      ) {
+        return;
+      }
+
+      const subscription = subscribeVolumeKeyPaging((direction) => {
+        webReaderRef.current?.flipPage(direction);
+      });
+
+      void startVolumeKeyPaging();
+
+      return () => {
+        subscription?.remove();
+        void stopVolumeKeyPaging();
+      };
+    }, [appActive, tts.active, volumeKeyBlocked, volumeKeyPage]),
+  );
+
   const goToChapter = useCallback(
     async (index: number, targetPage?: number | 'last') => {
       const current = sessionRef.current;
@@ -1375,6 +1485,14 @@ export default function ReaderScreen() {
     }
   }, []);
 
+  useEffect(() => {
+    autoReadingRef.current = autoReading;
+  }, [autoReading]);
+
+  const triggerPageTurnFeedback = useCallback(() => {
+    playPageTurnFeedback({ vibration: pageTurnVibration, sound: pageTurnSound });
+  }, [pageTurnSound, pageTurnVibration]);
+
   const handleWebLayout = useCallback(
     (info: ReaderLayoutInfo) => {
       setWebLayout(info);
@@ -1384,6 +1502,7 @@ export default function ReaderScreen() {
 
       // 用户手动翻页时清除点击命中留下的高亮，并暂停自动阅读
       if (info.user) {
+        triggerPageTurnFeedback();
         setAutoReading(false);
         webReaderRef.current?.clearSearch();
         setChapterSearch(null);
@@ -1407,7 +1526,41 @@ export default function ReaderScreen() {
 
       void startSpeech(queue, 0);
     },
-    [buildSpeechQueue, startSpeech, stopSpeech, tts.active],
+    [buildSpeechQueue, startSpeech, stopSpeech, triggerPageTurnFeedback, tts.active],
+  );
+
+  /** 滚动模式用户翻屏：停自动阅读、清搜索，朗读中从新视口顶部重排队列 */
+  const handleWebUserTurn = useCallback(
+    (info: WebUserTurnInfo) => {
+      triggerPageTurnFeedback();
+      setAutoReading(false);
+      webReaderRef.current?.clearSearch();
+      setChapterSearch(null);
+
+      if (info.startBlock < 0) {
+        return;
+      }
+
+      scrollStartBlockRef.current = info.startBlock;
+
+      if (!tts.active) {
+        return;
+      }
+
+      const queue = buildSpeechQueue(info.startBlock, info.startOffset);
+
+      if (!queue) {
+        return;
+      }
+
+      if (queue.length === 0) {
+        stopSpeech();
+        return;
+      }
+
+      void startSpeech(queue, 0);
+    },
+    [buildSpeechQueue, startSpeech, stopSpeech, triggerPageTurnFeedback, tts.active],
   );
 
   /** 页脚进度条拖动结束：分页按页数、滚动按章内比例定位 */
@@ -1458,6 +1611,10 @@ export default function ReaderScreen() {
 
       if (direction === 1) {
         if (current && index < current.chapters.length - 1) {
+          if (!autoReadingRef.current) {
+            triggerPageTurnFeedback();
+          }
+
           void goToChapter(index + 1, 0);
         } else {
           // 全书最后一章读完，停止自动阅读
@@ -1467,10 +1624,14 @@ export default function ReaderScreen() {
       }
 
       if (index > 0) {
+        if (!autoReadingRef.current) {
+          triggerPageTurnFeedback();
+        }
+
         void goToChapter(index - 1, 'last');
       }
     },
-    [goToChapter],
+    [goToChapter, triggerPageTurnFeedback],
   );
 
   const handleToggleBookmark = useCallback(async () => {
@@ -2218,6 +2379,69 @@ export default function ReaderScreen() {
     setAutoReading(true);
   }, [autoReadMode, autoReading, mode, setMode, stopSpeech, tts.active]);
 
+  /** 点击区域配置为章节、书签、目录、搜索或朗读动作时在这里执行 */
+  const handleTapAction = useCallback(
+    (action: ReaderClickAction) => {
+      switch (action) {
+        case 3:
+          handleWebBoundary(1);
+          break;
+        case 4:
+          handleWebBoundary(-1);
+          break;
+        case 5:
+          if (tts.active) {
+            previousSpeech();
+          }
+          break;
+        case 6:
+          if (tts.active) {
+            nextSpeech();
+          }
+          break;
+        case 7:
+          void handleToggleBookmark();
+          break;
+        case 10:
+          setCatalogTab('catalog');
+          setCatalogKeyword('');
+          setCatalogMenuOpen(false);
+          setCatalogOpen(true);
+          void refreshSessionFromDatabase().catch(() => undefined);
+          break;
+        case 11:
+          openSearch();
+          break;
+        case 13:
+          if (tts.active) {
+            if (tts.paused) {
+              resumeSpeech();
+            } else {
+              pauseSpeech();
+            }
+          } else {
+            startTts();
+          }
+          break;
+        default:
+          break;
+      }
+    },
+    [
+      handleToggleBookmark,
+      handleWebBoundary,
+      nextSpeech,
+      openSearch,
+      pauseSpeech,
+      previousSpeech,
+      refreshSessionFromDatabase,
+      resumeSpeech,
+      startTts,
+      tts.active,
+      tts.paused,
+    ],
+  );
+
   // 自动阅读：滚动方式在 Web 内平滑滚动，覆盖 / 直接翻页按间隔翻页
   useEffect(() => {
     if (!autoReading) {
@@ -2543,7 +2767,8 @@ export default function ReaderScreen() {
           { backgroundColor: palette.background, paddingHorizontal: theme.spacing.xxl },
         ]}
       >
-        <StatusBar hidden />
+        <Stack.Screen options={screenOptions} />
+        <StatusBar hidden={statusBarHidden} />
         <AppText style={{ color: palette.text, fontSize: 17, fontWeight: '600' }}>
           无法打开阅读页
         </AppText>
@@ -2583,7 +2808,8 @@ export default function ReaderScreen() {
   if (!session) {
     return (
       <View style={[styles.centered, { backgroundColor: palette.background }]}>
-        <StatusBar hidden />
+        <Stack.Screen options={screenOptions} />
+        <StatusBar hidden={statusBarHidden} />
         <ActivityIndicator color={palette.mutedText} />
         <AppText style={{ color: palette.mutedText, marginTop: theme.spacing.sm }}>
           正在打开书籍
@@ -2594,7 +2820,8 @@ export default function ReaderScreen() {
 
   return (
     <View style={[styles.root, { backgroundColor: palette.background }]}>
-      <StatusBar hidden />
+      <Stack.Screen options={screenOptions} />
+      <StatusBar hidden={statusBarHidden} />
 
       <BlurTargetView
         ref={contentBlurTargetRef}
@@ -2603,6 +2830,8 @@ export default function ReaderScreen() {
           {
             top: insets.top + PAGE_EDGE_GAP,
             bottom: Math.max(insets.bottom - PAGE_FOOTER_INSET, 2),
+            left: insets.left,
+            right: insets.right,
           },
         ]}
       >
@@ -2630,6 +2859,12 @@ export default function ReaderScreen() {
               backgroundImageData={backgroundImageData}
               palette={palette}
               mode={readerMode}
+              clickActions={clickActions}
+              doubleTapAction={doubleTapAction}
+              longPressAction={longPressAction}
+              animationDuration={animationDuration}
+              swipeDistanceRatio={swipeDistanceRatio}
+              swipeVelocityThreshold={swipeVelocityThreshold}
               ttsColor={ttsColor}
               tagMarks={tagMarks}
               onLayoutInfo={handleWebLayout}
@@ -2637,8 +2872,10 @@ export default function ReaderScreen() {
               onSearchResult={handleWebSearch}
               onSelectionChange={handleWebSelection}
               onAutoScrollStop={() => setAutoReading(false)}
+              onUserTurn={handleWebUserTurn}
               onBoundary={handleWebBoundary}
               onToggleChrome={toggleChrome}
+              onTapAction={handleTapAction}
               onOpenReview={setReviewUrl}
               onReady={() => {
                 // 滚动方式的自动阅读在换章后由 Web 侧停下，新正文就绪时重新启动
@@ -2871,6 +3108,8 @@ export default function ReaderScreen() {
             styles.topBar,
             {
               paddingTop: insets.top,
+              paddingLeft: insets.left,
+              paddingRight: insets.right,
               backgroundColor: toolbarBlur ? 'transparent' : palette.toolbar,
               borderBottomColor: palette.separator,
             },
@@ -2909,74 +3148,96 @@ export default function ReaderScreen() {
             </AppText>
           </View>
 
-          <Pressable
-            onPress={() => {
-              void refreshChapter();
-            }}
-            disabled={refreshing}
-            hitSlop={10}
-            style={styles.iconButton}
-            accessibilityRole="button"
-            accessibilityLabel="重新加载本章"
-          >
-            {refreshing ? (
-              <ActivityIndicator size="small" color={palette.mutedText} />
-            ) : (
-              <RotateCcw size={22} color={palette.text} strokeWidth={2} />
-            )}
-          </Pressable>
+          {toolbarTopActions.map((action) => {
+            if (action === 'refresh') {
+              return (
+                <Pressable
+                  key={action}
+                  onPress={() => {
+                    void refreshChapter();
+                  }}
+                  disabled={refreshing}
+                  hitSlop={10}
+                  style={styles.iconButton}
+                  accessibilityRole="button"
+                  accessibilityLabel="重新加载本章"
+                >
+                  {refreshing ? (
+                    <ActivityIndicator size="small" color={palette.mutedText} />
+                  ) : (
+                    <RotateCcw size={22} color={palette.text} strokeWidth={2} />
+                  )}
+                </Pressable>
+              );
+            }
 
-          {isOnlineBook ? (
-            <Pressable
-              onPress={() => {
-                void openSwitchSource();
-              }}
-              hitSlop={10}
-              style={styles.iconButton}
-              accessibilityRole="button"
-              accessibilityLabel="换源"
-            >
-              <ArrowLeftRight size={22} color={palette.text} strokeWidth={2} />
-            </Pressable>
-          ) : null}
+            if (action === 'switchSource') {
+              if (!isOnlineBook) {
+                return null;
+              }
 
-          <Pressable
-            onPress={() => {
-              void handleToggleFavorite();
-            }}
-            disabled={favoriteBusy || !session}
-            hitSlop={10}
-            style={styles.iconButton}
-            accessibilityRole="button"
-            accessibilityLabel={isFavorite ? '取消收藏本书' : '收藏本书'}
-            accessibilityState={{ selected: isFavorite }}
-          >
-            <Star
-              size={22}
-              color={isFavorite ? theme.colors.accent : palette.text}
-              fill={isFavorite ? theme.colors.accent : 'transparent'}
-              strokeWidth={2}
-            />
-          </Pressable>
+              return (
+                <Pressable
+                  key={action}
+                  onPress={() => {
+                    void openSwitchSource();
+                  }}
+                  hitSlop={10}
+                  style={styles.iconButton}
+                  accessibilityRole="button"
+                  accessibilityLabel="换源"
+                >
+                  <ArrowLeftRight size={22} color={palette.text} strokeWidth={2} />
+                </Pressable>
+              );
+            }
 
-          <Pressable
-            onPress={() => {
-              void handleToggleBookmark();
-            }}
-            disabled={bookmarkBusy || !currentChapter}
-            hitSlop={10}
-            style={styles.iconButton}
-            accessibilityRole="button"
-            accessibilityLabel={currentBookmark ? '移除本章书签' : '为本章添加书签'}
-            accessibilityState={{ selected: Boolean(currentBookmark) }}
-          >
-            <BookmarkIcon
-              size={22}
-              color={currentBookmark ? theme.colors.accent : palette.text}
-              fill={currentBookmark ? theme.colors.accent : 'transparent'}
-              strokeWidth={2}
-            />
-          </Pressable>
+            if (action === 'favorite') {
+              return (
+                <Pressable
+                  key={action}
+                  onPress={() => {
+                    void handleToggleFavorite();
+                  }}
+                  disabled={favoriteBusy || !session}
+                  hitSlop={10}
+                  style={styles.iconButton}
+                  accessibilityRole="button"
+                  accessibilityLabel={isFavorite ? '取消收藏本书' : '收藏本书'}
+                  accessibilityState={{ selected: isFavorite }}
+                >
+                  <Star
+                    size={22}
+                    color={isFavorite ? theme.colors.accent : palette.text}
+                    fill={isFavorite ? theme.colors.accent : 'transparent'}
+                    strokeWidth={2}
+                  />
+                </Pressable>
+              );
+            }
+
+            return (
+              <Pressable
+                key={action}
+                onPress={() => {
+                  void handleToggleBookmark();
+                }}
+                disabled={bookmarkBusy || !currentChapter}
+                hitSlop={10}
+                style={styles.iconButton}
+                accessibilityRole="button"
+                accessibilityLabel={currentBookmark ? '移除本章书签' : '为本章添加书签'}
+                accessibilityState={{ selected: Boolean(currentBookmark) }}
+              >
+                <BookmarkIcon
+                  size={22}
+                  color={currentBookmark ? theme.colors.accent : palette.text}
+                  fill={currentBookmark ? theme.colors.accent : 'transparent'}
+                  strokeWidth={2}
+                />
+              </Pressable>
+            );
+          })}
         </View>
       ) : null}
 
@@ -2984,11 +3245,24 @@ export default function ReaderScreen() {
         <View
           style={[
             styles.bottomBar,
-            {
-              paddingBottom: Math.max(insets.bottom - PAGE_FOOTER_INSET, theme.spacing.xs),
-              backgroundColor: toolbarBlur ? 'transparent' : palette.toolbar,
-              borderTopColor: palette.separator,
-            },
+            floatingToolbar
+              ? [
+                  styles.floatingBottomBar,
+                  {
+                    left: Math.max(insets.left, 16),
+                    right: Math.max(insets.right, 16),
+                    bottom: Math.max(insets.bottom, 12) + 8,
+                    backgroundColor: toolbarBlur ? 'transparent' : floatingToolbarBackground,
+                    borderColor: palette.separator,
+                  },
+                ]
+              : {
+                  paddingBottom: Math.max(insets.bottom - PAGE_FOOTER_INSET, theme.spacing.xs),
+                  paddingLeft: insets.left,
+                  paddingRight: insets.right,
+                  backgroundColor: toolbarBlur ? 'transparent' : palette.toolbar,
+                  borderTopColor: palette.separator,
+                },
           ]}
         >
           {toolbarBlur ? (
@@ -3045,117 +3319,157 @@ export default function ReaderScreen() {
                   onSeek={handleSeekProgress}
                   onPrevious={() => {
                     setAutoReading(false);
+
+                    if (!isFirstChapter) {
+                      triggerPageTurnFeedback();
+                    }
+
                     void goToChapter(chapterIndex - 1);
                   }}
                   onNext={() => {
                     setAutoReading(false);
+
+                    if (!isLastChapter) {
+                      triggerPageTurnFeedback();
+                    }
+
                     void goToChapter(chapterIndex + 1);
                   }}
                 />
               </View>
 
-              <View style={styles.toolbarRow}>
-                <Pressable
-                  onPress={() => {
-                    setCatalogTab('catalog');
-                    setCatalogKeyword('');
-                    setCatalogMenuOpen(false);
-                    setCatalogOpen(true);
-                    void refreshSessionFromDatabase().catch(() => undefined);
-                  }}
-                  hitSlop={6}
-                  style={styles.toolButton}
-                  accessibilityRole="button"
-                  accessibilityLabel="目录"
-                >
-                  <List size={19} color={palette.text} strokeWidth={2} />
-                  <AppText style={{ color: palette.text, fontSize: 12 }}>目录</AppText>
-                </Pressable>
-
-                <Pressable
-                  onPress={openTtsPanel}
-                  hitSlop={6}
-                  style={styles.toolButton}
-                  accessibilityRole="button"
-                  accessibilityLabel={tts.active ? '朗读进行中，打开朗读设置' : '朗读设置'}
-                  accessibilityState={{ selected: tts.active }}
-                >
-                  <Headphones
-                    size={19}
-                    color={tts.active ? theme.colors.accent : palette.text}
-                    strokeWidth={2}
-                  />
-                  <AppText
-                    style={{ color: tts.active ? theme.colors.accent : palette.text, fontSize: 12 }}
-                  >
-                    朗读
-                  </AppText>
-                </Pressable>
-
-                <Pressable
-                  onPress={() => {
-                    setSettingsOpen(true);
-                    void refreshSessionFromDatabase().catch(() => undefined);
-                  }}
-                  hitSlop={6}
-                  style={styles.toolButton}
-                  accessibilityRole="button"
-                  accessibilityLabel="阅读设置"
-                >
-                  <Type size={19} color={palette.text} strokeWidth={2} />
-                  <AppText style={{ color: palette.text, fontSize: 12 }}>排版</AppText>
-                </Pressable>
-
-                <Pressable
-                  onPress={() => setAutoReadOpen(true)}
-                  hitSlop={6}
-                  style={styles.toolButton}
-                  accessibilityRole="button"
-                  accessibilityLabel={autoReading ? '自动阅读进行中' : '自动阅读'}
-                  accessibilityState={{ selected: autoReading }}
-                >
-                  <Timer
-                    size={19}
-                    color={autoReading ? theme.colors.accent : palette.text}
-                    strokeWidth={2}
-                  />
-                  <AppText
-                    style={{
-                      color: autoReading ? theme.colors.accent : palette.text,
-                      fontSize: 12,
-                    }}
-                  >
-                    自动
-                  </AppText>
-                </Pressable>
-
-                <Pressable
-                  onPress={() => {
-                    setReplacePanelOpen(true);
-                    void loadReplaceRules();
-                  }}
-                  hitSlop={6}
-                  style={styles.toolButton}
-                  accessibilityRole="button"
-                  accessibilityLabel={
-                    replaceTotalHits > 0 ? `替换净化，本章替换 ${replaceTotalHits} 处` : '替换净化'
+              <View style={[styles.toolbarRow, floatingToolbar && styles.floatingToolbarRow]}>
+                {toolbarBottomActions.map((action) => {
+                  if (action === 'catalog') {
+                    return (
+                      <Pressable
+                        key={action}
+                        onPress={() => {
+                          setCatalogTab('catalog');
+                          setCatalogKeyword('');
+                          setCatalogMenuOpen(false);
+                          setCatalogOpen(true);
+                          void refreshSessionFromDatabase().catch(() => undefined);
+                        }}
+                        hitSlop={6}
+                        style={styles.toolButton}
+                        accessibilityRole="button"
+                        accessibilityLabel="目录"
+                      >
+                        <List size={19} color={palette.text} strokeWidth={2} />
+                        <AppText style={{ color: palette.text, fontSize: 12 }}>目录</AppText>
+                      </Pressable>
+                    );
                   }
-                  accessibilityState={{ selected: replacePanelOpen }}
-                >
-                  <Eraser
-                    size={19}
-                    color={replaceTotalHits > 0 ? theme.colors.accent : palette.text}
-                    strokeWidth={2}
-                  />
-                  <AppText
-                    style={{
-                      color: replaceTotalHits > 0 ? theme.colors.accent : palette.text,
-                      fontSize: 12,
-                    }}
-                  >
-                    净化
-                  </AppText>
-                </Pressable>
+
+                  if (action === 'tts') {
+                    return (
+                      <Pressable
+                        key={action}
+                        onPress={openTtsPanel}
+                        hitSlop={6}
+                        style={styles.toolButton}
+                        accessibilityRole="button"
+                        accessibilityLabel={tts.active ? '朗读进行中，打开朗读设置' : '朗读设置'}
+                        accessibilityState={{ selected: tts.active }}
+                      >
+                        <Headphones
+                          size={19}
+                          color={tts.active ? theme.colors.accent : palette.text}
+                          strokeWidth={2}
+                        />
+                        <AppText
+                          style={{
+                            color: tts.active ? theme.colors.accent : palette.text,
+                            fontSize: 12,
+                          }}
+                        >
+                          朗读
+                        </AppText>
+                      </Pressable>
+                    );
+                  }
+
+                  if (action === 'typesetting') {
+                    return (
+                      <Pressable
+                        key={action}
+                        onPress={() => {
+                          setSettingsOpen(true);
+                          void refreshSessionFromDatabase().catch(() => undefined);
+                        }}
+                        hitSlop={6}
+                        style={styles.toolButton}
+                        accessibilityRole="button"
+                        accessibilityLabel="阅读设置"
+                      >
+                        <Type size={19} color={palette.text} strokeWidth={2} />
+                        <AppText style={{ color: palette.text, fontSize: 12 }}>排版</AppText>
+                      </Pressable>
+                    );
+                  }
+
+                  if (action === 'autoRead') {
+                    return (
+                      <Pressable
+                        key={action}
+                        onPress={() => setAutoReadOpen(true)}
+                        hitSlop={6}
+                        style={styles.toolButton}
+                        accessibilityRole="button"
+                        accessibilityLabel={autoReading ? '自动阅读进行中' : '自动阅读'}
+                        accessibilityState={{ selected: autoReading }}
+                      >
+                        <Timer
+                          size={19}
+                          color={autoReading ? theme.colors.accent : palette.text}
+                          strokeWidth={2}
+                        />
+                        <AppText
+                          style={{
+                            color: autoReading ? theme.colors.accent : palette.text,
+                            fontSize: 12,
+                          }}
+                        >
+                          自动
+                        </AppText>
+                      </Pressable>
+                    );
+                  }
+
+                  return (
+                    <Pressable
+                      key={action}
+                      onPress={() => {
+                        setReplacePanelOpen(true);
+                        void loadReplaceRules();
+                      }}
+                      hitSlop={6}
+                      style={styles.toolButton}
+                      accessibilityRole="button"
+                      accessibilityLabel={
+                        replaceTotalHits > 0
+                          ? `替换净化，本章替换 ${replaceTotalHits} 处`
+                          : '替换净化'
+                      }
+                      accessibilityState={{ selected: replacePanelOpen }}
+                    >
+                      <Eraser
+                        size={19}
+                        color={replaceTotalHits > 0 ? theme.colors.accent : palette.text}
+                        strokeWidth={2}
+                      />
+                      <AppText
+                        style={{
+                          color: replaceTotalHits > 0 ? theme.colors.accent : palette.text,
+                          fontSize: 12,
+                        }}
+                      >
+                        净化
+                      </AppText>
+                    </Pressable>
+                  );
+                })}
               </View>
             </>
           ) : null}
@@ -3640,9 +3954,7 @@ export default function ReaderScreen() {
                         </AppText>
 
                         {anchorInvalid ? (
-                          <AppText
-                            style={{ color: palette.mutedText, fontSize: 11, marginTop: 2 }}
-                          >
+                          <AppText style={{ color: palette.mutedText, fontSize: 11, marginTop: 2 }}>
                             当前排版下无法定位
                           </AppText>
                         ) : null}
@@ -4154,6 +4466,20 @@ const styles = StyleSheet.create({
     right: 0,
     bottom: 0,
     borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  floatingBottomBar: {
+    paddingBottom: 4,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderRadius: 24,
+    overflow: 'hidden',
+    shadowColor: '#000000',
+    shadowOpacity: 0.16,
+    shadowRadius: 12,
+    shadowOffset: { width: 0, height: 4 },
+    elevation: 6,
+  },
+  floatingToolbarRow: {
+    paddingHorizontal: 6,
   },
   toolbarRow: {
     flexDirection: 'row',

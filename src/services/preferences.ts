@@ -1,5 +1,8 @@
 import { createRepositories, getDatabase } from '@/database';
-import { getBackgroundFileNameFromUri, resolveManagedBackgroundUri } from '@/services/readerBackgroundImage';
+import {
+  getBackgroundFileNameFromUri,
+  resolveManagedBackgroundUri,
+} from '@/services/readerBackgroundImage';
 import {
   READER_FONT_LIMIT,
   READER_SYSTEM_FONT_ID,
@@ -11,6 +14,27 @@ import {
   READER_CUSTOM_THEME_LIMIT,
   type ReaderCustomThemeRecord,
 } from '@/theme/readerTheme';
+import { normalizeReaderClickActions, type ReaderClickAction } from '@/theme/readerClickActions';
+import {
+  normalizeReaderDoubleTapAction,
+  normalizeReaderLongPressAction,
+  type ReaderLongPressAction,
+} from '@/theme/readerGestureActions';
+import { normalizePageAnimationDuration } from '@/theme/readerPageAnimation';
+import {
+  normalizeSwipeDistanceRatio,
+  normalizeSwipeVelocityThreshold,
+} from '@/theme/readerGestureThresholds';
+import {
+  normalizeReaderScreenOrientation,
+  type ReaderScreenOrientation,
+} from '@/theme/readerScreenOrientation';
+import {
+  normalizeReaderBottomToolbarActions,
+  normalizeReaderTopToolbarActions,
+  type ReaderBottomToolbarAction,
+  type ReaderTopToolbarAction,
+} from '@/theme/readerToolbar';
 
 /**
  * 用户偏好持久化。
@@ -21,16 +45,7 @@ import {
 
 export type PersistedReaderMode = 'scroll' | 'slide' | 'simulation' | 'cover';
 export type PersistedReaderTheme =
-  | 'paper'
-  | 'sepia'
-  | 'night'
-  | 'green'
-  | 'wechat'
-  | 'blue'
-  | 'purple'
-  | 'brown'
-  | 'ink'
-  | 'custom';
+  'paper' | 'sepia' | 'night' | 'green' | 'wechat' | 'blue' | 'purple' | 'brown' | 'ink' | 'custom';
 export type PersistedAutoReadMode = 'scroll' | 'cover' | 'direct';
 export type PersistedSpeechEngine = 'system' | 'http';
 export type PersistedHttpTtsMethod = 'GET' | 'POST';
@@ -81,6 +96,36 @@ export interface PersistedReaderSettings {
   /** 0 表示跟随系统亮度 */
   brightness: number;
   eyeCareStrength: number;
+  /** 点击区域 3×3 九宫格动作，按 左上→右下 顺序 */
+  clickActions: ReaderClickAction[];
+  /** 双击动作，-1 表示无动作（不启用双击判定） */
+  doubleTapAction: ReaderClickAction;
+  /** 长按动作：'selection' 表示选词，其余复用点击动作编号 */
+  longPressAction: ReaderLongPressAction;
+  /** 翻页动画时长（毫秒），0 表示无动画 */
+  animationDuration: number;
+  /** 横向滑动翻页的位移阈值（屏宽比例） */
+  swipeDistanceRatio: number;
+  /** 横向滑动翻页的速度阈值（屏宽/秒） */
+  swipeVelocityThreshold: number;
+  /** 音量键翻页：iOS 原生监听，音量减下一页、音量加上一页 */
+  volumeKeyPage: boolean;
+  /** 阅读页屏幕方向：跟随系统 / 竖屏 / 横屏 / 反向竖屏 / 反向横屏 */
+  screenOrientation: ReaderScreenOrientation;
+  /** 沉浸阅读（工具栏隐藏）时隐藏状态栏 */
+  hideStatusBar: boolean;
+  /** 沉浸阅读时隐藏底部横条（iOS Home Indicator） */
+  hideNavigationBar: boolean;
+  /** 阅读页底栏是否使用悬浮胶囊样式 */
+  floatingToolbar: boolean;
+  /** 顶栏按钮显示与顺序 */
+  toolbarTopActions: ReaderTopToolbarAction[];
+  /** 底栏按钮显示与顺序（至少保留一个） */
+  toolbarBottomActions: ReaderBottomToolbarAction[];
+  /** 用户主动翻页成功时触发轻触震动反馈 */
+  pageTurnVibration: boolean;
+  /** 用户主动翻页成功时播放内置翻页音效 */
+  pageTurnSound: boolean;
   /** 朗读引擎：系统语音或用户配置的 HTTP 接口 */
   speechEngine: PersistedSpeechEngine;
   /** 选中的系统音色标识，空串表示自动选择中文音色 */
@@ -318,6 +363,21 @@ export async function loadReaderSettings(): Promise<PersistedReaderSettings | nu
       autoReadSeconds: Math.round(clampNumber(value.autoReadSeconds, 1, 60, 10)),
       brightness: clampNumber(value.brightness, 0, 1, 0),
       eyeCareStrength: clampNumber(value.eyeCareStrength, 0, 0.6, 0),
+      clickActions: normalizeReaderClickActions(value.clickActions),
+      doubleTapAction: normalizeReaderDoubleTapAction(value.doubleTapAction),
+      longPressAction: normalizeReaderLongPressAction(value.longPressAction),
+      animationDuration: normalizePageAnimationDuration(value.animationDuration),
+      swipeDistanceRatio: normalizeSwipeDistanceRatio(value.swipeDistanceRatio),
+      swipeVelocityThreshold: normalizeSwipeVelocityThreshold(value.swipeVelocityThreshold),
+      volumeKeyPage: value.volumeKeyPage === true,
+      screenOrientation: normalizeReaderScreenOrientation(value.screenOrientation),
+      hideStatusBar: typeof value.hideStatusBar === 'boolean' ? value.hideStatusBar : true,
+      hideNavigationBar: value.hideNavigationBar === true,
+      floatingToolbar: value.floatingToolbar === true,
+      toolbarTopActions: normalizeReaderTopToolbarActions(value.toolbarTopActions),
+      toolbarBottomActions: normalizeReaderBottomToolbarActions(value.toolbarBottomActions),
+      pageTurnVibration: value.pageTurnVibration === true,
+      pageTurnSound: value.pageTurnSound === true,
       speechEngine: isOneOf(SPEECH_ENGINES, value.speechEngine) ? value.speechEngine : 'system',
       speechVoiceId: typeof value.speechVoiceId === 'string' ? value.speechVoiceId : '',
       httpTtsUrl: typeof value.httpTtsUrl === 'string' ? value.httpTtsUrl.slice(0, 2000) : '',
