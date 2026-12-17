@@ -1,12 +1,22 @@
 /**
  * 阅读器配色。
  *
- * 阅读页与系统浅色/深色主题解耦，使用四套预设配色外加一套用户自定义配色，
+ * 阅读页与系统浅色/深色主题解耦，使用多套预设配色外加一套用户自定义配色，
  * 由 readerSettingsStore 记录用户选择。所有色值集中在此文件，
  * 页面只能通过 resolveReaderPalette 读取。
  */
 
-export type ReaderThemeKey = 'paper' | 'sepia' | 'night' | 'green' | 'custom';
+export type ReaderThemeKey =
+  | 'paper'
+  | 'sepia'
+  | 'night'
+  | 'green'
+  | 'wechat'
+  | 'blue'
+  | 'purple'
+  | 'brown'
+  | 'ink'
+  | 'custom';
 
 export interface ReaderPalette {
   /** 正文区域背景 */
@@ -35,6 +45,25 @@ export const READER_CUSTOM_COLORS_DEFAULT: ReaderCustomColors = {
   background: '#EFE5D3',
 };
 
+/** 用户保存的自定义主题 */
+export interface ReaderCustomThemeRecord {
+  id: string;
+  name: string;
+  /** 正文区域背景色，十六进制 */
+  background: string;
+}
+
+/** 自定义主题最多保存数量 */
+export const READER_CUSTOM_THEME_LIMIT = 10;
+
+export const READER_CUSTOM_THEMES_DEFAULT: readonly ReaderCustomThemeRecord[] = [
+  {
+    id: 'custom-default',
+    name: '自定义 1',
+    background: READER_CUSTOM_COLORS_DEFAULT.background,
+  },
+];
+
 /** 自定义主题的背景候选色 */
 export const READER_BACKGROUND_SWATCHES: readonly string[] = [
   '#FBF8F1',
@@ -56,6 +85,11 @@ export const READER_THEME_LABELS: Record<ReaderThemeKey, string> = {
   sepia: '护眼',
   night: '夜间',
   green: '青绿',
+  wechat: '微信读书',
+  blue: '淡蓝',
+  purple: '淡紫',
+  brown: '浅褐',
+  ink: '墨黑',
   custom: '自定义',
 };
 
@@ -64,6 +98,11 @@ export const READER_THEME_ORDER: readonly ReaderThemeKey[] = [
   'sepia',
   'night',
   'green',
+  'wechat',
+  'blue',
+  'purple',
+  'brown',
+  'ink',
   'custom',
 ];
 
@@ -103,6 +142,51 @@ export const readerPalettes: Record<Exclude<ReaderThemeKey, 'custom'>, ReaderPal
     separator: 'rgba(38, 51, 42, 0.14)',
     shadow: 'rgba(0, 0, 0, 0.18)',
     scrim: 'rgba(0, 0, 0, 0.4)',
+  },
+  wechat: {
+    background: '#C0EDC6',
+    text: '#0B0B0B',
+    mutedText: '#6F8772',
+    toolbar: 'rgba(192, 237, 198, 0.96)',
+    separator: 'rgba(11, 11, 11, 0.14)',
+    shadow: 'rgba(0, 0, 0, 0.18)',
+    scrim: 'rgba(0, 0, 0, 0.4)',
+  },
+  blue: {
+    background: '#ABCEE0',
+    text: '#3D4C54',
+    mutedText: '#7A94A1',
+    toolbar: 'rgba(171, 206, 224, 0.96)',
+    separator: 'rgba(61, 76, 84, 0.14)',
+    shadow: 'rgba(0, 0, 0, 0.18)',
+    scrim: 'rgba(0, 0, 0, 0.4)',
+  },
+  purple: {
+    background: '#DBB8E2',
+    text: '#68516C',
+    mutedText: '#A78AAD',
+    toolbar: 'rgba(219, 184, 226, 0.96)',
+    separator: 'rgba(104, 81, 108, 0.14)',
+    shadow: 'rgba(0, 0, 0, 0.18)',
+    scrim: 'rgba(0, 0, 0, 0.4)',
+  },
+  brown: {
+    background: '#DDC090',
+    text: '#3E3422',
+    mutedText: '#95815F',
+    toolbar: 'rgba(221, 192, 144, 0.96)',
+    separator: 'rgba(62, 52, 34, 0.14)',
+    shadow: 'rgba(0, 0, 0, 0.18)',
+    scrim: 'rgba(0, 0, 0, 0.4)',
+  },
+  ink: {
+    background: '#000000',
+    text: '#ADADAD',
+    mutedText: '#666666',
+    toolbar: 'rgba(0, 0, 0, 0.96)',
+    separator: 'rgba(173, 173, 173, 0.14)',
+    shadow: 'rgba(0, 0, 0, 0.45)',
+    scrim: 'rgba(0, 0, 0, 0.5)',
   },
 };
 
@@ -174,6 +258,23 @@ export function buildCustomReaderPalette(colors: ReaderCustomColors): ReaderPale
     shadow: 'rgba(0, 0, 0, 0.18)',
     scrim: 'rgba(0, 0, 0, 0.4)',
   };
+}
+
+/** 判断背景色是否为深色，用于毛玻璃材质等按背景明暗二选一的场景 */
+export function isDarkReaderBackground(background: string): boolean {
+  const rgb = parseHexColor(background);
+
+  if (!rgb) {
+    return false;
+  }
+
+  return rgb.r * 0.299 + rgb.g * 0.587 + rgb.b * 0.114 < 128;
+}
+
+/** 毛玻璃工具栏上叠加的主题色半透明遮罩，让文字颜色与主题保持一致 */
+export function buildReaderToolbarVeil(background: string, alpha = 0.6): string {
+  const rgb = parseHexColor(background) ?? FALLBACK_BACKGROUND;
+  return toRgba(rgb, alpha);
 }
 
 /**

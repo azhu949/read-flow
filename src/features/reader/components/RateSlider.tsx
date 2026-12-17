@@ -18,6 +18,8 @@ interface RateSliderProps {
   step: number;
   accent: string;
   trackColor: string;
+  /** 无障碍朗读标签，默认朗读语速 */
+  accessibilityLabel?: string;
   /** 拖动中的预览值 */
   onPreview: (value: number) => void;
   /** 松手后的最终值 */
@@ -40,6 +42,7 @@ export function RateSlider({
   step,
   accent,
   trackColor,
+  accessibilityLabel = '朗读语速',
   onPreview,
   onCommit,
 }: RateSliderProps) {
@@ -92,7 +95,7 @@ export function RateSlider({
       style={styles.track}
       onLayout={handleLayout}
       accessibilityRole="adjustable"
-      accessibilityLabel="朗读语速"
+      accessibilityLabel={accessibilityLabel}
       accessibilityValue={{ min, max, now: value }}
       accessibilityActions={[{ name: 'increment' }, { name: 'decrement' }]}
       onAccessibilityAction={(event) => {

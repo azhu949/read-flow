@@ -177,7 +177,7 @@ export const readerSettingsSchema = z.object({
   paragraphSpacing: z.number().min(0).max(2),
   paddingHorizontal: z.number().min(0).max(60),
   paddingVertical: z.number().min(0).max(60),
-  theme: z.enum(['paper', 'sepia', 'night', 'green']),
+  theme: z.enum(['paper', 'sepia', 'night', 'green', 'wechat', 'blue', 'purple', 'brown', 'ink']),
   updatedAt: z.number().int().nonnegative(),
 });
 export type ReaderSettings = z.infer<typeof readerSettingsSchema>;

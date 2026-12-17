@@ -1,3 +1,4 @@
+import { BlurView, BlurTargetView } from 'expo-blur';
 import * as Brightness from 'expo-brightness';
 import * as Clipboard from 'expo-clipboard';
 import { useKeepAwake } from 'expo-keep-awake';
@@ -26,7 +27,7 @@ import {
   User,
   X,
 } from 'lucide-react-native';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ComponentRef } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -38,6 +39,7 @@ import {
   StatusBar as RNStatusBar,
   StyleSheet,
   TextInput,
+  useColorScheme,
   useWindowDimensions,
   View,
 } from 'react-native';
@@ -73,6 +75,10 @@ import {
   formatChapterContent,
   type FormattedChapterText,
 } from '@/features/reader/utils/formatChapter';
+import {
+  createHighlightResolver,
+  resolveHighlightAnchor,
+} from '@/features/reader/utils/highlightAnchor';
 import { matchTagRule, toMarkColor } from '@/features/reader/utils/tagMarks';
 import { computeTocScrollRuler } from '@/features/reader/utils/tocScrollRuler';
 import { addChapterBookmark, loadBookmarks, removeBookmark } from '@/services/bookmarks';
@@ -102,6 +108,7 @@ import {
   removeHighlight,
 } from '@/services/readerHighlights';
 import { readReaderFontDataUrl } from '@/services/readerFonts';
+import { readReaderBackgroundDataUrl } from '@/services/readerBackgroundImage';
 import { applyReplaceRulesToFormatted } from '@/services/replaceRules';
 import {
   SPEECH_ENGINE_LABELS,
@@ -113,7 +120,10 @@ import { useDictRulesStore } from '@/stores/dictRulesStore';
 import { useHighlightTagRulesStore } from '@/stores/highlightTagRulesStore';
 import { useReplaceRulesStore } from '@/stores/replaceRulesStore';
 import {
+  READER_CUSTOM_COLORS_DEFAULT,
+  buildReaderToolbarVeil,
   getReaderFontStack,
+  isDarkReaderBackground,
   resolveReadingHighlightColor,
   resolveReaderPalette,
   useAppTheme,
@@ -181,6 +191,11 @@ function highlightOverlapsSelection(
   );
 }
 
+/** 划线在当前排版或正文中无法定位时的统一提示 */
+function showHighlightMissingAlert(): void {
+  Alert.alert('无法定位划线', '该划线在当前排版或正文中已不存在，可删除后重新划线。');
+}
+
 /** 从格式化后的章节生成朗读队列：只读正文，段首缩进不参与 */
 function buildTtsParagraphs(formatted: FormattedChapterText): ReaderTtsParagraph[] {
   let cursor = 0;
@@ -204,6 +219,7 @@ export default function ReaderScreen() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
   const { height: windowHeight } = useWindowDimensions();
+  const systemScheme = useColorScheme();
   // 阅读期间保持屏幕常亮，离开页面自动释放
   useKeepAwake('reader');
   const params = useLocalSearchParams<{ id: string; chapter?: string }>();
@@ -218,9 +234,19 @@ export default function ReaderScreen() {
   const lineHeight = useReaderSettingsStore((state) => state.lineHeight);
   const paddingHorizontal = useReaderSettingsStore((state) => state.paddingHorizontal);
   const paragraphSpacing = useReaderSettingsStore((state) => state.paragraphSpacing);
+  const firstLineIndent = useReaderSettingsStore((state) => state.firstLineIndent);
+  const fullJustify = useReaderSettingsStore((state) => state.fullJustify);
+  const letterSpacing = useReaderSettingsStore((state) => state.letterSpacing);
+  const chineseTypography = useReaderSettingsStore((state) => state.chineseTypography);
+  const titleScale = useReaderSettingsStore((state) => state.titleScale);
+  const titleWeight = useReaderSettingsStore((state) => state.titleWeight);
   const readerTheme = useReaderSettingsStore((state) => state.theme);
+  const followSystemAppearance = useReaderSettingsStore((state) => state.followSystemAppearance);
   const fontFamily = useReaderSettingsStore((state) => state.fontFamily);
-  const customBackground = useReaderSettingsStore((state) => state.customBackground);
+  const customThemes = useReaderSettingsStore((state) => state.customThemes);
+  const activeCustomThemeId = useReaderSettingsStore((state) => state.activeCustomThemeId);
+  const toolbarBlur = useReaderSettingsStore((state) => state.toolbarBlur);
+  const backgroundImageUri = useReaderSettingsStore((state) => state.backgroundImageUri);
   const customFonts = useReaderSettingsStore((state) => state.customFonts);
   const speechRate = useReaderSettingsStore((state) => state.speechRate);
   const setSpeechRate = useReaderSettingsStore((state) => state.setSpeechRate);
@@ -260,10 +286,23 @@ export default function ReaderScreen() {
   const activeFont = customFonts.find((font) => font.id === fontFamily) ?? null;
   const customFontUri = activeFont?.uri ?? '';
 
+  const activeCustomTheme =
+    customThemes.find((item) => item.id === activeCustomThemeId) ?? customThemes[0];
+  const activeCustomBackground =
+    activeCustomTheme?.background ?? READER_CUSTOM_COLORS_DEFAULT.background;
+  // 跟随系统外观时，系统深色下统一使用夜间配色，切回浅色恢复所选主题
+  const effectiveReaderTheme =
+    followSystemAppearance && systemScheme === 'dark' ? 'night' : readerTheme;
   const palette = useMemo(
-    () => resolveReaderPalette(readerTheme, { background: customBackground }),
-    [customBackground, readerTheme],
+    () => resolveReaderPalette(effectiveReaderTheme, { background: activeCustomBackground }),
+    [activeCustomBackground, effectiveReaderTheme],
   );
+  const toolbarVeil = useMemo(
+    () => buildReaderToolbarVeil(palette.background, 0.6),
+    [palette.background],
+  );
+  const toolbarBlurTint = isDarkReaderBackground(palette.background) ? 'dark' : 'light';
+  const contentBlurTargetRef = useRef<ComponentRef<typeof View>>(null);
   const fontFamilyStack = getReaderFontStack(Boolean(activeFont));
   const isPaged = mode !== 'scroll';
 
@@ -284,11 +323,25 @@ export default function ReaderScreen() {
   const [customFontState, setCustomFontState] = useState<{ uri: string; data: string } | null>(
     null,
   );
+  const [backgroundImageState, setBackgroundImageState] = useState<{
+    uri: string;
+    data: string;
+  } | null>(null);
   const [reviewUrl, setReviewUrl] = useState<string | null>(null);
 
   // 字体数据与文件地址绑定，地址一变旧数据自动失效，无需在 effect 里同步清空
   const customFontData =
     customFontState && customFontState.uri === customFontUri ? customFontState.data : null;
+
+  // 背景图数据与文件地址绑定，地址一变旧数据即作废并释放，避免清除或更换后继续持有旧 base64
+  if (backgroundImageState && backgroundImageState.uri !== backgroundImageUri) {
+    setBackgroundImageState(null);
+  }
+
+  const backgroundImageData =
+    backgroundImageState && backgroundImageState.uri === backgroundImageUri
+      ? backgroundImageState.data
+      : null;
 
   // 导入字体读成 data URL，交给 WebView 注册 @font-face
   useEffect(() => {
@@ -310,6 +363,27 @@ export default function ReaderScreen() {
       active = false;
     };
   }, [customFontUri]);
+
+  // 阅读背景图读成 data URL，交给 WebView 铺底
+  useEffect(() => {
+    if (!backgroundImageUri) {
+      return;
+    }
+
+    let active = true;
+
+    void readReaderBackgroundDataUrl(backgroundImageUri)
+      .then((data) => {
+        if (active) {
+          setBackgroundImageState({ uri: backgroundImageUri, data });
+        }
+      })
+      .catch(() => undefined);
+
+    return () => {
+      active = false;
+    };
+  }, [backgroundImageUri]);
 
   // 替换规则一次读入内存，管理页改完后阅读页直接重排
   useEffect(() => {
@@ -425,7 +499,12 @@ export default function ReaderScreen() {
   /** 跳章后等待正文注入完成再执行的本章搜索关键词 */
   const pendingChapterSearchRef = useRef<string | null>(null);
   /** 跳章后等待正文注入完成再定位的划线位置 */
-  const pendingHighlightRef = useRef<{ blockIndex: number; offset: number } | null>(null);
+  const pendingHighlightRef = useRef<{
+    blockIndex: number;
+    startOffset: number;
+    endOffset: number;
+    text: string;
+  } | null>(null);
   /** 全书搜索请求序号，切换关键词时丢弃过期结果 */
   const bookSearchRequestRef = useRef(0);
   /** 分页总数，自动阅读的定时器里读取最新值 */
@@ -759,15 +838,6 @@ export default function ReaderScreen() {
     [currentChapter?.id, highlightState],
   );
 
-  /** 当前选区命中的已有划线，操作条据此提供「取消划线」 */
-  const selectionHighlight = useMemo(
-    () =>
-      selection
-        ? (highlights.find((item) => highlightOverlapsSelection(item, selection)) ?? null)
-        : null,
-    [highlights, selection],
-  );
-
   /** 全书划线，供目录里的「划线」列表展示 */
   const highlightList = highlightListState?.bookId === bookId ? highlightListState.items : [];
 
@@ -861,9 +931,9 @@ export default function ReaderScreen() {
   const formatted = useMemo(
     () =>
       currentChapter && contentText !== null
-        ? formatChapterContent(currentChapter.title, contentText)
+        ? formatChapterContent(currentChapter.title, contentText, { chineseTypography })
         : null,
-    [currentChapter, contentText],
+    [chineseTypography, currentChapter, contentText],
   );
 
   /** 本书停用的替换规则；没有设置时为空 */
@@ -927,20 +997,62 @@ export default function ReaderScreen() {
     mode === 'cover' ? 'cover' : mode === 'simulation' ? 'simulation' : 'slide';
   const readerMode: WebPageTurnMode = isPaged ? pageTurnMode : 'scroll';
 
+  // 划线按当前排版重新解析锚点；切换中文排版、替换规则后仍可绘制与跳转
+  const highlightResolution = useMemo(() => {
+    const blocks = displayFormatted?.blocks ?? [];
+    const resolved: ChapterHighlight[] = [];
+    const resolvedById = new Map<string, ChapterHighlight>();
+    const invalidIds = new Set<string>();
+
+    if (displayFormatted) {
+      const resolver = createHighlightResolver(blocks);
+
+      highlights.forEach((item) => {
+        const anchor = resolver.resolve(item);
+
+        if (anchor) {
+          const next: ChapterHighlight = {
+            ...item,
+            blockIndex: anchor.blockIndex,
+            startOffset: anchor.startOffset,
+            endOffset: anchor.endOffset,
+            text: anchor.text,
+          };
+
+          resolved.push(next);
+          resolvedById.set(next.id, next);
+        } else {
+          invalidIds.add(item.id);
+        }
+      });
+    }
+
+    return { resolved, resolvedById, invalidIds };
+  }, [displayFormatted, highlights]);
+
+  /** 当前选区命中的已有划线，操作条据此提供「取消划线」；命中判断使用重定位后的坐标 */
+  const selectionHighlight = useMemo(
+    () =>
+      selection
+        ? (highlightResolution.resolved.find((item) =>
+            highlightOverlapsSelection(item, selection),
+          ) ?? null)
+        : null,
+    [highlightResolution.resolved, selection],
+  );
+
   // 划线列表变化后重绘；Web 端重建正文时会自动补发
   useEffect(() => {
-    const chapterId = currentChapter?.id ?? null;
-    const items = highlightState?.chapterId === chapterId ? highlightState.items : [];
-
     webReaderRef.current?.setHighlights(
-      items.map((item) => ({
+      highlightResolution.resolved.map((item) => ({
         block: item.blockIndex,
         start: item.startOffset,
         end: item.endOffset,
         color: item.color,
+        text: item.text,
       })),
     );
-  }, [currentChapter?.id, highlightState]);
+  }, [highlightResolution]);
 
   const ttsParagraphs = useMemo<ReaderTtsParagraph[]>(
     () => (displayFormatted ? buildTtsParagraphs(displayFormatted) : []),
@@ -1032,7 +1144,7 @@ export default function ReaderScreen() {
         return null;
       }
 
-      const nextFormatted = formatChapterContent(chapter.title, text);
+      const nextFormatted = formatChapterContent(chapter.title, text, { chineseTypography });
       const paragraphs = buildTtsParagraphs(nextFormatted);
 
       setChapterContent({ chapterId: chapter.id, text, error: null });
@@ -1064,7 +1176,7 @@ export default function ReaderScreen() {
     }
 
     return null;
-  }, [takeReadingSeconds]);
+  }, [chineseTypography, takeReadingSeconds]);
 
   const httpTtsConfig = useMemo(
     () => ({
@@ -1869,8 +1981,10 @@ export default function ReaderScreen() {
       return;
     }
 
-    // 跨段划线按段存储，删除时要把与选区相交的记录一起清掉
-    const targets = highlights.filter((item) => highlightOverlapsSelection(item, target));
+    // 跨段划线按段存储，删除时要把与选区相交的记录一起清掉；按重定位后的坐标判断命中
+    const targets = highlightResolution.resolved.filter((item) =>
+      highlightOverlapsSelection(item, target),
+    );
 
     if (targets.length === 0) {
       return;
@@ -1900,7 +2014,7 @@ export default function ReaderScreen() {
     } finally {
       setHighlightBusy(false);
     }
-  }, [currentChapter?.id, highlightBusy, highlights, selection]);
+  }, [currentChapter?.id, highlightBusy, highlightResolution, selection]);
 
   /** 跳到划线所在段落：同章直接定位，跨章等正文注入后再定位 */
   const handleSelectHighlight = useCallback(
@@ -1909,17 +2023,27 @@ export default function ReaderScreen() {
       setSelection(null);
 
       if (highlight.chapterIndex === chapterIndexRef.current) {
-        webReaderRef.current?.goToParagraph(highlight.blockIndex, highlight.startOffset);
+        const anchor =
+          highlightResolution.resolvedById.get(highlight.id) ??
+          resolveHighlightAnchor(displayFormatted?.blocks ?? [], highlight);
+
+        if (anchor) {
+          webReaderRef.current?.goToParagraph(anchor.blockIndex, anchor.startOffset);
+        } else {
+          showHighlightMissingAlert();
+        }
         return;
       }
 
       pendingHighlightRef.current = {
         blockIndex: highlight.blockIndex,
-        offset: highlight.startOffset,
+        startOffset: highlight.startOffset,
+        endOffset: highlight.endOffset,
+        text: highlight.text,
       };
       void goToChapter(highlight.chapterIndex, 0);
     },
-    [goToChapter],
+    [displayFormatted, goToChapter, highlightResolution],
   );
 
   /** 在划线列表里删除一条，同时同步当前章的划线状态 */
@@ -2472,7 +2596,8 @@ export default function ReaderScreen() {
     <View style={[styles.root, { backgroundColor: palette.background }]}>
       <StatusBar hidden />
 
-      <View
+      <BlurTargetView
+        ref={contentBlurTargetRef}
         style={[
           styles.pageHost,
           {
@@ -2494,8 +2619,15 @@ export default function ReaderScreen() {
               lineHeight={lineHeight}
               paddingHorizontal={paddingHorizontal}
               paragraphSpacing={Math.round(fontSize * paragraphSpacing)}
+              firstLineIndent={firstLineIndent}
+              fullJustify={fullJustify}
+              letterSpacing={letterSpacing}
+              chineseTypography={chineseTypography}
+              titleScale={titleScale}
+              titleWeight={titleWeight}
               fontFamily={fontFamilyStack}
               customFontData={customFontData}
+              backgroundImageData={backgroundImageData}
               palette={palette}
               mode={readerMode}
               ttsColor={ttsColor}
@@ -2525,10 +2657,16 @@ export default function ReaderScreen() {
 
                 if (pendingHighlight) {
                   pendingHighlightRef.current = null;
-                  webReaderRef.current?.goToParagraph(
-                    pendingHighlight.blockIndex,
-                    pendingHighlight.offset,
+                  const anchor = resolveHighlightAnchor(
+                    displayFormatted?.blocks ?? [],
+                    pendingHighlight,
                   );
+
+                  if (anchor) {
+                    webReaderRef.current?.goToParagraph(anchor.blockIndex, anchor.startOffset);
+                  } else {
+                    showHighlightMissingAlert();
+                  }
                 }
 
                 if (!tts.active || !tts.current) {
@@ -2582,7 +2720,7 @@ export default function ReaderScreen() {
             ]}
           />
         ) : null}
-      </View>
+      </BlurTargetView>
 
       {/* 自动阅读倒计时：分页方式下在右侧显示距离下一次翻页的进度 */}
       {autoReading && autoReadMode !== 'scroll' ? (
@@ -2733,11 +2871,28 @@ export default function ReaderScreen() {
             styles.topBar,
             {
               paddingTop: insets.top,
-              backgroundColor: palette.toolbar,
+              backgroundColor: toolbarBlur ? 'transparent' : palette.toolbar,
               borderBottomColor: palette.separator,
             },
           ]}
         >
+          {toolbarBlur ? (
+            <>
+              <BlurView
+                pointerEvents="none"
+                intensity={60}
+                tint={toolbarBlurTint}
+                blurMethod="dimezisBlurViewSdk31Plus"
+                blurTarget={contentBlurTargetRef}
+                style={StyleSheet.absoluteFill}
+              />
+              <View
+                pointerEvents="none"
+                style={[StyleSheet.absoluteFill, { backgroundColor: toolbarVeil }]}
+              />
+            </>
+          ) : null}
+
           <Pressable onPress={goBack} hitSlop={10} style={styles.iconButton}>
             <ChevronLeft size={24} color={palette.text} strokeWidth={2} />
           </Pressable>
@@ -2831,11 +2986,28 @@ export default function ReaderScreen() {
             styles.bottomBar,
             {
               paddingBottom: Math.max(insets.bottom - PAGE_FOOTER_INSET, theme.spacing.xs),
-              backgroundColor: palette.toolbar,
+              backgroundColor: toolbarBlur ? 'transparent' : palette.toolbar,
               borderTopColor: palette.separator,
             },
           ]}
         >
+          {toolbarBlur ? (
+            <>
+              <BlurView
+                pointerEvents="none"
+                intensity={60}
+                tint={toolbarBlurTint}
+                blurMethod="dimezisBlurViewSdk31Plus"
+                blurTarget={contentBlurTargetRef}
+                style={StyleSheet.absoluteFill}
+              />
+              <View
+                pointerEvents="none"
+                style={[StyleSheet.absoluteFill, { backgroundColor: toolbarVeil }]}
+              />
+            </>
+          ) : null}
+
           <TtsBar
             palette={palette}
             accent={theme.colors.accent}
@@ -3437,46 +3609,58 @@ export default function ReaderScreen() {
                 data={highlightList}
                 keyExtractor={(item) => item.id}
                 contentContainerStyle={{ paddingBottom: insets.bottom + theme.spacing.md }}
-                renderItem={({ item }) => (
-                  <View
-                    style={[
-                      styles.bookmarkRow,
-                      {
-                        borderBottomColor: palette.separator,
-                        paddingHorizontal: theme.layout.cardPadding,
-                      },
-                    ]}
-                  >
-                    <Pressable
-                      style={styles.bookmarkInfo}
-                      onPress={() => handleSelectHighlight(item)}
-                      accessibilityRole="button"
-                      accessibilityLabel={`跳转到 ${chapterTitles.get(item.chapterId) ?? `第 ${item.chapterIndex + 1} 章`}`}
-                    >
-                      <AppText numberOfLines={1} style={{ color: palette.text, fontSize: 15 }}>
-                        {chapterTitles.get(item.chapterId) ?? `第 ${item.chapterIndex + 1} 章`}
-                      </AppText>
+                renderItem={({ item }) => {
+                  const anchorInvalid = highlightResolution.invalidIds.has(item.id);
 
-                      <AppText
-                        numberOfLines={2}
-                        style={{ color: palette.mutedText, fontSize: 12, marginTop: 3 }}
+                  return (
+                    <View
+                      style={[
+                        styles.bookmarkRow,
+                        {
+                          borderBottomColor: palette.separator,
+                          paddingHorizontal: theme.layout.cardPadding,
+                        },
+                      ]}
+                    >
+                      <Pressable
+                        style={styles.bookmarkInfo}
+                        onPress={() => handleSelectHighlight(item)}
+                        accessibilityRole="button"
+                        accessibilityLabel={`跳转到 ${chapterTitles.get(item.chapterId) ?? `第 ${item.chapterIndex + 1} 章`}`}
                       >
-                        {item.text}
-                      </AppText>
-                    </Pressable>
+                        <AppText numberOfLines={1} style={{ color: palette.text, fontSize: 15 }}>
+                          {chapterTitles.get(item.chapterId) ?? `第 ${item.chapterIndex + 1} 章`}
+                        </AppText>
 
-                    <Pressable
-                      onPress={() => {
-                        void handleRemoveHighlightFromList(item);
-                      }}
-                      hitSlop={10}
-                      accessibilityRole="button"
-                      accessibilityLabel="删除划线"
-                    >
-                      <Trash size={18} color={palette.mutedText} strokeWidth={2} />
-                    </Pressable>
-                  </View>
-                )}
+                        <AppText
+                          numberOfLines={2}
+                          style={{ color: palette.mutedText, fontSize: 12, marginTop: 3 }}
+                        >
+                          {item.text}
+                        </AppText>
+
+                        {anchorInvalid ? (
+                          <AppText
+                            style={{ color: palette.mutedText, fontSize: 11, marginTop: 2 }}
+                          >
+                            当前排版下无法定位
+                          </AppText>
+                        ) : null}
+                      </Pressable>
+
+                      <Pressable
+                        onPress={() => {
+                          void handleRemoveHighlightFromList(item);
+                        }}
+                        hitSlop={10}
+                        accessibilityRole="button"
+                        accessibilityLabel="删除划线"
+                      >
+                        <Trash size={18} color={palette.mutedText} strokeWidth={2} />
+                      </Pressable>
+                    </View>
+                  );
+                }}
               />
             )}
 

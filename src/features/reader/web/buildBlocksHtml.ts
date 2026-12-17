@@ -48,6 +48,11 @@ export function buildBlocksHtml(title: string, blocks: readonly ChapterBlock[]):
   blocks.forEach((block, index) => {
     const kind = block.kind ?? 'text';
 
+    if (kind === 'pagebreak') {
+      parts.push(`<div class="block-pagebreak" data-block-index="${index}"></div>`);
+      return;
+    }
+
     if (kind === 'divider') {
       parts.push(`<hr class="block-divider" data-block-index="${index}">`);
       return;

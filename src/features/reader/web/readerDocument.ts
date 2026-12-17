@@ -22,6 +22,8 @@ export const READER_DOCUMENT = `<!doctype html>
 <style>
 :root {
   --bg: #f7f1e3;
+  --bg-image: none;
+  --bg-veil: rgba(251, 248, 241, 0.72);
   --text: #2b2b2b;
   --muted: #8a8a8a;
   --shadow: #000000;
@@ -30,6 +32,11 @@ export const READER_DOCUMENT = `<!doctype html>
   --line-height: 29px;
   --pad-x: 20px;
   --para-gap: 12px;
+  --first-line-indent: 2em;
+  --text-align: justify;
+  --letter-spacing: 0em;
+  --title-scale: 1.22;
+  --title-weight: 600;
   --page-width: 100vw;
   --tts-text: #b45309;
 }
@@ -57,7 +64,11 @@ body {
   right: 0;
   bottom: 0;
   overflow: hidden;
-  background: var(--bg);
+  background-color: var(--bg);
+  background-image: linear-gradient(var(--bg-veil), var(--bg-veil)), var(--bg-image);
+  background-size: cover, cover;
+  background-position: center, center;
+  background-repeat: no-repeat, no-repeat;
   touch-action: none;
 }
 #base, #leaf {
@@ -74,7 +85,11 @@ body {
 #leaf {
   display: none;
   z-index: 2;
-  background: var(--bg);
+  background-color: var(--bg);
+  background-image: linear-gradient(var(--bg-veil), var(--bg-veil)), var(--bg-image);
+  background-size: cover, cover;
+  background-position: center, center;
+  background-repeat: no-repeat, no-repeat;
 }
 #track, #leafTrack {
   height: 100%;
@@ -89,9 +104,9 @@ body {
 .chapter-title {
   margin: 0 var(--pad-x) calc(var(--para-gap) * 1.6);
   font-family: var(--font-family);
-  font-size: calc(var(--font-size) * 1.22);
+  font-size: calc(var(--font-size) * var(--title-scale));
   line-height: 1.45;
-  font-weight: 600;
+  font-weight: var(--title-weight);
   color: var(--text);
   break-inside: avoid;
   page-break-inside: avoid;
@@ -102,7 +117,8 @@ body {
   font-size: var(--font-size);
   line-height: var(--line-height);
   color: var(--text);
-  text-align: justify;
+  text-align: var(--text-align);
+  letter-spacing: var(--letter-spacing);
   word-break: break-word;
   overflow-wrap: break-word;
   white-space: pre-wrap;
@@ -110,14 +126,23 @@ body {
   widows: 2;
 }
 .para-indent {
-  text-indent: 2em;
+  text-indent: var(--first-line-indent);
+}
+/* 中文排版优化：严格中文断行禁则与行尾标点悬挂；hanging-punctuation 仅 WebKit 生效 */
+.cn-typography .para,
+.cn-typography .block-heading,
+.cn-typography .chapter-title {
+  line-break: strict;
+  -webkit-line-break: strict;
+  hanging-punctuation: allow-end last;
+  -webkit-hanging-punctuation: allow-end last;
 }
 /* 结构化 EPUB 块：标题、引用、图片、表格、列表与分隔线 */
 .block-heading {
   margin: 0 var(--pad-x) calc(var(--para-gap) * 1.3);
-  font-size: calc(var(--font-size) * 1.16);
+  font-size: calc(var(--font-size) * var(--title-scale) * 0.95);
   line-height: 1.5;
-  font-weight: 600;
+  font-weight: var(--title-weight);
   text-align: left;
   text-indent: 0;
 }
@@ -125,7 +150,7 @@ body {
 .block-heading-4,
 .block-heading-5,
 .block-heading-6 {
-  font-size: calc(var(--font-size) * 1.06);
+  font-size: calc(var(--font-size) * var(--title-scale) * 0.87);
 }
 .block-quote {
   margin: 0 var(--pad-x) var(--para-gap);
@@ -180,6 +205,18 @@ body {
   margin: calc(var(--para-gap) * 1.2) var(--pad-x);
   border: 0;
   border-top: 1px solid var(--separator);
+}
+/* [newpage] 分页标记：分页模式下另起一页，滚动模式下不占位置 */
+.block-pagebreak {
+  height: 0;
+  margin: 0;
+  padding: 0;
+  break-before: column;
+  -webkit-column-break-before: always;
+  page-break-before: always;
+}
+#stage.scroll-mode .block-pagebreak {
+  display: none;
 }
 /* 朗读高亮只改变文字颜色，不铺背景，避免打断阅读 */
 .para-tts {
@@ -290,7 +327,11 @@ body {
   -webkit-transform-origin: left center;
   backface-visibility: visible;
   -webkit-backface-visibility: visible;
-  background: var(--bg);
+  background-color: var(--bg);
+  background-image: linear-gradient(var(--bg-veil), var(--bg-veil)), var(--bg-image);
+  background-size: cover, cover;
+  background-position: center, center;
+  background-repeat: no-repeat, no-repeat;
   will-change: transform;
 }
 #turnTrack {
@@ -507,9 +548,40 @@ body {
     }
   }
 
+  function backgroundColorOverlay(color) {
+    var hex = String(color || '').replace('#', '');
+
+    if (hex.length === 3) {
+      hex = hex.replace(/./g, function (part) {
+        return part + part;
+      });
+    }
+
+    if (!/^[0-9a-fA-F]{6}$/.test(hex)) {
+      return color || 'transparent';
+    }
+
+    return (
+      'rgba(' +
+      parseInt(hex.slice(0, 2), 16) +
+      ', ' +
+      parseInt(hex.slice(2, 4), 16) +
+      ', ' +
+      parseInt(hex.slice(4, 6), 16) +
+      ', 0.72)'
+    );
+  }
+
+  /** 铺底阅读背景图：data 为完整 data URL，null 表示清除 */
+  function applyBackgroundImage(data) {
+    var root = document.documentElement;
+    root.style.setProperty('--bg-image', data ? 'url("' + data + '")' : 'none');
+  }
+
   function applyStyle(style) {
     var root = document.documentElement;
     root.style.setProperty('--bg', style.background);
+    root.style.setProperty('--bg-veil', backgroundColorOverlay(style.background));
     root.style.setProperty('--text', style.text);
     root.style.setProperty('--muted', style.mutedText);
     root.style.setProperty('--shadow', style.shadow);
@@ -518,6 +590,12 @@ body {
     root.style.setProperty('--line-height', style.lineHeight + 'px');
     root.style.setProperty('--pad-x', style.paddingHorizontal + 'px');
     root.style.setProperty('--para-gap', style.paragraphSpacing + 'px');
+    root.style.setProperty('--first-line-indent', (style.firstLineIndent || 0) + 'em');
+    root.style.setProperty('--text-align', style.fullJustify === false ? 'left' : 'justify');
+    root.style.setProperty('--letter-spacing', (style.letterSpacing || 0) + 'em');
+    root.classList.toggle('cn-typography', style.chineseTypography === true);
+    root.style.setProperty('--title-scale', String(style.titleScale || 1.22));
+    root.style.setProperty('--title-weight', String(style.titleWeight || 600));
     root.style.setProperty('--tts-text', style.ttsText || '#b45309');
   }
 
@@ -1560,6 +1638,16 @@ body {
         continue;
       }
 
+      if (item.text != null) {
+        var markText = node.textContent || '';
+        var markFrom = clamp(item.start, 0, markText.length);
+        var markTo = clamp(item.end, 0, markText.length);
+
+        if (markTo <= markFrom || markText.slice(markFrom, markTo) !== item.text) {
+          continue;
+        }
+      }
+
       var color = HIGHLIGHT_COLORS[item.color] || HIGHLIGHT_COLORS.yellow;
       var rects = rectsOfRange(node, item.start, item.end);
 
@@ -2365,6 +2453,10 @@ body {
     setCustomFont: function (data) {
       applyCustomFont(data);
     },
+    /** 下发阅读背景图：完整 data URL，null 表示清除 */
+    setBackgroundImage: function (data) {
+      applyBackgroundImage(data);
+    },
     setMode: function (mode) {
       state.mode = mode;
 
@@ -2601,7 +2693,8 @@ body {
             block: item.block,
             start: Math.max(0, item.start || 0),
             end: Math.max(0, item.end || 0),
-            color: item.color || 'yellow'
+            color: item.color || 'yellow',
+            text: typeof item.text === 'string' ? item.text : null
           });
         }
       }

@@ -1,10 +1,16 @@
 import { createRepositories, getDatabase } from '@/database';
+import { getBackgroundFileNameFromUri, resolveManagedBackgroundUri } from '@/services/readerBackgroundImage';
 import {
   READER_FONT_LIMIT,
   READER_SYSTEM_FONT_ID,
   type ReaderFontRecord,
 } from '@/theme/readerFonts';
-import { READER_CUSTOM_COLORS_DEFAULT } from '@/theme/readerTheme';
+import {
+  READER_CUSTOM_COLORS_DEFAULT,
+  READER_CUSTOM_THEMES_DEFAULT,
+  READER_CUSTOM_THEME_LIMIT,
+  type ReaderCustomThemeRecord,
+} from '@/theme/readerTheme';
 
 /**
  * 用户偏好持久化。
@@ -14,10 +20,22 @@ import { READER_CUSTOM_COLORS_DEFAULT } from '@/theme/readerTheme';
  */
 
 export type PersistedReaderMode = 'scroll' | 'slide' | 'simulation' | 'cover';
-export type PersistedReaderTheme = 'paper' | 'sepia' | 'night' | 'green' | 'custom';
+export type PersistedReaderTheme =
+  | 'paper'
+  | 'sepia'
+  | 'night'
+  | 'green'
+  | 'wechat'
+  | 'blue'
+  | 'purple'
+  | 'brown'
+  | 'ink'
+  | 'custom';
 export type PersistedAutoReadMode = 'scroll' | 'cover' | 'direct';
 export type PersistedSpeechEngine = 'system' | 'http';
 export type PersistedHttpTtsMethod = 'GET' | 'POST';
+export type PersistedFirstLineIndent = 0 | 2 | 4;
+export type PersistedTitleWeight = 400 | 500 | 600 | 700;
 
 /** HTTP TTS 请求体默认模板：JSON 文本与语速 */
 export const DEFAULT_HTTP_TTS_BODY = '{"text":"{jsonText}","speed":{speed}}';
@@ -28,13 +46,33 @@ export interface PersistedReaderSettings {
   lineHeight: number;
   paragraphSpacing: number;
   paddingHorizontal: number;
+  /** 首行缩进字符数：0 / 2 / 4 */
+  firstLineIndent: PersistedFirstLineIndent;
+  /** 正文是否两端对齐 */
+  fullJustify: boolean;
+  /** 字距（em） */
+  letterSpacing: number;
+  /** 中文排版优化：标点规范化、分页与内嵌 HTML 特殊样式 */
+  chineseTypography: boolean;
+  /** 标题字号相对正文字号的倍率 */
+  titleScale: number;
+  /** 标题字重 */
+  titleWeight: PersistedTitleWeight;
   /** 当前字体：'system' 或导入字体的 id */
   fontFamily: string;
   /** 用户导入的字体列表 */
   customFonts: ReaderFontRecord[];
   theme: PersistedReaderTheme;
-  /** 自定义主题的正文背景色，文字色按背景明暗自动适配 */
-  customBackground: string;
+  /** 用户保存的自定义主题列表 */
+  customThemes: ReaderCustomThemeRecord[];
+  /** 当前选中的自定义主题 id */
+  activeCustomThemeId: string;
+  /** 阅读工具栏是否使用毛玻璃背景 */
+  toolbarBlur: boolean;
+  /** 阅读配色是否跟随系统深浅色自动切换 */
+  followSystemAppearance: boolean;
+  /** 阅读背景图本地地址（持久化时仅保存文件名），空串表示未设置 */
+  backgroundImageUri: string;
   speechRate: number;
   autoCacheEnabled: boolean;
   autoCacheCount: number;
@@ -75,6 +113,11 @@ const READER_THEMES: readonly PersistedReaderTheme[] = [
   'sepia',
   'night',
   'green',
+  'wechat',
+  'blue',
+  'purple',
+  'brown',
+  'ink',
   'custom',
 ];
 const HEX_COLOR_PATTERN = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
@@ -143,6 +186,53 @@ function parseCustomFonts(value: Record<string, unknown>): ReaderFontRecord[] {
   return [];
 }
 
+/**
+ * 解析自定义主题列表；没有记录时由旧版单背景色迁移为一条。
+ */
+function parseCustomThemes(value: Record<string, unknown>): ReaderCustomThemeRecord[] {
+  if (Array.isArray(value.customThemes)) {
+    const parsed = value.customThemes
+      .flatMap((item): ReaderCustomThemeRecord[] => {
+        const record = (item ?? {}) as Record<string, unknown>;
+
+        if (
+          typeof record.id !== 'string' ||
+          record.id.length === 0 ||
+          typeof record.name !== 'string' ||
+          record.name.length === 0 ||
+          !isHexColor(record.background)
+        ) {
+          return [];
+        }
+
+        return [
+          {
+            id: record.id,
+            name: record.name.slice(0, 20),
+            background: record.background,
+          },
+        ];
+      })
+      .slice(0, READER_CUSTOM_THEME_LIMIT);
+
+    if (parsed.length > 0) {
+      return parsed;
+    }
+  }
+
+  const legacy = isHexColor(value.customBackground)
+    ? value.customBackground
+    : READER_CUSTOM_COLORS_DEFAULT.background;
+
+  return [
+    {
+      id: READER_CUSTOM_THEMES_DEFAULT[0].id,
+      name: READER_CUSTOM_THEMES_DEFAULT[0].name,
+      background: legacy,
+    },
+  ];
+}
+
 function parseJson(raw: string | null): Record<string, unknown> | null {
   if (!raw) {
     return null;
@@ -156,6 +246,22 @@ function parseJson(raw: string | null): Record<string, unknown> | null {
   }
 }
 
+/**
+ * 解析背景图地址：持久化值为文件名，兼容旧版完整绝对路径，
+ * 按文件名在当前 backgrounds/ 目录中找回。仅接受真实存在的文件，其余视为未设置。
+ */
+function parseBackgroundImageUri(value: unknown): string {
+  if (typeof value !== 'string' || value.length === 0) {
+    return '';
+  }
+
+  const raw = value.slice(0, 1000);
+  const fileName =
+    raw.includes('/') || raw.includes('\\') ? getBackgroundFileNameFromUri(raw) : raw;
+
+  return fileName ? resolveManagedBackgroundUri(fileName) : '';
+}
+
 /** 读取阅读设置；没有记录或数据损坏时返回 null，由 store 使用默认值 */
 export async function loadReaderSettings(): Promise<PersistedReaderSettings | null> {
   try {
@@ -167,18 +273,42 @@ export async function loadReaderSettings(): Promise<PersistedReaderSettings | nu
       return null;
     }
 
+    const customThemes = parseCustomThemes(value);
+    const activeCustomThemeId =
+      typeof value.activeCustomThemeId === 'string' &&
+      customThemes.some((item) => item.id === value.activeCustomThemeId)
+        ? value.activeCustomThemeId
+        : customThemes[0].id;
+
     return {
       mode: isOneOf(READER_MODES, value.mode) ? value.mode : 'scroll',
       fontSize: Math.round(clampNumber(value.fontSize, 12, 32, 18)),
       lineHeight: clampNumber(value.lineHeight, 1.2, 2.4, 1.6),
       paragraphSpacing: clampNumber(value.paragraphSpacing, 0, 2, 0.6),
       paddingHorizontal: clampNumber(value.paddingHorizontal, 0, 60, 20),
+      firstLineIndent:
+        value.firstLineIndent === 0 || value.firstLineIndent === 2 || value.firstLineIndent === 4
+          ? value.firstLineIndent
+          : 2,
+      fullJustify: typeof value.fullJustify === 'boolean' ? value.fullJustify : true,
+      letterSpacing: Math.round(clampNumber(value.letterSpacing, -0.2, 0.4, 0) * 100) / 100,
+      chineseTypography: value.chineseTypography === true,
+      titleScale: Math.round(clampNumber(value.titleScale, 1, 1.6, 1.22) * 100) / 100,
+      titleWeight:
+        value.titleWeight === 400 ||
+        value.titleWeight === 500 ||
+        value.titleWeight === 600 ||
+        value.titleWeight === 700
+          ? value.titleWeight
+          : 600,
       fontFamily: typeof value.fontFamily === 'string' ? value.fontFamily : READER_SYSTEM_FONT_ID,
       customFonts: parseCustomFonts(value),
       theme: isOneOf(READER_THEMES, value.theme) ? value.theme : 'paper',
-      customBackground: isHexColor(value.customBackground)
-        ? value.customBackground
-        : READER_CUSTOM_COLORS_DEFAULT.background,
+      customThemes,
+      activeCustomThemeId,
+      toolbarBlur: value.toolbarBlur === true,
+      followSystemAppearance: value.followSystemAppearance === true,
+      backgroundImageUri: parseBackgroundImageUri(value.backgroundImageUri),
       speechRate: clampNumber(value.speechRate, 0.5, 2, 1),
       autoCacheEnabled: typeof value.autoCacheEnabled === 'boolean' ? value.autoCacheEnabled : true,
       autoCacheCount: Math.round(clampNumber(value.autoCacheCount, 1, 10, 5)),
@@ -208,7 +338,12 @@ export async function saveReaderSettings(settings: PersistedReaderSettings): Pro
   try {
     const db = await getDatabase();
     const repositories = createRepositories(db);
-    await repositories.settings.set(READER_SETTINGS_KEY, JSON.stringify(settings));
+    const persisted: PersistedReaderSettings = {
+      ...settings,
+      backgroundImageUri: getBackgroundFileNameFromUri(settings.backgroundImageUri) ?? '',
+    };
+
+    await repositories.settings.set(READER_SETTINGS_KEY, JSON.stringify(persisted));
   } catch {
     // 偏好保存失败不影响当前会话，下次修改会再次尝试
   }

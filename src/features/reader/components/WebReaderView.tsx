@@ -65,12 +65,13 @@ export interface ReaderSearchInfo {
 
 export type ReaderHighlightColor = 'yellow' | 'green' | 'blue';
 
-/** 交给 Web 绘制的一条划线，字符区间左闭右开 */
+/** 交给 Web 绘制的一条划线，字符区间左闭右开；text 用于校验锚点 */
 export interface ReaderHighlightMark {
   block: number;
   start: number;
   end: number;
   color: ReaderHighlightColor;
+  text: string;
 }
 
 /** 交给 Web 绘制的正文标签高亮，颜色为 css 颜色（rgba） */
@@ -110,6 +111,18 @@ interface ReaderWebStyle {
   lineHeight: number;
   paddingHorizontal: number;
   paragraphSpacing: number;
+  /** 首行缩进字符数 */
+  firstLineIndent: number;
+  /** 正文是否两端对齐 */
+  fullJustify: boolean;
+  /** 字距（em） */
+  letterSpacing: number;
+  /** 中文排版优化：标点规范化与特殊样式 */
+  chineseTypography: boolean;
+  /** 标题字号相对正文字号的倍率 */
+  titleScale: number;
+  /** 标题字重 */
+  titleWeight: number;
   /** 朗读高亮的文字颜色 */
   ttsText: string;
   mode: WebPageTurnMode;
@@ -161,9 +174,17 @@ interface WebReaderViewProps {
   lineHeight: number;
   paddingHorizontal: number;
   paragraphSpacing: number;
+  firstLineIndent: number;
+  fullJustify: boolean;
+  letterSpacing: number;
+  chineseTypography: boolean;
+  titleScale: number;
+  titleWeight: number;
   fontFamily: string;
   /** 导入字体的 data URL；null 表示没有导入 */
   customFontData?: string | null;
+  /** 阅读背景图 data URL；null 表示没有背景图 */
+  backgroundImageData?: string | null;
   palette: ReaderPalette;
   mode: WebPageTurnMode;
   /** 朗读高亮只染文字，颜色按当前配色亮度选择 */
@@ -202,8 +223,15 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
     lineHeight,
     paddingHorizontal,
     paragraphSpacing,
+    firstLineIndent,
+    fullJustify,
+    letterSpacing,
+    chineseTypography = false,
+    titleScale,
+    titleWeight,
     fontFamily,
     customFontData = null,
+    backgroundImageData = null,
     palette,
     mode,
     ttsColor = '#B45309',
@@ -241,6 +269,12 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
       lineHeight: Math.ceil(fontSize * lineHeight),
       paddingHorizontal,
       paragraphSpacing,
+      firstLineIndent,
+      fullJustify,
+      letterSpacing,
+      chineseTypography,
+      titleScale,
+      titleWeight,
       ttsText: ttsColor,
       mode,
     }),
@@ -254,6 +288,12 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
       palette.shadow,
       palette.text,
       paragraphSpacing,
+      firstLineIndent,
+      fullJustify,
+      letterSpacing,
+      chineseTypography,
+      titleScale,
+      titleWeight,
       ttsColor,
       mode,
     ],
@@ -314,6 +354,27 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
 
     sendCustomFont();
   }, [customFontData, sendCustomFont]);
+
+  // 背景图只在变化或 WebView 重启时下发，避免把大段 base64 反复送进 Web
+  const backgroundImageRef = useRef<string | null>(backgroundImageData);
+
+  const sendBackgroundImage = useCallback(() => {
+    if (!readyRef.current) {
+      return;
+    }
+
+    inject(
+      `window.__reader.setBackgroundImage(${toScriptArgument(backgroundImageRef.current)}); true;`,
+    );
+  }, [inject]);
+
+  useEffect(() => {
+    backgroundImageRef.current = backgroundImageData;
+  }, [backgroundImageData]);
+
+  useEffect(() => {
+    sendBackgroundImage();
+  }, [backgroundImageData, sendBackgroundImage]);
 
   // 划线在 Web 端随正文重建而清空，这里保留一份最近下发的数据用于重发
   const highlightsRef = useRef<ReaderHighlightMark[]>([]);
@@ -451,6 +512,7 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
           start: item.start,
           end: item.end,
           color: item.color,
+          text: item.text,
         }));
         sendHighlights();
       },
@@ -561,6 +623,7 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
       if (type === 'boot') {
         readyRef.current = true;
         sendCustomFont();
+        sendBackgroundImage();
         sendContent();
         return;
       }
@@ -684,6 +747,7 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
       onSelectionChange,
       onAutoScrollStop,
       onToggleChrome,
+      sendBackgroundImage,
       sendContent,
       sendCustomFont,
       sendHighlights,

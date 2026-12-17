@@ -8,8 +8,9 @@
  */
 
 import { base64Decode } from '@/engine/legado-js/encoding';
-import type { EpubContentKind } from '@/features/local-books/epub/content';
+import { parseEpubChapterContent, type EpubContentKind } from '@/features/local-books/epub/content';
 import { parseStoredEpubContent } from '@/features/local-books/epub/storage';
+import { normalizeChinesePunctuation } from './chineseTypography';
 import { splitTagMarks, type TagMark } from './tagMarks';
 
 export interface ChapterBubble {
@@ -25,8 +26,8 @@ export interface ChapterBubble {
   label: string;
 }
 
-/** 正文块类型；纯文本章节只有 text */
-export type ChapterBlockKind = EpubContentKind;
+/** 正文块类型；纯文本章节只有 text，[newpage] 解析为 pagebreak */
+export type ChapterBlockKind = EpubContentKind | 'pagebreak';
 
 export interface ChapterBlock {
   text: string;
@@ -51,6 +52,11 @@ export interface FormattedChapterText {
   title: string;
   body: string;
   blocks: ChapterBlock[];
+}
+
+export interface FormatChapterOptions {
+  /** 中文排版优化：标点规范化、[newpage] 分页与 <usehtml> HTML 片段 */
+  chineseTypography?: boolean;
 }
 
 export const PARAGRAPH_INDENT = '　　';
@@ -179,34 +185,82 @@ function collectBlockMarks(
   return result;
 }
 
-export function formatChapterContent(title: string, rawContent: string): FormattedChapterText {
+const USE_HTML_SEGMENT = /<usehtml>([\s\S]*?)<\/usehtml>/gi;
+const USE_HTML_SEGMENT_SPLIT = /(<usehtml>[\s\S]*?<\/usehtml>)/gi;
+
+function normalizeChineseLines(raw: string): string {
+  return raw
+    .split(USE_HTML_SEGMENT_SPLIT)
+    .map((part, index) =>
+      index % 2 === 1
+        ? part
+        : part
+            .split('\n')
+            .map((line) =>
+              line.trim() === '[newpage]' ? line : normalizeChinesePunctuation(line),
+            )
+            .join('\n'),
+    )
+    .join('');
+}
+
+/** 解析 <usehtml> 片段：按标题、段落、引用、列表与表格结构生成阅读块 */
+function parseUseHtmlBlocks(html: string): ChapterBlock[] {
+  const parsed = parseEpubChapterContent(html, { chapterPath: '' });
+
+  return parsed.blocks.map((block) => ({
+    text:
+      block.kind === 'text'
+        ? `${PARAGRAPH_INDENT}${normalizeChinesePunctuation(block.text)}`
+        : normalizeChinesePunctuation(block.text),
+    bubbles: [],
+    kind: block.kind,
+    headingLevel: block.level,
+    imageSrc: block.imageSrc,
+    imageAlt: block.imageAlt,
+    tableHeader: block.tableHeader,
+    tableRows: block.tableRows,
+    listItems: block.listItems,
+    listOrdered: block.listOrdered,
+  }));
+}
+
+export function formatChapterContent(
+  title: string,
+  rawContent: string,
+  options: FormatChapterOptions = {},
+): FormattedChapterText {
+  const chineseTypography = options.chineseTypography === true;
+  const normalize = (text: string) => (chineseTypography ? normalizeChinesePunctuation(text) : text);
+
   // EPUB 章节以结构化块存储，直接还原为渲染块
   const stored = parseStoredEpubContent(rawContent);
 
   if (stored) {
     return {
       title,
-      body: stored.plainText,
+      body: normalize(stored.plainText),
       blocks: stored.blocks.map((block) => ({
-        text: block.text,
+        text: normalize(block.text),
         bubbles: [],
         kind: block.kind,
         headingLevel: block.level,
         imageSrc: block.imageSrc,
         imageAlt: block.imageAlt,
-        tableHeader: block.tableHeader,
-        tableRows: block.tableRows,
-        listItems: block.listItems,
+        tableHeader: block.tableHeader?.map((cell) => normalize(cell)),
+        tableRows: block.tableRows?.map((row) => row.map((cell) => normalize(cell))),
+        listItems: block.listItems?.map((item) => normalize(item)),
         listOrdered: block.listOrdered,
       })),
     };
   }
 
-  const normalized = rawContent.replace(/\r\n?/g, '\n').trim();
+  const rawNormalized = rawContent.replace(/\r\n?/g, '\n').trim();
+  const normalized = chineseTypography ? normalizeChineseLines(rawNormalized) : rawNormalized;
   const parsed = splitTagMarks(normalized);
   const lines = parsed.text.split('\n');
   const firstLine = lines[0]?.trim() ?? '';
-  const dropFirstLine = firstLine === title.trim();
+  const dropFirstLine = firstLine === normalize(title.trim());
   const content = dropFirstLine ? lines.slice(1).join('\n') : parsed.text;
   // 去掉与标题重复的首行后，标签区间整体前移
   const shift = dropFirstLine ? (lines[0]?.length ?? 0) + 1 : 0;
@@ -214,38 +268,66 @@ export function formatChapterContent(title: string, rawContent: string): Formatt
     .map((mark) => ({ start: mark.start - shift, end: mark.end - shift, tag: mark.tag }))
     .filter((mark) => mark.end > 0 && mark.start < content.length);
 
-  const plain = content.replace(BUBBLE_MARKER, '');
-  const body = plain
-    .split(/\n+/)
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0)
-    .map((line) => `${PARAGRAPH_INDENT}${line}`)
-    .join('\n');
-
   const blocks: ChapterBlock[] = [];
-  let lineStart = 0;
 
-  for (const line of content.split('\n')) {
-    const lineOffset = lineStart;
-    lineStart += line.length + 1;
+  const pushPlainBlocks = (text: string, baseOffset: number): void => {
+    let lineStart = 0;
 
-    const trimmed = line.trim();
+    for (const line of text.split('\n')) {
+      const lineOffset = baseOffset + lineStart;
+      lineStart += line.length + 1;
 
-    if (trimmed.length === 0) {
-      continue;
+      const trimmed = line.trim();
+
+      if (trimmed.length === 0) {
+        continue;
+      }
+
+      if (chineseTypography && trimmed === '[newpage]') {
+        blocks.push({ text: '', bubbles: [], kind: 'pagebreak' });
+        continue;
+      }
+
+      const leading = line.length - line.trimStart().length;
+      const block = splitBubbles(trimmed);
+
+      if (block.text.length === 0 && block.bubbles.length === 0) {
+        continue;
+      }
+
+      const tagMarks = collectBlockMarks(contentMarks, lineOffset + leading, trimmed, block.text);
+
+      blocks.push(tagMarks.length > 0 ? { ...block, tagMarks } : block);
+    }
+  };
+
+  if (chineseTypography) {
+    let cursor = 0;
+
+    for (const match of content.matchAll(USE_HTML_SEGMENT)) {
+      const start = match.index ?? 0;
+      const end = start + match[0].length;
+
+      if (start > cursor) {
+        pushPlainBlocks(content.slice(cursor, start), cursor);
+      }
+
+      blocks.push(...parseUseHtmlBlocks(match[1] ?? ''));
+      cursor = end;
     }
 
-    const leading = line.length - line.trimStart().length;
-    const block = splitBubbles(trimmed);
-
-    if (block.text.length === 0 && block.bubbles.length === 0) {
-      continue;
+    if (cursor < content.length) {
+      pushPlainBlocks(content.slice(cursor), cursor);
     }
-
-    const tagMarks = collectBlockMarks(contentMarks, lineOffset + leading, trimmed, block.text);
-
-    blocks.push(tagMarks.length > 0 ? { ...block, tagMarks } : block);
+  } else {
+    pushPlainBlocks(content, 0);
   }
+
+  const body = blocks
+    .filter((block) => (block.kind ?? 'text') === 'text')
+    .map((block) => block.text)
+    .filter((text) => text.trim().length > 0)
+    .join('\n');
 
   return { title, body, blocks };
 }

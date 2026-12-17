@@ -13,7 +13,10 @@ import {
 } from '@/theme/readerFonts';
 import {
   READER_CUSTOM_COLORS_DEFAULT,
+  READER_CUSTOM_THEMES_DEFAULT,
+  READER_CUSTOM_THEME_LIMIT,
   type ReaderCustomColors,
+  type ReaderCustomThemeRecord,
   type ReaderThemeKey,
 } from '@/theme/readerTheme';
 
@@ -39,6 +42,26 @@ export const READER_MODE_ORDER: readonly ReaderMode[] = ['scroll', 'slide', 'sim
 
 export const FONT_SIZE_RANGE = { min: 12, max: 32 } as const;
 export const LINE_HEIGHT_RANGE = { min: 1.2, max: 2.4 } as const;
+/** 段落间距倍率范围（相对字号） */
+export const PARAGRAPH_SPACING_RANGE = { min: 0, max: 2, step: 0.1 } as const;
+/** 左右页边距范围（像素） */
+export const PADDING_HORIZONTAL_RANGE = { min: 0, max: 60, step: 2 } as const;
+/** 首行缩进可选字符数 */
+export const FIRST_LINE_INDENT_OPTIONS = [0, 2, 4] as const;
+export type FirstLineIndent = (typeof FIRST_LINE_INDENT_OPTIONS)[number];
+/** 字距范围（em） */
+export const LETTER_SPACING_RANGE = { min: -0.2, max: 0.4, step: 0.05 } as const;
+/** 标题字号相对正文字号的倍率范围 */
+export const TITLE_SCALE_RANGE = { min: 1, max: 1.6, step: 0.04 } as const;
+/** 标题字重可选档位 */
+export const TITLE_WEIGHT_OPTIONS = [400, 500, 600, 700] as const;
+export type TitleWeight = (typeof TITLE_WEIGHT_OPTIONS)[number];
+export const TITLE_WEIGHT_LABELS: Record<TitleWeight, string> = {
+  400: '常规',
+  500: '中等',
+  600: '半粗',
+  700: '粗体',
+};
 /** 朗读语速滑块范围 */
 export const SPEECH_RATE_RANGE = { min: 0.5, max: 2, step: 0.05 } as const;
 
@@ -98,13 +121,33 @@ export interface ReaderSettingsState {
   lineHeight: number;
   paragraphSpacing: number;
   paddingHorizontal: number;
+  /** 首行缩进字符数 */
+  firstLineIndent: FirstLineIndent;
+  /** 正文是否两端对齐，关闭则左对齐 */
+  fullJustify: boolean;
+  /** 字距（em） */
+  letterSpacing: number;
+  /** 中文排版优化：标点规范化、分页与内嵌 HTML 特殊样式 */
+  chineseTypography: boolean;
+  /** 标题字号相对正文字号的倍率 */
+  titleScale: number;
+  /** 标题字重 */
+  titleWeight: TitleWeight;
   /** 当前字体：'system' 或导入字体的 id */
   fontFamily: string;
   /** 用户导入的字体列表 */
   customFonts: ReaderFontRecord[];
   theme: ReaderThemeKey;
-  /** 自定义主题的正文背景色，文字色按背景明暗自动适配 */
-  customBackground: string;
+  /** 用户保存的自定义主题列表 */
+  customThemes: ReaderCustomThemeRecord[];
+  /** 当前选中的自定义主题 id */
+  activeCustomThemeId: string;
+  /** 阅读工具栏是否使用毛玻璃背景 */
+  toolbarBlur: boolean;
+  /** 阅读配色是否跟随系统深浅色自动切换 */
+  followSystemAppearance: boolean;
+  /** 阅读背景图本地地址，空串表示未设置 */
+  backgroundImageUri: string;
   speechRate: number;
   /** 朗读引擎：系统语音或用户配置的 HTTP 接口 */
   speechEngine: SpeechEngine;
@@ -134,14 +177,34 @@ export interface ReaderSettingsState {
   setLineHeight: (value: number) => void;
   increaseLineHeight: () => void;
   decreaseLineHeight: () => void;
+  setParagraphSpacing: (value: number) => void;
+  increaseParagraphSpacing: () => void;
+  decreaseParagraphSpacing: () => void;
+  setPaddingHorizontal: (value: number) => void;
+  increasePaddingHorizontal: () => void;
+  decreasePaddingHorizontal: () => void;
+  setFirstLineIndent: (indent: FirstLineIndent) => void;
+  setFullJustify: (enabled: boolean) => void;
+  setLetterSpacing: (value: number) => void;
+  setChineseTypography: (enabled: boolean) => void;
+  setTitleScale: (value: number) => void;
+  setTitleWeight: (weight: TitleWeight) => void;
   setFontFamily: (fontFamily: string) => void;
   /** 追加导入字体并立即选中 */
   addCustomFont: (font: ReaderFontRecord) => void;
   /** 移除导入字体；若正在使用则回到系统字体 */
   removeCustomFont: (id: string) => void;
   setTheme: (theme: ReaderThemeKey) => void;
-  /** 只更新背景色，正文颜色由配色派生 */
+  /** 只更新当前自定义主题的背景色，正文颜色由配色派生 */
   setCustomColors: (colors: Partial<ReaderCustomColors>) => void;
+  /** 切换自定义主题并切换到 custom 主题 */
+  setActiveCustomTheme: (id: string) => void;
+  addCustomTheme: () => void;
+  removeCustomTheme: (id: string) => void;
+  renameCustomTheme: (id: string, name: string) => void;
+  setToolbarBlur: (enabled: boolean) => void;
+  setFollowSystemAppearance: (enabled: boolean) => void;
+  setBackgroundImageUri: (uri: string) => void;
   setSpeechRate: (rate: number) => void;
   setSpeechEngine: (engine: SpeechEngine) => void;
   setSpeechVoiceId: (voiceId: string) => void;
@@ -164,10 +227,20 @@ const defaultSettings = {
   lineHeight: 1.6,
   paragraphSpacing: 0.6,
   paddingHorizontal: 20,
+  firstLineIndent: 2 as FirstLineIndent,
+  fullJustify: true,
+  letterSpacing: 0,
+  chineseTypography: false,
+  titleScale: 1.22,
+  titleWeight: 600 as TitleWeight,
   fontFamily: READER_SYSTEM_FONT_ID,
   customFonts: [] as ReaderFontRecord[],
   theme: 'paper' as ReaderThemeKey,
-  customBackground: READER_CUSTOM_COLORS_DEFAULT.background,
+  customThemes: [...READER_CUSTOM_THEMES_DEFAULT],
+  activeCustomThemeId: READER_CUSTOM_THEMES_DEFAULT[0].id,
+  toolbarBlur: false,
+  followSystemAppearance: false,
+  backgroundImageUri: '',
   speechRate: 1,
   speechEngine: 'system' as SpeechEngine,
   speechVoiceId: '',
@@ -224,6 +297,86 @@ export const useReaderSettingsStore = create<ReaderSettingsState>((set) => ({
       ),
     })),
 
+  setParagraphSpacing: (paragraphSpacing) =>
+    set({
+      paragraphSpacing: clamp(
+        roundOneDecimal(paragraphSpacing),
+        PARAGRAPH_SPACING_RANGE.min,
+        PARAGRAPH_SPACING_RANGE.max,
+      ),
+    }),
+
+  increaseParagraphSpacing: () =>
+    set((state) => ({
+      paragraphSpacing: clamp(
+        roundOneDecimal(state.paragraphSpacing + PARAGRAPH_SPACING_RANGE.step),
+        PARAGRAPH_SPACING_RANGE.min,
+        PARAGRAPH_SPACING_RANGE.max,
+      ),
+    })),
+
+  decreaseParagraphSpacing: () =>
+    set((state) => ({
+      paragraphSpacing: clamp(
+        roundOneDecimal(state.paragraphSpacing - PARAGRAPH_SPACING_RANGE.step),
+        PARAGRAPH_SPACING_RANGE.min,
+        PARAGRAPH_SPACING_RANGE.max,
+      ),
+    })),
+
+  setPaddingHorizontal: (paddingHorizontal) =>
+    set({
+      paddingHorizontal: clamp(
+        Math.round(paddingHorizontal),
+        PADDING_HORIZONTAL_RANGE.min,
+        PADDING_HORIZONTAL_RANGE.max,
+      ),
+    }),
+
+  increasePaddingHorizontal: () =>
+    set((state) => ({
+      paddingHorizontal: clamp(
+        state.paddingHorizontal + PADDING_HORIZONTAL_RANGE.step,
+        PADDING_HORIZONTAL_RANGE.min,
+        PADDING_HORIZONTAL_RANGE.max,
+      ),
+    })),
+
+  decreasePaddingHorizontal: () =>
+    set((state) => ({
+      paddingHorizontal: clamp(
+        state.paddingHorizontal - PADDING_HORIZONTAL_RANGE.step,
+        PADDING_HORIZONTAL_RANGE.min,
+        PADDING_HORIZONTAL_RANGE.max,
+      ),
+    })),
+
+  setFirstLineIndent: (firstLineIndent) => set({ firstLineIndent }),
+
+  setFullJustify: (fullJustify) => set({ fullJustify }),
+
+  setLetterSpacing: (letterSpacing) =>
+    set({
+      letterSpacing: clamp(
+        roundTwoDecimals(letterSpacing),
+        LETTER_SPACING_RANGE.min,
+        LETTER_SPACING_RANGE.max,
+      ),
+    }),
+
+  setChineseTypography: (chineseTypography) => set({ chineseTypography }),
+
+  setTitleScale: (titleScale) =>
+    set({
+      titleScale: clamp(
+        roundTwoDecimals(titleScale),
+        TITLE_SCALE_RANGE.min,
+        TITLE_SCALE_RANGE.max,
+      ),
+    }),
+
+  setTitleWeight: (titleWeight) => set({ titleWeight }),
+
   setFontFamily: (fontFamily) => set({ fontFamily }),
 
   addCustomFont: (font) =>
@@ -243,9 +396,93 @@ export const useReaderSettingsStore = create<ReaderSettingsState>((set) => ({
   setTheme: (theme) => set({ theme }),
 
   setCustomColors: (colors) =>
-    set((state) => ({
-      customBackground: colors.background ?? state.customBackground,
-    })),
+    set((state) => {
+      if (!colors.background) {
+        return {};
+      }
+
+      return {
+        customThemes: state.customThemes.map((item) =>
+          item.id === state.activeCustomThemeId
+            ? { ...item, background: colors.background ?? item.background }
+            : item,
+        ),
+      };
+    }),
+
+  setActiveCustomTheme: (activeCustomThemeId) => set({ activeCustomThemeId, theme: 'custom' }),
+
+  addCustomTheme: () =>
+    set((state) => {
+      if (state.customThemes.length >= READER_CUSTOM_THEME_LIMIT) {
+        return {};
+      }
+
+      const active = state.customThemes.find((item) => item.id === state.activeCustomThemeId);
+      const id = `custom-${Date.now()}`;
+      let index = state.customThemes.length + 1;
+      let name = `自定义 ${index}`;
+
+      while (state.customThemes.some((item) => item.name === name)) {
+        index += 1;
+        name = `自定义 ${index}`;
+      }
+
+      return {
+        customThemes: [
+          ...state.customThemes,
+          {
+            id,
+            name,
+            background: active?.background ?? READER_CUSTOM_COLORS_DEFAULT.background,
+          },
+        ],
+        activeCustomThemeId: id,
+        theme: 'custom' as ReaderThemeKey,
+      };
+    }),
+
+  removeCustomTheme: (id) =>
+    set((state) => {
+      if (state.customThemes.length <= 1) {
+        return {};
+      }
+
+      const customThemes = state.customThemes.filter((item) => item.id !== id);
+
+      if (customThemes.length === state.customThemes.length) {
+        return {};
+      }
+
+      return {
+        customThemes,
+        activeCustomThemeId:
+          state.activeCustomThemeId === id
+            ? (customThemes[0]?.id ?? state.activeCustomThemeId)
+            : state.activeCustomThemeId,
+      };
+    }),
+
+  renameCustomTheme: (id, name) =>
+    set((state) => {
+      const trimmed = name.trim().slice(0, 20);
+
+      if (!trimmed) {
+        return {};
+      }
+
+      return {
+        customThemes: state.customThemes.map((item) =>
+          item.id === id ? { ...item, name: trimmed } : item,
+        ),
+      };
+    }),
+
+  setToolbarBlur: (toolbarBlur) => set({ toolbarBlur }),
+
+  setFollowSystemAppearance: (followSystemAppearance) => set({ followSystemAppearance }),
+
+  setBackgroundImageUri: (backgroundImageUri) => set({ backgroundImageUri }),
 
   setSpeechRate: (speechRate) =>
     set({
@@ -318,9 +555,19 @@ useReaderSettingsStore.subscribe((state, previous) => {
     state.lineHeight === previous.lineHeight &&
     state.paragraphSpacing === previous.paragraphSpacing &&
     state.paddingHorizontal === previous.paddingHorizontal &&
+    state.firstLineIndent === previous.firstLineIndent &&
+    state.fullJustify === previous.fullJustify &&
+    state.letterSpacing === previous.letterSpacing &&
+    state.chineseTypography === previous.chineseTypography &&
+    state.titleScale === previous.titleScale &&
+    state.titleWeight === previous.titleWeight &&
     state.fontFamily === previous.fontFamily &&
     state.theme === previous.theme &&
-    state.customBackground === previous.customBackground &&
+    state.customThemes === previous.customThemes &&
+    state.activeCustomThemeId === previous.activeCustomThemeId &&
+    state.toolbarBlur === previous.toolbarBlur &&
+    state.followSystemAppearance === previous.followSystemAppearance &&
+    state.backgroundImageUri === previous.backgroundImageUri &&
     state.customFonts === previous.customFonts &&
     state.speechRate === previous.speechRate &&
     state.speechEngine === previous.speechEngine &&
@@ -345,9 +592,19 @@ useReaderSettingsStore.subscribe((state, previous) => {
     lineHeight: state.lineHeight,
     paragraphSpacing: state.paragraphSpacing,
     paddingHorizontal: state.paddingHorizontal,
+    firstLineIndent: state.firstLineIndent,
+    fullJustify: state.fullJustify,
+    letterSpacing: state.letterSpacing,
+    chineseTypography: state.chineseTypography,
+    titleScale: state.titleScale,
+    titleWeight: state.titleWeight,
     fontFamily: state.fontFamily,
     theme: state.theme,
-    customBackground: state.customBackground,
+    customThemes: state.customThemes,
+    activeCustomThemeId: state.activeCustomThemeId,
+    toolbarBlur: state.toolbarBlur,
+    followSystemAppearance: state.followSystemAppearance,
+    backgroundImageUri: state.backgroundImageUri,
     customFonts: state.customFonts,
     speechRate: state.speechRate,
     speechEngine: state.speechEngine,
