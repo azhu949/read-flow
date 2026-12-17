@@ -10,9 +10,11 @@ import { EmptyState } from '@/components/ui/EmptyState';
 import { IconButton } from '@/components/ui/IconButton';
 import { Screen } from '@/components/ui/Screen';
 import type { BookWithProgress } from '@/domain';
-import { deleteBook, loadBookshelf } from '@/services/bookshelf';
+import { deleteBook } from '@/services/bookshelf';
+import { loadLocalBookList, type LocalBookListItem } from '@/services/localBooks';
 import { useAppTheme } from '@/theme';
 import { getErrorMessage } from '@/utils/errors';
+import { formatFileSize } from '@/utils/format';
 
 /**
  * 本地书籍管理。
@@ -40,13 +42,13 @@ function formatProgress(book: BookWithProgress): string {
 export default function LocalBooksScreen() {
   const theme = useAppTheme();
   const router = useRouter();
-  const [books, setBooks] = useState<BookWithProgress[] | null>(null);
+  const [books, setBooks] = useState<LocalBookListItem[] | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const loadBooks = useCallback(async () => {
     try {
-      const data = await loadBookshelf();
-      setBooks(data.books.filter((book) => book.format === 'txt' || book.format === 'epub'));
+      const data = await loadLocalBookList();
+      setBooks(data);
       setError(null);
     } catch (unknownError) {
       setBooks([]);
@@ -61,7 +63,8 @@ export default function LocalBooksScreen() {
     }, [loadBooks]),
   );
 
-  const handleRemove = (book: BookWithProgress) => {
+  const handleRemove = (item: LocalBookListItem) => {
+    const book = item.book;
     Alert.alert('删除本地书籍', `将删除「${book.title}」的目录、正文缓存与导入文件。`, [
       { text: '取消', style: 'cancel' },
       {
@@ -108,12 +111,22 @@ export default function LocalBooksScreen() {
         />
       ) : (
         <Card padded={false} style={{ marginTop: theme.spacing.lg }}>
-          {books.map((book, index) => {
+          {books.map((item, index) => {
+            const book = item.book;
             const subtitle = [
               book.format === 'epub' ? 'EPUB' : 'TXT',
               `${book.totalChapters} 章`,
               formatWordCount(book.wordCount),
             ].join(' · ');
+            const fileLine =
+              item.fileName || item.fileSize !== null
+                ? [
+                    item.fileName ?? '原始文件名未知',
+                    item.fileSize !== null ? formatFileSize(item.fileSize) : '',
+                  ]
+                    .filter((value) => value.length > 0)
+                    .join(' · ')
+                : null;
 
             return (
               <Pressable
@@ -155,13 +168,18 @@ export default function LocalBooksScreen() {
                   <AppText variant="caption1" color="tertiaryLabel" numberOfLines={1}>
                     {subtitle}
                   </AppText>
+                  {fileLine ? (
+                    <AppText variant="caption1" color="tertiaryLabel" numberOfLines={1}>
+                      {fileLine}
+                    </AppText>
+                  ) : null}
                   <AppText variant="caption1" color="secondaryLabel">
                     {formatProgress(book)}
                   </AppText>
                 </View>
 
                 <Pressable
-                  onPress={() => handleRemove(book)}
+                  onPress={() => handleRemove(item)}
                   hitSlop={10}
                   accessibilityRole="button"
                   accessibilityLabel={`删除 ${book.title}`}

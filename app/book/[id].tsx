@@ -1,19 +1,33 @@
+import * as DocumentPicker from 'expo-document-picker';
 import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 import * as Sharing from 'expo-sharing';
 import {
   BookOpen,
   ChevronLeft,
+  ChevronRight,
   CircleDot,
   Download,
   FileText,
   Heart,
+  Layers,
   Pencil,
   RefreshCw,
   Share,
   Trash2,
+  Upload,
+  X,
 } from 'lucide-react-native';
-import { useCallback, useRef, useState } from 'react';
-import { ActivityIndicator, Alert, StyleSheet, View } from 'react-native';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ActivityIndicator,
+  Alert,
+  FlatList,
+  Modal,
+  Pressable,
+  StyleSheet,
+  View,
+} from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { ActionSheet, type ActionSheetOption } from '@/components/ui/ActionSheet';
 import { AppText } from '@/components/ui/AppText';
@@ -24,21 +38,31 @@ import { IconButton } from '@/components/ui/IconButton';
 import { ListRow } from '@/components/ui/ListRow';
 import { ProgressBar } from '@/components/ui/ProgressBar';
 import { Screen } from '@/components/ui/Screen';
+import { SearchInput } from '@/components/ui/SearchInput';
+import { SegmentedControl, type SegmentOption } from '@/components/ui/SegmentedControl';
 import type { Book, BookStatus, ReadingProgress } from '@/domain';
 import { BookInfoEditModal } from '@/features/book/components/BookInfoEditModal';
 import { BookCover } from '@/features/bookshelf/components/BookCover';
 import { coverToneIndex } from '@/features/bookshelf/utils/coverTone';
 import { deleteBook, loadBookOverview, setBookFavorite, setBookStatus } from '@/services/bookshelf';
+import { loadLocalBookDetails, type LocalBookDetails } from '@/services/localBooks';
+import { replaceLocalBookFile } from '@/services/localBookReplace';
+import {
+  isBookOffline,
+  loadOnlineBookOfflineStats,
+  type OnlineBookOfflineStats,
+} from '@/services/offlineBooks';
 import { refreshOnlineBook } from '@/services/onlineBook';
 import { exportBookFile } from '@/services/bookExport';
 import { convertRssSourceToBook } from '@/services/rssToBook';
 import { findRssSourceByUrl } from '@/services/rssSources';
 import { rebuildTxtChapters } from '@/services/txtImport';
 import { useAppStore } from '@/stores/appStore';
+import { useOfflineBooksStore } from '@/stores/offlineBooksStore';
 import { useTxtTocRulesStore } from '@/stores/txtTocRulesStore';
 import { useAppTheme } from '@/theme';
 import { getErrorMessage } from '@/utils/errors';
-import { formatCount, formatPercent, formatRelativeTime } from '@/utils/format';
+import { formatCount, formatFileSize, formatPercent, formatRelativeTime } from '@/utils/format';
 
 const STATUS_LABELS: Record<BookStatus, string> = {
   unread: '未读',
@@ -67,6 +91,38 @@ interface BookOverviewState {
   progress: ReadingProgress | null;
 }
 
+interface LocalDetailsState {
+  bookId: string;
+  data: LocalBookDetails | null;
+}
+
+interface OfflineInfoState {
+  bookId: string;
+  stats: OnlineBookOfflineStats | null;
+}
+
+type CatalogSortOrder = 'asc' | 'desc';
+
+const LOCAL_CATALOG_PREVIEW_COUNT = 8;
+
+const CATALOG_SORT_OPTIONS: readonly SegmentOption<CatalogSortOrder>[] = [
+  { value: 'asc', label: '正序' },
+  { value: 'desc', label: '倒序' },
+];
+
+function LocalInfoRow({ label, value }: { label: string; value: string }) {
+  return (
+    <View style={styles.infoRow}>
+      <AppText variant="footnote" color="secondaryLabel">
+        {label}
+      </AppText>
+      <AppText variant="footnote" numberOfLines={2} style={styles.infoValue}>
+        {value}
+      </AppText>
+    </View>
+  );
+}
+
 /**
  * 书籍详情页。
  *
@@ -76,12 +132,21 @@ interface BookOverviewState {
 export default function BookDetailScreen() {
   const theme = useAppTheme();
   const router = useRouter();
+  const insets = useSafeAreaInsets();
   const params = useLocalSearchParams<{ id?: string }>();
   const bookId = typeof params.id === 'string' ? params.id : '';
   const missingParams = bookId.length === 0;
   const bootstrapStatus = useAppStore((state) => state.bootstrapStatus);
+  const offlineTask = useOfflineBooksStore((state) =>
+    bookId ? (state.tasks[bookId] ?? null) : null,
+  );
+  const offlineRevision = useOfflineBooksStore((state) => state.revision);
+  const startOffline = useOfflineBooksStore((state) => state.startOffline);
+  const cancelOfflineBook = useOfflineBooksStore((state) => state.cancelBook);
 
   const [overview, setOverview] = useState<BookOverviewState | null>(null);
+  const [localDetails, setLocalDetails] = useState<LocalDetailsState | null>(null);
+  const [offlineInfo, setOfflineInfo] = useState<OfflineInfoState | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [favoriteBusy, setFavoriteBusy] = useState(false);
   const [statusBusy, setStatusBusy] = useState(false);
@@ -89,16 +154,69 @@ export default function BookDetailScreen() {
   const [editOpen, setEditOpen] = useState(false);
   const [updateBusy, setUpdateBusy] = useState(false);
   const [rebuildBusy, setRebuildBusy] = useState(false);
+  const [replaceBusy, setReplaceBusy] = useState(false);
   const [exportBusy, setExportBusy] = useState(false);
   const [deleteBusy, setDeleteBusy] = useState(false);
+  const [catalogOpen, setCatalogOpen] = useState(false);
+  const [catalogKeyword, setCatalogKeyword] = useState('');
+  const [catalogSort, setCatalogSort] = useState<CatalogSortOrder>('asc');
   /** 删除成功后不再重新读取已不存在的书籍 */
   const removedRef = useRef(false);
+
+  const loadLocalInfo = useCallback(
+    async (targetBook: Book, isActive: () => boolean = () => true): Promise<void> => {
+      if (targetBook.format !== 'txt' && targetBook.format !== 'epub') {
+        if (isActive()) {
+          setLocalDetails({ bookId: targetBook.id, data: null });
+        }
+        return;
+      }
+
+      try {
+        const details = await loadLocalBookDetails(targetBook);
+
+        if (isActive()) {
+          setLocalDetails({ bookId: targetBook.id, data: details });
+        }
+      } catch {
+        if (isActive()) {
+          setLocalDetails({ bookId: targetBook.id, data: null });
+        }
+      }
+    },
+    [],
+  );
+
+  const loadOfflineInfo = useCallback(
+    async (targetBook: Book, isActive: () => boolean = () => true): Promise<void> => {
+      if (targetBook.format !== 'online' || !targetBook.sourceId) {
+        if (isActive()) {
+          setOfflineInfo({ bookId: targetBook.id, stats: null });
+        }
+        return;
+      }
+
+      try {
+        const stats = await loadOnlineBookOfflineStats(targetBook.id);
+
+        if (isActive()) {
+          setOfflineInfo({ bookId: targetBook.id, stats });
+        }
+      } catch {
+        if (isActive()) {
+          setOfflineInfo({ bookId: targetBook.id, stats: null });
+        }
+      }
+    },
+    [],
+  );
 
   const reload = useCallback(async () => {
     const data = await loadBookOverview(bookId);
     setOverview({ bookId, book: data.book, progress: data.progress });
     setError(null);
-  }, [bookId]);
+    await Promise.all([loadLocalInfo(data.book), loadOfflineInfo(data.book)]);
+  }, [bookId, loadLocalInfo, loadOfflineInfo]);
 
   useFocusEffect(
     useCallback(() => {
@@ -111,9 +229,13 @@ export default function BookDetailScreen() {
 
       loadBookOverview(bookId)
         .then((data) => {
-          if (active) {
-            setOverview({ bookId, book: data.book, progress: data.progress });
+          if (!active) {
+            return;
           }
+
+          setOverview({ bookId, book: data.book, progress: data.progress });
+          void loadLocalInfo(data.book, () => active);
+          void loadOfflineInfo(data.book, () => active);
         })
         .catch((loadError) => {
           if (active) {
@@ -124,12 +246,51 @@ export default function BookDetailScreen() {
       return () => {
         active = false;
       };
-    }, [bookId, bootstrapStatus, missingParams]),
+    }, [bookId, bootstrapStatus, loadLocalInfo, loadOfflineInfo, missingParams]),
   );
 
   const data = overview?.bookId === bookId ? overview : null;
   const book = data?.book ?? null;
   const progress = data?.progress ?? null;
+  const isLocalBook = book !== null && (book.format === 'txt' || book.format === 'epub');
+  const localDetailsLoaded = localDetails?.bookId === bookId;
+  const localData = localDetailsLoaded ? localDetails.data : null;
+  const localFile = localData?.file ?? null;
+  const localChapters = localData?.chapters ?? [];
+  const offlineBookReady = book !== null && book.format === 'online' && Boolean(book.sourceId);
+
+  useEffect(() => {
+    if (
+      !offlineBookReady ||
+      !book ||
+      missingParams ||
+      bootstrapStatus !== 'ready' ||
+      removedRef.current
+    ) {
+      return;
+    }
+
+    let active = true;
+    void loadOfflineInfo(book, () => active);
+
+    return () => {
+      active = false;
+    };
+  }, [offlineRevision, offlineBookReady, book, missingParams, bootstrapStatus, loadOfflineInfo]);
+  const catalogEntries = useMemo(
+    () => (localData?.chapters ?? []).map((chapter, readerIndex) => ({ chapter, readerIndex })),
+    [localData],
+  );
+  const catalogKeywordText = catalogKeyword.trim().toLowerCase();
+  const visibleCatalogEntries = useMemo(() => {
+    const filtered = catalogKeywordText
+      ? catalogEntries.filter((entry) =>
+          entry.chapter.title.toLowerCase().includes(catalogKeywordText),
+        )
+      : catalogEntries;
+
+    return catalogSort === 'desc' ? [...filtered].reverse() : filtered;
+  }, [catalogEntries, catalogKeywordText, catalogSort]);
 
   const goBack = () => {
     if (router.canGoBack()) {
@@ -142,6 +303,21 @@ export default function BookDetailScreen() {
 
   const openReader = () => {
     router.push({ pathname: '/reader/[id]', params: { id: bookId } });
+  };
+
+  const openReaderAtChapter = (chapterIndex?: number) => {
+    setCatalogOpen(false);
+    router.push({
+      pathname: '/reader/[id]',
+      params:
+        chapterIndex === undefined ? { id: bookId } : { id: bookId, chapter: String(chapterIndex) },
+    });
+  };
+
+  const openFullCatalog = () => {
+    setCatalogKeyword('');
+    setCatalogSort('asc');
+    setCatalogOpen(true);
   };
 
   const openSwitchSource = () => {
@@ -199,6 +375,94 @@ export default function BookDetailScreen() {
     } finally {
       setUpdateBusy(false);
     }
+  };
+
+  const runReplaceFile = async () => {
+    if (!book || replaceBusy) {
+      return;
+    }
+
+    let picked: DocumentPicker.DocumentPickerResult;
+
+    try {
+      picked = await DocumentPicker.getDocumentAsync({
+        type: '*/*',
+        copyToCacheDirectory: true,
+        multiple: false,
+      });
+    } catch (pickError) {
+      Alert.alert('选择文件失败', getErrorMessage(pickError));
+      return;
+    }
+
+    if (picked.canceled) {
+      return;
+    }
+
+    const asset = picked.assets[0];
+
+    if (!asset) {
+      return;
+    }
+
+    const lowerName = asset.name.toLowerCase();
+    const isEpub = lowerName.endsWith('.epub');
+    const isTxt = lowerName.endsWith('.txt');
+
+    if (!isEpub && !isTxt) {
+      Alert.alert('暂不支持该格式', '当前仅支持替换为 TXT 或 EPUB 文件。');
+      return;
+    }
+
+    setReplaceBusy(true);
+
+    try {
+      if (isTxt) {
+        await useTxtTocRulesStore.getState().load();
+      }
+
+      const result = await replaceLocalBookFile(
+        bookId,
+        { uri: asset.uri, name: asset.name, size: asset.size },
+        isTxt ? { rules: useTxtTocRulesStore.getState().rules } : undefined,
+      );
+
+      await reload();
+
+      Alert.alert(
+        '替换完成',
+        [
+          `已替换为 ${result.format.toUpperCase()} · ${result.chapterCount} 章 · ${result.characterCount} 字${result.encoding ? ` · ${result.encoding}` : ''}。`,
+          result.resumeChapter > 0 ? `阅读进度保留在第 ${result.resumeChapter} 章。` : '',
+        ]
+          .filter((line) => line.length > 0)
+          .join('\n'),
+      );
+    } catch (replaceError) {
+      Alert.alert('替换失败', getErrorMessage(replaceError));
+    } finally {
+      setReplaceBusy(false);
+    }
+  };
+
+  const handleReplaceFile = () => {
+    if (!book || replaceBusy || (book.format !== 'txt' && book.format !== 'epub')) {
+      return;
+    }
+
+    Alert.alert(
+      '替换文件',
+      `将为《${book.title}》选择新的 TXT 或 EPUB 文件，解析成功后替换保存的原文件并重建目录与正文缓存。\n\n书名、作者、封面、分组、收藏与状态保持不变；本书正文缓存会被清空，其中手动编辑过的正文不会保留，会随替换一并清除且无法恢复（如需保留，请先在阅读页目录的「编辑正文」中备份或取消替换）；阅读进度按章节序号近似保留（新目录更短时回到第一章），书签按序号重绑并删除越界书签，原有划线数据保留但从正文隐藏。替换成功后旧文件会被删除。`,
+      [
+        { text: '取消', style: 'cancel' },
+        {
+          text: '选择文件',
+          onPress: () => {
+            void runReplaceFile();
+          },
+        },
+      ],
+    );
   };
 
   const handleRebuildChapters = () => {
@@ -382,6 +646,126 @@ export default function BookDetailScreen() {
   const readChapter = progress
     ? Math.min(progress.chapterIndex + 1, Math.max(totalChapters, 1))
     : 0;
+  const localLoadingLabel = localDetailsLoaded ? '未知' : '读取中';
+  const fileNameLabel = localFile?.fileName ?? localLoadingLabel;
+  const fileSizeLabel = localFile
+    ? localFile.fileSize !== null
+      ? formatFileSize(localFile.fileSize)
+      : '未知'
+    : localLoadingLabel;
+  const encodingLabel = localFile ? (localFile.encoding ?? '未知') : localLoadingLabel;
+  const catalogCount = localData ? localData.chapters.length : totalChapters;
+  const previewChapters = localChapters.slice(0, LOCAL_CATALOG_PREVIEW_COUNT);
+  const hasMoreChapters = localChapters.length > LOCAL_CATALOG_PREVIEW_COUNT;
+
+  const offlineInfoLoaded = offlineInfo?.bookId === bookId;
+  const offlineStats = offlineInfoLoaded ? (offlineInfo?.stats ?? null) : null;
+  const offlineTotal = offlineStats?.totalChapters ?? totalChapters;
+  const offlineCached = offlineStats?.cachedChapters ?? 0;
+  const offlinePending = offlineStats?.pendingChapters ?? 0;
+  const offlineBytes = offlineStats?.cachedBytes ?? 0;
+  const offlineComplete = offlineStats !== null && isBookOffline(offlineStats);
+  const activeOfflineTask = offlineTask && offlineTask.bookId === bookId ? offlineTask : null;
+  const offlineTaskProcessed = activeOfflineTask
+    ? Math.min(
+        activeOfflineTask.baseCached + activeOfflineTask.done,
+        activeOfflineTask.totalChapters,
+      )
+    : 0;
+
+  const handleStartOffline = async () => {
+    if (!book || book.format !== 'online' || !book.sourceId) {
+      return;
+    }
+
+    try {
+      const [result] = await startOffline([bookId]);
+
+      if (!result) {
+        return;
+      }
+
+      if (result.error) {
+        Alert.alert('离线失败', result.error);
+        return;
+      }
+
+      if (result.canceled) {
+        Alert.alert(
+          '离线已取消',
+          `本次缓存 ${result.cached} 章，失败 ${result.failed} 章；已缓存章节会保留。`,
+        );
+        return;
+      }
+
+      Alert.alert(
+        '离线完成',
+        result.failed > 0
+          ? `本次缓存 ${result.cached} 章，失败 ${result.failed} 章。失败的章节可稍后重新开始离线。`
+          : `本次缓存 ${result.cached} 章。`,
+      );
+    } catch (offlineError) {
+      Alert.alert('离线失败', getErrorMessage(offlineError));
+    }
+  };
+
+  const handleCancelOffline = () => {
+    cancelOfflineBook(bookId);
+  };
+
+  const offlineRowTitle = activeOfflineTask
+    ? activeOfflineTask.status === 'queued'
+      ? '整书离线排队中'
+      : '正在整书离线'
+    : '整书离线';
+
+  const offlineRowSubtitle = activeOfflineTask
+    ? activeOfflineTask.status === 'queued'
+      ? `已缓存 ${offlineCached} / ${activeOfflineTask.totalChapters} 章，等待前面的任务完成`
+      : activeOfflineTask.canceling
+        ? '正在取消，已缓存章节会保留'
+        : `进度 ${offlineTaskProcessed} / ${activeOfflineTask.totalChapters} 章 · 点按取消`
+    : !offlineInfoLoaded
+      ? '正在读取离线状态'
+      : offlineStats === null
+        ? '离线状态读取失败，点按重试'
+        : offlineComplete
+          ? `已离线 · 共 ${offlineTotal} 章 · 占用 ${formatFileSize(offlineBytes)}`
+          : offlinePending === 0 && offlineTotal > 0
+            ? `已缓存 ${offlineCached} / ${offlineTotal} 章，没有可下载的章节`
+            : `已缓存 ${offlineCached} / ${offlineTotal} 章${offlineBytes > 0 ? ` · 占用 ${formatFileSize(offlineBytes)}` : ''}`;
+
+  const offlineRowTrailing = activeOfflineTask
+    ? activeOfflineTask.canceling
+      ? '取消中'
+      : '取消'
+    : !offlineInfoLoaded
+      ? undefined
+      : offlineStats === null
+        ? '重试'
+        : offlineComplete
+          ? '已离线'
+          : offlinePending === 0
+            ? '无可下载'
+            : offlineCached > 0
+              ? '继续离线'
+              : '开始离线';
+
+  const offlineRowPressable = activeOfflineTask
+    ? activeOfflineTask.canceling
+      ? undefined
+      : handleCancelOffline
+    : !offlineInfoLoaded
+      ? undefined
+      : offlineStats === null
+        ? () => {
+            if (book) {
+              void loadOfflineInfo(book);
+            }
+          }
+        : offlineComplete || offlinePending === 0
+          ? undefined
+          : () => void handleStartOffline();
 
   return (
     <Screen scroll>
@@ -445,6 +829,7 @@ export default function BookDetailScreen() {
                 <View style={styles.tagRow}>
                   <Chip label={STATUS_LABELS[book.status]} />
                   <Chip label={FORMAT_LABELS[book.format]} />
+                  {isLocalBook && localFile?.encoding ? <Chip label={localFile.encoding} /> : null}
                 </View>
 
                 <AppText variant="caption1" color="tertiaryLabel">
@@ -471,6 +856,30 @@ export default function BookDetailScreen() {
             </View>
           </Card>
 
+          {isLocalBook ? (
+            <Card style={{ marginTop: theme.spacing.md }}>
+              <AppText variant="footnote" color="secondaryLabel">
+                本地文件
+              </AppText>
+
+              <View style={{ marginTop: theme.spacing.sm, gap: theme.spacing.sm }}>
+                <LocalInfoRow label="原始文件名" value={fileNameLabel} />
+                <LocalInfoRow label="文件大小" value={fileSizeLabel} />
+                {book.format === 'txt' ? (
+                  <LocalInfoRow label="文本编码" value={encodingLabel} />
+                ) : (
+                  <LocalInfoRow label="文件格式" value="EPUB" />
+                )}
+              </View>
+
+              {localFile && !localFile.fileAvailable ? (
+                <AppText variant="caption1" color="warning" style={{ marginTop: theme.spacing.sm }}>
+                  保存的原始文件已丢失，已导入的正文仍可阅读，但无法重新分章或导出。
+                </AppText>
+              ) : null}
+            </Card>
+          ) : null}
+
           <Card style={{ marginTop: theme.spacing.md }}>
             <View style={styles.progressHeader}>
               <AppText variant="footnote" color="secondaryLabel">
@@ -496,6 +905,73 @@ export default function BookDetailScreen() {
                 : '还没有阅读记录'}
             </AppText>
           </Card>
+
+          {isLocalBook ? (
+            <View style={{ marginTop: theme.layout.sectionGap }}>
+              <View style={styles.sectionHeader}>
+                <AppText variant="title3">目录</AppText>
+                <AppText variant="footnote" color="secondaryLabel">
+                  共 {catalogCount} 章
+                </AppText>
+              </View>
+
+              <Card padded={false} style={{ marginTop: theme.spacing.md }}>
+                {localChapters.length === 0 ? (
+                  <View style={{ padding: theme.layout.cardPadding }}>
+                    <AppText variant="footnote" color="tertiaryLabel">
+                      {localDetailsLoaded ? '这本书还没有可用章节' : '正在读取目录'}
+                    </AppText>
+                  </View>
+                ) : (
+                  previewChapters.map((chapter, index) => (
+                    <Pressable
+                      key={chapter.id}
+                      onPress={() => openReaderAtChapter(index)}
+                      accessibilityRole="button"
+                      accessibilityLabel={`打开 ${chapter.title}`}
+                      style={({ pressed }) => [
+                        styles.catalogRow,
+                        {
+                          paddingHorizontal: theme.layout.cardPadding,
+                          borderBottomWidth:
+                            index === previewChapters.length - 1 && !hasMoreChapters
+                              ? 0
+                              : StyleSheet.hairlineWidth,
+                          borderBottomColor: theme.colors.separator,
+                          backgroundColor: pressed ? theme.colors.fill : 'transparent',
+                        },
+                      ]}
+                    >
+                      <AppText variant="body" numberOfLines={1} style={styles.catalogRowTitle}>
+                        {chapter.title}
+                      </AppText>
+                      <ChevronRight size={16} color={theme.colors.tertiaryLabel} strokeWidth={2} />
+                    </Pressable>
+                  ))
+                )}
+
+                {hasMoreChapters ? (
+                  <Pressable
+                    onPress={openFullCatalog}
+                    accessibilityRole="button"
+                    accessibilityLabel="查看全部目录"
+                    style={({ pressed }) => [
+                      styles.catalogRow,
+                      {
+                        paddingHorizontal: theme.layout.cardPadding,
+                        backgroundColor: pressed ? theme.colors.fill : 'transparent',
+                      },
+                    ]}
+                  >
+                    <AppText variant="body" color="accent" style={styles.catalogRowTitle}>
+                      查看全部目录
+                    </AppText>
+                    <ChevronRight size={16} color={theme.colors.tertiaryLabel} strokeWidth={2} />
+                  </Pressable>
+                ) : null}
+              </Card>
+            </View>
+          ) : null}
 
           <Card padded={false} style={{ marginTop: theme.spacing.md }}>
             <ListRow
@@ -555,6 +1031,28 @@ export default function BookDetailScreen() {
               />
             ) : null}
 
+            {book.format === 'online' && book.sourceId ? (
+              <ListRow
+                icon={Layers}
+                title={offlineRowTitle}
+                subtitle={offlineRowSubtitle}
+                trailing={offlineRowTrailing}
+                onPress={offlineRowPressable}
+                showDivider
+              />
+            ) : null}
+
+            {isLocalBook ? (
+              <ListRow
+                icon={Upload}
+                title={replaceBusy ? '正在替换文件' : '替换文件'}
+                subtitle="选择新的 TXT / EPUB 文件，重建目录与正文缓存"
+                trailing={replaceBusy ? '处理中' : undefined}
+                onPress={replaceBusy ? undefined : handleReplaceFile}
+                showDivider
+              />
+            ) : null}
+
             {book.format === 'txt' ? (
               <ListRow
                 icon={FileText}
@@ -571,7 +1069,7 @@ export default function BookDetailScreen() {
               title={exportBusy ? '正在导出' : '导出书籍'}
               subtitle={
                 book.format === 'online' || book.format === 'rss'
-                  ? '把已缓存章节拼成 TXT 后分享'
+                  ? '已缓存章节拼成 TXT 分享，未缓存章节会标注'
                   : '导出 TXT / EPUB 原始文件'
               }
               trailing={exportBusy ? '处理中' : undefined}
@@ -626,6 +1124,109 @@ export default function BookDetailScreen() {
           onSaved={reload}
         />
       ) : null}
+
+      <Modal
+        visible={catalogOpen}
+        animationType="slide"
+        presentationStyle="pageSheet"
+        onRequestClose={() => setCatalogOpen(false)}
+      >
+        <View style={[styles.modalRoot, { backgroundColor: theme.colors.background }]}>
+          <View
+            style={[
+              styles.modalHeader,
+              {
+                borderBottomColor: theme.colors.separator,
+                paddingHorizontal: theme.spacing.xl,
+              },
+            ]}
+          >
+            <View style={styles.modalHeaderText}>
+              <AppText variant="headline">全部目录</AppText>
+              <AppText variant="footnote" color="secondaryLabel">
+                {catalogEntries.length > 0 ? `共 ${catalogEntries.length} 章` : '暂无章节'}
+              </AppText>
+            </View>
+
+            <Pressable
+              onPress={() => setCatalogOpen(false)}
+              hitSlop={10}
+              accessibilityRole="button"
+              accessibilityLabel="关闭目录"
+            >
+              <X size={20} color={theme.colors.label} strokeWidth={2} />
+            </Pressable>
+          </View>
+
+          <View
+            style={{
+              paddingHorizontal: theme.spacing.xl,
+              paddingTop: theme.spacing.md,
+              gap: theme.spacing.sm,
+            }}
+          >
+            <SearchInput
+              value={catalogKeyword}
+              placeholder="搜索章节名"
+              onChangeText={setCatalogKeyword}
+            />
+
+            <SegmentedControl
+              options={CATALOG_SORT_OPTIONS}
+              value={catalogSort}
+              onChange={setCatalogSort}
+            />
+
+            <AppText variant="footnote" color="secondaryLabel">
+              {catalogKeywordText
+                ? `匹配 ${visibleCatalogEntries.length} 章 / 共 ${catalogEntries.length} 章`
+                : `共 ${catalogEntries.length} 章`}
+            </AppText>
+          </View>
+
+          {visibleCatalogEntries.length === 0 ? (
+            <View style={[styles.catalogEmpty, { paddingHorizontal: theme.spacing.xl }]}>
+              <AppText variant="subheadline" color="secondaryLabel">
+                {catalogKeywordText ? '没有匹配的章节' : '这本书还没有可用章节'}
+              </AppText>
+              {catalogKeywordText ? (
+                <AppText variant="footnote" color="tertiaryLabel" style={{ textAlign: 'center' }}>
+                  换个关键词试试
+                </AppText>
+              ) : null}
+            </View>
+          ) : (
+            <FlatList
+              data={visibleCatalogEntries}
+              keyExtractor={(entry) => entry.chapter.id}
+              keyboardShouldPersistTaps="handled"
+              contentContainerStyle={{ paddingBottom: insets.bottom + theme.spacing.lg }}
+              renderItem={({ item, index }) => (
+                <Pressable
+                  onPress={() => openReaderAtChapter(item.readerIndex)}
+                  accessibilityRole="button"
+                  accessibilityLabel={`打开 ${item.chapter.title}`}
+                  style={({ pressed }) => [
+                    styles.catalogRow,
+                    {
+                      paddingHorizontal: theme.spacing.xl,
+                      borderBottomWidth:
+                        index === visibleCatalogEntries.length - 1 ? 0 : StyleSheet.hairlineWidth,
+                      borderBottomColor: theme.colors.separator,
+                      backgroundColor: pressed ? theme.colors.fill : 'transparent',
+                    },
+                  ]}
+                >
+                  <AppText variant="body" numberOfLines={1} style={styles.catalogRowTitle}>
+                    {item.chapter.title}
+                  </AppText>
+                  <ChevronRight size={16} color={theme.colors.tertiaryLabel} strokeWidth={2} />
+                </Pressable>
+              )}
+            />
+          )}
+        </View>
+      </Modal>
     </Screen>
   );
 }
@@ -661,5 +1262,48 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
+  },
+  infoRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 16,
+  },
+  infoValue: {
+    flex: 1,
+    textAlign: 'right',
+  },
+  sectionHeader: {
+    flexDirection: 'row',
+    alignItems: 'baseline',
+    justifyContent: 'space-between',
+  },
+  catalogRow: {
+    minHeight: 50,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingVertical: 10,
+  },
+  catalogRowTitle: {
+    flex: 1,
+  },
+  catalogEmpty: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingVertical: 48,
+    gap: 6,
+  },
+  modalRoot: {
+    flex: 1,
+  },
+  modalHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    paddingVertical: 12,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  modalHeaderText: {
+    flex: 1,
   },
 });

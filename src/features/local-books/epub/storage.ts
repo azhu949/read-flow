@@ -1,4 +1,14 @@
 import type { EpubContentBlock, EpubChapterContent, EpubContentKind } from './content';
+import {
+  sanitizeEpubColor,
+  sanitizeEpubImageAlign,
+  sanitizeEpubIndentLeft,
+  sanitizeEpubInlineRanges,
+  sanitizeEpubLength,
+  sanitizeEpubScale,
+  sanitizeEpubTextAlign,
+  sanitizeEpubTextIndent,
+} from './styles';
 
 /**
  * EPUB 结构化章节的存储格式。
@@ -49,6 +59,53 @@ function normalizeRows(value: unknown): string[][] | undefined {
   return rows.length > 0 ? rows : undefined;
 }
 
+function applyVisualFields(block: EpubContentBlock, record: Record<string, unknown>): void {
+  const align = sanitizeEpubTextAlign(record.align);
+  if (align) {
+    block.align = align;
+  }
+
+  const color = sanitizeEpubColor(record.color);
+  if (color) {
+    block.color = color;
+  }
+
+  const fontSizeScale = sanitizeEpubScale(record.fontSizeScale);
+  if (fontSizeScale !== undefined && Math.abs(fontSizeScale - 1) > 0.01) {
+    block.fontSizeScale = fontSizeScale;
+  }
+
+  const textIndent = sanitizeEpubTextIndent(record.textIndent);
+  if (textIndent !== undefined) {
+    block.textIndent = textIndent;
+  }
+
+  const indentLeft = sanitizeEpubIndentLeft(record.indentLeft);
+  if (indentLeft !== undefined) {
+    block.indentLeft = indentLeft;
+  }
+
+  const inlineStyles = sanitizeEpubInlineRanges(record.inlineStyles);
+  if (inlineStyles) {
+    block.inlineStyles = inlineStyles;
+  }
+
+  const imageWidth = sanitizeEpubLength(record.imageWidth);
+  if (imageWidth) {
+    block.imageWidth = imageWidth;
+  }
+
+  const imageHeight = sanitizeEpubLength(record.imageHeight);
+  if (imageHeight) {
+    block.imageHeight = imageHeight;
+  }
+
+  const imageAlign = sanitizeEpubImageAlign(record.imageAlign);
+  if (imageAlign) {
+    block.imageAlign = imageAlign;
+  }
+}
+
 function normalizeBlock(value: unknown): EpubContentBlock | null {
   if (!value || typeof value !== 'object') {
     return null;
@@ -75,6 +132,7 @@ function normalizeBlock(value: unknown): EpubContentBlock | null {
       block.imageAlt = record.imageAlt;
     }
 
+    applyVisualFields(block, record);
     return block;
   }
 
@@ -94,6 +152,7 @@ function normalizeBlock(value: unknown): EpubContentBlock | null {
       block.tableRows = rows;
     }
 
+    applyVisualFields(block, record);
     return block;
   }
 
@@ -106,10 +165,12 @@ function normalizeBlock(value: unknown): EpubContentBlock | null {
 
     block.listItems = items;
     block.listOrdered = record.listOrdered === true;
+    applyVisualFields(block, record);
     return block;
   }
 
   if (kind === 'divider') {
+    applyVisualFields(block, record);
     return block;
   }
 
@@ -118,6 +179,7 @@ function normalizeBlock(value: unknown): EpubContentBlock | null {
     block.level = record.level;
   }
 
+  applyVisualFields(block, record);
   return block;
 }
 

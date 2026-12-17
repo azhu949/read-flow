@@ -286,10 +286,10 @@ export function applyReplaceRulesToFormatted(
     const result = applyReplaceRules(block.text, activeRules);
     mergeHits(hits, result.hits);
 
-    // 正文被改写后，原标签区间不再对应，直接丢弃避免错位着色
+    // 正文被改写后，原标签区间与行内样式区间不再对应，直接丢弃避免错位
     return result.text === block.text
       ? block
-      : { ...block, text: result.text, tagMarks: undefined };
+      : { ...block, text: result.text, tagMarks: undefined, inlineStyles: undefined };
   });
 
   const totalHits = hits.reduce((sum, hit) => sum + hit.count, 0);

@@ -11,13 +11,18 @@ import { AppError, getErrorMessage, toAppError } from '@/utils/errors';
  * 导出单本书。
  *
  * 本地 TXT / EPUB 直接复制原文件；在线书与 RSS 书把已缓存的章节正文
- * 按顺序拼成 UTF-8 的 TXT。没有缓存的章节会跳过，导出文件头会注明
- * 「已缓存 n / 共 m 章」，避免用户以为导出的是整本。
+ * 按目录顺序拼成 UTF-8 的 TXT。没有缓存的章节写入「[未缓存章节]」占位
+ * 标记，导出文件头会注明「已缓存 n / 共 m 章」与占位标记说明，避免用户
+ * 以为导出的是整本。
  */
 
 export const MAX_BATCH_EXPORT_BOOKS = 100;
 export const MAX_BATCH_EXPORT_TOTAL_BYTES = 200 * 1024 * 1024;
 const EXPORT_CHUNK_BYTES = 64 * 1024;
+/** 导出 TXT 时未缓存章节的占位标记 */
+const UNCACHED_CHAPTER_MARKER = '[未缓存章节]';
+/** 有缓存但按正文规则清理后没有可显示内容的章节标记 */
+const EMPTY_CHAPTER_MARKER = '[本章暂无正文]';
 
 function deleteTempExportFile(uri: string): void {
   try {
@@ -85,11 +90,15 @@ export async function exportBookFile(bookId: string): Promise<BookExportFile> {
 
     const parts: string[] = [];
     let cachedCount = 0;
+    let uncachedCount = 0;
 
     for (const chapter of chapters) {
+      const heading = `第 ${chapter.index + 1} 章 ${chapter.title}`;
       const content = await repositories.chapters.getContent(chapter.id);
 
       if (!content) {
+        uncachedCount += 1;
+        parts.push(`${heading}\n\n${UNCACHED_CHAPTER_MARKER}\n`);
         continue;
       }
 
@@ -99,11 +108,12 @@ export async function exportBookFile(bookId: string): Promise<BookExportFile> {
         .filter((text) => text.length > 0);
 
       if (paragraphs.length === 0) {
+        parts.push(`${heading}\n\n${EMPTY_CHAPTER_MARKER}\n`);
         continue;
       }
 
       cachedCount += 1;
-      parts.push(`第 ${chapter.index + 1} 章 ${chapter.title}\n\n${paragraphs.join('\n\n')}\n`);
+      parts.push(`${heading}\n\n${paragraphs.join('\n\n')}\n`);
     }
 
     if (cachedCount === 0) {
@@ -115,6 +125,7 @@ export async function exportBookFile(bookId: string): Promise<BookExportFile> {
       book.author ? `作者：${book.author}` : '',
       `导出时间：${new Date().toLocaleString()}`,
       cachedCount < chapters.length ? `已缓存 ${cachedCount} / 共 ${chapters.length} 章` : '',
+      uncachedCount > 0 ? `未缓存章节以 ${UNCACHED_CHAPTER_MARKER} 标记` : '',
     ]
       .filter((line) => line.length > 0)
       .join('\n');

@@ -19,7 +19,7 @@ export interface EpubArchive {
   has(path: string): boolean;
 }
 
-const TEXT_ENTRY_PATTERN = /\.(?:x?html?|xml|opf|ncx)$/i;
+const TEXT_ENTRY_PATTERN = /\.(?:x?html?|xml|opf|ncx|css)$/i;
 const IMAGE_ENTRY_PATTERN = /\.(?:jpe?g|png|gif|webp|svg)$/i;
 
 export function openEpubArchive(bytes: Uint8Array): EpubArchive {

@@ -19,7 +19,7 @@ export { createBookmarkRepository } from './bookmarksRepository';
 export { createBookSourceRepository } from './bookSourcesRepository';
 export { createChapterHighlightRepository } from './chapterHighlightsRepository';
 export { createChapterRepository } from './chaptersRepository';
-export { insertChapter } from './chaptersRepository';
+export { insertChapter, replaceChaptersInTransaction } from './chaptersRepository';
 export { createSettingsRepository } from './settingsRepository';
 export { createReadingProgressRepository } from './readingProgressRepository';
 export { createReadingHistoryRepository } from './readingHistoryRepository';

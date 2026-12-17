@@ -338,6 +338,13 @@ export default function ProfileScreen() {
             onPress={() => setSheet('cacheCount')}
           />
           <ListRow
+            icon={Download}
+            title="离线管理"
+            subtitle="整本书离线缓存、取消任务与占用管理"
+            showDivider
+            onPress={() => router.push('/offline-books')}
+          />
+          <ListRow
             icon={RefreshCw}
             title="书架设置"
             subtitle="启动自动更新与自动下载新章"

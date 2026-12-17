@@ -8,7 +8,15 @@
  */
 
 import { base64Decode } from '@/engine/legado-js/encoding';
-import { parseEpubChapterContent, type EpubContentKind } from '@/features/local-books/epub/content';
+import {
+  parseEpubChapterContent,
+  type EpubContentBlock,
+  type EpubContentKind,
+  type EpubImageAlign,
+  type EpubInlineRange,
+  type EpubInlineStyle,
+  type EpubTextAlign,
+} from '@/features/local-books/epub/content';
 import { parseStoredEpubContent } from '@/features/local-books/epub/storage';
 import { normalizeChinesePunctuation } from './chineseTypography';
 import { splitTagMarks, type TagMark } from './tagMarks';
@@ -46,6 +54,18 @@ export interface ChapterBlock {
   /** 列表项与是否有序 */
   listItems?: string[];
   listOrdered?: boolean;
+  /** EPUB 原书块级样式 */
+  align?: EpubTextAlign;
+  color?: string;
+  fontSizeScale?: number;
+  textIndent?: number;
+  indentLeft?: number;
+  /** EPUB 原书行内样式字符区间 */
+  inlineStyles?: EpubInlineRange[];
+  /** EPUB 图片尺寸与对齐 */
+  imageWidth?: string;
+  imageHeight?: string;
+  imageAlign?: EpubImageAlign;
 }
 
 export interface FormattedChapterText {
@@ -241,6 +261,153 @@ function parseUseHtmlBlocks(html: string): ChapterBlock[] {
   }));
 }
 
+/**
+ * 中文排版优化会改写标点形态（可能改变长度），把行内样式区间按字符对齐迁移到新文本。
+ * 只用于 EPUB 章节：未开启排版优化或文本未变化时区间保持原样。
+ */
+function remapInlineRanges(
+  sourceText: string,
+  targetText: string,
+  ranges: readonly EpubInlineRange[],
+): EpubInlineRange[] | undefined {
+  if (ranges.length === 0) {
+    return undefined;
+  }
+
+  if (sourceText === targetText) {
+    return [...ranges];
+  }
+
+  const sourceStyles: (EpubInlineStyle | null)[] = new Array(sourceText.length).fill(null);
+
+  for (const range of ranges) {
+    const start = Math.max(0, Math.min(sourceText.length, range.start));
+    const end = Math.max(start, Math.min(sourceText.length, range.end));
+
+    for (let index = start; index < end; index += 1) {
+      sourceStyles[index] = range.style;
+    }
+  }
+
+  const targetStyles: (EpubInlineStyle | null)[] = new Array(targetText.length).fill(null);
+  let sourceIndex = 0;
+  let targetIndex = 0;
+
+  while (targetIndex < targetText.length) {
+    if (sourceIndex < sourceText.length && sourceText[sourceIndex] === targetText[targetIndex]) {
+      targetStyles[targetIndex] = sourceStyles[sourceIndex] ?? null;
+      sourceIndex += 1;
+      targetIndex += 1;
+      continue;
+    }
+
+    // 目标文本里新增的字符：在源文本后向前找相同字符
+    let inserted = false;
+
+    for (
+      let probe = sourceIndex + 1;
+      probe < Math.min(sourceText.length, sourceIndex + 8);
+      probe += 1
+    ) {
+      if (sourceText[probe] === targetText[targetIndex]) {
+        sourceIndex = probe;
+        inserted = true;
+        break;
+      }
+    }
+
+    if (inserted) {
+      continue;
+    }
+
+    // 源文本里被替换 / 删除的字符：在目标文本后向前找相同字符
+    let deleted = false;
+
+    if (sourceIndex < sourceText.length) {
+      for (
+        let probe = targetIndex + 1;
+        probe < Math.min(targetText.length, targetIndex + 8);
+        probe += 1
+      ) {
+        if (targetText[probe] === sourceText[sourceIndex]) {
+          sourceIndex += 1;
+          deleted = true;
+          break;
+        }
+      }
+    }
+
+    if (deleted) {
+      continue;
+    }
+
+    if (sourceIndex < sourceText.length) {
+      targetStyles[targetIndex] = sourceStyles[sourceIndex] ?? null;
+      sourceIndex += 1;
+    } else if (sourceText.length > 0) {
+      targetStyles[targetIndex] = sourceStyles[sourceText.length - 1] ?? null;
+    }
+
+    targetIndex += 1;
+  }
+
+  const result: EpubInlineRange[] = [];
+  let runStart = -1;
+  let runKey = '';
+  let runStyle: EpubInlineStyle | null = null;
+
+  const flush = (end: number): void => {
+    if (runStyle && end > runStart) {
+      result.push({ start: runStart, end, style: runStyle });
+    }
+  };
+
+  for (let index = 0; index < targetStyles.length; index += 1) {
+    const style = targetStyles[index] ?? null;
+    const key = style ? JSON.stringify(style) : '';
+
+    if (key !== runKey) {
+      flush(index);
+      runStart = index;
+      runKey = key;
+      runStyle = style;
+    }
+  }
+
+  flush(targetStyles.length);
+
+  return result.length > 0 ? result : undefined;
+}
+
+function mapEpubBlock(block: EpubContentBlock, text: string): ChapterBlock {
+  const mapped: ChapterBlock = {
+    text,
+    bubbles: [],
+    kind: block.kind,
+    headingLevel: block.level,
+    imageSrc: block.imageSrc,
+    imageAlt: block.imageAlt,
+    tableHeader: block.tableHeader,
+    tableRows: block.tableRows,
+    listItems: block.listItems,
+    listOrdered: block.listOrdered,
+    align: block.align,
+    color: block.color,
+    fontSizeScale: block.fontSizeScale,
+    textIndent: block.textIndent,
+    indentLeft: block.indentLeft,
+    imageWidth: block.imageWidth,
+    imageHeight: block.imageHeight,
+    imageAlign: block.imageAlign,
+  };
+
+  if (block.inlineStyles && block.inlineStyles.length > 0) {
+    mapped.inlineStyles = block.inlineStyles;
+  }
+
+  return mapped;
+}
+
 export function formatChapterContent(
   title: string,
   rawContent: string,
@@ -257,18 +424,38 @@ export function formatChapterContent(
     return {
       title,
       body: normalize(stored.plainText),
-      blocks: stored.blocks.map((block) => ({
-        text: normalize(block.text),
-        bubbles: [],
-        kind: block.kind,
-        headingLevel: block.level,
-        imageSrc: block.imageSrc,
-        imageAlt: block.imageAlt,
-        tableHeader: block.tableHeader?.map((cell) => normalize(cell)),
-        tableRows: block.tableRows?.map((row) => row.map((cell) => normalize(cell))),
-        listItems: block.listItems?.map((item) => normalize(item)),
-        listOrdered: block.listOrdered,
-      })),
+      blocks: stored.blocks.map((block) => {
+        const text = normalize(block.text);
+        let inlineStyles = block.inlineStyles;
+
+        if (chineseTypography && inlineStyles && text !== block.text) {
+          inlineStyles = remapInlineRanges(block.text, text, inlineStyles);
+        }
+
+        const mapped = mapEpubBlock(block, text);
+
+        if (chineseTypography) {
+          if (mapped.tableHeader) {
+            mapped.tableHeader = mapped.tableHeader.map((cell) => normalize(cell));
+          }
+
+          if (mapped.tableRows) {
+            mapped.tableRows = mapped.tableRows.map((row) => row.map((cell) => normalize(cell)));
+          }
+
+          if (mapped.listItems) {
+            mapped.listItems = mapped.listItems.map((item) => normalize(item));
+          }
+        }
+
+        if (inlineStyles) {
+          mapped.inlineStyles = inlineStyles;
+        } else {
+          mapped.inlineStyles = undefined;
+        }
+
+        return mapped;
+      }),
     };
   }
 

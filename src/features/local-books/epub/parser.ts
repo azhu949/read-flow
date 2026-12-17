@@ -216,6 +216,7 @@ export function parseEpub(bytes: Uint8Array, fallbackTitle: string): ParsedEpubB
     const structured = parseEpubChapterContent(html, {
       chapterPath: path,
       title,
+      loadStylesheet: (cssPath) => archive.readText(cssPath),
       resolveImage: (imagePath) => {
         const mime = imageMimeType(imagePath);
 

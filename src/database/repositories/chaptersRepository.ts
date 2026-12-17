@@ -87,6 +87,91 @@ export async function insertChapter(
   }
 }
 
+export async function replaceChaptersInTransaction(
+  db: SqlDatabase,
+  bookId: string,
+  chapters: readonly ChapterInput[],
+  options?: { preserveEdited?: boolean },
+): Promise<number> {
+  const now = Date.now();
+  let inserted = 0;
+  const preserveEdited = options?.preserveEdited !== false;
+  const preservedById = new Map<
+    string,
+    { id: string; title: string; url: string | null; content: string; cached_at: number }
+  >();
+
+  if (preserveEdited) {
+    // 暂存手改正文：章节 id 按序号生成，重建后仅在序号、标题与地址都一致时回填，避免错绑到新章
+    const preservedEdited = await db.getAllAsync<{
+      id: string;
+      title: string;
+      url: string | null;
+      content: string;
+      cached_at: number;
+    }>(
+      `SELECT c.id, c.title, c.url, cc.content, cc.cached_at
+         FROM chapter_contents cc
+         JOIN chapters c ON c.id = cc.chapter_id
+        WHERE c.book_id = ? AND cc.edited_by_user = 1`,
+      [bookId],
+    );
+
+    preservedEdited.forEach((row) => preservedById.set(row.id, row));
+  }
+
+  // 显式清理正文缓存，避免依赖连接级外键开关
+  await db.runAsync(
+    'DELETE FROM chapter_contents WHERE chapter_id IN (SELECT id FROM chapters WHERE book_id = ?)',
+    [bookId],
+  );
+  await db.runAsync('DELETE FROM chapters WHERE book_id = ?', [bookId]);
+
+  for (let index = 0; index < chapters.length; index += 1) {
+    const chapter = chapters[index];
+
+    if (!chapter) {
+      continue;
+    }
+
+    const id = `${bookId}-c${index + 1}`;
+    const preserved = preservedById.get(id);
+    const sameChapter =
+      preserved !== undefined &&
+      normalizeChapterTitle(preserved.title) === normalizeChapterTitle(chapter.title) &&
+      (preserved.url ?? null) === (chapter.url ?? null);
+
+    await insertChapter(db, {
+      bookId,
+      index,
+      title: chapter.title,
+      url: chapter.url ?? null,
+      volume: chapter.volume ?? null,
+      chapterUpdatedAt: chapter.chapterUpdatedAt ?? null,
+      content: chapter.content,
+      now,
+    });
+
+    if (sameChapter && preserved) {
+      await db.runAsync(
+        `INSERT INTO chapter_contents (chapter_id, content, byte_size, cached_at, edited_by_user)
+         VALUES (?, ?, LENGTH(CAST(? AS BLOB)), ?, 1)
+         ON CONFLICT(chapter_id) DO UPDATE SET
+           content = excluded.content,
+           byte_size = excluded.byte_size,
+           cached_at = excluded.cached_at,
+           edited_by_user = 1`,
+        [id, preserved.content, preserved.content, preserved.cached_at],
+      );
+      await db.runAsync('UPDATE chapters SET is_cached = 1 WHERE id = ?', [id]);
+    }
+
+    inserted += 1;
+  }
+
+  return inserted;
+}
+
 export function createChapterRepository(db: SqlDatabase): ChapterRepository {
   return {
     async listByBook(bookId: string): Promise<Chapter[]> {
@@ -129,75 +214,15 @@ export function createChapterRepository(db: SqlDatabase): ChapterRepository {
       return { content: row.content, editedByUser: row.edited_by_user === 1 };
     },
 
-    async replaceChapters(bookId: string, chapters: readonly ChapterInput[]): Promise<number> {
-      const now = Date.now();
+    async replaceChapters(
+      bookId: string,
+      chapters: readonly ChapterInput[],
+      options?: { preserveEdited?: boolean },
+    ): Promise<number> {
       let inserted = 0;
 
       await db.withTransactionAsync(async () => {
-        // 先暂存手改正文：章节 id 按序号生成，重建后仅在序号、标题与地址都一致时回填，避免错绑到新章
-        const preservedEdited = await db.getAllAsync<{
-          id: string;
-          title: string;
-          url: string | null;
-          content: string;
-          cached_at: number;
-        }>(
-          `SELECT c.id, c.title, c.url, cc.content, cc.cached_at
-             FROM chapter_contents cc
-             JOIN chapters c ON c.id = cc.chapter_id
-            WHERE c.book_id = ? AND cc.edited_by_user = 1`,
-          [bookId],
-        );
-        const preservedById = new Map(preservedEdited.map((row) => [row.id, row]));
-
-        // 显式清理正文缓存，避免依赖连接级外键开关
-        await db.runAsync(
-          'DELETE FROM chapter_contents WHERE chapter_id IN (SELECT id FROM chapters WHERE book_id = ?)',
-          [bookId],
-        );
-        await db.runAsync('DELETE FROM chapters WHERE book_id = ?', [bookId]);
-
-        for (let index = 0; index < chapters.length; index += 1) {
-          const chapter = chapters[index];
-
-          if (!chapter) {
-            continue;
-          }
-
-          const id = `${bookId}-c${index + 1}`;
-          const preserved = preservedById.get(id);
-          const sameChapter =
-            preserved !== undefined &&
-            normalizeChapterTitle(preserved.title) === normalizeChapterTitle(chapter.title) &&
-            (preserved.url ?? null) === (chapter.url ?? null);
-
-          await insertChapter(db, {
-            bookId,
-            index,
-            title: chapter.title,
-            url: chapter.url ?? null,
-            volume: chapter.volume ?? null,
-            chapterUpdatedAt: chapter.chapterUpdatedAt ?? null,
-            content: chapter.content,
-            now,
-          });
-
-          if (sameChapter && preserved) {
-            await db.runAsync(
-              `INSERT INTO chapter_contents (chapter_id, content, byte_size, cached_at, edited_by_user)
-               VALUES (?, ?, LENGTH(CAST(? AS BLOB)), ?, 1)
-               ON CONFLICT(chapter_id) DO UPDATE SET
-                 content = excluded.content,
-                 byte_size = excluded.byte_size,
-                 cached_at = excluded.cached_at,
-                 edited_by_user = 1`,
-              [id, preserved.content, preserved.content, preserved.cached_at],
-            );
-            await db.runAsync('UPDATE chapters SET is_cached = 1 WHERE id = ?', [id]);
-          }
-
-          inserted += 1;
-        }
+        inserted = await replaceChaptersInTransaction(db, bookId, chapters, options);
       });
 
       return inserted;

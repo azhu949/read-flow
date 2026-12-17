@@ -11,6 +11,7 @@ import {
 import type {
   BookCatalogInfo,
   BookInfoPatch,
+  BookLocalSourcePatch,
   BookQuery,
   BookRepository,
   BookSortKey,
@@ -189,6 +190,34 @@ export function createBookRepository(db: SqlDatabase): BookRepository {
           info.newChapterCount,
           info.wordCount,
           Date.now(),
+          bookId,
+        ],
+      );
+    },
+
+    async updateLocalSource(
+      bookId: string,
+      patch: BookLocalSourcePatch,
+      updatedAt: number,
+    ): Promise<void> {
+      await db.runAsync(
+        `UPDATE books
+         SET format = ?,
+             local_path = ?,
+             total_chapters = ?,
+             latest_chapter_title = ?,
+             new_chapter_count = ?,
+             word_count = ?,
+             updated_at = ?
+         WHERE id = ?`,
+        [
+          patch.format,
+          patch.localPath,
+          patch.totalChapters,
+          patch.latestChapterTitle,
+          patch.newChapterCount,
+          patch.wordCount,
+          updatedAt,
           bookId,
         ],
       );

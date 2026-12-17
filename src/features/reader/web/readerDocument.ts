@@ -747,16 +747,83 @@ body {
     return Math.min(max, Math.max(min, value));
   }
 
-  /** 段内二分查找：返回第一个落在指定页的字符偏移 */
-  function firstCharOnPage(textNode, len, page, trackRect) {
+  /** .para-text 内可能因原书行内样式拆成多个文本节点，这里统一按字符偏移访问 */
+  function textNodesOf(container) {
+    var nodes = [];
+
+    if (!container) {
+      return nodes;
+    }
+
+    var walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT, null, false);
+
+    while (walker.nextNode()) {
+      nodes.push(walker.currentNode);
+    }
+
+    return nodes;
+  }
+
+  function textPointAt(container, offset) {
+    var nodes = textNodesOf(container);
+    var remaining = Math.max(0, offset);
+
+    for (var i = 0; i < nodes.length; i++) {
+      var len = nodes[i].nodeValue ? nodes[i].nodeValue.length : 0;
+
+      if (remaining <= len || i === nodes.length - 1) {
+        return { node: nodes[i], offset: Math.min(len, remaining) };
+      }
+
+      remaining -= len;
+    }
+
+    return null;
+  }
+
+  function rangeBetweenOffsets(container, from, to) {
+    var start = textPointAt(container, from);
+    var end = textPointAt(container, to);
+
+    if (!start || !end) {
+      return null;
+    }
+
     var range = document.createRange();
+    range.setStart(start.node, start.offset);
+    range.setEnd(end.node, end.offset);
+    return range;
+  }
+
+  function offsetWithinTextElement(element, container, offset) {
+    if (container && container.nodeType === 3) {
+      var nodes = textNodesOf(element);
+      var total = 0;
+
+      for (var i = 0; i < nodes.length; i++) {
+        if (nodes[i] === container) {
+          return total + offset;
+        }
+
+        total += nodes[i].nodeValue ? nodes[i].nodeValue.length : 0;
+      }
+    }
+
+    return element.textContent ? element.textContent.length : 0;
+  }
+
+  /** 段内二分查找：返回第一个落在指定页的字符偏移 */
+  function firstCharOnPage(container, len, page, trackRect) {
     var low = 0;
     var high = len;
 
     while (low < high) {
       var mid = Math.floor((low + high) / 2);
-      range.setStart(textNode, mid);
-      range.setEnd(textNode, Math.min(len, mid + 1));
+      var range = rangeBetweenOffsets(container, mid, Math.min(len, mid + 1));
+
+      if (!range) {
+        break;
+      }
 
       var rect = range.getBoundingClientRect();
       var column = Math.floor((rect.left - trackRect.left) / state.width);
@@ -778,27 +845,29 @@ body {
   function pageStartInfo(page) {
     var nodes = track.querySelectorAll('.para[data-block-index]');
     var trackRect = track.getBoundingClientRect();
-    var range = document.createRange();
 
     for (var i = 0; i < nodes.length; i++) {
       var node = nodes[i];
       var textNode = node.querySelector('.para-text');
       var blockIndex = parseInt(node.getAttribute('data-block-index'), 10);
 
-      if (!textNode || !textNode.firstChild || isNaN(blockIndex)) {
+      if (!textNode || !textNode.textContent || isNaN(blockIndex)) {
         continue;
       }
 
-      var len = textNode.textContent ? textNode.textContent.length : 0;
+      var len = textNode.textContent.length;
 
       if (len === 0) {
         continue;
       }
 
-      range.setStart(textNode.firstChild, Math.max(0, len - 1));
-      range.setEnd(textNode.firstChild, len);
+      var endRange = rangeBetweenOffsets(textNode, Math.max(0, len - 1), len);
 
-      var endRect = range.getBoundingClientRect();
+      if (!endRange) {
+        continue;
+      }
+
+      var endRect = endRange.getBoundingClientRect();
       var endPage = Math.floor((endRect.left - trackRect.left) / state.width);
 
       if (endPage < page) {
@@ -807,7 +876,7 @@ body {
 
       return {
         block: blockIndex,
-        offset: Math.min(firstCharOnPage(textNode.firstChild, len, page, trackRect), len)
+        offset: Math.min(firstCharOnPage(textNode, len, page, trackRect), len)
       };
     }
 
@@ -1429,7 +1498,7 @@ body {
     var block = track.querySelector('.para[data-block-index="' + blockIndex + '"]');
     var node = block ? block.querySelector('.para-text') : null;
 
-    return node && node.firstChild ? node : null;
+    return node && node.textContent ? node : null;
   }
 
   function isWordBoundary(character) {
@@ -1513,8 +1582,7 @@ body {
         if (!isNaN(block)) {
           return {
             block: block,
-            offset:
-              container === element.firstChild ? range.startOffset : element.textContent.length
+            offset: offsetWithinTextElement(element, container, range.startOffset)
           };
         }
       }
@@ -1571,16 +1639,13 @@ body {
       return [];
     }
 
-    var range = document.createRange();
-
     try {
-      range.setStart(node.firstChild, from);
-      range.setEnd(node.firstChild, to);
+      var range = rangeBetweenOffsets(node, from, to);
+
+      return range ? range.getClientRects() : [];
     } catch (error) {
       return [];
     }
-
-    return range.getClientRects();
   }
 
   function wavyLineImage(color) {
@@ -2963,20 +3028,22 @@ body {
 
         var node = block.querySelector('.para-text');
 
-        if (!node || !node.firstChild) {
+        if (!node || !node.textContent) {
           return;
         }
 
-        var len = node.textContent ? node.textContent.length : 0;
+        var len = node.textContent.length;
 
         if (len === 0) {
           return;
         }
 
         var index = Math.max(0, Math.min(len - 1, Math.round(offset) || 0));
-        var range = document.createRange();
-        range.setStart(node.firstChild, index);
-        range.setEnd(node.firstChild, Math.min(len, index + 1));
+        var range = rangeBetweenOffsets(node, index, Math.min(len, index + 1));
+
+        if (!range) {
+          return;
+        }
 
         var rect = range.getBoundingClientRect();
         var trackRect = track.getBoundingClientRect();
@@ -3022,7 +3089,7 @@ body {
           var node = nodes[i];
           var len = node.textContent ? node.textContent.length : 0;
 
-          if (charIndex < acc + len && node.firstChild) {
+          if (charIndex < acc + len && node.textContent) {
             if (isScrollLayout()) {
               var block = node.parentNode;
               var stageRect = stage.getBoundingClientRect();
@@ -3033,9 +3100,11 @@ body {
             }
 
             var offset = Math.max(0, Math.min(len - 1, charIndex - acc));
-            var range = document.createRange();
-            range.setStart(node.firstChild, offset);
-            range.setEnd(node.firstChild, Math.min(len, offset + 1));
+            var range = rangeBetweenOffsets(node, offset, Math.min(len, offset + 1));
+
+            if (!range) {
+              return;
+            }
 
             var rect = range.getBoundingClientRect();
             var trackRect = track.getBoundingClientRect();

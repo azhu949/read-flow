@@ -60,6 +60,8 @@ export interface BookRepository {
   save(book: Book): Promise<void>;
   /** 目录同步后更新章节数量与最新章节，不整条读改写 */
   updateCatalogInfo(bookId: string, info: BookCatalogInfo): Promise<void>;
+  /** 替换本地书文件：更新来源文件与目录统计，保留书名、作者、封面、分组与状态 */
+  updateLocalSource(bookId: string, patch: BookLocalSourcePatch, updatedAt: number): Promise<void>;
   /** 清除更新提示：读到最新章节或用户确认后调用 */
   clearNewChapterCount(bookId: string): Promise<void>;
   /** 只更新收藏标记 */
@@ -209,6 +211,16 @@ export interface BookCatalogInfo {
   wordCount: number | null;
 }
 
+/** 替换本地书文件后更新的技术字段，保留书名、作者、封面、分组与状态 */
+export interface BookLocalSourcePatch {
+  format: Book['format'];
+  localPath: string;
+  totalChapters: number;
+  latestChapterTitle: string | null;
+  newChapterCount: number;
+  wordCount: number | null;
+}
+
 export interface ChapterInput {
   title: string;
   /** 正文内容；在线书籍只写目录时传 null */
@@ -241,8 +253,12 @@ export interface ChapterRepository {
   getContent(chapterId: string): Promise<string | null>;
   /** 读取章节正文缓存及手动编辑标记，未缓存时返回 null */
   getContentState(chapterId: string): Promise<ChapterContentState | null>;
-  /** 整体替换一本书的章节与正文缓存，返回写入的章节数；标题与地址一致时保留手改正文 */
-  replaceChapters(bookId: string, chapters: readonly ChapterInput[]): Promise<number>;
+  /** 整体替换一本书的章节与正文缓存，返回写入的章节数；默认在标题与地址一致时保留手改正文 */
+  replaceChapters(
+    bookId: string,
+    chapters: readonly ChapterInput[],
+    options?: { preserveEdited?: boolean },
+  ): Promise<number>;
   /** 在现有目录末尾追加章节（保留已有正文缓存），返回新增章节数 */
   appendChapters(bookId: string, chapters: readonly ChapterInput[]): Promise<number>;
   /** 按章节地址回填分卷与更新时间，返回更新的章节数 */

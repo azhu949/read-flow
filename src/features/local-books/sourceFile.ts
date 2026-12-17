@@ -22,6 +22,33 @@ export function stripExtension(name: string): string {
   return name.replace(/\.[^./\\]+$/, '').trim() || '未命名书籍';
 }
 
+/**
+ * 从保存的副本路径还原导入时的原始文件名。
+ *
+ * persistSourceFile 以「时间戳-安全文件名」命名副本，
+ * 这里取路径末段并去掉时间戳前缀；路径为空时返回 null。
+ */
+export function originalFileNameFromPath(localPath: string | null): string | null {
+  const trimmed = localPath?.trim() ?? '';
+
+  if (!trimmed) {
+    return null;
+  }
+
+  const withoutQuery = trimmed.split(/[?#]/)[0] ?? trimmed;
+  const segment = withoutQuery.split(/[\\/]/).pop() ?? '';
+  let decoded = segment;
+
+  try {
+    decoded = decodeURIComponent(segment);
+  } catch {
+    decoded = segment;
+  }
+
+  const name = decoded.replace(/^\d{10,}-/, '').trim();
+  return name.length > 0 ? name : null;
+}
+
 export async function persistSourceFile(
   asset: LocalBookAsset,
 ): Promise<{ uri: string; title: string }> {

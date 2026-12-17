@@ -220,3 +220,54 @@ export function decodeTextFile(bytes: Uint8Array): DecodedText {
     '无法识别文件编码，目前支持 UTF-8、UTF-16 与 GBK/GB18030',
   );
 }
+
+/**
+ * 截掉字节末尾被截断的多字节 UTF-8 字符。
+ * 探测编码时只读取文件前缀，最后一个字符可能不完整。
+ */
+function trimIncompleteUtf8Tail(bytes: Uint8Array): Uint8Array {
+  const scanStart = Math.max(0, bytes.length - 4);
+
+  for (let index = bytes.length - 1; index >= scanStart; index -= 1) {
+    const byte = bytes[index];
+
+    if (byte === undefined) {
+      return bytes;
+    }
+
+    if ((byte & 0xc0) !== 0x80) {
+      const expected = byte >= 0xf0 ? 4 : byte >= 0xe0 ? 3 : byte >= 0xc0 ? 2 : 1;
+      return bytes.length - index < expected ? bytes.subarray(0, index) : bytes;
+    }
+  }
+
+  return bytes;
+}
+
+/**
+ * 判定文本字节的编码，只识别编码不解码正文。
+ * 供详情页展示 TXT 编码时使用，判定顺序与 decodeTextFile 一致。
+ */
+export function detectTextEncoding(bytes: Uint8Array): string {
+  if (bytes.length === 0) {
+    return 'UTF-8';
+  }
+
+  if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+    return 'UTF-8';
+  }
+
+  if (bytes[0] === 0xff && bytes[1] === 0xfe) {
+    return 'UTF-16LE';
+  }
+
+  if (bytes[0] === 0xfe && bytes[1] === 0xff) {
+    return 'UTF-16BE';
+  }
+
+  if (tryDecodeUtf8(trimIncompleteUtf8Tail(bytes)) !== null) {
+    return 'UTF-8';
+  }
+
+  return 'GB18030';
+}

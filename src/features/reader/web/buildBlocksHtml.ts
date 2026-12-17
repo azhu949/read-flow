@@ -4,8 +4,13 @@
  * 与 React Native 渲染的差别：段评与本章说是行内元素，占用真实宽度，
  * 行末放不下时由浏览器连同后续内容一起换行，不会压住正文，
  * 也不会因为绝对定位被页面底部裁掉。
+ *
+ * EPUB 原书样式以 inline style 输出：块级属性放在块元素上，
+ * 行内样式按字符区间把文本拆成多个 span，文本内容本身保持不变，
+ * 因此搜索、划线与朗读使用的字符偏移仍然对得上。
  */
 
+import type { EpubInlineRange, EpubInlineStyle } from '@/features/local-books/epub/styles';
 import type { ChapterBubble, ChapterBlock } from '@/features/reader/utils/formatChapter';
 import { splitParagraphIndent } from '@/features/reader/utils/formatChapter';
 
@@ -38,6 +43,130 @@ function renderBubble(bubble: ChapterBubble): string {
   return `<span class="${className}" data-url="${escapeAttribute(bubble.url)}" data-kind="${bubble.kind}">${inner}</span>`;
 }
 
+function inlineStyleCss(style: EpubInlineStyle): string {
+  const parts: string[] = [];
+
+  if (style.bold) {
+    parts.push('font-weight:700');
+  }
+
+  if (style.italic) {
+    parts.push('font-style:italic');
+  }
+
+  const decorations: string[] = [];
+
+  if (style.underline) {
+    decorations.push('underline');
+  }
+
+  if (style.strike) {
+    decorations.push('line-through');
+  }
+
+  if (decorations.length > 0) {
+    parts.push(`text-decoration:${decorations.join(' ')}`);
+  }
+
+  if (style.color) {
+    parts.push(`color:${style.color}`);
+  }
+
+  if (style.fontSize !== undefined && Math.abs(style.fontSize - 1) > 0.01) {
+    parts.push(`font-size:${style.fontSize}em`);
+  }
+
+  return parts.join(';');
+}
+
+/** 把段落文本按行内样式区间拆成 span；offset 用于去掉段首缩进后的坐标偏移 */
+function renderInlineText(
+  text: string,
+  ranges: readonly EpubInlineRange[] | undefined,
+  offset: number,
+): string {
+  if (!ranges || ranges.length === 0) {
+    return escapeHtml(text);
+  }
+
+  const clipped = ranges
+    .map((range) => ({
+      start: Math.max(0, Math.min(text.length, range.start - offset)),
+      end: Math.max(0, Math.min(text.length, range.end - offset)),
+      style: range.style,
+    }))
+    .filter((range) => range.end > range.start)
+    .sort((a, b) => a.start - b.start);
+
+  if (clipped.length === 0) {
+    return escapeHtml(text);
+  }
+
+  const parts: string[] = [];
+  let cursor = 0;
+
+  for (const range of clipped) {
+    if (range.start < cursor) {
+      continue;
+    }
+
+    if (range.start > cursor) {
+      parts.push(escapeHtml(text.slice(cursor, range.start)));
+    }
+
+    const css = inlineStyleCss(range.style);
+    const chunk = escapeHtml(text.slice(range.start, range.end));
+
+    parts.push(css.length > 0 ? `<span style="${escapeAttribute(css)}">${chunk}</span>` : chunk);
+    cursor = range.end;
+  }
+
+  if (cursor < text.length) {
+    parts.push(escapeHtml(text.slice(cursor)));
+  }
+
+  return parts.join('');
+}
+
+interface BlockStyleOptions {
+  /** 标题在阅读器里的基础字号系数（与 readerDocument.ts 中 .block-heading 保持一致） */
+  headingFactor?: number;
+  /** 是否包含左缩进（表格自身已有外边距时关闭，避免叠加） */
+  includeMargin?: boolean;
+}
+
+function blockStyleAttr(block: ChapterBlock, options: BlockStyleOptions = {}): string {
+  const parts: string[] = [];
+
+  if (block.align) {
+    parts.push(`text-align:${block.align}`);
+  }
+
+  if (block.color) {
+    parts.push(`color:${block.color}`);
+  }
+
+  if (block.fontSizeScale && Math.abs(block.fontSizeScale - 1) > 0.01) {
+    const scale = Math.round(block.fontSizeScale * 100) / 100;
+
+    parts.push(
+      options.headingFactor !== undefined
+        ? `font-size:calc(var(--font-size) * var(--title-scale) * ${options.headingFactor} * ${scale})`
+        : `font-size:calc(var(--font-size) * ${scale})`,
+    );
+  }
+
+  if (block.textIndent !== undefined) {
+    parts.push(`text-indent:${block.textIndent}em`);
+  }
+
+  if (block.indentLeft && block.indentLeft > 0 && options.includeMargin !== false) {
+    parts.push(`margin-left:calc(var(--pad-x) + ${block.indentLeft}em)`);
+  }
+
+  return parts.length > 0 ? ` style="${escapeAttribute(parts.join(';'))}"` : '';
+}
+
 export function buildBlocksHtml(title: string, blocks: readonly ChapterBlock[]): string {
   const parts: string[] = [];
 
@@ -63,10 +192,27 @@ export function buildBlocksHtml(title: string, blocks: readonly ChapterBlock[]):
         return;
       }
 
+      const figureStyle =
+        block.imageAlign && block.imageAlign !== 'center'
+          ? ` style="text-align:${block.imageAlign}"`
+          : '';
+      const imageStyles: string[] = [];
+
+      if (block.imageWidth) {
+        imageStyles.push(`width:${block.imageWidth};max-width:100%`);
+      }
+
+      if (block.imageHeight) {
+        imageStyles.push(`height:${block.imageHeight};max-height:62vh`);
+      }
+
+      const imageStyleAttr =
+        imageStyles.length > 0 ? ` style="${escapeAttribute(imageStyles.join(';'))}"` : '';
+
       parts.push(
-        `<figure class="block-image" data-block-index="${index}"><img src="${escapeAttribute(
+        `<figure class="block-image"${figureStyle} data-block-index="${index}"><img src="${escapeAttribute(
           block.imageSrc,
-        )}" alt="${escapeAttribute(block.imageAlt ?? '')}" referrerpolicy="no-referrer" draggable="false"></figure>`,
+        )}" alt="${escapeAttribute(block.imageAlt ?? '')}"${imageStyleAttr} referrerpolicy="no-referrer" draggable="false"></figure>`,
       );
       return;
     }
@@ -88,7 +234,9 @@ export function buildBlocksHtml(title: string, blocks: readonly ChapterBlock[]):
         .join('');
 
       parts.push(
-        `<div class="block-table" data-block-index="${index}"><table>${headHtml}<tbody>${bodyHtml}</tbody></table></div>`,
+        `<div class="block-table" data-block-index="${index}"><table${blockStyleAttr(block, {
+          includeMargin: false,
+        })}>${headHtml}<tbody>${bodyHtml}</tbody></table></div>`,
       );
       return;
     }
@@ -103,7 +251,9 @@ export function buildBlocksHtml(title: string, blocks: readonly ChapterBlock[]):
       const tag = block.listOrdered ? 'ol' : 'ul';
       const listHtml = items.map((item) => `<li>${escapeHtml(item)}</li>`).join('');
 
-      parts.push(`<${tag} class="block-list" data-block-index="${index}">${listHtml}</${tag}>`);
+      parts.push(
+        `<${tag} class="block-list"${blockStyleAttr(block)} data-block-index="${index}">${listHtml}</${tag}>`,
+      );
       return;
     }
 
@@ -116,10 +266,15 @@ export function buildBlocksHtml(title: string, blocks: readonly ChapterBlock[]):
     if (kind === 'heading') {
       const level = Math.min(6, Math.max(2, block.headingLevel ?? 2));
       const headingClass = `para block-heading block-heading-${level}`;
+      const headingFactor = level >= 3 ? 0.87 : 0.95;
 
       parts.push(
-        `<h${level} class="${headingClass}" data-block-index="${index}"><span class="para-text">${escapeHtml(
+        `<h${level} class="${headingClass}"${blockStyleAttr(block, {
+          headingFactor,
+        })} data-block-index="${index}"><span class="para-text">${renderInlineText(
           block.text,
+          block.inlineStyles,
+          0,
         )}</span>${bubbles}</h${level}>`,
       );
       return;
@@ -127,8 +282,12 @@ export function buildBlocksHtml(title: string, blocks: readonly ChapterBlock[]):
 
     if (kind === 'quote') {
       parts.push(
-        `<blockquote class="para block-quote" data-block-index="${index}"><span class="para-text">${escapeHtml(
+        `<blockquote class="para block-quote"${blockStyleAttr(
+          block,
+        )} data-block-index="${index}"><span class="para-text">${renderInlineText(
           block.text,
+          block.inlineStyles,
+          0,
         )}</span>${bubbles}</blockquote>`,
       );
       return;
@@ -136,9 +295,14 @@ export function buildBlocksHtml(title: string, blocks: readonly ChapterBlock[]):
 
     const { body } = splitParagraphIndent(block.text);
     const className = body.length > 0 ? 'para para-indent' : 'para';
+    const offset = block.text.length - body.length;
 
     parts.push(
-      `<p class="${className}" data-block-index="${index}"><span class="para-text">${escapeHtml(body)}</span>${bubbles}</p>`,
+      `<p class="${className}"${blockStyleAttr(block)} data-block-index="${index}"><span class="para-text">${renderInlineText(
+        body,
+        block.inlineStyles,
+        offset,
+      )}</span>${bubbles}</p>`,
     );
   });
 
