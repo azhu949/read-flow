@@ -1,31 +1,38 @@
-import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
+import { Button, HStack, Host, Image, Text } from '@expo/ui/swift-ui';
 import {
-  AlertCircle,
-  CheckCircle2,
-  ChevronLeft,
-  Play,
-  PowerOff,
-  Square,
-} from 'lucide-react-native';
-import { useCallback, useMemo, useRef, useState } from 'react';
+  accessibilityLabel,
+  background,
+  buttonStyle,
+  contentShape,
+  disabled,
+  font,
+  foregroundStyle,
+  frame,
+  padding,
+  shapes,
+} from '@expo/ui/swift-ui/modifiers';
+import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
+import { SymbolView } from 'expo-symbols';
+import { useCallback, useMemo, useRef, useState, type ComponentProps } from 'react';
 import {
   ActivityIndicator,
   Alert,
   FlatList,
-  Pressable,
   StyleSheet,
   View,
+  useWindowDimensions,
   type ListRenderItemInfo,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { AppButton } from '@/components/ui/AppButton';
 import { AppText } from '@/components/ui/AppText';
 import { Card } from '@/components/ui/Card';
-import { IconButton } from '@/components/ui/IconButton';
 import { ProgressBar } from '@/components/ui/ProgressBar';
 import { Screen } from '@/components/ui/Screen';
-import { SearchInput } from '@/components/ui/SearchInput';
 import { SegmentedControl } from '@/components/ui/SegmentedControl';
+import { BookstoreSearchField } from '@/features/bookstore/components/BookstoreSearchField';
+import { BookshelfGlass } from '@/features/bookshelf/components/BookshelfGlass';
+import { SourceGlassIconButton } from '@/features/source/components/SourceGlassIconButton';
 import { SourceListItem } from '@/features/source/components/SourceListItem';
 import {
   loadSourceOptions,
@@ -41,6 +48,15 @@ import {
 } from '@/services/sourceTest';
 import { useAppTheme } from '@/theme';
 import { getErrorMessage } from '@/utils/errors';
+
+/** 悬浮操作栏高度 */
+const BATCH_TEST_TOOLBAR_HEIGHT = 58;
+/** 让按钮占满整条工具栏宽度，上限取一个远大于屏宽的值即可 */
+const ITEM_MAX_WIDTH = 10000;
+/** 结果行左侧图标槽宽度，分隔线从文字起始处开始 */
+const RESULT_ICON_SLOT = 22;
+
+type SystemImageName = NonNullable<ComponentProps<typeof Image>['systemName']>;
 
 /**
  * 批量测源。
@@ -151,6 +167,8 @@ function stepColor(
 export default function SourceBatchTestScreen() {
   const theme = useAppTheme();
   const router = useRouter();
+  const insets = useSafeAreaInsets();
+  const { width } = useWindowDimensions();
   const params = useLocalSearchParams<{ ids?: string }>();
 
   const [sources, setSources] = useState<BookSourceOption[]>([]);
@@ -170,6 +188,9 @@ export default function SourceBatchTestScreen() {
   const stopRef = useRef(false);
   const runIdRef = useRef(0);
   const concurrency = getNetworkSettings().searchConcurrency;
+
+  const contentWidth =
+    Math.min(width, theme.layout.maxContentWidth) - theme.layout.screenPadding * 2;
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -452,34 +473,28 @@ export default function SourceBatchTestScreen() {
     if (item.kind === 'selection') {
       return (
         <View style={{ marginTop: theme.layout.sectionGap }}>
-          <View style={styles.sectionHeader}>
-            <AppText variant="headline">选择书源</AppText>
-
-            <Pressable onPress={toggleSelectAll} hitSlop={8}>
-              <AppText variant="body" color="accent">
-                {allSelected ? '取消全选' : '全选'}
-              </AppText>
-            </Pressable>
-          </View>
-
-          <AppText
-            variant="caption1"
-            color="secondaryLabel"
-            style={{ marginTop: theme.spacing.xs }}
+          <View
+            style={[
+              styles.sectionHeader,
+              { marginBottom: theme.spacing.md, marginHorizontal: theme.spacing.xs },
+            ]}
           >
-            已选 {selectedSources.length} 个 · 共 {sources.length} 个
-          </AppText>
+            <View style={[styles.sectionTitle, { gap: theme.spacing.sm }]}>
+              <AppText variant="title3">选择书源</AppText>
+              <AppText variant="footnote" color="secondaryLabel">
+                已选 {selectedSources.length} / 共 {sources.length}
+              </AppText>
+            </View>
+          </View>
 
           {loading ? (
             <View style={[styles.loading, { paddingVertical: theme.spacing.xl }]}>
-              <ActivityIndicator color={theme.colors.accent} />
+              <ActivityIndicator color={theme.colors.secondaryLabel} />
               <AppText variant="footnote" color="secondaryLabel">
                 正在读取书源
               </AppText>
             </View>
-          ) : (
-            <View style={{ height: theme.spacing.md }} />
-          )}
+          ) : null}
         </View>
       );
     }
@@ -489,7 +504,6 @@ export default function SourceBatchTestScreen() {
         <View
           style={{
             backgroundColor: theme.colors.surface,
-            paddingHorizontal: theme.layout.cardPadding,
             borderTopLeftRadius: item.isFirst ? theme.radius.card : 0,
             borderTopRightRadius: item.isFirst ? theme.radius.card : 0,
             borderBottomLeftRadius: item.isLast ? theme.radius.card : 0,
@@ -516,29 +530,28 @@ export default function SourceBatchTestScreen() {
           styles.resultRow,
           {
             backgroundColor: theme.colors.surface,
-            marginTop: item.isFirst ? theme.spacing.md : 0,
             paddingHorizontal: theme.layout.cardPadding,
             paddingVertical: theme.spacing.md,
             borderTopLeftRadius: item.isFirst ? theme.radius.card : 0,
             borderTopRightRadius: item.isFirst ? theme.radius.card : 0,
             borderBottomLeftRadius: item.isLast ? theme.radius.card : 0,
             borderBottomRightRadius: item.isLast ? theme.radius.card : 0,
-            borderBottomWidth: item.isLast ? 0 : theme.layout.hairline,
-            borderBottomColor: theme.colors.separator,
           },
         ]}
       >
-        {result.status === 'success' ? (
-          <CheckCircle2 size={18} color={theme.colors.accent} strokeWidth={2} />
-        ) : result.status === 'cancelled' ? (
-          <Square size={16} color={theme.colors.tertiaryLabel} strokeWidth={2} />
-        ) : (
-          <AlertCircle
-            size={18}
-            color={result.status === 'empty' ? theme.colors.warning : theme.colors.danger}
-            strokeWidth={2}
-          />
-        )}
+        <View style={styles.resultIcon}>
+          {result.status === 'success' ? (
+            <SymbolView name="checkmark.circle.fill" size={20} tintColor={theme.colors.accent} />
+          ) : result.status === 'cancelled' ? (
+            <SymbolView name="stop.circle.fill" size={18} tintColor={theme.colors.tertiaryLabel} />
+          ) : (
+            <SymbolView
+              name="exclamationmark.triangle.fill"
+              size={17}
+              tintColor={result.status === 'empty' ? theme.colors.warning : theme.colors.danger}
+            />
+          )}
+        </View>
 
         <View style={styles.resultText}>
           <AppText variant="body" numberOfLines={1}>
@@ -558,26 +571,75 @@ export default function SourceBatchTestScreen() {
             ))}
           </View>
         </View>
+
+        {!item.isLast ? (
+          <View
+            pointerEvents="none"
+            style={[
+              styles.divider,
+              {
+                left: theme.layout.cardPadding + RESULT_ICON_SLOT + 10,
+                height: theme.layout.hairline,
+                backgroundColor: theme.colors.separator,
+              },
+            ]}
+          />
+        ) : null}
       </View>
     );
   };
 
   const listHeader = (
     <View>
-      <View style={[styles.header, { paddingTop: theme.spacing.sm }]}>
-        <View style={styles.headerSide}>
-          <IconButton icon={ChevronLeft} label="返回" onPress={goBack} />
-        </View>
-        <AppText variant="headline">批量测源</AppText>
-        <View style={styles.headerSide} />
+      <View style={[styles.headerRow, { paddingTop: theme.spacing.md }]}>
+        <SourceGlassIconButton symbol="chevron.left" label="返回" onPress={goBack} />
+
+        <BookshelfGlass style={[styles.selectionCapsule, { paddingHorizontal: theme.spacing.lg }]}>
+          <Host matchContents colorScheme={theme.scheme}>
+            <Button
+              onPress={toggleSelectAll}
+              modifiers={[
+                buttonStyle('plain'),
+                disabled(running || sources.length === 0),
+                accessibilityLabel(allSelected ? '取消全选' : '全选'),
+              ]}
+            >
+              <Text
+                modifiers={[
+                  font({ size: theme.typography.body.fontSize }),
+                  foregroundStyle(
+                    running || sources.length === 0
+                      ? theme.colors.tertiaryLabel
+                      : theme.colors.label,
+                  ),
+                ]}
+              >
+                {allSelected ? '取消全选' : '全选'}
+              </Text>
+            </Button>
+          </Host>
+        </BookshelfGlass>
       </View>
 
-      <AppText variant="caption1" color="tertiaryLabel" style={{ marginTop: theme.spacing.md }}>
+      <AppText variant="largeTitle" style={{ marginTop: theme.spacing.md }}>
+        批量测源
+      </AppText>
+
+      <AppText
+        variant="footnote"
+        color="tertiaryLabel"
+        style={{ marginTop: theme.spacing.sm, marginHorizontal: theme.spacing.xs }}
+      >
         用同一个关键词依次测试选中的书源，并发 {concurrency}（可在「网络设置」调整）。
       </AppText>
 
       <Card style={{ marginTop: theme.spacing.lg, gap: theme.spacing.md }}>
-        <SearchInput value={keyword} placeholder="输入用于测试的关键词" onChangeText={setKeyword} />
+        <BookstoreSearchField
+          value={keyword}
+          placeholder="输入用于测试的关键词"
+          onChangeText={setKeyword}
+          accessibilityLabel="输入用于测试的关键词"
+        />
 
         <View style={{ gap: theme.spacing.xs }}>
           <AppText variant="footnote" color="secondaryLabel">
@@ -601,27 +663,6 @@ export default function SourceBatchTestScreen() {
                 ? '搜索成功后用第一个可用的结果抓取详情与目录，统计章节数。'
                 : '搜索与目录通过后，再抓取首个非分卷章节的正文并统计字数。'}
           </AppText>
-        </View>
-
-        <View style={styles.actionRow}>
-          <AppButton
-            label={running ? (stopping ? '正在停止' : '测试中') : '开始测试'}
-            icon={running ? undefined : Play}
-            onPress={() => {
-              void start();
-            }}
-            disabled={running || selectedSources.length === 0}
-          />
-
-          {running ? (
-            <AppButton
-              label={stopping ? '正在停止' : '停止'}
-              icon={Square}
-              variant="secondary"
-              disabled={stopping}
-              onPress={stop}
-            />
-          ) : null}
         </View>
       </Card>
 
@@ -650,62 +691,191 @@ export default function SourceBatchTestScreen() {
           <ProgressBar ratio={total === 0 ? 0 : done / total} />
 
           {!running && problemIds.length > 0 ? (
-            <AppButton
-              label={`停用失败或无结果的 ${problemIds.length} 个书源`}
-              icon={PowerOff}
-              variant="secondary"
-              onPress={disableProblemSources}
-            />
+            <Host matchContents={{ vertical: true }} colorScheme={theme.scheme} style={styles.host}>
+              <Button
+                onPress={disableProblemSources}
+                modifiers={[
+                  buttonStyle('plain'),
+                  accessibilityLabel(`停用失败或无结果的 ${problemIds.length} 个书源`),
+                ]}
+              >
+                <HStack
+                  spacing={theme.spacing.sm}
+                  modifiers={[
+                    padding({ horizontal: theme.spacing.lg }),
+                    frame({ maxWidth: ITEM_MAX_WIDTH, minHeight: 46 }),
+                    background(theme.colors.fill, shapes.capsule()),
+                    contentShape(shapes.capsule()),
+                  ]}
+                >
+                  <Image
+                    systemName="poweroff"
+                    color={theme.colors.accent}
+                    modifiers={[font({ size: 17, weight: 'semibold' })]}
+                  />
+                  <Text
+                    modifiers={[
+                      font({ size: 17, weight: 'semibold' }),
+                      foregroundStyle(theme.colors.label),
+                    ]}
+                  >
+                    {`停用失败或无结果的 ${problemIds.length} 个书源`}
+                  </Text>
+                </HStack>
+              </Button>
+            </Host>
           ) : null}
         </Card>
       ) : null}
 
       {running && resultList.length === 0 ? (
         <View style={[styles.loading, { paddingVertical: theme.spacing.xl }]}>
-          <ActivityIndicator color={theme.colors.accent} />
+          <ActivityIndicator color={theme.colors.secondaryLabel} />
           <AppText variant="footnote" color="secondaryLabel">
             {stopping ? '正在等待当前请求结束' : '正在请求第一个书源'}
           </AppText>
+        </View>
+      ) : null}
+
+      {resultList.length > 0 ? (
+        <View
+          style={[
+            styles.sectionHeader,
+            {
+              marginTop: theme.layout.sectionGap,
+              marginBottom: theme.spacing.md,
+              marginHorizontal: theme.spacing.xs,
+            },
+          ]}
+        >
+          <View style={[styles.sectionTitle, { gap: theme.spacing.sm }]}>
+            <AppText variant="title3">测试结果</AppText>
+            <AppText variant="footnote" color="secondaryLabel">
+              {resultList.length} 条
+            </AppText>
+          </View>
         </View>
       ) : null}
     </View>
   );
 
   return (
-    <Screen>
-      <FlatList
-        data={rows}
-        keyExtractor={rowKey}
-        renderItem={renderRow}
-        ListHeaderComponent={listHeader}
-        extraData={selectedIds}
-        style={styles.list}
-        contentContainerStyle={{ paddingBottom: theme.spacing.huge }}
-        showsVerticalScrollIndicator={false}
-        keyboardShouldPersistTaps="handled"
-      />
-    </Screen>
+    <View style={[styles.root, { backgroundColor: theme.colors.background }]}>
+      <Screen>
+        <FlatList
+          data={rows}
+          keyExtractor={rowKey}
+          renderItem={renderRow}
+          ListHeaderComponent={listHeader}
+          extraData={selectedIds}
+          style={styles.list}
+          contentContainerStyle={{
+            paddingBottom: theme.spacing.huge + BATCH_TEST_TOOLBAR_HEIGHT + theme.spacing.sm,
+          }}
+          showsVerticalScrollIndicator={false}
+          keyboardShouldPersistTaps="handled"
+        />
+      </Screen>
+
+      <View
+        pointerEvents="box-none"
+        // 悬浮 Tab 栏盖在页面底部；底部安全区已包含它的高度，工具栏整体浮在它上方
+        style={[styles.toolbarDock, { bottom: insets.bottom + theme.spacing.sm }]}
+      >
+        <View style={{ width: contentWidth }}>
+          <BatchTestToolbar
+            running={running}
+            stopping={stopping}
+            canStart={selectedSources.length > 0 && !running}
+            onStart={() => {
+              void start();
+            }}
+            onStop={stop}
+          />
+        </View>
+      </View>
+    </View>
+  );
+}
+
+interface BatchTestToolbarProps {
+  running: boolean;
+  stopping: boolean;
+  canStart: boolean;
+  onStart: () => void;
+  onStop: () => void;
+}
+
+/** 底部悬浮玻璃操作栏：未测试时为「开始测试」，测试中为「停止」 */
+function BatchTestToolbar({ running, stopping, canStart, onStart, onStop }: BatchTestToolbarProps) {
+  const theme = useAppTheme();
+  const active = running ? !stopping : canStart;
+  const tint = running
+    ? stopping
+      ? theme.colors.tertiaryLabel
+      : theme.colors.danger
+    : canStart
+      ? theme.colors.accent
+      : theme.colors.tertiaryLabel;
+  const symbol: SystemImageName = running ? 'stop.fill' : 'play.fill';
+  const title = running ? (stopping ? '正在停止' : '停止') : '开始测试';
+
+  return (
+    <BookshelfGlass style={styles.toolbar}>
+      <Host matchContents={{ vertical: true }} colorScheme={theme.scheme} style={styles.host}>
+        <Button
+          onPress={running ? onStop : onStart}
+          modifiers={[buttonStyle('plain'), disabled(!active), accessibilityLabel(title)]}
+        >
+          <HStack
+            spacing={6}
+            modifiers={[
+              frame({ maxWidth: ITEM_MAX_WIDTH, minHeight: theme.layout.minTouchTarget }),
+              contentShape(shapes.rectangle()),
+            ]}
+          >
+            <Image
+              systemName={symbol}
+              color={tint}
+              modifiers={[font({ size: 19, weight: 'semibold' })]}
+            />
+            <Text modifiers={[font({ size: 17, weight: 'semibold' }), foregroundStyle(tint)]}>
+              {title}
+            </Text>
+          </HStack>
+        </Button>
+      </Host>
+    </BookshelfGlass>
   );
 }
 
 const styles = StyleSheet.create({
+  root: {
+    flex: 1,
+  },
   list: {
     flex: 1,
   },
-  header: {
+  headerRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
   },
-  headerSide: {
-    width: 64,
+  selectionCapsule: {
     flexDirection: 'row',
     alignItems: 'center',
+    height: 44,
+    borderRadius: 22,
   },
-  actionRow: {
+  sectionHeader: {
     flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 12,
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  sectionTitle: {
+    flexDirection: 'row',
+    alignItems: 'baseline',
+    flexShrink: 1,
   },
   summaryRow: {
     flexDirection: 'row',
@@ -717,16 +887,34 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 10,
   },
+  resultIcon: {
+    width: RESULT_ICON_SLOT,
+    alignItems: 'center',
+  },
   resultText: {
     flex: 1,
+  },
+  divider: {
+    position: 'absolute',
+    right: 0,
+    bottom: 0,
   },
   loading: {
     alignItems: 'center',
     gap: 8,
   },
-  sectionHeader: {
-    flexDirection: 'row',
-    alignItems: 'baseline',
-    justifyContent: 'space-between',
+  toolbarDock: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    alignItems: 'center',
+  },
+  toolbar: {
+    height: BATCH_TEST_TOOLBAR_HEIGHT,
+    borderRadius: BATCH_TEST_TOOLBAR_HEIGHT / 2,
+    justifyContent: 'center',
+  },
+  host: {
+    alignSelf: 'stretch',
   },
 });

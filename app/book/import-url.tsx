@@ -1,14 +1,14 @@
 import { useRouter } from 'expo-router';
-import { ChevronLeft, Link2 } from 'lucide-react-native';
 import { useState } from 'react';
-import { ActivityIndicator, Alert, StyleSheet, View } from 'react-native';
+import { Alert, StyleSheet, View } from 'react-native';
 
-import { AppButton } from '@/components/ui/AppButton';
 import { AppText } from '@/components/ui/AppText';
 import { Card } from '@/components/ui/Card';
 import { FormField } from '@/components/ui/FormField';
-import { IconButton } from '@/components/ui/IconButton';
 import { Screen } from '@/components/ui/Screen';
+import { Spinner } from '@/components/ui/Spinner';
+import { SourceActionButton } from '@/features/source/components/SourceActionButton';
+import { SourceNavButton } from '@/features/source/components/SourceNavButton';
 import { importBookFromUrl } from '@/services/bookUrlImport';
 import { useAppTheme } from '@/theme';
 import { getErrorMessage } from '@/utils/errors';
@@ -79,7 +79,7 @@ export default function BookImportUrlScreen() {
   return (
     <Screen scroll>
       <View style={[styles.header, { paddingTop: theme.spacing.sm }]}>
-        <IconButton icon={ChevronLeft} label="返回" onPress={goBack} />
+        <SourceNavButton symbol="chevron.left" label="返回" onPress={goBack} />
         <AppText variant="headline">链接添加书籍</AppText>
         <View style={styles.headerSpacer} />
       </View>
@@ -110,20 +110,21 @@ export default function BookImportUrlScreen() {
           multiline
         />
 
-        <AppButton
+        <SourceActionButton
           label={busy ? '正在解析并加入书架' : '解析并加入书架'}
-          icon={Link2}
+          symbol="link"
+          busy={busy}
           onPress={() => {
             void handleImport();
           }}
-          disabled={busy || url.trim().length === 0}
+          disabled={url.trim().length === 0}
           fullWidth
         />
       </Card>
 
       {busy ? (
         <View style={[styles.busy, { marginTop: theme.spacing.lg }]}>
-          <ActivityIndicator size="small" color={theme.colors.accent} />
+          <Spinner size="small" />
           <AppText variant="footnote" color="secondaryLabel">
             正在匹配书源并读取书籍详情与目录
           </AppText>

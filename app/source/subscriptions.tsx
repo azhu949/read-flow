@@ -1,16 +1,37 @@
+import { BottomSheet, RNHostView } from '@expo/ui';
+import { Button, HStack, Host, Image } from '@expo/ui/swift-ui';
+import {
+  accessibilityLabel,
+  buttonStyle,
+  contentShape,
+  font,
+  frame,
+  interactiveDismissDisabled,
+  shapes,
+} from '@expo/ui/swift-ui/modifiers';
 import { useFocusEffect, useRouter } from 'expo-router';
-import { ChevronLeft, CloudDownload, Plus, RefreshCw, Square, Trash, X } from 'lucide-react-native';
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, Alert, Modal, Pressable, StyleSheet, Switch, View } from 'react-native';
+import { useCallback, useEffect, useRef, useState, type ComponentProps } from 'react';
+import {
+  ActivityIndicator,
+  Alert,
+  KeyboardAvoidingView,
+  Platform,
+  Pressable,
+  StyleSheet,
+  Switch,
+  View,
+} from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { AppButton } from '@/components/ui/AppButton';
 import { AppText } from '@/components/ui/AppText';
 import { Card } from '@/components/ui/Card';
-import { EmptyState } from '@/components/ui/EmptyState';
 import { FormField } from '@/components/ui/FormField';
-import { IconButton } from '@/components/ui/IconButton';
 import { Screen } from '@/components/ui/Screen';
+import { BookshelfEmptyState } from '@/features/bookshelf/components/BookshelfEmptyState';
+import { BookshelfGlass } from '@/features/bookshelf/components/BookshelfGlass';
+import { SourceActionButton } from '@/features/source/components/SourceActionButton';
+import { SourceGlassIconButton } from '@/features/source/components/SourceGlassIconButton';
+import { SourceIconButton } from '@/features/source/components/SourceIconButton';
 import { confirmInsecureSourceUrl } from '@/features/source/insecureUrlConfirm';
 import {
   SOURCE_SUBSCRIPTION_LIMIT,
@@ -26,6 +47,13 @@ import {
 } from '@/services/sourceSubscriptions';
 import { useAppTheme } from '@/theme';
 import { getErrorMessage } from '@/utils/errors';
+
+/** 玻璃胶囊里每个按钮的点击区域边长，即 iOS 要求的 44pt 最小触控尺寸 */
+const CONTROL_SIZE = 44;
+/** 图标字号，与系统导航栏按钮一致 */
+const ICON_POINT_SIZE = 17;
+
+type SystemImageName = NonNullable<ComponentProps<typeof Image>['systemName']>;
 
 /**
  * 书源订阅。
@@ -385,31 +413,28 @@ export default function SourceSubscriptionsScreen() {
 
   return (
     <Screen scroll>
-      <View style={[styles.header, { paddingTop: theme.spacing.sm }]}>
-        <View style={styles.headerSide}>
-          <IconButton icon={ChevronLeft} label="返回" onPress={goBack} />
-        </View>
+      <View style={[styles.headerRow, { paddingTop: theme.spacing.md }]}>
+        <SourceGlassIconButton symbol="chevron.left" label="返回" onPress={goBack} />
 
-        <AppText variant="headline">书源订阅</AppText>
-
-        <View style={[styles.headerSide, styles.headerActions]}>
-          {loadError ? null : (
-            <>
-              <IconButton
-                icon={RefreshCw}
-                label="更新全部订阅"
-                onPress={() => {
-                  void refreshAll();
-                }}
-                active={refreshingAll}
-              />
-              <IconButton icon={Plus} label="新增订阅" onPress={() => setAddOpen(true)} />
-            </>
-          )}
-        </View>
+        {loadError ? null : (
+          <SubscriptionsHeaderActions
+            onRefreshAll={() => {
+              void refreshAll();
+            }}
+            onAdd={() => setAddOpen(true)}
+          />
+        )}
       </View>
 
-      <AppText variant="caption1" color="tertiaryLabel" style={{ marginTop: theme.spacing.md }}>
+      <AppText variant="largeTitle" style={{ marginTop: theme.spacing.md }}>
+        书源订阅
+      </AppText>
+
+      <AppText
+        variant="footnote"
+        color="tertiaryLabel"
+        style={{ marginTop: theme.spacing.sm, marginHorizontal: theme.spacing.xs }}
+      >
         订阅地址指向 Legado 书源 JSON。更新时按书源地址增量写入，保留本地 id 与手动启停； 最多{' '}
         {SOURCE_SUBSCRIPTION_LIMIT} 条订阅。建议使用 https 地址，明文 http 添加时需要二次确认。
       </AppText>
@@ -417,14 +442,15 @@ export default function SourceSubscriptionsScreen() {
       {refreshingAll || progress ? (
         <View style={[styles.progressRow, { marginTop: theme.spacing.md }]}>
           {refreshingAll ? <ActivityIndicator size="small" color={theme.colors.accent} /> : null}
-          <AppText variant="footnote" color="secondaryLabel" style={{ flex: 1 }}>
+          <AppText variant="footnote" color="secondaryLabel" style={styles.flexOne}>
             {refreshingAll ? `正在更新 ${progress ?? ''}` : (progress ?? '')}
           </AppText>
           {refreshingAll ? (
-            <AppButton
+            <SourceActionButton
               label={stopping ? '正在停止' : '停止'}
-              icon={Square}
+              symbol="stop.fill"
               variant="secondary"
+              size="compact"
               disabled={stopping}
               onPress={stopRefreshAll}
             />
@@ -432,148 +458,234 @@ export default function SourceSubscriptionsScreen() {
         </View>
       ) : null}
 
-      {loading ? (
-        <View style={[styles.loading, { paddingVertical: theme.spacing.huge }]}>
-          <ActivityIndicator color={theme.colors.accent} />
-          <AppText variant="footnote" color="secondaryLabel">
-            正在读取订阅
-          </AppText>
-        </View>
-      ) : loadError ? (
-        <EmptyState
-          icon={CloudDownload}
-          title="读取订阅失败"
-          description={loadError}
-          actionLabel="重试"
-          onActionPress={retryLoad}
-        />
-      ) : subscriptions.length === 0 ? (
-        <EmptyState
-          icon={CloudDownload}
-          title="还没有书源订阅"
-          description="添加一个书源 JSON 地址，之后可以一键把远程更新同步到本地"
-          actionLabel="新增订阅"
-          onActionPress={() => setAddOpen(true)}
-        />
-      ) : (
-        <Card padded={false} style={{ marginTop: theme.spacing.lg }}>
-          {subscriptions.map((subscription, index) => {
-            const busy = busyId === subscription.id;
-
-            return (
-              <View
-                key={subscription.id}
-                style={[
-                  styles.row,
-                  {
-                    paddingHorizontal: theme.layout.cardPadding,
-                    paddingVertical: theme.spacing.md,
-                    borderBottomWidth: index < subscriptions.length - 1 ? theme.layout.hairline : 0,
-                    borderBottomColor: theme.colors.separator,
-                  },
-                ]}
-              >
-                <Pressable
-                  onPress={() => {
-                    void refreshOne(subscription);
-                  }}
-                  disabled={busy}
-                  accessibilityRole="button"
-                  accessibilityLabel={`更新订阅 ${subscription.name}`}
-                  style={styles.rowMain}
-                >
-                  <AppText
-                    variant="body"
-                    numberOfLines={1}
-                    color={subscription.enabled ? 'label' : 'tertiaryLabel'}
-                  >
-                    {subscription.name}
-                  </AppText>
-
-                  <AppText
-                    variant="caption1"
-                    color="tertiaryLabel"
-                    numberOfLines={1}
-                    style={{ marginTop: 2 }}
-                  >
-                    {subscription.url}
-                  </AppText>
-
-                  <AppText
-                    variant="caption1"
-                    color={subscription.lastFailed ? 'danger' : 'secondaryLabel'}
-                    numberOfLines={2}
-                    style={{ marginTop: 2 }}
-                  >
-                    {busy
-                      ? '正在更新'
-                      : `${describeSubscriptionTime(subscription)}${
-                          subscription.lastMessage ? ` · ${subscription.lastMessage}` : ''
-                        }`}
-                  </AppText>
-                </Pressable>
-
-                <Switch
-                  value={subscription.enabled}
-                  onValueChange={(enabled) => {
-                    void toggleEnabled(subscription, enabled);
-                  }}
-                  trackColor={{ false: theme.colors.fill, true: theme.colors.accent }}
-                  ios_backgroundColor={theme.colors.fill}
-                  accessibilityLabel={`${subscription.name} 启用开关`}
-                />
-
-                <Pressable
-                  onPress={() => handleDelete(subscription)}
-                  hitSlop={8}
-                  accessibilityRole="button"
-                  accessibilityLabel={`删除订阅 ${subscription.name}`}
-                >
-                  <Trash size={18} color={theme.colors.tertiaryLabel} strokeWidth={2} />
-                </Pressable>
+      <View style={{ marginTop: theme.spacing.xl }}>
+        {loading ? (
+          <View style={[styles.loading, { paddingVertical: theme.spacing.huge }]}>
+            <ActivityIndicator color={theme.colors.secondaryLabel} />
+            <AppText variant="footnote" color="secondaryLabel">
+              正在读取订阅
+            </AppText>
+          </View>
+        ) : loadError ? (
+          <BookshelfEmptyState
+            symbol="exclamationmark.triangle"
+            title="读取订阅失败"
+            description={loadError}
+            actionLabel="重试"
+            onAction={retryLoad}
+          />
+        ) : subscriptions.length === 0 ? (
+          <BookshelfEmptyState
+            symbol="tray.and.arrow.down"
+            title="还没有书源订阅"
+            description="添加一个书源 JSON 地址，之后可以一键把远程更新同步到本地"
+            actionLabel="新增订阅"
+            onAction={() => setAddOpen(true)}
+          />
+        ) : (
+          <>
+            <View
+              style={[
+                styles.sectionHeader,
+                { marginBottom: theme.spacing.md, marginHorizontal: theme.spacing.xs },
+              ]}
+            >
+              <View style={[styles.sectionTitle, { gap: theme.spacing.sm }]}>
+                <AppText variant="title3">订阅</AppText>
+                <AppText variant="footnote" color="secondaryLabel">
+                  {subscriptions.length} 条
+                </AppText>
               </View>
-            );
-          })}
-        </Card>
-      )}
+            </View>
+
+            <Card padded={false}>
+              {subscriptions.map((subscription, index) => {
+                const busy = busyId === subscription.id;
+
+                return (
+                  <View
+                    key={subscription.id}
+                    style={[
+                      styles.row,
+                      {
+                        paddingHorizontal: theme.layout.cardPadding,
+                        paddingVertical: theme.spacing.md,
+                      },
+                    ]}
+                  >
+                    <Pressable
+                      onPress={() => {
+                        void refreshOne(subscription);
+                      }}
+                      disabled={busy}
+                      accessibilityRole="button"
+                      accessibilityLabel={`更新订阅 ${subscription.name}`}
+                      style={({ pressed }) => [styles.rowMain, { opacity: pressed ? 0.55 : 1 }]}
+                    >
+                      <AppText
+                        variant="body"
+                        numberOfLines={1}
+                        color={subscription.enabled ? 'label' : 'tertiaryLabel'}
+                      >
+                        {subscription.name}
+                      </AppText>
+
+                      <AppText
+                        variant="caption1"
+                        color="tertiaryLabel"
+                        numberOfLines={1}
+                        style={{ marginTop: 2 }}
+                      >
+                        {subscription.url}
+                      </AppText>
+
+                      <AppText
+                        variant="footnote"
+                        color={subscription.lastFailed ? 'danger' : 'secondaryLabel'}
+                        numberOfLines={2}
+                        style={{ marginTop: 2 }}
+                      >
+                        {busy
+                          ? '正在更新'
+                          : `${describeSubscriptionTime(subscription)}${
+                              subscription.lastMessage ? ` · ${subscription.lastMessage}` : ''
+                            }`}
+                      </AppText>
+                    </Pressable>
+
+                    <Switch
+                      value={subscription.enabled}
+                      onValueChange={(enabled) => {
+                        void toggleEnabled(subscription, enabled);
+                      }}
+                      trackColor={{ false: theme.colors.fill, true: theme.colors.accent }}
+                      ios_backgroundColor={theme.colors.fill}
+                      accessibilityLabel={`${subscription.name} 启用开关`}
+                    />
+
+                    <SourceIconButton
+                      symbol="trash"
+                      label={`删除订阅 ${subscription.name}`}
+                      tintColor={theme.colors.danger}
+                      size={17}
+                      weight="regular"
+                      boxSize={36}
+                      onPress={() => handleDelete(subscription)}
+                    />
+
+                    {index < subscriptions.length - 1 ? (
+                      <View
+                        pointerEvents="none"
+                        style={[
+                          styles.divider,
+                          {
+                            left: theme.layout.cardPadding,
+                            height: theme.layout.hairline,
+                            backgroundColor: theme.colors.separator,
+                          },
+                        ]}
+                      />
+                    ) : null}
+                  </View>
+                );
+              })}
+            </Card>
+          </>
+        )}
+      </View>
 
       {loadError ? null : (
-        <AppText variant="caption1" color="tertiaryLabel" style={{ marginTop: theme.spacing.md }}>
+        <AppText
+          variant="footnote"
+          color="tertiaryLabel"
+          style={{ marginTop: theme.spacing.sm, marginHorizontal: theme.spacing.xs }}
+        >
           点击订阅条目可立即更新；更新只会增删书源条目，不会删除书架里的书。
         </AppText>
       )}
 
-      <Modal
-        transparent
-        animationType="slide"
-        visible={addOpen}
-        statusBarTranslucent
-        onRequestClose={closeAdd}
+      <BottomSheet
+        isPresented={addOpen}
+        onDismiss={closeAdd}
+        containerColor={theme.colors.surface}
+        contentPadding={{ top: 16 }}
+        modifiers={[interactiveDismissDisabled(saving)]}
       >
-        <View style={[styles.overlay, { backgroundColor: theme.colors.overlay }]}>
-          <Pressable style={StyleSheet.absoluteFill} onPress={closeAdd} accessibilityLabel="关闭" />
-
-          <View
-            style={[
-              styles.sheet,
-              {
-                backgroundColor: theme.colors.surface,
-                borderTopColor: theme.colors.separator,
-                paddingBottom: insets.bottom + theme.spacing.lg,
-                borderTopLeftRadius: theme.radius.xl,
-                borderTopRightRadius: theme.radius.xl,
-              },
-            ]}
+        <RNHostView matchContents={{ vertical: true }}>
+          <KeyboardAvoidingView
+            behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+            style={{
+              backgroundColor: theme.colors.surface,
+              paddingBottom: insets.bottom + theme.spacing.lg,
+            }}
           >
-            <View style={[styles.sheetHeader, { borderBottomColor: theme.colors.separator }]}>
-              <AppText variant="headline">新增订阅</AppText>
+            <View
+              style={[
+                styles.sheetHeader,
+                {
+                  paddingHorizontal: theme.layout.screenPadding,
+                  borderBottomColor: theme.colors.separator,
+                },
+              ]}
+            >
+              <View style={styles.sheetSide}>
+                <Pressable
+                  onPress={closeAdd}
+                  disabled={saving}
+                  hitSlop={8}
+                  accessibilityRole="button"
+                  accessibilityLabel="取消"
+                >
+                  {({ pressed }) => (
+                    <AppText
+                      variant="body"
+                      color={saving ? 'tertiaryLabel' : 'accent'}
+                      style={{ opacity: pressed ? 0.5 : 1 }}
+                    >
+                      取消
+                    </AppText>
+                  )}
+                </Pressable>
+              </View>
 
-              <Pressable onPress={closeAdd} hitSlop={10} accessibilityLabel="关闭">
-                <X size={20} color={theme.colors.label} strokeWidth={2} />
-              </Pressable>
+              <AppText variant="headline" numberOfLines={1} style={styles.sheetTitle}>
+                新增订阅
+              </AppText>
+
+              <View style={[styles.sheetSide, styles.sheetSideEnd]}>
+                <Pressable
+                  onPress={() => {
+                    void handleCreate();
+                  }}
+                  disabled={saving || draftUrl.trim().length === 0}
+                  hitSlop={8}
+                  accessibilityRole="button"
+                  accessibilityLabel="添加订阅"
+                >
+                  {({ pressed }) =>
+                    saving ? (
+                      <ActivityIndicator size="small" color={theme.colors.accent} />
+                    ) : (
+                      <AppText
+                        variant="headline"
+                        color={draftUrl.trim().length === 0 ? 'tertiaryLabel' : 'accent'}
+                        style={{ opacity: pressed ? 0.5 : 1 }}
+                      >
+                        添加
+                      </AppText>
+                    )
+                  }
+                </Pressable>
+              </View>
             </View>
 
-            <View style={{ gap: theme.spacing.lg, paddingTop: theme.spacing.lg }}>
+            <View
+              style={{
+                gap: theme.spacing.lg,
+                paddingHorizontal: theme.layout.screenPadding,
+                paddingTop: theme.spacing.lg,
+              }}
+            >
               <FormField
                 label="订阅名称"
                 value={draftName}
@@ -590,36 +702,78 @@ export default function SourceSubscriptionsScreen() {
                 autoCapitalize="none"
                 hint="添加后会立即更新一次，并在列表里记录结果"
               />
-
-              <AppButton
-                label={saving ? '正在添加' : '添加并更新'}
-                onPress={() => {
-                  void handleCreate();
-                }}
-                disabled={saving || draftUrl.trim().length === 0}
-                fullWidth
-              />
             </View>
-          </View>
-        </View>
-      </Modal>
+          </KeyboardAvoidingView>
+        </RNHostView>
+      </BottomSheet>
     </Screen>
   );
 }
 
+interface SubscriptionsHeaderActionsProps {
+  onRefreshAll: () => void;
+  onAdd: () => void;
+}
+
+/** 书源订阅右上角的玻璃胶囊：更新全部、新增订阅 */
+function SubscriptionsHeaderActions({ onRefreshAll, onAdd }: SubscriptionsHeaderActionsProps) {
+  const theme = useAppTheme();
+
+  const renderIcon = (name: SystemImageName) => (
+    <Image
+      systemName={name}
+      color={theme.colors.label}
+      modifiers={[
+        font({ size: ICON_POINT_SIZE, weight: 'medium' }),
+        frame({ width: CONTROL_SIZE, height: CONTROL_SIZE }),
+        contentShape(shapes.rectangle()),
+      ]}
+    />
+  );
+
+  return (
+    <BookshelfGlass style={styles.actionCapsule}>
+      <Host matchContents colorScheme={theme.scheme}>
+        <HStack spacing={0}>
+          <Button
+            onPress={onRefreshAll}
+            modifiers={[buttonStyle('plain'), accessibilityLabel('更新全部订阅')]}
+          >
+            {renderIcon('arrow.clockwise')}
+          </Button>
+          <Button
+            onPress={onAdd}
+            modifiers={[buttonStyle('plain'), accessibilityLabel('新增订阅')]}
+          >
+            {renderIcon('plus')}
+          </Button>
+        </HStack>
+      </Host>
+    </BookshelfGlass>
+  );
+}
+
 const styles = StyleSheet.create({
-  header: {
+  headerRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
   },
-  headerSide: {
-    width: 88,
+  actionCapsule: {
+    borderRadius: CONTROL_SIZE / 2,
+  },
+  sectionHeader: {
     flexDirection: 'row',
     alignItems: 'center',
+    justifyContent: 'space-between',
   },
-  headerActions: {
-    justifyContent: 'flex-end',
+  sectionTitle: {
+    flexDirection: 'row',
+    alignItems: 'baseline',
+    flexShrink: 1,
+  },
+  flexOne: {
+    flex: 1,
   },
   progressRow: {
     flexDirection: 'row',
@@ -638,21 +792,26 @@ const styles = StyleSheet.create({
   rowMain: {
     flex: 1,
   },
-  overlay: {
-    flex: 1,
-    justifyContent: 'flex-end',
-  },
-  sheet: {
-    maxHeight: '90%',
-    paddingHorizontal: 20,
-    paddingTop: 16,
-    borderTopWidth: StyleSheet.hairlineWidth,
+  divider: {
+    position: 'absolute',
+    right: 0,
+    bottom: 0,
   },
   sheetHeader: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingBottom: 12,
+    paddingVertical: 10,
     borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  sheetSide: {
+    width: 56,
+  },
+  sheetSideEnd: {
+    alignItems: 'flex-end',
+  },
+  sheetTitle: {
+    flex: 1,
+    textAlign: 'center',
   },
 });

@@ -1,15 +1,14 @@
 import * as Clipboard from 'expo-clipboard';
 import { useLocalSearchParams, useRouter } from 'expo-router';
-import { ChevronLeft, ClipboardPaste, Link2, QrCode, Upload } from 'lucide-react-native';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Alert, StyleSheet, View } from 'react-native';
 
-import { AppButton } from '@/components/ui/AppButton';
 import { AppText } from '@/components/ui/AppText';
 import { Card } from '@/components/ui/Card';
 import { FormField } from '@/components/ui/FormField';
-import { IconButton } from '@/components/ui/IconButton';
 import { Screen } from '@/components/ui/Screen';
+import { SourceActionButton } from '@/features/source/components/SourceActionButton';
+import { SourceNavButton } from '@/features/source/components/SourceNavButton';
 import { confirmInsecureSourceUrl } from '@/features/source/insecureUrlConfirm';
 import {
   PRESERVE_LOCAL_SOURCE_STATE,
@@ -242,16 +241,22 @@ export default function SourceImportScreen() {
   return (
     <Screen scroll>
       <View style={[styles.header, { paddingTop: theme.spacing.sm }]}>
-        <View style={styles.headerSide}>
-          <IconButton icon={ChevronLeft} label="返回" onPress={goBack} />
-        </View>
-        <AppText variant="headline">导入书源</AppText>
-        <View style={[styles.headerSide, styles.headerRight]}>
-          <IconButton icon={QrCode} label="扫码导入" onPress={() => router.push('/source/scan')} />
-        </View>
+        <SourceNavButton symbol="chevron.left" label="返回" onPress={goBack} />
+        <AppText variant="headline" numberOfLines={1} style={styles.headerTitle}>
+          导入书源
+        </AppText>
+        <SourceNavButton
+          symbol="qrcode.viewfinder"
+          label="扫码导入"
+          onPress={() => router.push('/source/scan')}
+        />
       </View>
 
-      <AppText variant="caption1" color="tertiaryLabel" style={{ marginTop: theme.spacing.md }}>
+      <AppText
+        variant="footnote"
+        color="tertiaryLabel"
+        style={{ marginTop: theme.spacing.md, marginHorizontal: theme.spacing.xs }}
+      >
         已有相同地址的书源会被更新，本地 id、分组与手动启停保持不变。
       </AppText>
 
@@ -276,24 +281,28 @@ export default function SourceImportScreen() {
           autoCapitalize="none"
         />
 
-        <View style={styles.actionRow}>
-          <AppButton
+        <View style={[styles.actionRow, { gap: theme.spacing.sm }]}>
+          <SourceActionButton
             label={busy === 'clipboard' ? '读取中' : '读取剪贴板'}
-            icon={ClipboardPaste}
+            symbol="doc.on.clipboard"
             variant="secondary"
+            flex
+            busy={busy === 'clipboard'}
+            disabled={busy !== null}
             onPress={() => {
               void handlePaste();
             }}
-            disabled={busy !== null}
           />
 
-          <AppButton
+          <SourceActionButton
             label={busy === 'text' ? '导入中' : '导入文本'}
-            icon={Upload}
+            symbol="tray.and.arrow.up"
+            flex
+            busy={busy === 'text'}
+            disabled={busy !== null}
             onPress={() => {
               void handleImportText();
             }}
-            disabled={busy !== null}
           />
         </View>
       </Card>
@@ -318,13 +327,15 @@ export default function SourceImportScreen() {
           autoCapitalize="none"
         />
 
-        <AppButton
+        <SourceActionButton
           label={busy === 'url' ? '下载中' : '从地址导入'}
-          icon={Link2}
+          symbol="link"
+          fullWidth
+          busy={busy === 'url'}
+          disabled={busy !== null}
           onPress={() => {
             void handleImportUrl();
           }}
-          disabled={busy !== null}
         />
       </Card>
 
@@ -337,10 +348,11 @@ export default function SourceImportScreen() {
           支持书源文本生成的二维码、legado:// 分享链接，以及指向书源 JSON 的网址。
         </AppText>
 
-        <AppButton
+        <SourceActionButton
           label="打开相机扫码"
-          icon={QrCode}
+          symbol="qrcode.viewfinder"
           variant="secondary"
+          fullWidth
           onPress={() => router.push('/source/scan')}
         />
       </Card>
@@ -352,19 +364,12 @@ const styles = StyleSheet.create({
   header: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'space-between',
   },
-  headerSide: {
-    width: 88,
-    flexDirection: 'row',
-    alignItems: 'center',
-  },
-  headerRight: {
-    justifyContent: 'flex-end',
+  headerTitle: {
+    flex: 1,
+    textAlign: 'center',
   },
   actionRow: {
     flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 12,
   },
 });

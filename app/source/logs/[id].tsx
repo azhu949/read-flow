@@ -1,15 +1,14 @@
 import * as Clipboard from 'expo-clipboard';
 import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
-import { Check, ChevronLeft, Copy, RefreshCw, ScrollText, Trash2 } from 'lucide-react-native';
 import { useCallback, useState } from 'react';
 import { ActivityIndicator, Alert, Platform, StyleSheet, View } from 'react-native';
 
-import { AppButton } from '@/components/ui/AppButton';
 import { AppText } from '@/components/ui/AppText';
 import { Card } from '@/components/ui/Card';
-import { EmptyState } from '@/components/ui/EmptyState';
-import { IconButton } from '@/components/ui/IconButton';
 import { Screen } from '@/components/ui/Screen';
+import { SourceActionButton } from '@/features/source/components/SourceActionButton';
+import { SourceEmptyState } from '@/features/source/components/SourceEmptyState';
+import { SourceNavButton } from '@/features/source/components/SourceNavButton';
 import type { SourceDebugLog } from '@/domain';
 import { clearSourceDebugLogs, loadSourceDebugLogs } from '@/services/sourceDebugLogs';
 import { useAppTheme } from '@/theme';
@@ -146,11 +145,11 @@ export default function SourceLogsScreen() {
   return (
     <Screen scroll>
       <View style={[styles.header, { paddingTop: theme.spacing.sm }]}>
-        <IconButton icon={ChevronLeft} label="返回" onPress={goBack} />
+        <SourceNavButton symbol="chevron.left" label="返回" onPress={goBack} />
         <AppText variant="headline">书源日志</AppText>
         <View style={styles.headerActions}>
-          <IconButton icon={RefreshCw} label="刷新" onPress={() => void load()} />
-          <IconButton icon={Trash2} label="清空日志" onPress={confirmClear} />
+          <SourceNavButton symbol="arrow.clockwise" label="刷新" onPress={() => void load()} />
+          <SourceNavButton symbol="trash" label="清空日志" onPress={confirmClear} />
         </View>
       </View>
 
@@ -167,26 +166,26 @@ export default function SourceLogsScreen() {
           </AppText>
         </View>
       ) : error ? (
-        <EmptyState
-          icon={ScrollText}
+        <SourceEmptyState
+          symbol="doc.text"
           title="日志读取失败"
           description={error}
           actionLabel="重试"
-          onActionPress={() => void load()}
+          onAction={() => void load()}
         />
       ) : logs.length === 0 ? (
-        <EmptyState
-          icon={ScrollText}
+        <SourceEmptyState
+          symbol="doc.text"
           title="还没有日志"
           description="执行书源的登录、搜索或发现操作后，请求与解析记录会出现在这里。"
         />
       ) : (
         <>
           <View style={{ marginTop: theme.spacing.md }}>
-            <AppButton
+            <SourceActionButton
               label={copied ? '已复制' : '复制全部日志'}
               variant="secondary"
-              icon={copied ? Check : Copy}
+              symbol={copied ? 'checkmark' : 'doc.on.doc'}
               onPress={() => void copyAll()}
             />
           </View>

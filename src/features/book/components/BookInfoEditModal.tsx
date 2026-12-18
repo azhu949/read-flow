@@ -1,12 +1,12 @@
-import { ImagePlus, X } from 'lucide-react-native';
 import { useRef, useState } from 'react';
-import { Alert, Modal, Pressable, ScrollView, StyleSheet, View } from 'react-native';
+import { Alert, Modal, ScrollView, StyleSheet, View } from 'react-native';
 
-import { AppButton } from '@/components/ui/AppButton';
 import { AppText } from '@/components/ui/AppText';
 import { FormField } from '@/components/ui/FormField';
+import { TextButton } from '@/components/ui/TextButton';
 import { BookCover } from '@/features/bookshelf/components/BookCover';
 import { coverToneIndex } from '@/features/bookshelf/utils/coverTone';
+import { SourceActionButton } from '@/features/source/components/SourceActionButton';
 import { deleteBookCoverFile, pickBookCoverFromLibrary } from '@/services/bookCover';
 import { updateBookInfo } from '@/services/bookshelf';
 import { useAppTheme } from '@/theme';
@@ -163,35 +163,26 @@ export function BookInfoEditModal({ bookId, book, onClose, onSaved }: BookInfoEd
             },
           ]}
         >
-          <Pressable
+          <TextButton
+            label="取消"
+            size="body"
             onPress={closeEdit}
             disabled={saving}
-            hitSlop={10}
-            accessibilityRole="button"
             accessibilityLabel="取消编辑"
-            style={styles.modalAction}
-          >
-            <AppText variant="body" color="accent">
-              取消
-            </AppText>
-          </Pressable>
+          />
 
           <AppText variant="headline" numberOfLines={1} style={styles.modalTitle}>
             编辑书籍信息
           </AppText>
 
-          <Pressable
+          <TextButton
+            label={saving ? '保存中' : '保存'}
+            size="body"
+            weight="semibold"
+            busy={saving}
             onPress={() => void handleSaveInfo()}
-            disabled={saving}
-            hitSlop={10}
-            accessibilityRole="button"
             accessibilityLabel="保存书籍信息"
-            style={[styles.modalAction, styles.modalActionEnd]}
-          >
-            <AppText variant="body" color="accent" style={styles.modalSave}>
-              {saving ? '保存中' : '保存'}
-            </AppText>
-          </Pressable>
+          />
         </View>
 
         <ScrollView
@@ -230,19 +221,22 @@ export function BookInfoEditModal({ bookId, book, onClose, onSaved }: BookInfoEd
               />
 
               <View style={styles.coverActions}>
-                <AppButton
+                <SourceActionButton
                   label={coverPicking ? '选择中' : '从相册选择'}
+                  symbol="photo.on.rectangle"
                   variant="secondary"
-                  icon={ImagePlus}
+                  size="compact"
+                  busy={coverPicking}
                   onPress={() => void handlePickCover()}
                   disabled={coverPicking || saving}
                 />
 
                 {draftCoverUrl ? (
-                  <AppButton
+                  <SourceActionButton
                     label="清除封面"
-                    variant="plain"
-                    icon={X}
+                    symbol="xmark"
+                    variant="secondary"
+                    size="compact"
                     onPress={handleClearCover}
                     disabled={saving}
                   />
@@ -301,17 +295,8 @@ const styles = StyleSheet.create({
     paddingVertical: 12,
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
-  modalAction: {
-    minWidth: 56,
-  },
-  modalActionEnd: {
-    alignItems: 'flex-end',
-  },
   modalTitle: {
     flex: 1,
     textAlign: 'center',
-  },
-  modalSave: {
-    fontWeight: '600',
   },
 });

@@ -1,18 +1,19 @@
-import { Trash2, X } from 'lucide-react-native';
+import { BottomSheet, RNHostView } from '@expo/ui';
 import { useEffect, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
-  Modal,
   Platform,
-  Pressable,
   ScrollView,
   StyleSheet,
   View,
+  useWindowDimensions,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { AppButton } from '@/components/ui/AppButton';
 import { AppText } from '@/components/ui/AppText';
+import { SourceActionButton } from '@/features/source/components/SourceActionButton';
+import { SourceIconButton } from '@/features/source/components/SourceIconButton';
 import {
   clearSourceVariables,
   loadSourceVariables,
@@ -49,6 +50,8 @@ interface SourceVariablesModalProps {
  */
 export function SourceVariablesModal({ sourceId, sourceName, onClose }: SourceVariablesModalProps) {
   const theme = useAppTheme();
+  const insets = useSafeAreaInsets();
+  const { height: windowHeight } = useWindowDimensions();
   const [entries, setEntries] = useState<SourceVariableEntry[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -154,19 +157,19 @@ export function SourceVariablesModal({ sourceId, sourceName, onClose }: SourceVa
   };
 
   return (
-    <Modal visible transparent animationType="fade" onRequestClose={onClose}>
-      <View style={[styles.overlay, { backgroundColor: theme.colors.overlay }]}>
-        <Pressable style={StyleSheet.absoluteFill} onPress={onClose} accessibilityLabel="关闭" />
-
+    <BottomSheet
+      isPresented
+      onDismiss={onClose}
+      containerColor={theme.colors.surface}
+      contentPadding={{ top: 16, bottom: 0 }}
+    >
+      <RNHostView matchContents={{ vertical: true }}>
         <View
-          style={[
-            styles.card,
-            {
-              backgroundColor: theme.colors.surface,
-              borderRadius: theme.radius.card,
-              padding: theme.layout.cardPadding,
-            },
-          ]}
+          style={{
+            backgroundColor: theme.colors.surface,
+            padding: theme.layout.cardPadding,
+            paddingBottom: insets.bottom + theme.layout.cardPadding,
+          }}
         >
           <View style={styles.header}>
             <View style={{ flex: 1 }}>
@@ -181,14 +184,15 @@ export function SourceVariablesModal({ sourceId, sourceName, onClose }: SourceVa
               </AppText>
             </View>
 
-            <Pressable
+            <SourceIconButton
+              symbol="xmark"
+              label="关闭书源变量"
+              size={15}
+              weight="semibold"
+              tintColor={theme.colors.tertiaryLabel}
               onPress={onClose}
-              hitSlop={8}
-              accessibilityRole="button"
-              accessibilityLabel="关闭书源变量"
-            >
-              <X size={18} strokeWidth={2.2} color={theme.colors.tertiaryLabel} />
-            </Pressable>
+              boxSize={36}
+            />
           </View>
 
           <AppText variant="caption1" color="tertiaryLabel" style={{ marginTop: theme.spacing.sm }}>
@@ -210,7 +214,7 @@ export function SourceVariablesModal({ sourceId, sourceName, onClose }: SourceVa
               </AppText>
 
               <View style={{ marginTop: theme.spacing.sm }}>
-                <AppButton label="重试" variant="secondary" onPress={retry} />
+                <SourceActionButton label="重试" variant="secondary" onPress={retry} />
               </View>
             </View>
           ) : entries.length === 0 ? (
@@ -237,7 +241,13 @@ export function SourceVariablesModal({ sourceId, sourceName, onClose }: SourceVa
                 共 {entries.length} 个变量
               </AppText>
 
-              <ScrollView style={{ marginTop: theme.spacing.xs, flexShrink: 1 }}>
+              <ScrollView
+                style={{
+                  marginTop: theme.spacing.xs,
+                  flexShrink: 1,
+                  maxHeight: Math.min(windowHeight * 0.5, 420),
+                }}
+              >
                 {entries.map((entry, index) => (
                   <View
                     key={entry.key}
@@ -258,19 +268,16 @@ export function SourceVariablesModal({ sourceId, sourceName, onClose }: SourceVa
                         </AppText>
                       </View>
 
-                      <Pressable
+                      <SourceIconButton
+                        symbol="trash"
+                        label={`清除变量 ${entry.key}`}
                         disabled={busy}
+                        tintColor={theme.colors.danger}
+                        size={16}
+                        weight="regular"
                         onPress={() => confirmRemove(entry)}
-                        hitSlop={8}
-                        accessibilityRole="button"
-                        accessibilityLabel={`清除变量 ${entry.key}`}
-                        style={({ pressed }) => ({
-                          opacity: pressed || busy ? 0.4 : 1,
-                          padding: 4,
-                        })}
-                      >
-                        <Trash2 size={16} strokeWidth={2} color={theme.colors.danger} />
-                      </Pressable>
+                        boxSize={32}
+                      />
                     </View>
 
                     <AppText
@@ -294,33 +301,22 @@ export function SourceVariablesModal({ sourceId, sourceName, onClose }: SourceVa
           )}
 
           <View style={[styles.actions, { marginTop: theme.spacing.md }]}>
-            <AppButton
+            <SourceActionButton
               label={clearing ? '正在清空' : '清空全部变量'}
               variant="secondary"
               onPress={confirmClearAll}
               disabled={loading || busy || entries.length === 0}
             />
 
-            <AppButton label="关闭" onPress={onClose} />
+            <SourceActionButton label="关闭" onPress={onClose} />
           </View>
         </View>
-      </View>
-    </Modal>
+      </RNHostView>
+    </BottomSheet>
   );
 }
 
 const styles = StyleSheet.create({
-  overlay: {
-    flex: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-    padding: 24,
-  },
-  card: {
-    width: '100%',
-    maxWidth: 460,
-    maxHeight: '78%',
-  },
   header: {
     flexDirection: 'row',
     alignItems: 'center',

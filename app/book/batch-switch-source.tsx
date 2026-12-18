@@ -1,14 +1,14 @@
 import { useFocusEffect, useLocalSearchParams, usePreventRemove, useRouter } from 'expo-router';
-import { ChevronLeft, RefreshCw } from 'lucide-react-native';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ActivityIndicator, Alert, StyleSheet, View } from 'react-native';
+import { Alert, StyleSheet, View } from 'react-native';
 
-import { AppButton } from '@/components/ui/AppButton';
 import { AppText } from '@/components/ui/AppText';
 import { Card } from '@/components/ui/Card';
-import { EmptyState } from '@/components/ui/EmptyState';
-import { IconButton } from '@/components/ui/IconButton';
 import { Screen } from '@/components/ui/Screen';
+import { Spinner } from '@/components/ui/Spinner';
+import { SourceActionButton } from '@/features/source/components/SourceActionButton';
+import { SourceEmptyState } from '@/features/source/components/SourceEmptyState';
+import { SourceNavButton } from '@/features/source/components/SourceNavButton';
 import {
   applyBatchSwitchPlan,
   loadBatchSwitchPlan,
@@ -252,24 +252,28 @@ export default function BatchSwitchSourceScreen() {
   return (
     <Screen scroll>
       <View style={[styles.header, { paddingTop: theme.spacing.sm }]}>
-        <IconButton icon={ChevronLeft} label="返回" onPress={goBack} />
+        <SourceNavButton symbol="chevron.left" label="返回" onPress={goBack} />
         <AppText variant="headline">批量换源</AppText>
         <View style={styles.headerSpacer} />
       </View>
 
       {bookIds.length === 0 ? (
-        <EmptyState icon={RefreshCw} title="缺少书籍参数" description="请从书架批量管理进入" />
+        <SourceEmptyState
+          symbol="exclamationmark.triangle"
+          title="缺少书籍参数"
+          description="请从书架批量管理进入"
+        />
       ) : status === 'error' ? (
-        <EmptyState
-          icon={RefreshCw}
+        <SourceEmptyState
+          symbol="exclamationmark.triangle"
           title="搜索可换书源失败"
           description={error ?? '请稍后重试'}
           actionLabel="重试"
-          onActionPress={retry}
+          onAction={retry}
         />
       ) : !plan || (status === 'loading' && !applying) ? (
         <View style={[styles.loading, { paddingVertical: theme.spacing.huge }]}>
-          <ActivityIndicator color={theme.colors.accent} />
+          <Spinner />
           <AppText variant="footnote" color="secondaryLabel">
             {progress.total > 0
               ? `正在搜索第 ${Math.min(progress.done + 1, progress.total)} / ${progress.total} 本的最佳候选`
@@ -292,8 +296,8 @@ export default function BatchSwitchSourceScreen() {
           </Card>
 
           {plan.items.length === 0 ? (
-            <EmptyState
-              icon={RefreshCw}
+            <SourceEmptyState
+              symbol="magnifyingglass"
               title="没有可处理的书籍"
               description="请返回书架重新选择"
             />
@@ -368,24 +372,25 @@ export default function BatchSwitchSourceScreen() {
           )}
 
           <View style={{ marginTop: theme.spacing.xl }}>
-            <AppButton
+            <SourceActionButton
               label={
                 applying
                   ? `正在换源 ${Math.min(applyProgress.done + 1, Math.max(applyProgress.total, 1))}/${applyProgress.total}`
                   : `批量换源（${plan.readyCount} 本）`
               }
-              icon={RefreshCw}
+              symbol="arrow.clockwise"
+              busy={applying}
               onPress={handleApply}
-              disabled={applying || plan.readyCount === 0}
+              disabled={plan.readyCount === 0}
               fullWidth
             />
             {applying ? (
               <View style={{ marginTop: theme.spacing.sm }}>
-                <AppButton
+                <SourceActionButton
                   label={stopping ? '正在停止，等待当前书籍完成' : '停止换源'}
                   variant="secondary"
+                  busy={stopping}
                   onPress={handleStopApply}
-                  disabled={stopping}
                   fullWidth
                 />
               </View>
@@ -404,7 +409,7 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
   },
   headerSpacer: {
-    width: 40,
+    width: 44,
   },
   loading: {
     alignItems: 'center',

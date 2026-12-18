@@ -12,13 +12,23 @@ interface BookshelfSearchBarProps {
   onChangeText: (text: string) => void;
   /** 点「取消」收起搜索栏，由调用方一并清空关键词 */
   onCancel: () => void;
+  /** 输入框占位文字，默认按书架搜索 */
+  placeholder?: string;
+  /** 读屏名称，默认与占位文字一致 */
+  accessibilityLabel?: string;
 }
 
 /**
  * 书架内的 iOS 风格搜索栏：圆角填充输入框，右侧「取消」。
  * 清除按钮用系统输入框自带的，样式与行为都和系统一致。
  */
-export function BookshelfSearchBar({ value, onChangeText, onCancel }: BookshelfSearchBarProps) {
+export function BookshelfSearchBar({
+  value,
+  onChangeText,
+  onCancel,
+  placeholder = '搜索书名或作者',
+  accessibilityLabel = '搜索书架',
+}: BookshelfSearchBarProps) {
   const theme = useAppTheme();
 
   return (
@@ -39,7 +49,7 @@ export function BookshelfSearchBar({ value, onChangeText, onCancel }: BookshelfS
         <TextInput
           value={value}
           onChangeText={onChangeText}
-          placeholder="搜索书名或作者"
+          placeholder={placeholder}
           placeholderTextColor={theme.colors.tertiaryLabel}
           selectionColor={theme.colors.accent}
           keyboardAppearance={theme.scheme}
@@ -48,7 +58,7 @@ export function BookshelfSearchBar({ value, onChangeText, onCancel }: BookshelfS
           autoCapitalize="none"
           autoCorrect={false}
           autoFocus
-          accessibilityLabel="搜索书架"
+          accessibilityLabel={accessibilityLabel}
           style={[
             styles.input,
             { color: theme.colors.label, fontSize: theme.typography.body.fontSize },

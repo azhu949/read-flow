@@ -1,17 +1,17 @@
 import { useLocalSearchParams, useRouter } from 'expo-router';
-import { BookOpen, ChevronLeft, Search } from 'lucide-react-native';
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { ActivityIndicator, FlatList, Pressable, StyleSheet, View } from 'react-native';
+import { ActivityIndicator, FlatList, StyleSheet, View } from 'react-native';
 
-import { AppButton } from '@/components/ui/AppButton';
 import { AppText } from '@/components/ui/AppText';
 import { Card } from '@/components/ui/Card';
-import { EmptyState } from '@/components/ui/EmptyState';
-import { IconButton } from '@/components/ui/IconButton';
 import { Screen } from '@/components/ui/Screen';
-import { SearchInput } from '@/components/ui/SearchInput';
 import type { BookSource } from '@/domain';
 import type { SourceSearchBook } from '@/engine/source/legadoSearch';
+import { BookstoreSearchField } from '@/features/bookstore/components/BookstoreSearchField';
+import { SearchResultRow } from '@/features/bookstore/components/SearchResultRow';
+import { SourceActionButton } from '@/features/source/components/SourceActionButton';
+import { SourceEmptyState } from '@/features/source/components/SourceEmptyState';
+import { SourceGlassIconButton } from '@/features/source/components/SourceGlassIconButton';
 import { loadBookSource } from '@/services/bookSources';
 import { searchAcrossSources } from '@/services/sourceSearch';
 import { useAppTheme } from '@/theme';
@@ -154,17 +154,17 @@ export default function SourceSearchScreen() {
     });
   };
 
+  const keywordEmpty = keyword.trim().length === 0;
+
   return (
     <Screen>
-      <View style={[styles.header, { paddingTop: theme.spacing.sm }]}>
-        <IconButton icon={ChevronLeft} label="返回" onPress={goBack} />
-        <AppText variant="headline">书源搜索</AppText>
-        <View style={styles.headerSpacer} />
+      <View style={[styles.headerRow, { paddingTop: theme.spacing.md }]}>
+        <SourceGlassIconButton symbol="chevron.left" label="返回" onPress={goBack} />
       </View>
 
       {loadingSource ? (
         <View style={[styles.center, { paddingVertical: theme.spacing.huge }]}>
-          <ActivityIndicator color={theme.colors.accent} />
+          <ActivityIndicator color={theme.colors.secondaryLabel} />
           <AppText
             variant="footnote"
             color="secondaryLabel"
@@ -174,49 +174,51 @@ export default function SourceSearchScreen() {
           </AppText>
         </View>
       ) : loadError || !source ? (
-        <EmptyState
-          icon={BookOpen}
+        <SourceEmptyState
+          symbol="exclamationmark.triangle"
           title="无法在该书源搜索"
           description={loadError ?? '书源不存在或已被删除'}
           actionLabel={sourceId ? '重试' : undefined}
-          onActionPress={sourceId ? retryLoad : undefined}
+          onAction={sourceId ? retryLoad : undefined}
         />
       ) : (
         <>
-          <AppText variant="title2" numberOfLines={2} style={{ marginTop: theme.spacing.md }}>
+          <AppText variant="largeTitle" numberOfLines={2} style={{ marginTop: theme.spacing.md }}>
             {source.name}
           </AppText>
 
           <AppText
             variant="footnote"
-            color="secondaryLabel"
-            style={{ marginTop: theme.spacing.xs }}
+            color="tertiaryLabel"
+            style={{ marginTop: theme.spacing.sm, marginHorizontal: theme.spacing.xs }}
           >
             只在当前书源内按书名或作者搜索
           </AppText>
 
-          <Card style={{ marginTop: theme.spacing.lg }}>
-            <SearchInput
+          <View style={{ marginTop: theme.spacing.lg }}>
+            <BookstoreSearchField
               value={keyword}
               placeholder="输入书名或作者"
               onChangeText={setKeyword}
               onSubmit={() => void runSearch()}
+              accessibilityLabel="搜索书名或作者"
             />
 
             <View style={{ marginTop: theme.spacing.md }}>
-              <AppButton
+              <SourceActionButton
                 label={searching ? '正在搜索' : '搜索'}
-                icon={Search}
-                onPress={() => void runSearch()}
-                disabled={searching || keyword.trim().length === 0}
+                symbol="magnifyingglass"
+                busy={searching}
+                disabled={searching || keywordEmpty}
                 fullWidth
+                onPress={() => void runSearch()}
               />
             </View>
-          </Card>
+          </View>
 
           {searching ? (
             <View style={[styles.center, { paddingVertical: theme.spacing.xl }]}>
-              <ActivityIndicator color={theme.colors.accent} />
+              <ActivityIndicator color={theme.colors.secondaryLabel} />
               <AppText
                 variant="footnote"
                 color="secondaryLabel"
@@ -233,7 +235,11 @@ export default function SourceSearchScreen() {
                 搜索失败
               </AppText>
 
-              <AppText variant="footnote" color="secondaryLabel" style={{ marginTop: 6 }}>
+              <AppText
+                variant="footnote"
+                color="secondaryLabel"
+                style={{ marginTop: theme.spacing.xs }}
+              >
                 {searchError}
               </AppText>
             </Card>
@@ -241,62 +247,53 @@ export default function SourceSearchScreen() {
 
           {searchedBooks !== null ? (
             searchedBooks.length === 0 ? (
-              <EmptyState
-                icon={Search}
+              <SourceEmptyState
+                symbol="magnifyingglass"
                 title="没有找到相关书籍"
                 description="换个关键词试试，或到「测试搜索」检查书源规则"
               />
             ) : (
-              <FlatList
-                data={visibleBooks}
-                keyExtractor={(item, index) => `${item.bookUrl ?? item.name}-${index}`}
-                style={{ flex: 1, marginTop: theme.spacing.md }}
-                showsVerticalScrollIndicator={false}
-                keyboardShouldPersistTaps="handled"
-                ListHeaderComponent={
-                  <AppText
-                    variant="caption1"
-                    color="secondaryLabel"
-                    style={{ paddingVertical: theme.spacing.sm }}
-                  >
-                    找到 {searchedBooks.length} 条结果
-                    {elapsedMs > 0 ? ` · ${elapsedMs} ms` : ''}
-                  </AppText>
-                }
-                renderItem={({ item }) => (
-                  <Pressable
-                    onPress={() => openPreview(item)}
-                    disabled={!item.bookUrl}
-                    accessibilityRole="button"
-                    accessibilityLabel={`查看 ${item.name}`}
-                    style={({ pressed }) => [
-                      styles.bookRow,
-                      {
-                        backgroundColor: pressed ? theme.colors.fill : 'transparent',
-                        borderBottomColor: theme.colors.separator,
-                        opacity: item.bookUrl ? 1 : 0.6,
-                      },
-                    ]}
-                  >
-                    <View style={styles.bookText}>
-                      <AppText variant="body" numberOfLines={1}>
-                        {item.name}
-                      </AppText>
+              <>
+                <View
+                  style={[
+                    styles.sectionHeader,
+                    {
+                      marginTop: theme.spacing.lg,
+                      marginBottom: theme.spacing.md,
+                      marginHorizontal: theme.spacing.xs,
+                    },
+                  ]}
+                >
+                  <View style={[styles.sectionTitle, { gap: theme.spacing.sm }]}>
+                    <AppText variant="title3">搜索结果</AppText>
+                    <AppText variant="footnote" color="secondaryLabel">
+                      找到 {searchedBooks.length} 条{elapsedMs > 0 ? ` · ${elapsedMs} ms` : ''}
+                    </AppText>
+                  </View>
+                </View>
 
-                      <AppText
-                        variant="caption1"
-                        color="secondaryLabel"
-                        numberOfLines={1}
-                        style={{ marginTop: 2 }}
-                      >
-                        {[item.author, item.latestChapter]
-                          .filter((value) => Boolean(value))
-                          .join(' · ') || '无附加信息'}
-                      </AppText>
-                    </View>
-                  </Pressable>
-                )}
-              />
+                <Card padded={false} style={{ flex: 1 }}>
+                  <FlatList
+                    data={visibleBooks}
+                    keyExtractor={(item, index) => `${item.bookUrl ?? item.name}-${index}`}
+                    showsVerticalScrollIndicator={false}
+                    keyboardShouldPersistTaps="handled"
+                    contentContainerStyle={{ paddingBottom: theme.spacing.lg }}
+                    renderItem={({ item, index }) => (
+                      <SearchResultRow
+                        book={item}
+                        meta={
+                          [item.author, item.latestChapter]
+                            .filter((value) => Boolean(value))
+                            .join(' · ') || '无附加信息'
+                        }
+                        onPress={() => openPreview(item)}
+                        showDivider={index < visibleBooks.length - 1}
+                      />
+                    )}
+                  />
+                </Card>
+              </>
             )
           ) : null}
         </>
@@ -306,26 +303,21 @@ export default function SourceSearchScreen() {
 }
 
 const styles = StyleSheet.create({
-  header: {
+  headerRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  sectionHeader: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
   },
-  headerSpacer: {
-    width: 44,
+  sectionTitle: {
+    flexDirection: 'row',
+    alignItems: 'baseline',
+    flexShrink: 1,
   },
   center: {
     alignItems: 'center',
-  },
-  bookRow: {
-    minHeight: 60,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 12,
-    paddingHorizontal: 4,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-  },
-  bookText: {
-    flex: 1,
   },
 });

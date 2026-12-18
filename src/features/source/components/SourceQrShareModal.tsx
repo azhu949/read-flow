@@ -1,13 +1,15 @@
+import { BottomSheet, RNHostView } from '@expo/ui';
 import { File, Paths } from 'expo-file-system';
 import * as Sharing from 'expo-sharing';
-import { Share2, X } from 'lucide-react-native';
 import { useCallback, useRef, useState } from 'react';
-import { Alert, Modal, Pressable, StyleSheet, View, useWindowDimensions } from 'react-native';
+import { Alert, StyleSheet, View, useWindowDimensions } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import QRCode from 'react-native-qrcode-svg';
 
-import { AppButton } from '@/components/ui/AppButton';
 import { AppText } from '@/components/ui/AppText';
 import { base64DecodeToBytes, utf8Encode } from '@/engine/legado-js/encoding';
+import { SourceActionButton } from '@/features/source/components/SourceActionButton';
+import { SourceIconButton } from '@/features/source/components/SourceIconButton';
 import { useAppTheme } from '@/theme';
 import { getErrorMessage } from '@/utils/errors';
 
@@ -40,19 +42,29 @@ export function SourceQrShareModal({
   onClose,
 }: SourceQrShareModalProps) {
   const theme = useAppTheme();
+  const insets = useSafeAreaInsets();
   const { width } = useWindowDimensions();
   const qrRef = useRef<QrSvgHandle | null>(null);
   const [sharing, setSharing] = useState(false);
+  // 关闭动画期间继续显示最后一份内容，避免高度突跳
+  const [lastValue, setLastValue] = useState(value);
+  const [previousValue, setPreviousValue] = useState(value);
+
+  if (value !== previousValue) {
+    setPreviousValue(value);
+
+    if (value) {
+      setLastValue(value);
+    }
+  }
+
+  const shownValue = value || lastValue;
 
   const handleQrRef = useCallback((ref: unknown) => {
     qrRef.current = ref as QrSvgHandle | null;
   }, []);
 
-  if (!visible) {
-    return null;
-  }
-
-  const byteLength = utf8Encode(value).length;
+  const byteLength = utf8Encode(shownValue).length;
   const tooLarge = byteLength > QR_MAX_BYTES;
   const qrSize = Math.max(Math.min(width - 140, 260), 180);
 
@@ -110,37 +122,32 @@ export function SourceQrShareModal({
   };
 
   return (
-    <Modal
-      visible={visible}
-      transparent
-      animationType="fade"
-      statusBarTranslucent
-      onRequestClose={onClose}
+    <BottomSheet
+      isPresented={visible}
+      onDismiss={onClose}
+      containerColor={theme.colors.surface}
+      contentPadding={{ top: 16, bottom: 0 }}
     >
-      <View style={[styles.overlay, { backgroundColor: theme.colors.overlay }]}>
-        <Pressable style={StyleSheet.absoluteFill} onPress={onClose} accessibilityLabel="关闭" />
-
+      <RNHostView matchContents={{ vertical: true }}>
         <View
-          style={[
-            styles.card,
-            {
-              backgroundColor: theme.colors.surface,
-              borderRadius: theme.radius.card,
-              padding: theme.layout.cardPadding,
-            },
-          ]}
+          style={{
+            backgroundColor: theme.colors.surface,
+            padding: theme.layout.cardPadding,
+            paddingBottom: insets.bottom + theme.layout.cardPadding,
+          }}
         >
           <View style={styles.header}>
             <AppText variant="headline">二维码分享</AppText>
 
-            <Pressable
+            <SourceIconButton
+              symbol="xmark"
+              label="关闭"
+              size={15}
+              weight="semibold"
+              tintColor={theme.colors.tertiaryLabel}
               onPress={onClose}
-              hitSlop={8}
-              accessibilityRole="button"
-              accessibilityLabel="关闭"
-            >
-              <X size={18} strokeWidth={2.2} color={theme.colors.tertiaryLabel} />
-            </Pressable>
+              boxSize={36}
+            />
           </View>
 
           <AppText
@@ -196,15 +203,17 @@ export function SourceQrShareModal({
                       transform: [{ scale: qrSize / QR_EXPORT_SIZE }],
                     }}
                   >
-                    <QRCode
-                      value={value}
-                      size={QR_EXPORT_SIZE}
-                      ecl="L"
-                      color="#000000"
-                      backgroundColor="#FFFFFF"
-                      quietZone={Math.round(QR_EXPORT_SIZE * 0.06)}
-                      getRef={handleQrRef}
-                    />
+                    {shownValue ? (
+                      <QRCode
+                        value={shownValue}
+                        size={QR_EXPORT_SIZE}
+                        ecl="L"
+                        color="#000000"
+                        backgroundColor="#FFFFFF"
+                        quietZone={Math.round(QR_EXPORT_SIZE * 0.06)}
+                        getRef={handleQrRef}
+                      />
+                    ) : null}
                   </View>
                 </View>
               </View>
@@ -221,9 +230,9 @@ export function SourceQrShareModal({
 
           <View style={[styles.actions, { marginTop: theme.spacing.lg }]}>
             {!tooLarge ? (
-              <AppButton
+              <SourceActionButton
                 label={sharing ? '正在生成图片' : '分享二维码图片'}
-                icon={Share2}
+                symbol="square.and.arrow.up"
                 variant="secondary"
                 onPress={() => {
                   void handleShare();
@@ -232,25 +241,15 @@ export function SourceQrShareModal({
               />
             ) : null}
 
-            <AppButton label="关闭" onPress={onClose} />
+            <SourceActionButton label="关闭" onPress={onClose} />
           </View>
         </View>
-      </View>
-    </Modal>
+      </RNHostView>
+    </BottomSheet>
   );
 }
 
 const styles = StyleSheet.create({
-  overlay: {
-    flex: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-    padding: 24,
-  },
-  card: {
-    width: '100%',
-    maxWidth: 420,
-  },
   header: {
     flexDirection: 'row',
     alignItems: 'center',

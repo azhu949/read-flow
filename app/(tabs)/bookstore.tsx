@@ -1,27 +1,30 @@
 import { useRouter } from 'expo-router';
-import { ChevronRight, Clock3, Filter, Search, X } from 'lucide-react-native';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  ActivityIndicator,
-  FlatList,
-  Modal,
-  Pressable,
-  ScrollView,
-  StyleSheet,
-  View,
-} from 'react-native';
+import { FlatList, Keyboard, ScrollView, StyleSheet, View } from 'react-native';
 
 import { AppText } from '@/components/ui/AppText';
 import { Card } from '@/components/ui/Card';
-import { Chip } from '@/components/ui/Chip';
-import { EmptyState } from '@/components/ui/EmptyState';
 import { FormField } from '@/components/ui/FormField';
 import { Screen } from '@/components/ui/Screen';
-import { SearchInput } from '@/components/ui/SearchInput';
-import { SectionHeader } from '@/components/ui/SectionHeader';
-import { SegmentedControl, type SegmentOption } from '@/components/ui/SegmentedControl';
+import { Spinner } from '@/components/ui/Spinner';
+import { TextButton } from '@/components/ui/TextButton';
 import type { SourceSearchBook } from '@/engine/source/legadoSearch';
+import { BookshelfGlass } from '@/features/bookshelf/components/BookshelfGlass';
+import {
+  BookstoreModeSwitch,
+  type BookstoreMode,
+} from '@/features/bookstore/components/BookstoreModeSwitch';
+import { BookstoreSearchField } from '@/features/bookstore/components/BookstoreSearchField';
+import { PillTabs } from '@/features/bookstore/components/PillTabs';
+import { SearchHistoryRow } from '@/features/bookstore/components/SearchHistoryRow';
+import { SearchResultRow } from '@/features/bookstore/components/SearchResultRow';
+import {
+  SourcePickerSheet,
+  type SourcePickerItem,
+} from '@/features/bookstore/components/SourcePickerSheet';
 import { ExplorePane } from '@/features/bookstore/ExplorePane';
+import { SourceChoiceChip } from '@/features/source/components/SourceChoiceChip';
+import { SourceEmptyState } from '@/features/source/components/SourceEmptyState';
 import {
   loadSearchCache,
   mergeCachedSearchGroups,
@@ -49,13 +52,6 @@ import {
 const BOOKS_PER_SOURCE = 20;
 /** 「最佳匹配」里最多展示的书目数。 */
 const BEST_MATCH_LIMIT = 10;
-
-type BookstoreMode = 'search' | 'explore';
-
-const MODE_OPTIONS: readonly SegmentOption<BookstoreMode>[] = [
-  { value: 'search', label: '搜索' },
-  { value: 'explore', label: '发现' },
-];
 
 function buildSearchResult(groups: SourceSearchGroup[]): MultiSourceSearchResult {
   return {
@@ -112,70 +108,33 @@ interface BestMatch {
   candidates: BestMatchCandidate[];
 }
 
-type ResultRow =
-  | { kind: 'bestHeader'; key: string; count: number }
-  | ({ kind: 'best'; key: string } & BestMatch)
-  | { kind: 'group'; key: string; group: SourceSearchGroup }
-  | { kind: 'book'; key: string; group: SourceSearchGroup; book: SourceSearchBook }
-  | { kind: 'more'; key: string; group: SourceSearchGroup; expanded: boolean; hidden: number }
-  | {
-      kind: 'loadMore';
-      key: string;
-      group: SourceSearchGroup;
-      nextPage: number;
-      loading: boolean;
-      error: string | null;
-      ended: boolean;
-    };
+interface BestSection {
+  kind: 'best';
+  key: string;
+  totalCount: number;
+  matches: BestMatch[];
+}
+
+interface SourceSection {
+  kind: 'source';
+  key: string;
+  group: SourceSearchGroup;
+  /** 已按展开状态截取后的可见条目 */
+  visible: RankedSearchBook[];
+  hiddenCount: number;
+  expanded: boolean;
+  showLoadMore: boolean;
+  nextPage: number;
+  loadingMore: boolean;
+  loadMoreError: string | null;
+  ended: boolean;
+}
+
+type ResultSection = BestSection | SourceSection;
 
 /** 书籍行的副标题：作者、最新章节，必要时追加来源书源。 */
 function buildBookMeta(book: SourceSearchBook, extra?: string): string {
   return [book.author, book.latestChapter, extra].filter((value) => Boolean(value)).join(' · ');
-}
-
-interface SearchResultBookProps {
-  book: SourceSearchBook;
-  meta: string;
-  onPress: () => void;
-}
-
-/** 搜索结果里的单本书目行，分组列表与「最佳匹配」共用。 */
-function SearchResultBook({ book, meta, onPress }: SearchResultBookProps) {
-  const theme = useAppTheme();
-
-  return (
-    <Pressable
-      onPress={onPress}
-      disabled={!book.bookUrl}
-      accessibilityRole="button"
-      accessibilityLabel={`查看 ${book.name}`}
-      style={({ pressed }) => [
-        styles.bookRow,
-        {
-          backgroundColor: pressed ? theme.colors.fill : theme.colors.surface,
-          borderBottomColor: theme.colors.separator,
-          opacity: book.bookUrl ? 1 : 0.6,
-        },
-      ]}
-    >
-      <View style={styles.bookText}>
-        <AppText variant="body" numberOfLines={1}>
-          {book.name}
-        </AppText>
-
-        <AppText
-          variant="caption1"
-          color="secondaryLabel"
-          numberOfLines={1}
-          style={{ marginTop: 2 }}
-        >
-          {meta || '无附加信息'}
-        </AppText>
-      </View>
-
-      <ChevronRight size={16} strokeWidth={2.2} color={theme.colors.tertiaryLabel} />
-    </Pressable>
-  );
 }
 
 export default function BookstoreScreen() {
@@ -248,6 +207,7 @@ export default function BookstoreScreen() {
       setAuthorFilter('');
       setSelectedSourceIds([]);
       searchTokenRef.current += 1;
+      const token = searchTokenRef.current;
       setSourcePages({});
       setLoadingMoreSources({});
       setEndedSources({});
@@ -260,15 +220,26 @@ export default function BookstoreScreen() {
 
       try {
         const cachedGroups = await loadSearchCache(keyword);
+
+        if (token !== searchTokenRef.current) {
+          return;
+        }
+
         let activeSourceIds: readonly string[] | null = null;
 
         const data = await searchAcrossSources(
           keyword,
           (done, total) => {
-            setProgress({ done, total });
+            if (token === searchTokenRef.current) {
+              setProgress({ done, total });
+            }
           },
           {
             onSourcesResolved: (sourceIds) => {
+              if (token !== searchTokenRef.current) {
+                return;
+              }
+
               activeSourceIds = sourceIds;
 
               if (cachedGroups.length === 0) {
@@ -284,6 +255,10 @@ export default function BookstoreScreen() {
               }
             },
             onUpdate: (partial) => {
+              if (token !== searchTokenRef.current) {
+                return;
+              }
+
               setResult(
                 buildSearchResult(
                   mergeCachedSearchGroups(
@@ -297,6 +272,10 @@ export default function BookstoreScreen() {
           },
         );
 
+        if (token !== searchTokenRef.current) {
+          return;
+        }
+
         setResult(
           buildSearchResult(
             mergeCachedSearchGroups(cachedGroups, data.groups, activeSourceIds ?? undefined),
@@ -307,10 +286,14 @@ export default function BookstoreScreen() {
           activeSourceIds: activeSourceIds ?? undefined,
         });
       } catch (searchError) {
-        setError(getErrorMessage(searchError));
+        if (token === searchTokenRef.current) {
+          setError(getErrorMessage(searchError));
+        }
       } finally {
-        setSearching(false);
-        setProgress(null);
+        if (token === searchTokenRef.current) {
+          setSearching(false);
+          setProgress(null);
+        }
       }
     },
     [addSearchHistory],
@@ -336,6 +319,31 @@ export default function BookstoreScreen() {
 
     void runSearch(value);
   };
+
+  /** 点「取消」：让进行中的搜索失效，清空关键词与结果，回到搜索历史。 */
+  const handleCancelSearch = useCallback(() => {
+    searchTokenRef.current += 1;
+    Keyboard.dismiss();
+    setQuery('');
+    setSearchedKeyword('');
+    setSearching(false);
+    setProgress(null);
+    setResult(null);
+    setResultFromCache(false);
+    setError(null);
+    setExpandedSources({});
+    setSourcePicker(null);
+    setFilterOpen(false);
+    setTitleFilter('');
+    setAuthorFilter('');
+    setSelectedSourceIds([]);
+    setSourcePages({});
+    setLoadingMoreSources({});
+    setEndedSources({});
+    setLoadMoreErrors({});
+  }, []);
+
+  const canCancelSearch = searching || result !== null || error !== null || query.trim().length > 0;
 
   const filteredGroups = useMemo<SourceSearchGroup[]>(() => {
     if (!result) {
@@ -377,6 +385,18 @@ export default function BookstoreScreen() {
   const filterSourceOptions = useMemo(
     () => (result ? result.groups.filter((group) => group.books.length > 0) : []),
     [result],
+  );
+
+  const sourceFilterTabs = useMemo(
+    () => [
+      { key: '__all__', label: '全部', selected: selectedSourceIds.length === 0 },
+      ...filterSourceOptions.map((group) => ({
+        key: group.sourceId,
+        label: group.sourceName,
+        selected: selectedSourceIds.includes(group.sourceId),
+      })),
+    ],
+    [filterSourceOptions, selectedSourceIds],
   );
 
   const activeFilterCount =
@@ -439,18 +459,19 @@ export default function BookstoreScreen() {
     return { rankedBySource, best };
   }, [filteredGroups, result, searchedKeyword]);
 
-  const rows = useMemo<ResultRow[]>(() => {
+  const sections = useMemo<ResultSection[]>(() => {
     if (!analysis) {
       return [];
     }
 
-    const list: ResultRow[] = [];
+    const list: ResultSection[] = [];
 
     if (analysis.best.length > 0) {
-      list.push({ kind: 'bestHeader', key: 'best-header', count: analysis.best.length });
-
-      analysis.best.slice(0, BEST_MATCH_LIMIT).forEach((match, index) => {
-        list.push({ kind: 'best', key: `best-${index}`, ...match });
+      list.push({
+        kind: 'best',
+        key: 'best',
+        totalCount: analysis.best.length,
+        matches: analysis.best.slice(0, BEST_MATCH_LIMIT),
       });
     }
 
@@ -463,33 +484,19 @@ export default function BookstoreScreen() {
       const expanded = expandedSources[group.sourceId] === true;
       const visible = expanded ? ranked : ranked.slice(0, BOOKS_PER_SOURCE);
 
-      list.push({ kind: 'group', key: `group-${group.sourceId}`, group });
-
-      visible.forEach(({ book }, index) => {
-        list.push({ kind: 'book', key: `book-${group.sourceId}-${index}`, group, book });
+      list.push({
+        kind: 'source',
+        key: `group-${group.sourceId}`,
+        group,
+        visible,
+        hiddenCount: ranked.length > BOOKS_PER_SOURCE ? ranked.length - BOOKS_PER_SOURCE : 0,
+        expanded,
+        showLoadMore: !searching && (expanded || ranked.length <= BOOKS_PER_SOURCE),
+        nextPage: (sourcePages[group.sourceId] ?? 1) + 1,
+        loadingMore: loadingMoreSources[group.sourceId] === true,
+        loadMoreError: loadMoreErrors[group.sourceId] ?? null,
+        ended: endedSources[group.sourceId] === true,
       });
-
-      if (ranked.length > BOOKS_PER_SOURCE) {
-        list.push({
-          kind: 'more',
-          key: `more-${group.sourceId}`,
-          group,
-          expanded,
-          hidden: ranked.length - BOOKS_PER_SOURCE,
-        });
-      }
-
-      if (!searching && (expanded || ranked.length <= BOOKS_PER_SOURCE)) {
-        list.push({
-          kind: 'loadMore',
-          key: `load-more-${group.sourceId}`,
-          group,
-          nextPage: (sourcePages[group.sourceId] ?? 1) + 1,
-          loading: loadingMoreSources[group.sourceId] === true,
-          error: loadMoreErrors[group.sourceId] ?? null,
-          ended: endedSources[group.sourceId] === true,
-        });
-      }
     });
 
     return list;
@@ -540,6 +547,15 @@ export default function BookstoreScreen() {
         ? previous.filter((id) => id !== sourceId)
         : [...previous, sourceId],
     );
+  };
+
+  const handleSourceFilterTab = (key: string) => {
+    if (key === '__all__') {
+      setSelectedSourceIds([]);
+      return;
+    }
+
+    toggleSourceFilter(key);
   };
 
   const clearFilters = () => {
@@ -628,40 +644,76 @@ export default function BookstoreScreen() {
     [endedSources, loadingMoreSources, result, searchedKeyword, sourcePages],
   );
 
+  const sourcePickerItems: SourcePickerItem[] =
+    sourcePicker?.candidates.map((candidate, index) => ({
+      key: `${candidate.group.sourceId}-${index}`,
+      title: candidate.group.sourceName,
+      meta: buildBookMeta(candidate.book) || '无附加信息',
+      disabled: !candidate.book.bookUrl,
+      accessibilityLabel: `使用 ${candidate.group.sourceName} 查看 ${candidate.book.name}`,
+      onPress: () => chooseCandidate(candidate),
+    })) ?? [];
+
+  const toggleExpanded = (sourceId: string) => {
+    setExpandedSources((prev) => {
+      const next = { ...prev };
+
+      if (next[sourceId]) {
+        delete next[sourceId];
+      } else {
+        next[sourceId] = true;
+      }
+
+      return next;
+    });
+  };
+
   return (
     <Screen>
-      <View style={{ paddingTop: theme.spacing.md }}>
-        <AppText variant="largeTitle">书城</AppText>
-      </View>
+      <View style={[styles.header, { paddingTop: theme.spacing.md }]}>
+        <AppText variant="largeTitle" numberOfLines={1} style={styles.title}>
+          书城
+        </AppText>
 
-      <View style={{ marginTop: theme.spacing.lg }}>
-        <SegmentedControl options={MODE_OPTIONS} value={mode} onChange={setMode} />
+        <BookshelfGlass style={styles.modeCapsule}>
+          <BookstoreModeSwitch mode={mode} onChange={setMode} />
+        </BookshelfGlass>
       </View>
 
       <View style={[styles.pane, mode !== 'search' ? styles.hidden : null]}>
-        <View style={{ marginTop: theme.spacing.lg }}>
-          <SearchInput
-            value={query}
-            placeholder="搜索书名、作者"
-            onChangeText={setQuery}
-            onSubmit={handleSubmit}
-          />
+        <View style={[styles.searchRow, { marginTop: theme.spacing.md, gap: theme.spacing.md }]}>
+          <View style={styles.searchField}>
+            <BookstoreSearchField
+              value={query}
+              placeholder="搜索书名、作者"
+              onChangeText={setQuery}
+              onSubmit={handleSubmit}
+              accessibilityLabel="搜索书城"
+            />
+          </View>
+
+          {canCancelSearch ? (
+            <TextButton
+              label="取消"
+              size="body"
+              onPress={handleCancelSearch}
+              accessibilityLabel="取消搜索"
+            />
+          ) : null}
         </View>
 
         {searching ? (
-          <Card style={{ marginTop: theme.spacing.md }}>
-            <View style={styles.rowCenter}>
-              <ActivityIndicator size="small" color={theme.colors.accent} />
+          <View style={[styles.progressRow, { marginTop: theme.spacing.md }]}>
+            <Spinner size="small" />
 
-              <AppText variant="footnote" color="secondaryLabel" style={{ marginLeft: 8 }}>
-                {progress && progress.total > 0
-                  ? `${resultFromCache ? '后台刷新' : '已搜索'} ${progress.done} / ${progress.total} 个书源`
-                  : resultFromCache
-                    ? '来自缓存，正在后台刷新'
-                    : '正在准备搜索'}
-              </AppText>
-            </View>
-          </Card>
+            <AppText variant="footnote" color="secondaryLabel">
+              {progress && progress.total > 0
+                ? `${resultFromCache ? '后台刷新' : '已搜索'} ${progress.done} / ${progress.total} 个书源`
+                : resultFromCache
+                  ? '来自缓存，正在后台刷新'
+                  : '正在准备搜索'}
+            </AppText>
+          </View>
         ) : null}
 
         {error ? (
@@ -670,7 +722,11 @@ export default function BookstoreScreen() {
               搜索失败
             </AppText>
 
-            <AppText variant="footnote" color="secondaryLabel" style={{ marginTop: 6 }}>
+            <AppText
+              variant="footnote"
+              color="secondaryLabel"
+              style={{ marginTop: theme.spacing.xs }}
+            >
               {error}
             </AppText>
           </Card>
@@ -678,8 +734,8 @@ export default function BookstoreScreen() {
 
         {result && (result.totalBooks > 0 || !searching) ? (
           result.totalBooks === 0 ? (
-            <EmptyState
-              icon={Search}
+            <SourceEmptyState
+              symbol="magnifyingglass"
               title="没有找到相关书籍"
               description={
                 result.failedSources > 0
@@ -698,28 +754,13 @@ export default function BookstoreScreen() {
                   <View style={{ flex: 1 }} />
                 )}
 
-                <Pressable
+                <SourceChoiceChip
+                  symbol="line.3.horizontal.decrease"
+                  label={filtersActive ? `筛选 ${activeFilterCount}` : '筛选'}
+                  selected={filtersActive}
                   onPress={() => setFilterOpen((open) => !open)}
-                  accessibilityRole="button"
                   accessibilityLabel={filterOpen ? '收起筛选面板' : '展开筛选面板'}
-                  style={({ pressed }) => [
-                    styles.filterButton,
-                    {
-                      backgroundColor: filtersActive ? theme.colors.accentSoft : theme.colors.fill,
-                      borderRadius: theme.radius.pill,
-                      opacity: pressed ? 0.65 : 1,
-                    },
-                  ]}
-                >
-                  <Filter
-                    size={14}
-                    strokeWidth={2.2}
-                    color={filtersActive ? theme.colors.accent : theme.colors.secondaryLabel}
-                  />
-                  <AppText variant="footnote" color={filtersActive ? 'accent' : 'secondaryLabel'}>
-                    {filtersActive ? `筛选 ${activeFilterCount}` : '筛选'}
-                  </AppText>
-                </Pressable>
+                />
               </View>
 
               {filterOpen ? (
@@ -744,69 +785,47 @@ export default function BookstoreScreen() {
                       书源
                     </AppText>
 
-                    <ScrollView
-                      horizontal
-                      showsHorizontalScrollIndicator={false}
-                      style={{ marginTop: theme.spacing.xs }}
-                      contentContainerStyle={{ gap: theme.spacing.sm }}
-                    >
-                      <Chip
-                        label="全部"
-                        selected={selectedSourceIds.length === 0}
-                        onPress={() => setSelectedSourceIds([])}
-                      />
-
-                      {filterSourceOptions.map((group) => (
-                        <Chip
-                          key={group.sourceId}
-                          label={group.sourceName}
-                          selected={selectedSourceIds.includes(group.sourceId)}
-                          onPress={() => toggleSourceFilter(group.sourceId)}
-                        />
-                      ))}
-                    </ScrollView>
+                    <View style={{ marginTop: theme.spacing.xs }}>
+                      <PillTabs tabs={sourceFilterTabs} onSelect={handleSourceFilterTab} />
+                    </View>
                   </View>
 
                   {filtersActive ? (
-                    <Pressable
-                      onPress={clearFilters}
-                      accessibilityRole="button"
-                      accessibilityLabel="清除筛选条件"
-                      style={({ pressed }) => [
-                        styles.clearFilterButton,
-                        { opacity: pressed ? 0.65 : 1 },
-                      ]}
-                    >
-                      <AppText variant="footnote" color="accent">
-                        清除筛选
-                      </AppText>
-                    </Pressable>
+                    <View style={{ marginTop: theme.spacing.md }}>
+                      <TextButton
+                        label="清除筛选"
+                        size="footnote"
+                        onPress={clearFilters}
+                        accessibilityLabel="清除筛选条件"
+                      />
+                    </View>
                   ) : null}
                 </Card>
               ) : null}
 
               {filteredTotalBooks === 0 && filtersActive ? (
-                <EmptyState
-                  icon={Search}
+                <SourceEmptyState
+                  symbol="magnifyingglass"
                   title="没有符合筛选条件的书籍"
                   description="调整书名、作者或书源筛选后再试"
                   actionLabel="清除筛选"
-                  onActionPress={clearFilters}
+                  onAction={clearFilters}
                 />
               ) : (
                 <FlatList
-                  data={rows}
+                  data={sections}
                   keyExtractor={(item) => item.key}
                   style={{ flex: 1, marginTop: theme.spacing.sm }}
                   // 底部留白交给系统，按悬浮 Tab 栏的高度自动补上
                   contentInsetAdjustmentBehavior="automatic"
                   showsVerticalScrollIndicator={false}
                   keyboardShouldPersistTaps="handled"
+                  contentContainerStyle={{ paddingBottom: theme.spacing.huge }}
                   ListHeaderComponent={
                     <AppText
                       variant="caption1"
                       color="secondaryLabel"
-                      style={{ paddingVertical: theme.spacing.sm }}
+                      style={{ paddingVertical: theme.spacing.sm, marginLeft: theme.spacing.xs }}
                     >
                       {resultFromCache
                         ? searching
@@ -819,153 +838,137 @@ export default function BookstoreScreen() {
                     </AppText>
                   }
                   renderItem={({ item }) => {
-                    if (item.kind === 'bestHeader') {
-                      return (
-                        <View style={[styles.groupHeader, { marginTop: theme.spacing.md }]}>
-                          <AppText
-                            variant="body"
-                            color="accent"
-                            style={styles.groupTitle}
-                            numberOfLines={1}
-                          >
-                            最佳匹配
-                          </AppText>
-
-                          <AppText variant="caption1" color="tertiaryLabel">
-                            {item.count > BEST_MATCH_LIMIT
-                              ? `共 ${item.count} 部相关作品 · 显示前 ${BEST_MATCH_LIMIT} 部`
-                              : `共 ${item.count} 部相关作品`}
-                          </AppText>
-                        </View>
-                      );
-                    }
-
                     if (item.kind === 'best') {
                       return (
-                        <SearchResultBook
-                          book={item.book}
-                          meta={buildBookMeta(item.book, `${item.candidates.length} 个来源`)}
-                          onPress={() => handleBestMatchPress(item)}
-                        />
-                      );
-                    }
+                        <View style={{ marginTop: theme.spacing.md }}>
+                          <View
+                            style={[
+                              styles.sectionHeader,
+                              {
+                                marginBottom: theme.spacing.sm,
+                                marginHorizontal: theme.spacing.xs,
+                              },
+                            ]}
+                          >
+                            <AppText variant="title3" numberOfLines={1} style={styles.sectionTitle}>
+                              最佳匹配
+                            </AppText>
 
-                    if (item.kind === 'group') {
-                      return (
-                        <View style={[styles.groupHeader, { marginTop: theme.spacing.md }]}>
-                          <AppText variant="body" style={styles.groupTitle} numberOfLines={1}>
-                            {item.group.sourceName}
-                          </AppText>
-
-                          <AppText variant="caption1" color="tertiaryLabel">
-                            {item.group.books.length} 条 · {item.group.elapsedMs} ms
-                          </AppText>
-                        </View>
-                      );
-                    }
-
-                    if (item.kind === 'more') {
-                      return (
-                        <Pressable
-                          onPress={() => {
-                            setExpandedSources((prev) => {
-                              const next = { ...prev };
-
-                              if (next[item.group.sourceId]) {
-                                delete next[item.group.sourceId];
-                              } else {
-                                next[item.group.sourceId] = true;
-                              }
-
-                              return next;
-                            });
-                          }}
-                          accessibilityRole="button"
-                          accessibilityLabel={
-                            item.expanded ? '收起该来源结果' : '展开该来源全部结果'
-                          }
-                          style={({ pressed }) => [
-                            styles.moreRow,
-                            { backgroundColor: pressed ? theme.colors.fill : 'transparent' },
-                          ]}
-                        >
-                          <AppText variant="footnote" color="accent">
-                            {item.expanded
-                              ? '收起'
-                              : `展开全部（另有 ${item.hidden} 条，共 ${item.group.books.length} 条）`}
-                          </AppText>
-                        </Pressable>
-                      );
-                    }
-
-                    if (item.kind === 'loadMore') {
-                      if (item.ended) {
-                        return (
-                          <View style={[styles.moreRow, { paddingVertical: 12 }]}>
-                            <AppText variant="footnote" color="tertiaryLabel">
-                              已加载全部结果
+                            <AppText variant="footnote" color="secondaryLabel">
+                              {item.totalCount > BEST_MATCH_LIMIT
+                                ? `共 ${item.totalCount} 部相关作品 · 显示前 ${BEST_MATCH_LIMIT} 部`
+                                : `共 ${item.totalCount} 部相关作品`}
                             </AppText>
                           </View>
-                        );
-                      }
 
-                      return (
-                        <Pressable
-                          onPress={() => void loadMoreForSource(item.group)}
-                          disabled={item.loading}
-                          accessibilityRole="button"
-                          accessibilityLabel={
-                            item.loading
-                              ? `正在加载第 ${item.nextPage} 页`
-                              : `加载 ${item.group.sourceName} 第 ${item.nextPage} 页`
-                          }
-                          style={({ pressed }) => [
-                            styles.moreRow,
-                            {
-                              backgroundColor: pressed ? theme.colors.fill : 'transparent',
-                              opacity: item.loading ? 0.7 : 1,
-                            },
-                          ]}
-                        >
-                          {item.loading ? (
-                            <View style={styles.rowCenter}>
-                              <ActivityIndicator size="small" color={theme.colors.accent} />
-                              <AppText
-                                variant="footnote"
-                                color="secondaryLabel"
-                                style={{ marginLeft: 8 }}
-                              >
-                                正在加载第 {item.nextPage} 页
-                              </AppText>
-                            </View>
-                          ) : (
-                            <AppText variant="footnote" color="accent">
-                              {item.error
-                                ? `加载失败，重试第 ${item.nextPage} 页`
-                                : `加载更多（第 ${item.nextPage} 页）`}
-                            </AppText>
-                          )}
-
-                          {!item.loading && item.error ? (
-                            <AppText
-                              variant="caption1"
-                              color="danger"
-                              numberOfLines={1}
-                              style={{ marginTop: 2 }}
-                            >
-                              {item.error}
-                            </AppText>
-                          ) : null}
-                        </Pressable>
+                          <Card padded={false}>
+                            {item.matches.map((match, index) => (
+                              <SearchResultRow
+                                key={`best-${index}`}
+                                book={match.book}
+                                meta={buildBookMeta(
+                                  match.book,
+                                  `${match.candidates.length} 个来源`,
+                                )}
+                                onPress={() => handleBestMatchPress(match)}
+                                showDivider={index < item.matches.length - 1}
+                              />
+                            ))}
+                          </Card>
+                        </View>
                       );
                     }
 
                     return (
-                      <SearchResultBook
-                        book={item.book}
-                        meta={buildBookMeta(item.book)}
-                        onPress={() => openPreview(item.book, item.group.sourceId)}
-                      />
+                      <View style={{ marginTop: theme.spacing.xl }}>
+                        <View
+                          style={[
+                            styles.sectionHeader,
+                            { marginBottom: theme.spacing.sm, marginHorizontal: theme.spacing.xs },
+                          ]}
+                        >
+                          <AppText variant="headline" numberOfLines={1} style={styles.sectionTitle}>
+                            {item.group.sourceName}
+                          </AppText>
+
+                          <AppText variant="footnote" color="secondaryLabel">
+                            {item.group.books.length} 条 · {item.group.elapsedMs} ms
+                          </AppText>
+                        </View>
+
+                        <Card padded={false}>
+                          {item.visible.map(({ book }, index) => (
+                            <SearchResultRow
+                              key={`${item.group.sourceId}-${index}`}
+                              book={book}
+                              meta={buildBookMeta(book)}
+                              onPress={() => openPreview(book, item.group.sourceId)}
+                              showDivider={
+                                index < item.visible.length - 1 ||
+                                item.hiddenCount > 0 ||
+                                item.showLoadMore
+                              }
+                            />
+                          ))}
+
+                          {item.hiddenCount > 0 ? (
+                            <View
+                              style={{
+                                borderBottomWidth: item.showLoadMore ? theme.layout.hairline : 0,
+                                borderBottomColor: theme.colors.separator,
+                              }}
+                            >
+                              <TextButton
+                                fullWidth
+                                label={
+                                  item.expanded
+                                    ? '收起'
+                                    : `展开全部（另有 ${item.hiddenCount} 条，共 ${item.group.books.length} 条）`
+                                }
+                                onPress={() => toggleExpanded(item.group.sourceId)}
+                                accessibilityLabel={
+                                  item.expanded ? '收起该来源结果' : '展开该来源全部结果'
+                                }
+                              />
+                            </View>
+                          ) : null}
+
+                          {item.showLoadMore ? (
+                            item.ended ? (
+                              <View style={styles.listActionRow}>
+                                <AppText variant="footnote" color="tertiaryLabel">
+                                  已加载全部结果
+                                </AppText>
+                              </View>
+                            ) : (
+                              <TextButton
+                                fullWidth
+                                busy={item.loadingMore}
+                                size={item.loadingMore ? 'footnote' : 'subheadline'}
+                                color={item.loadingMore ? 'secondary' : 'accent'}
+                                label={
+                                  item.loadingMore
+                                    ? `正在加载第 ${item.nextPage} 页`
+                                    : item.loadMoreError
+                                      ? `加载失败，重试第 ${item.nextPage} 页`
+                                      : `加载更多（第 ${item.nextPage} 页）`
+                                }
+                                detail={
+                                  !item.loadingMore && item.loadMoreError
+                                    ? item.loadMoreError
+                                    : undefined
+                                }
+                                onPress={() => void loadMoreForSource(item.group)}
+                                accessibilityLabel={
+                                  item.loadingMore
+                                    ? `正在加载第 ${item.nextPage} 页`
+                                    : `加载 ${item.group.sourceName} 第 ${item.nextPage} 页`
+                                }
+                              />
+                            )
+                          ) : null}
+                        </Card>
+                      </View>
                     );
                   }}
                 />
@@ -980,64 +983,51 @@ export default function BookstoreScreen() {
             contentContainerStyle={{ paddingBottom: theme.spacing.huge }}
           >
             <View style={{ marginTop: theme.layout.sectionGap }}>
-              <SectionHeader
-                title="搜索历史"
-                actionLabel={searchHistory.length > 0 ? '清空' : undefined}
-                onActionPress={searchHistory.length > 0 ? handleClearHistory : undefined}
-              />
+              <View
+                style={[
+                  styles.sectionHeader,
+                  { marginBottom: theme.spacing.md, marginHorizontal: theme.spacing.xs },
+                ]}
+              >
+                <View style={[styles.sectionTitleRow, { gap: theme.spacing.sm }]}>
+                  <AppText variant="title3">搜索历史</AppText>
+
+                  {searchHistory.length > 0 ? (
+                    <AppText variant="footnote" color="secondaryLabel">
+                      {searchHistory.length} 条
+                    </AppText>
+                  ) : null}
+                </View>
+
+                {searchHistory.length > 0 ? (
+                  <TextButton
+                    label="清空"
+                    onPress={handleClearHistory}
+                    accessibilityLabel="清空搜索历史"
+                  />
+                ) : null}
+              </View>
 
               {searchHistory.length > 0 ? (
-                <View style={[styles.historyRow, { gap: theme.spacing.sm }]}>
-                  {searchHistory.map((keyword) => (
-                    <View
+                <Card padded={false}>
+                  {searchHistory.map((keyword, index) => (
+                    <SearchHistoryRow
                       key={keyword}
-                      style={[
-                        styles.historyItem,
-                        {
-                          backgroundColor: theme.colors.fill,
-                          borderRadius: theme.radius.pill,
-                        },
-                      ]}
-                    >
-                      <Pressable
-                        onPress={() => {
-                          if (!searching) {
-                            void runSearch(keyword);
-                          }
-                        }}
-                        disabled={searching}
-                        accessibilityRole="button"
-                        accessibilityLabel={`搜索 ${keyword}`}
-                        style={{
-                          flexShrink: 1,
-                          paddingVertical: theme.spacing.sm - 2,
-                          paddingLeft: theme.spacing.md,
-                        }}
-                      >
-                        <AppText variant="footnote" color="secondaryLabel" numberOfLines={1}>
-                          {keyword}
-                        </AppText>
-                      </Pressable>
-
-                      <Pressable
-                        onPress={() => handleRemoveHistory(keyword)}
-                        hitSlop={8}
-                        accessibilityRole="button"
-                        accessibilityLabel={`删除搜索历史 ${keyword}`}
-                        style={{
-                          paddingVertical: theme.spacing.sm - 2,
-                          paddingLeft: theme.spacing.xs,
-                          paddingRight: theme.spacing.md,
-                        }}
-                      >
-                        <X size={12} strokeWidth={2.2} color={theme.colors.tertiaryLabel} />
-                      </Pressable>
-                    </View>
+                      keyword={keyword}
+                      disabled={searching}
+                      showDivider={index < searchHistory.length - 1}
+                      onPress={() => {
+                        if (!searching) {
+                          void runSearch(keyword);
+                        }
+                      }}
+                      onRemove={() => handleRemoveHistory(keyword)}
+                    />
                   ))}
-                </View>
+                </Card>
               ) : (
-                <EmptyState
-                  icon={Clock3}
+                <SourceEmptyState
+                  symbol="clock"
                   title="暂无搜索历史"
                   description="搜索过的关键词会保存在这里，方便再次查找"
                 />
@@ -1051,124 +1041,65 @@ export default function BookstoreScreen() {
         <ExplorePane active={mode === 'explore'} />
       </View>
 
-      <Modal
-        visible={sourcePicker !== null}
-        transparent
-        animationType="fade"
-        statusBarTranslucent
-        onRequestClose={() => setSourcePicker(null)}
-      >
-        <View style={[styles.pickerOverlay, { backgroundColor: theme.colors.overlay }]}>
-          <Pressable
-            style={StyleSheet.absoluteFill}
-            onPress={() => setSourcePicker(null)}
-            accessibilityLabel="关闭书源选择"
-          />
-
-          <View
-            style={[
-              styles.pickerSheet,
-              { backgroundColor: theme.colors.surface, borderRadius: theme.radius.xl },
-            ]}
-          >
-            <View style={[styles.pickerHeader, { borderBottomColor: theme.colors.separator }]}>
-              <AppText variant="body" numberOfLines={1} style={{ fontWeight: '600' }}>
-                {sourcePicker?.book.name ?? ''}
-              </AppText>
-
-              <AppText variant="caption1" color="secondaryLabel" style={{ marginTop: 4 }}>
-                选择书源查看详情（共 {sourcePicker?.candidates.length ?? 0} 个来源）
-              </AppText>
-            </View>
-
-            <ScrollView style={styles.pickerList} showsVerticalScrollIndicator={false}>
-              {sourcePicker?.candidates.map((candidate, index) => (
-                <Pressable
-                  key={`${candidate.group.sourceId}-${index}`}
-                  onPress={() => chooseCandidate(candidate)}
-                  disabled={!candidate.book.bookUrl}
-                  accessibilityRole="button"
-                  accessibilityLabel={`使用 ${candidate.group.sourceName} 查看 ${candidate.book.name}`}
-                  style={({ pressed }) => [
-                    styles.candidateRow,
-                    {
-                      backgroundColor: pressed ? theme.colors.fill : 'transparent',
-                      borderTopWidth: index === 0 ? 0 : StyleSheet.hairlineWidth,
-                      borderTopColor: theme.colors.separator,
-                      opacity: candidate.book.bookUrl ? 1 : 0.6,
-                    },
-                  ]}
-                >
-                  <View style={styles.bookText}>
-                    <AppText variant="body" numberOfLines={1}>
-                      {candidate.group.sourceName}
-                    </AppText>
-
-                    <AppText
-                      variant="caption1"
-                      color="secondaryLabel"
-                      numberOfLines={1}
-                      style={{ marginTop: 2 }}
-                    >
-                      {buildBookMeta(candidate.book) || '无附加信息'}
-                    </AppText>
-                  </View>
-
-                  <ChevronRight size={16} strokeWidth={2.2} color={theme.colors.tertiaryLabel} />
-                </Pressable>
-              ))}
-            </ScrollView>
-          </View>
-        </View>
-      </Modal>
+      {sourcePicker ? (
+        <SourcePickerSheet
+          title={sourcePicker.book.name}
+          subtitle={`选择书源查看详情（共 ${sourcePicker.candidates.length} 个来源）`}
+          items={sourcePickerItems}
+          onClose={() => setSourcePicker(null)}
+        />
+      ) : null}
     </Screen>
   );
 }
 
 const styles = StyleSheet.create({
+  header: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  title: {
+    flexShrink: 1,
+  },
+  modeCapsule: {
+    height: 44,
+    borderRadius: 22,
+    justifyContent: 'center',
+  },
+  sectionTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'baseline',
+    flexShrink: 1,
+  },
+  searchRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  searchField: {
+    flex: 1,
+  },
   pane: {
     flex: 1,
   },
   hidden: {
     display: 'none',
   },
-  rowCenter: {
+  progressRow: {
     flexDirection: 'row',
     alignItems: 'center',
+    gap: 8,
   },
-  historyRow: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-  },
-  historyItem: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    maxWidth: '100%',
-  },
-  groupHeader: {
+  sectionHeader: {
     flexDirection: 'row',
     alignItems: 'baseline',
     justifyContent: 'space-between',
     gap: 12,
-    paddingHorizontal: 4,
-    paddingBottom: 6,
   },
-  groupTitle: {
-    flex: 1,
-    fontWeight: '600',
-  },
-  bookRow: {
-    minHeight: 60,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 12,
-    paddingHorizontal: 16,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-  },
-  bookText: {
+  sectionTitle: {
     flex: 1,
   },
-  moreRow: {
+  listActionRow: {
     minHeight: 44,
     alignItems: 'center',
     justifyContent: 'center',
@@ -1179,44 +1110,5 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
-  },
-  filterButton: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-  },
-  clearFilterButton: {
-    alignSelf: 'flex-start',
-    marginTop: 12,
-    paddingVertical: 4,
-  },
-  pickerOverlay: {
-    flex: 1,
-    justifyContent: 'flex-end',
-    padding: 16,
-  },
-  pickerSheet: {
-    width: '100%',
-    maxWidth: 520,
-    alignSelf: 'center',
-    overflow: 'hidden',
-  },
-  pickerHeader: {
-    paddingHorizontal: 20,
-    paddingTop: 16,
-    paddingBottom: 12,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-  },
-  pickerList: {
-    maxHeight: 420,
-  },
-  candidateRow: {
-    minHeight: 60,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 12,
-    paddingHorizontal: 20,
   },
 });

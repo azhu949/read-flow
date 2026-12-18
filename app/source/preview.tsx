@@ -1,20 +1,16 @@
+import { BottomSheet, RNHostView } from '@expo/ui';
+import { Button, Host, Menu, Image as SwiftImage } from '@expo/ui/swift-ui';
+import {
+  accessibilityLabel,
+  contentShape,
+  disabled as disabledModifier,
+  font,
+  frame,
+  shapes,
+} from '@expo/ui/swift-ui/modifiers';
 import { Image } from 'expo-image';
 import { useLocalSearchParams, useRouter } from 'expo-router';
-import {
-  Bookmark,
-  BookOpen,
-  ChevronLeft,
-  CircleCheck,
-  Highlighter,
-  ListTree,
-  MoreVertical,
-  Pencil,
-  Plus,
-  RefreshCw,
-  Server,
-  User,
-  X,
-} from 'lucide-react-native';
+import { SymbolView } from 'expo-symbols';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
@@ -30,21 +26,23 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { AppButton } from '@/components/ui/AppButton';
 import { AppText } from '@/components/ui/AppText';
 import { Card } from '@/components/ui/Card';
-import { EmptyState } from '@/components/ui/EmptyState';
-import { IconButton } from '@/components/ui/IconButton';
-import { ListRow } from '@/components/ui/ListRow';
 import { Screen } from '@/components/ui/Screen';
-import { SearchInput } from '@/components/ui/SearchInput';
 import { SegmentedControl, type SegmentOption } from '@/components/ui/SegmentedControl';
 import type { Book } from '@/domain';
 import type { SourceChapter } from '@/engine/source/legadoBook';
 import { BookInfoEditModal } from '@/features/book/components/BookInfoEditModal';
 import { BookCover } from '@/features/bookshelf/components/BookCover';
+import { SourceEmptyState } from '@/features/source/components/SourceEmptyState';
+import { BookshelfGlass } from '@/features/bookshelf/components/BookshelfGlass';
 import { coverToneIndex } from '@/features/bookshelf/utils/coverTone';
+import { BookstoreSearchField } from '@/features/bookstore/components/BookstoreSearchField';
 import { computeTocScrollRuler } from '@/features/reader/utils/tocScrollRuler';
+import { SourceActionButton } from '@/features/source/components/SourceActionButton';
+import { SourceEntryRow } from '@/features/source/components/SourceEntryRow';
+import { SourceGlassIconButton } from '@/features/source/components/SourceGlassIconButton';
+import { SourceIconButton } from '@/features/source/components/SourceIconButton';
 import { addOnlineBook, findShelfBookId } from '@/services/onlineBook';
 import { loadReaderSession } from '@/services/reader';
 import {
@@ -58,6 +56,10 @@ import type { AsyncStatus } from '@/types';
 import { getErrorMessage } from '@/utils/errors';
 
 const MAX_VISIBLE_CHAPTERS = 200;
+/** 玻璃胶囊里按钮的点击区域边长，即 iOS 要求的 44pt 最小触控尺寸 */
+const CONTROL_SIZE = 44;
+/** 图标字号，与系统导航栏按钮一致 */
+const ICON_POINT_SIZE = 17;
 
 type TocTab = 'catalog' | 'bookmarks' | 'highlights';
 
@@ -95,7 +97,6 @@ export default function SourcePreviewScreen() {
   const [contentOpen, setContentOpen] = useState(false);
   const [tocOpen, setTocOpen] = useState(false);
   const [tocTab, setTocTab] = useState<TocTab>('catalog');
-  const [tocMenuOpen, setTocMenuOpen] = useState(false);
   const [tocKeyword, setTocKeyword] = useState('');
   const [contentLoading, setContentLoading] = useState(false);
   const [contentError, setContentError] = useState<string | null>(null);
@@ -280,9 +281,8 @@ export default function SourcePreviewScreen() {
     [sourceId],
   );
 
-  /** 关闭目录抽屉，同时收起右上角的更多菜单 */
+  /** 关闭目录抽屉 */
   const closeToc = useCallback(() => {
-    setTocMenuOpen(false);
     setTocOpen(false);
   }, []);
 
@@ -458,25 +458,45 @@ export default function SourcePreviewScreen() {
 
   return (
     <Screen scroll>
-      <View style={[styles.header, { paddingTop: theme.spacing.sm }]}>
-        <IconButton icon={ChevronLeft} label="返回" onPress={goBack} />
-        <AppText variant="headline">书籍详情</AppText>
-        <View style={styles.headerSpacer} />
+      <View style={[styles.headerRow, { paddingTop: theme.spacing.md }]}>
+        <SourceGlassIconButton symbol="chevron.left" label="返回" onPress={goBack} />
+
+        {data ? (
+          <PreviewHeaderActions
+            onOpenToc={() => {
+              setTocKeyword('');
+              setTocTab('catalog');
+              setTocOpen(true);
+            }}
+            onSwitchSource={handleSwitchSource}
+            onEditInfo={handleEditInfo}
+          />
+        ) : (
+          <View style={styles.headerSpacer} />
+        )}
       </View>
 
+      <AppText variant="largeTitle" style={{ marginTop: theme.spacing.md }}>
+        书籍详情
+      </AppText>
+
       {missingParams ? (
-        <EmptyState icon={Server} title="缺少参数" description="请从书源测试的搜索结果进入预览" />
+        <SourceEmptyState
+          symbol="exclamationmark.triangle"
+          title="缺少参数"
+          description="请从书源测试的搜索结果进入预览"
+        />
       ) : status === 'error' ? (
-        <EmptyState
-          icon={Server}
+        <SourceEmptyState
+          symbol="exclamationmark.triangle"
           title="详情加载失败"
           description={error ?? '请稍后重试'}
           actionLabel="重试"
-          onActionPress={retry}
+          onAction={retry}
         />
       ) : !data ? (
         <View style={[styles.loading, { paddingVertical: theme.spacing.huge }]}>
-          <ActivityIndicator color={theme.colors.accent} />
+          <ActivityIndicator color={theme.colors.secondaryLabel} />
           <AppText variant="footnote" color="secondaryLabel">
             正在读取详情与目录
           </AppText>
@@ -484,99 +504,107 @@ export default function SourcePreviewScreen() {
       ) : (
         <>
           <View style={[styles.hero, { marginTop: theme.spacing.lg }]}>
-            {coverUrl && coverUrl !== failedCoverUrl ? (
-              <Image
-                source={{ uri: coverUrl }}
-                style={[styles.cover, { borderRadius: theme.radius.sm }]}
-                contentFit="cover"
-                transition={150}
-                onError={() => setFailedCoverUrl(coverUrl)}
-              />
-            ) : (
-              <BookCover
-                title={displayTitle}
-                author={displayAuthor ?? undefined}
-                toneIndex={coverToneIndex(bookUrl, theme.coverTones.length)}
-                width={96}
-                height={132}
-                borderRadius={theme.radius.sm}
-              />
-            )}
+            <View
+              style={[
+                styles.coverWrap,
+                {
+                  borderRadius: theme.radius.xs,
+                  backgroundColor: theme.colors.surface,
+                  shadowColor: theme.colors.shadow,
+                },
+              ]}
+            >
+              {coverUrl && coverUrl !== failedCoverUrl ? (
+                <Image
+                  source={{ uri: coverUrl }}
+                  style={[styles.cover, { borderRadius: theme.radius.xs }]}
+                  contentFit="cover"
+                  transition={150}
+                  onError={() => setFailedCoverUrl(coverUrl)}
+                />
+              ) : (
+                <BookCover
+                  title={displayTitle}
+                  author={displayAuthor ?? undefined}
+                  toneIndex={coverToneIndex(bookUrl, theme.coverTones.length)}
+                  width={104}
+                  height={148}
+                  borderRadius={theme.radius.xs}
+                />
+              )}
+            </View>
 
             <View style={styles.heroInfo}>
               <AppText variant="title2" numberOfLines={2}>
                 {displayTitle}
               </AppText>
 
-              <View style={styles.tocAuthorRow}>
-                <User size={12} strokeWidth={2} color={theme.colors.tertiaryLabel} />
+              <AppText
+                variant="subheadline"
+                color="secondaryLabel"
+                numberOfLines={1}
+                style={{ marginTop: theme.spacing.xs }}
+              >
+                {[displayAuthor, detail?.kind].filter((value) => Boolean(value)).join(' · ') ||
+                  '未知作者'}
+              </AppText>
 
-                <AppText
-                  variant="footnote"
-                  color="secondaryLabel"
-                  numberOfLines={1}
-                  style={styles.tocAuthorText}
-                >
-                  {[displayAuthor, detail?.kind].filter((value) => Boolean(value)).join(' · ') ||
-                    '未知作者'}
-                </AppText>
-              </View>
-
-              <AppText variant="footnote" color="tertiaryLabel">
+              <AppText
+                variant="footnote"
+                color="tertiaryLabel"
+                style={{ marginTop: theme.spacing.xs }}
+              >
                 {[`${chapterCount} 章`, detail?.wordCount ? `${detail.wordCount} 字` : '']
                   .filter((value) => Boolean(value))
                   .join(' · ')}
               </AppText>
 
               {detail?.lastChapter ? (
-                <AppText variant="caption1" color="secondaryLabel" numberOfLines={2}>
+                <AppText
+                  variant="footnote"
+                  color="secondaryLabel"
+                  numberOfLines={2}
+                  style={{ marginTop: theme.spacing.xs }}
+                >
                   最新：{detail.lastChapter}
                 </AppText>
               ) : null}
             </View>
           </View>
 
-          <View style={[styles.actionRow, { marginTop: theme.spacing.lg, gap: theme.spacing.md }]}>
-            <View style={styles.actionItem}>
-              {shelfBookId ? (
-                <AppButton
-                  label="继续阅读"
-                  icon={BookOpen}
-                  fullWidth
-                  onPress={() => {
-                    router.push({ pathname: '/reader/[id]', params: { id: shelfBookId } });
-                  }}
-                />
-              ) : (
-                <AppButton
-                  label={adding ? '正在加入书架' : '加入书架'}
-                  icon={Plus}
-                  fullWidth
-                  disabled={adding}
-                  onPress={() => void handleAddToShelf()}
-                />
-              )}
-            </View>
+          <View style={[styles.actionRow, { marginTop: theme.spacing.xl, gap: theme.spacing.md }]}>
+            <SourceActionButton
+              label={shelfBookId ? '继续阅读' : adding ? '正在加入书架' : '加入书架'}
+              symbol={shelfBookId ? 'book.fill' : 'plus'}
+              busy={adding && !shelfBookId}
+              disabled={adding && !shelfBookId}
+              flex
+              onPress={() => {
+                if (shelfBookId) {
+                  router.push({ pathname: '/reader/[id]', params: { id: shelfBookId } });
+                  return;
+                }
 
-            <View style={styles.actionItem}>
-              <AppButton
-                label="目录"
-                icon={ListTree}
-                variant="secondary"
-                fullWidth
-                onPress={() => {
-                  setTocKeyword('');
-                  setTocTab('catalog');
-                  setTocMenuOpen(false);
-                  setTocOpen(true);
-                }}
-              />
-            </View>
+                void handleAddToShelf();
+              }}
+            />
+
+            <SourceActionButton
+              label="目录"
+              symbol="list.bullet"
+              variant="secondary"
+              flex
+              onPress={() => {
+                setTocKeyword('');
+                setTocTab('catalog');
+                setTocOpen(true);
+              }}
+            />
           </View>
 
           <Card padded={false} style={{ marginTop: theme.spacing.md }}>
-            <ListRow
-              icon={RefreshCw}
+            <SourceEntryRow
+              symbol="arrow.triangle.2.circlepath"
               title="换源"
               subtitle={
                 shelfBookId
@@ -587,8 +615,8 @@ export default function SourcePreviewScreen() {
               showDivider
             />
 
-            <ListRow
-              icon={Pencil}
+            <SourceEntryRow
+              symbol="pencil"
               title="编辑信息"
               subtitle={shelfBookId ? '修改书名、作者、封面与简介' : '加入书架后可修改书籍信息'}
               onPress={handleEditInfo}
@@ -596,65 +624,93 @@ export default function SourcePreviewScreen() {
           </Card>
 
           {displayIntro ? (
-            <Card style={{ marginTop: theme.spacing.md }}>
-              <AppText variant="footnote" color="secondaryLabel">
-                {displayIntro}
+            <View style={{ marginTop: theme.layout.sectionGap }}>
+              <AppText
+                variant="title3"
+                style={{ marginLeft: theme.spacing.xs, marginBottom: theme.spacing.sm }}
+              >
+                简介
               </AppText>
-            </Card>
+
+              <Card>
+                <AppText variant="subheadline" color="secondaryLabel">
+                  {displayIntro}
+                </AppText>
+              </Card>
+            </View>
           ) : null}
         </>
       )}
 
-      <Modal
-        transparent
-        animationType="slide"
-        visible={tocOpen}
-        statusBarTranslucent
-        onRequestClose={closeToc}
+      <BottomSheet
+        isPresented={tocOpen}
+        onDismiss={closeToc}
+        containerColor={theme.colors.surface}
+        contentPadding={{ top: 16, bottom: 0 }}
       >
-        <View style={[styles.overlay, { backgroundColor: theme.colors.overlay }]}>
-          <Pressable
-            style={StyleSheet.absoluteFill}
-            onPress={closeToc}
-            accessibilityLabel="关闭目录"
-          />
-
+        <RNHostView matchContents={{ vertical: true }}>
           <View
-            style={[
-              styles.sheet,
-              {
-                height: Math.min(windowHeight * 0.9, 880),
-                paddingBottom: insets.bottom,
-                backgroundColor: theme.colors.surface,
-                borderTopLeftRadius: theme.radius.xl,
-                borderTopRightRadius: theme.radius.xl,
-              },
-            ]}
+            style={{
+              height: Math.min(windowHeight * 0.9, 880),
+              paddingBottom: insets.bottom,
+              backgroundColor: theme.colors.surface,
+            }}
           >
             <View style={[styles.sheetHeader, { borderBottomColor: theme.colors.separator }]}>
               <AppText variant="headline">目录</AppText>
 
               <View style={styles.sheetHeaderSpacer} />
 
-              <View style={styles.sheetHeaderActions}>
-                <Pressable
-                  onPress={() => setTocMenuOpen((open) => !open)}
-                  hitSlop={10}
-                  accessibilityRole="button"
-                  accessibilityLabel="更多操作"
-                  accessibilityState={{ expanded: tocMenuOpen }}
-                >
-                  <MoreVertical size={20} strokeWidth={2.2} color={theme.colors.secondaryLabel} />
-                </Pressable>
+              <View style={[styles.sheetHeaderActions, { gap: theme.spacing.xs }]}>
+                <Host matchContents colorScheme={theme.scheme}>
+                  <Menu
+                    label={
+                      <SwiftImage
+                        systemName="ellipsis"
+                        color={theme.colors.secondaryLabel}
+                        modifiers={[
+                          font({ size: 16, weight: 'semibold' }),
+                          frame({ width: 36, height: 36 }),
+                          contentShape(shapes.circle()),
+                        ]}
+                      />
+                    }
+                    modifiers={[accessibilityLabel('更多操作')]}
+                  >
+                    <Button
+                      label="重新加载详情与目录"
+                      systemImage="arrow.clockwise"
+                      onPress={() => {
+                        closeToc();
+                        retry();
+                      }}
+                    />
+                    <Button
+                      label={shelfBookId ? '开始阅读' : adding ? '正在加入书架' : '加入书架'}
+                      systemImage={shelfBookId ? 'book' : 'plus'}
+                      modifiers={[disabledModifier(!shelfBookId && adding)]}
+                      onPress={() => {
+                        if (shelfBookId) {
+                          closeToc();
+                          router.push({ pathname: '/reader/[id]', params: { id: shelfBookId } });
+                          return;
+                        }
 
-                <Pressable
+                        void handleAddToShelf();
+                      }}
+                    />
+                  </Menu>
+                </Host>
+
+                <SourceIconButton
+                  symbol="xmark"
+                  label="关闭目录"
+                  size={14}
+                  weight="semibold"
+                  tintColor={theme.colors.secondaryLabel}
                   onPress={closeToc}
-                  hitSlop={10}
-                  accessibilityRole="button"
-                  accessibilityLabel="关闭目录"
-                >
-                  <X size={20} strokeWidth={2.2} color={theme.colors.secondaryLabel} />
-                </Pressable>
+                  boxSize={36}
+                />
               </View>
             </View>
 
@@ -671,7 +727,7 @@ export default function SourcePreviewScreen() {
                 {coverUrl && coverUrl !== failedCoverUrl ? (
                   <Image
                     source={{ uri: coverUrl }}
-                    style={[styles.tocCover, { borderRadius: theme.radius.sm }]}
+                    style={[styles.tocCover, { borderRadius: theme.radius.xs }]}
                     contentFit="cover"
                     transition={150}
                     onError={() => setFailedCoverUrl(coverUrl)}
@@ -683,7 +739,7 @@ export default function SourcePreviewScreen() {
                     toneIndex={coverToneIndex(bookUrl, theme.coverTones.length)}
                     width={64}
                     height={88}
-                    borderRadius={theme.radius.sm}
+                    borderRadius={theme.radius.xs}
                   />
                 )}
 
@@ -692,20 +748,15 @@ export default function SourcePreviewScreen() {
                     {displayTitle}
                   </AppText>
 
-                  <View style={styles.tocAuthorRow}>
-                    <User size={12} strokeWidth={2} color={theme.colors.tertiaryLabel} />
-
-                    <AppText
-                      variant="footnote"
-                      color="secondaryLabel"
-                      numberOfLines={1}
-                      style={styles.tocAuthorText}
-                    >
-                      {[displayAuthor, detail?.kind]
-                        .filter((value) => Boolean(value))
-                        .join(' · ') || '未知作者'}
-                    </AppText>
-                  </View>
+                  <AppText
+                    variant="footnote"
+                    color="secondaryLabel"
+                    numberOfLines={1}
+                    style={{ marginTop: theme.spacing.xs }}
+                  >
+                    {[displayAuthor, detail?.kind].filter((value) => Boolean(value)).join(' · ') ||
+                      '未知作者'}
+                  </AppText>
                 </View>
               </View>
             </View>
@@ -728,10 +779,11 @@ export default function SourcePreviewScreen() {
                     gap: theme.spacing.sm,
                   }}
                 >
-                  <SearchInput
+                  <BookstoreSearchField
                     value={tocKeyword}
                     placeholder="搜索章节名"
                     onChangeText={setTocKeyword}
+                    accessibilityLabel="搜索章节名"
                   />
 
                   <AppText variant="caption1" color="tertiaryLabel">
@@ -742,8 +794,8 @@ export default function SourcePreviewScreen() {
                 </View>
 
                 {tocListData.length === 0 ? (
-                  <EmptyState
-                    icon={ListTree}
+                  <SourceEmptyState
+                    symbol="list.bullet"
                     title={chapterKeyword ? '没有匹配的章节' : '没有解析到章节'}
                     description={
                       chapterKeyword ? '换个关键词试试' : '书源目录规则没有返回章节，详情仍可查看'
@@ -807,9 +859,9 @@ export default function SourcePreviewScreen() {
                               ]}
                             >
                               <AppText
-                                numberOfLines={1}
+                                variant="caption1"
                                 color="secondaryLabel"
-                                style={{ fontSize: 12, fontWeight: '600' }}
+                                style={{ fontWeight: '600' }}
                               >
                                 {chapter.name}
                               </AppText>
@@ -832,14 +884,15 @@ export default function SourcePreviewScreen() {
                             ]}
                           >
                             <View style={styles.tocRowText}>
-                              <AppText numberOfLines={1} style={{ fontSize: 15 }}>
+                              <AppText variant="subheadline" numberOfLines={1}>
                                 {chapter.name}
                               </AppText>
 
                               <AppText
-                                numberOfLines={1}
+                                variant="caption1"
                                 color="secondaryLabel"
-                                style={{ fontSize: 11, marginTop: 2 }}
+                                numberOfLines={1}
+                                style={{ marginTop: 2 }}
                               >
                                 {[
                                   `第 ${chapterOrdinals.get(chapter) ?? 0} 章`,
@@ -852,10 +905,10 @@ export default function SourcePreviewScreen() {
                             </View>
 
                             {shelfBookId && chapter.url && cachedChapterUrls.has(chapter.url) ? (
-                              <CircleCheck
+                              <SymbolView
+                                name="checkmark.circle.fill"
                                 size={16}
-                                color={theme.colors.tertiaryLabel}
-                                strokeWidth={2}
+                                tintColor={theme.colors.tertiaryLabel}
                               />
                             ) : null}
                           </Pressable>
@@ -897,82 +950,21 @@ export default function SourcePreviewScreen() {
                 )}
               </>
             ) : tocTab === 'bookmarks' ? (
-              <EmptyState
-                icon={Bookmark}
+              <SourceEmptyState
+                symbol="bookmark"
                 title="还没有书签"
                 description="加入书架后，在阅读器里点右上角书签图标即可添加"
               />
             ) : (
-              <EmptyState
-                icon={Highlighter}
+              <SourceEmptyState
+                symbol="highlighter"
                 title="还没有划线"
                 description="加入书架后，长按正文选中文字即可划线"
               />
             )}
-
-            {tocMenuOpen ? (
-              <>
-                <Pressable
-                  style={StyleSheet.absoluteFill}
-                  onPress={() => setTocMenuOpen(false)}
-                  accessibilityLabel="关闭更多操作"
-                />
-
-                <View
-                  style={[
-                    styles.sheetMenu,
-                    {
-                      top: 54,
-                      right: theme.spacing.md,
-                      backgroundColor: theme.colors.surface,
-                      borderColor: theme.colors.separator,
-                    },
-                  ]}
-                >
-                  <Pressable
-                    onPress={() => {
-                      setTocMenuOpen(false);
-                      closeToc();
-                      retry();
-                    }}
-                    style={styles.sheetMenuItem}
-                    accessibilityRole="button"
-                    accessibilityLabel="重新加载详情与目录"
-                  >
-                    <AppText variant="footnote">重新加载详情与目录</AppText>
-                  </Pressable>
-
-                  <View
-                    style={[styles.sheetMenuDivider, { backgroundColor: theme.colors.separator }]}
-                  />
-
-                  <Pressable
-                    onPress={() => {
-                      setTocMenuOpen(false);
-
-                      if (shelfBookId) {
-                        closeToc();
-                        router.push({ pathname: '/reader/[id]', params: { id: shelfBookId } });
-                        return;
-                      }
-
-                      void handleAddToShelf();
-                    }}
-                    disabled={adding}
-                    style={styles.sheetMenuItem}
-                    accessibilityRole="button"
-                    accessibilityLabel={shelfBookId ? '开始阅读' : '加入书架'}
-                  >
-                    <AppText variant="footnote" color={adding ? 'tertiaryLabel' : 'label'}>
-                      {shelfBookId ? '开始阅读' : adding ? '正在加入书架' : '加入书架'}
-                    </AppText>
-                  </Pressable>
-                </View>
-              </>
-            ) : null}
           </View>
-        </View>
-      </Modal>
+        </RNHostView>
+      </BottomSheet>
 
       <Modal
         visible={contentOpen}
@@ -994,14 +986,15 @@ export default function SourcePreviewScreen() {
               {contentTitle}
             </AppText>
 
-            <Pressable
+            <SourceIconButton
+              symbol="xmark"
+              label="关闭正文"
+              size={14}
+              weight="semibold"
+              tintColor={theme.colors.label}
               onPress={() => setContentOpen(false)}
-              hitSlop={10}
-              accessibilityRole="button"
-              accessibilityLabel="关闭正文"
-            >
-              <X size={20} color={theme.colors.label} strokeWidth={2} />
-            </Pressable>
+              boxSize={36}
+            />
           </View>
 
           {contentLoading ? (
@@ -1042,14 +1035,57 @@ export default function SourcePreviewScreen() {
   );
 }
 
+interface PreviewHeaderActionsProps {
+  onOpenToc: () => void;
+  onSwitchSource: () => void;
+  onEditInfo: () => void;
+}
+
+/** 书籍详情右上角的玻璃菜单：目录、换源、编辑信息 */
+function PreviewHeaderActions({
+  onOpenToc,
+  onSwitchSource,
+  onEditInfo,
+}: PreviewHeaderActionsProps) {
+  const theme = useAppTheme();
+
+  return (
+    <BookshelfGlass style={styles.actionCapsule}>
+      <Host matchContents colorScheme={theme.scheme}>
+        <Menu
+          label={
+            <SwiftImage
+              systemName="ellipsis"
+              color={theme.colors.label}
+              modifiers={[
+                font({ size: ICON_POINT_SIZE, weight: 'medium' }),
+                frame({ width: CONTROL_SIZE, height: CONTROL_SIZE }),
+                contentShape(shapes.rectangle()),
+              ]}
+            />
+          }
+          modifiers={[accessibilityLabel('更多操作')]}
+        >
+          <Button label="目录" systemImage="list.bullet" onPress={onOpenToc} />
+          <Button label="换源" systemImage="arrow.triangle.2.circlepath" onPress={onSwitchSource} />
+          <Button label="编辑信息" systemImage="pencil" onPress={onEditInfo} />
+        </Menu>
+      </Host>
+    </BookshelfGlass>
+  );
+}
+
 const styles = StyleSheet.create({
-  header: {
+  headerRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
   },
   headerSpacer: {
-    width: 44,
+    width: CONTROL_SIZE,
+  },
+  actionCapsule: {
+    borderRadius: CONTROL_SIZE / 2,
   },
   loading: {
     alignItems: 'center',
@@ -1060,35 +1096,30 @@ const styles = StyleSheet.create({
     alignItems: 'flex-start',
     gap: 16,
   },
+  coverWrap: {
+    width: 104,
+    height: 148,
+    shadowOpacity: 1,
+    shadowRadius: 10,
+    shadowOffset: { width: 0, height: 4 },
+  },
   cover: {
-    width: 96,
-    height: 132,
+    width: 104,
+    height: 148,
   },
   heroInfo: {
     flex: 1,
-    gap: 6,
   },
   actionRow: {
     flexDirection: 'row',
     alignItems: 'stretch',
-  },
-  actionItem: {
-    flex: 1,
-  },
-  overlay: {
-    flex: 1,
-    justifyContent: 'flex-end',
-  },
-  sheet: {
-    width: '100%',
-    overflow: 'hidden',
   },
   sheetHeader: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 12,
     paddingHorizontal: 16,
-    paddingVertical: 14,
+    paddingVertical: 12,
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
   sheetHeaderSpacer: {
@@ -1097,28 +1128,6 @@ const styles = StyleSheet.create({
   sheetHeaderActions: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 18,
-  },
-  sheetMenu: {
-    position: 'absolute',
-    minWidth: 190,
-    paddingVertical: 2,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderRadius: 12,
-    zIndex: 12,
-    elevation: 8,
-    shadowColor: '#000000',
-    shadowOpacity: 0.16,
-    shadowRadius: 10,
-    shadowOffset: { width: 0, height: 3 },
-  },
-  sheetMenuItem: {
-    paddingHorizontal: 16,
-    paddingVertical: 12,
-  },
-  sheetMenuDivider: {
-    height: StyleSheet.hairlineWidth,
-    marginHorizontal: 12,
   },
   tocBook: {
     paddingTop: 12,
@@ -1137,15 +1146,6 @@ const styles = StyleSheet.create({
   tocBookInfo: {
     flex: 1,
     justifyContent: 'center',
-    gap: 4,
-  },
-  tocAuthorRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-  },
-  tocAuthorText: {
-    flexShrink: 1,
   },
   tocRow: {
     height: 62,

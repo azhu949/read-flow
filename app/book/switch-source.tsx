@@ -1,15 +1,16 @@
 import { useLocalSearchParams, useRouter } from 'expo-router';
-import { ChevronLeft, ChevronRight, RefreshCw, Server } from 'lucide-react-native';
+import { SymbolView } from 'expo-symbols';
 import { useEffect, useState } from 'react';
-import { ActivityIndicator, Alert, Pressable, StyleSheet, View } from 'react-native';
+import { Alert, Pressable, StyleSheet, View } from 'react-native';
 
 import { AppText } from '@/components/ui/AppText';
 import { Card } from '@/components/ui/Card';
-import { EmptyState } from '@/components/ui/EmptyState';
-import { IconButton } from '@/components/ui/IconButton';
 import { Screen } from '@/components/ui/Screen';
+import { Spinner } from '@/components/ui/Spinner';
 import { BookCover } from '@/features/bookshelf/components/BookCover';
 import { coverToneIndex } from '@/features/bookshelf/utils/coverTone';
+import { SourceEmptyState } from '@/features/source/components/SourceEmptyState';
+import { SourceNavButton } from '@/features/source/components/SourceNavButton';
 import {
   loadSwitchCandidates,
   markBookSourceSwitched,
@@ -186,27 +187,29 @@ export default function SwitchSourceScreen() {
   return (
     <Screen scroll>
       <View style={styles.header}>
-        <IconButton icon={ChevronLeft} label="返回" onPress={goBack} />
+        <SourceNavButton symbol="chevron.left" label="返回" onPress={goBack} />
         <AppText variant="headline">换源</AppText>
         <View style={styles.headerSpacer} />
       </View>
 
       {missingParams ? (
-        <EmptyState icon={RefreshCw} title="缺少书籍参数" description="请从书籍详情进入换源" />
+        <SourceEmptyState
+          symbol="exclamationmark.triangle"
+          title="缺少书籍参数"
+          description="请从书籍详情进入换源"
+        />
       ) : state.status === 'error' ? (
-        <EmptyState
-          icon={Server}
+        <SourceEmptyState
+          symbol="exclamationmark.triangle"
           title="搜索书源失败"
           description={state.error ?? '请稍后重试'}
           actionLabel="重试"
-          onActionPress={retry}
+          onAction={retry}
         />
       ) : (
         <>
           <View style={[styles.searchStatus, { marginTop: theme.spacing.md }]}>
-            {state.status === 'loading' ? (
-              <ActivityIndicator size="small" color={theme.colors.accent} />
-            ) : null}
+            {state.status === 'loading' ? <Spinner size="small" /> : null}
 
             <AppText variant="footnote" color="secondaryLabel">
               {state.status === 'loading'
@@ -248,12 +251,12 @@ export default function SwitchSourceScreen() {
               </Card>
 
               {candidates.length === 0 ? (
-                <EmptyState
-                  icon={RefreshCw}
+                <SourceEmptyState
+                  symbol="magnifyingglass"
                   title="没有找到可换的书源"
                   description="已搜索的全部书源都没有书名、作者一致的结果，可以稍后重试"
                   actionLabel="重新搜索"
-                  onActionPress={retry}
+                  onAction={retry}
                 />
               ) : (
                 <>
@@ -338,12 +341,13 @@ export default function SwitchSourceScreen() {
                           </View>
 
                           {busy ? (
-                            <ActivityIndicator size="small" color={theme.colors.accent} />
+                            <Spinner size="small" />
                           ) : (
-                            <ChevronRight
+                            <SymbolView
+                              name="chevron.right"
                               size={16}
-                              strokeWidth={2.2}
-                              color={theme.colors.tertiaryLabel}
+                              weight="semibold"
+                              tintColor={theme.colors.tertiaryLabel}
                             />
                           )}
                         </Pressable>
@@ -387,7 +391,7 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
   },
   headerSpacer: {
-    width: 36,
+    width: 44,
   },
   searchStatus: {
     flexDirection: 'row',

@@ -1,10 +1,9 @@
 import * as DocumentPicker from 'expo-document-picker';
 import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 import * as Sharing from 'expo-sharing';
+import { SymbolView } from 'expo-symbols';
 import {
   BookOpen,
-  ChevronLeft,
-  ChevronRight,
   CircleDot,
   Download,
   FileText,
@@ -15,35 +14,28 @@ import {
   Share,
   Trash2,
   Upload,
-  X,
 } from 'lucide-react-native';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  ActivityIndicator,
-  Alert,
-  FlatList,
-  Modal,
-  Pressable,
-  StyleSheet,
-  View,
-} from 'react-native';
+import { Alert, FlatList, Modal, Pressable, StyleSheet, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { ActionSheet, type ActionSheetOption } from '@/components/ui/ActionSheet';
 import { AppText } from '@/components/ui/AppText';
 import { Card } from '@/components/ui/Card';
 import { Chip } from '@/components/ui/Chip';
-import { EmptyState } from '@/components/ui/EmptyState';
-import { IconButton } from '@/components/ui/IconButton';
 import { ListRow } from '@/components/ui/ListRow';
 import { ProgressBar } from '@/components/ui/ProgressBar';
 import { Screen } from '@/components/ui/Screen';
-import { SearchInput } from '@/components/ui/SearchInput';
 import { SegmentedControl, type SegmentOption } from '@/components/ui/SegmentedControl';
+import { Spinner } from '@/components/ui/Spinner';
 import type { Book, BookStatus, ReadingProgress } from '@/domain';
 import { BookInfoEditModal } from '@/features/book/components/BookInfoEditModal';
 import { BookCover } from '@/features/bookshelf/components/BookCover';
 import { coverToneIndex } from '@/features/bookshelf/utils/coverTone';
+import { BookstoreSearchField } from '@/features/bookstore/components/BookstoreSearchField';
+import { SourceEmptyState } from '@/features/source/components/SourceEmptyState';
+import { SourceIconButton } from '@/features/source/components/SourceIconButton';
+import { SourceNavButton } from '@/features/source/components/SourceNavButton';
 import { deleteBook, loadBookOverview, setBookFavorite, setBookStatus } from '@/services/bookshelf';
 import { loadLocalBookDetails, type LocalBookDetails } from '@/services/localBooks';
 import { replaceLocalBookFile } from '@/services/localBookReplace';
@@ -770,15 +762,15 @@ export default function BookDetailScreen() {
   return (
     <Screen scroll>
       <View style={styles.header}>
-        <IconButton icon={ChevronLeft} label="返回" onPress={goBack} />
+        <SourceNavButton symbol="chevron.left" label="返回" onPress={goBack} />
 
         <AppText variant="headline">书籍详情</AppText>
 
         {book ? (
-          <IconButton
-            icon={Heart}
+          <SourceIconButton
+            symbol={book.isFavorite ? 'heart.fill' : 'heart'}
             label={book.isFavorite ? '取消收藏' : '收藏'}
-            active={book.isFavorite}
+            tintColor={book.isFavorite ? theme.colors.accent : theme.colors.label}
             onPress={() => void handleToggleFavorite()}
           />
         ) : (
@@ -787,18 +779,22 @@ export default function BookDetailScreen() {
       </View>
 
       {missingParams ? (
-        <EmptyState icon={BookOpen} title="缺少书籍参数" description="请从书架选择一本书籍" />
+        <SourceEmptyState
+          symbol="exclamationmark.triangle"
+          title="缺少书籍参数"
+          description="请从书架选择一本书籍"
+        />
       ) : error && !book ? (
-        <EmptyState
-          icon={BookOpen}
+        <SourceEmptyState
+          symbol="exclamationmark.triangle"
           title="书籍加载失败"
           description={error}
           actionLabel="重试"
-          onActionPress={() => void reload().catch(() => undefined)}
+          onAction={() => void reload().catch(() => undefined)}
         />
       ) : !book ? (
         <View style={[styles.loading, { paddingVertical: theme.spacing.huge }]}>
-          <ActivityIndicator color={theme.colors.accent} />
+          <Spinner />
           <AppText variant="footnote" color="secondaryLabel">
             正在读取书籍信息
           </AppText>
@@ -945,7 +941,12 @@ export default function BookDetailScreen() {
                       <AppText variant="body" numberOfLines={1} style={styles.catalogRowTitle}>
                         {chapter.title}
                       </AppText>
-                      <ChevronRight size={16} color={theme.colors.tertiaryLabel} strokeWidth={2} />
+                      <SymbolView
+                        name="chevron.right"
+                        size={16}
+                        weight="semibold"
+                        tintColor={theme.colors.tertiaryLabel}
+                      />
                     </Pressable>
                   ))
                 )}
@@ -966,7 +967,12 @@ export default function BookDetailScreen() {
                     <AppText variant="body" color="accent" style={styles.catalogRowTitle}>
                       查看全部目录
                     </AppText>
-                    <ChevronRight size={16} color={theme.colors.tertiaryLabel} strokeWidth={2} />
+                    <SymbolView
+                      name="chevron.right"
+                      size={16}
+                      weight="semibold"
+                      tintColor={theme.colors.tertiaryLabel}
+                    />
                   </Pressable>
                 ) : null}
               </Card>
@@ -1148,14 +1154,15 @@ export default function BookDetailScreen() {
               </AppText>
             </View>
 
-            <Pressable
+            <SourceIconButton
+              symbol="xmark"
+              label="关闭目录"
+              size={17}
+              weight="semibold"
+              tintColor={theme.colors.label}
               onPress={() => setCatalogOpen(false)}
-              hitSlop={10}
-              accessibilityRole="button"
-              accessibilityLabel="关闭目录"
-            >
-              <X size={20} color={theme.colors.label} strokeWidth={2} />
-            </Pressable>
+              boxSize={36}
+            />
           </View>
 
           <View
@@ -1165,10 +1172,11 @@ export default function BookDetailScreen() {
               gap: theme.spacing.sm,
             }}
           >
-            <SearchInput
+            <BookstoreSearchField
               value={catalogKeyword}
               placeholder="搜索章节名"
               onChangeText={setCatalogKeyword}
+              accessibilityLabel="搜索章节名"
             />
 
             <SegmentedControl
@@ -1220,7 +1228,12 @@ export default function BookDetailScreen() {
                   <AppText variant="body" numberOfLines={1} style={styles.catalogRowTitle}>
                     {item.chapter.title}
                   </AppText>
-                  <ChevronRight size={16} color={theme.colors.tertiaryLabel} strokeWidth={2} />
+                  <SymbolView
+                    name="chevron.right"
+                    size={16}
+                    weight="semibold"
+                    tintColor={theme.colors.tertiaryLabel}
+                  />
                 </Pressable>
               )}
             />
@@ -1238,7 +1251,7 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
   },
   headerSpacer: {
-    width: 36,
+    width: 44,
   },
   loading: {
     alignItems: 'center',

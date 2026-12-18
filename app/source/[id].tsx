@@ -1,28 +1,15 @@
-import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
-import {
-  BookOpen,
-  ChevronLeft,
-  Compass,
-  Cookie,
-  ListChecks,
-  LogIn,
-  Pencil,
-  QrCode,
-  ScrollText,
-  Search,
-  Server,
-  Variable,
-} from 'lucide-react-native';
+import { Stack, useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
+import { SymbolView } from 'expo-symbols';
 import { useCallback, useMemo, useState } from 'react';
-import { ActivityIndicator, Alert, Platform, StyleSheet, Switch, View } from 'react-native';
+import { ActivityIndicator, Alert, StyleSheet, Switch, View } from 'react-native';
 
 import { AppText, type TextColorRole } from '@/components/ui/AppText';
 import { Card } from '@/components/ui/Card';
-import { EmptyState } from '@/components/ui/EmptyState';
-import { IconButton } from '@/components/ui/IconButton';
-import { ListRow } from '@/components/ui/ListRow';
 import { Screen } from '@/components/ui/Screen';
 import { SourceCookiesModal } from '@/features/source/components/SourceCookiesModal';
+import { SourceEmptyState } from '@/features/source/components/SourceEmptyState';
+import { SourceEntryRow } from '@/features/source/components/SourceEntryRow';
+import { SourceNavButton } from '@/features/source/components/SourceNavButton';
 import { SourceQrShareModal } from '@/features/source/components/SourceQrShareModal';
 import { SourceVariablesModal } from '@/features/source/components/SourceVariablesModal';
 import {
@@ -83,15 +70,6 @@ export default function SourceDetailScreen() {
     }, [load]),
   );
 
-  const goBack = () => {
-    if (router.canGoBack()) {
-      router.back();
-      return;
-    }
-
-    router.replace('/(tabs)/sources');
-  };
-
   const source = detail?.source ?? null;
   const healthLevel = source ? getSourceHealthLevel(source, health ?? undefined) : 'healthy';
   const healthColor: TextColorRole =
@@ -116,18 +94,6 @@ export default function SourceDetailScreen() {
     [sourceId],
   );
 
-  const formattedConfig = useMemo(() => {
-    if (!source) {
-      return '';
-    }
-
-    try {
-      return JSON.stringify(JSON.parse(source.rawConfig), null, 2);
-    } catch {
-      return source.rawConfig;
-    }
-  }, [source]);
-
   const qrValue = useMemo(() => {
     if (!qrVisible || !source) {
       return '';
@@ -137,252 +103,260 @@ export default function SourceDetailScreen() {
   }, [qrVisible, source, detail?.groupName]);
 
   return (
-    <Screen scroll>
-      <View style={[styles.header, { paddingTop: theme.spacing.sm }]}>
-        <IconButton icon={ChevronLeft} label="返回" onPress={goBack} />
+    <>
+      <Stack.Screen
+        options={{
+          headerShown: true,
+          title: '书源详情',
+          headerBackButtonDisplayMode: 'minimal',
+          headerTintColor: theme.colors.label,
+          headerTitleStyle: {
+            color: theme.colors.label,
+            fontSize: theme.typography.headline.fontSize,
+            fontWeight: '600',
+          },
+          headerStyle: { backgroundColor: theme.colors.background },
+          headerShadowVisible: false,
+          headerRight: source
+            ? () => (
+                <SourceNavButton
+                  symbol="pencil"
+                  label="编辑书源"
+                  onPress={() =>
+                    router.push({ pathname: '/source/edit/[id]', params: { id: sourceId } })
+                  }
+                />
+              )
+            : undefined,
+        }}
+      />
 
-        {source ? (
-          <IconButton
-            icon={Pencil}
-            label="编辑书源"
-            onPress={() => router.push({ pathname: '/source/edit/[id]', params: { id: sourceId } })}
+      <Screen scroll topInset={false}>
+        {status === 'error' ? (
+          <SourceEmptyState
+            symbol="exclamationmark.triangle"
+            title="书源加载失败"
+            description={error ?? '请稍后重试'}
+            actionLabel="重试"
+            onAction={() => void load()}
           />
-        ) : null}
-      </View>
-
-      {status === 'error' ? (
-        <EmptyState
-          icon={Server}
-          title="书源加载失败"
-          description={error ?? '请稍后重试'}
-          actionLabel="重试"
-          onActionPress={load}
-        />
-      ) : !source ? (
-        <View style={[styles.loading, { paddingVertical: theme.spacing.huge }]}>
-          <ActivityIndicator color={theme.colors.accent} />
-          <AppText variant="footnote" color="secondaryLabel">
-            正在读取书源
-          </AppText>
-        </View>
-      ) : (
-        <>
-          <AppText
-            variant="title2"
-            numberOfLines={2}
-            style={{ marginTop: theme.spacing.lg, textAlign: 'center' }}
-          >
-            {source.name}
-          </AppText>
-
-          <AppText
-            variant="footnote"
-            color="secondaryLabel"
-            numberOfLines={1}
-            style={{ marginTop: theme.spacing.xs, textAlign: 'center' }}
-          >
-            {source.url}
-          </AppText>
-
-          <Card padded={false} style={{ marginTop: theme.spacing.xl }}>
-            <InfoRow label="分组" value={detail?.groupName ?? '未分组'} showDivider />
-            <InfoRow label="权重" value={String(source.weight)} showDivider />
-            <InfoRow label="书源地址" value={source.url} showDivider />
-            <InfoRow
-              label="失效等级"
-              value={describeSourceHealthLevel(healthLevel)}
-              valueColor={healthColor}
-            />
-          </Card>
-
-          {source.lastError ? (
-            <Card style={{ marginTop: theme.spacing.md, gap: theme.spacing.xs }}>
-              <AppText variant="footnote" color="secondaryLabel">
-                最近错误
+        ) : !source ? (
+          <View style={[styles.loading, { paddingVertical: theme.spacing.huge }]}>
+            <ActivityIndicator color={theme.colors.secondaryLabel} />
+            <AppText variant="footnote" color="secondaryLabel">
+              正在读取书源
+            </AppText>
+          </View>
+        ) : (
+          <>
+            <View style={{ marginTop: theme.spacing.lg }}>
+              <AppText variant="title2" numberOfLines={2}>
+                {source.name}
               </AppText>
 
               <AppText
                 variant="footnote"
-                color={healthLevel === 'failed' ? 'danger' : 'warning'}
-                selectable
+                color="secondaryLabel"
+                numberOfLines={1}
+                style={{ marginTop: theme.spacing.xs }}
               >
-                {source.lastError}
-              </AppText>
-
-              {source.lastErrorAt ? (
-                <AppText variant="caption1" color="tertiaryLabel">
-                  {formatHealthTime(source.lastErrorAt)}
-                  {health && health.consecutiveFailures > 0
-                    ? ` · 连续失败 ${health.consecutiveFailures} 次`
-                    : ''}
-                </AppText>
-              ) : null}
-            </Card>
-          ) : null}
-
-          {isAutoDisabled ? (
-            <Card style={{ marginTop: theme.spacing.md, gap: theme.spacing.xs }}>
-              <AppText variant="footnote" color="secondaryLabel">
-                自动停用
-              </AppText>
-
-              <AppText variant="caption1" color="danger">
-                已连续失败达到阈值并自动停用；打开下方「启用书源」会重置失败计数，连续失败{' '}
-                {SOURCE_HEALTH_AUTO_DISABLE_THRESHOLD} 次会再次自动停用。
-              </AppText>
-            </Card>
-          ) : null}
-
-          <View style={{ marginTop: theme.spacing.md }}>
-            <Card padded={false}>
-              <ListRow
-                icon={BookOpen}
-                title="在该书源搜索"
-                subtitle="只使用当前书源搜索书籍并进入详情预览"
-                onPress={() =>
-                  router.push({ pathname: '/source/search/[id]', params: { id: sourceId } })
-                }
-                showDivider
-              />
-              <ListRow
-                icon={ListChecks}
-                title="规则编辑"
-                subtitle="可视化修改搜索、详情、目录、正文与发现规则"
-                onPress={() =>
-                  router.push({ pathname: '/source/rules/[id]', params: { id: sourceId } })
-                }
-                showDivider
-              />
-              <ListRow
-                icon={Variable}
-                title="书源变量"
-                subtitle="查看脚本读写的源变量并清除"
-                onPress={() => setVariablesVisible(true)}
-                showDivider
-              />
-              <ListRow
-                icon={Cookie}
-                title="Cookie 管理"
-                subtitle="查看当前书源保存的 Cookie 并清除"
-                onPress={() => setCookiesVisible(true)}
-                showDivider
-              />
-              <ListRow
-                icon={Search}
-                title="书源调试"
-                subtitle="测试搜索并查看请求头、响应体与规则逐步结果"
-                onPress={() =>
-                  router.push({ pathname: '/source/test/[id]', params: { id: sourceId } })
-                }
-                showDivider
-              />
-              <ListRow
-                icon={LogIn}
-                title="登录书源"
-                subtitle="按书源的登录界面填写账号，登录后自动保存凭证"
-                onPress={() =>
-                  router.push({ pathname: '/source/login/[id]', params: { id: sourceId } })
-                }
-                showDivider
-              />
-              <ListRow
-                icon={Compass}
-                title="浏览发现页"
-                subtitle="执行书源的发现页脚本，按分类查看书籍"
-                onPress={() =>
-                  router.push({ pathname: '/source/explore/[id]', params: { id: sourceId } })
-                }
-                showDivider
-              />
-              <ListRow
-                icon={QrCode}
-                title="二维码分享"
-                subtitle="把当前书源 JSON 生成二维码，供其它设备扫码导入"
-                onPress={() => setQrVisible(true)}
-                showDivider
-              />
-              <ListRow
-                icon={ScrollText}
-                title="书源日志"
-                subtitle="查看请求、登录与解析过程记录"
-                onPress={() =>
-                  router.push({ pathname: '/source/logs/[id]', params: { id: sourceId } })
-                }
-              />
-            </Card>
-          </View>
-
-          <View style={{ marginTop: theme.spacing.md }}>
-            <Card padded={false}>
-              <SwitchRow
-                label="启用书源"
-                description="关闭后不参与搜索与发现"
-                value={source.enabled}
-                onValueChange={(value) => void handleToggle({ enabled: value })}
-                showDivider
-              />
-              <SwitchRow
-                label="允许搜索"
-                value={source.enabledSearch}
-                onValueChange={(value) => void handleToggle({ enabledSearch: value })}
-                showDivider
-              />
-              <SwitchRow
-                label="允许发现"
-                value={source.enabledExplore}
-                onValueChange={(value) => void handleToggle({ enabledExplore: value })}
-              />
-            </Card>
-          </View>
-
-          <View style={{ marginTop: theme.layout.sectionGap }}>
-            <View style={styles.sectionHeader}>
-              <AppText variant="headline">原始配置</AppText>
-              <AppText variant="caption1" color="tertiaryLabel">
-                完整保留
+                {source.url}
               </AppText>
             </View>
 
-            <Card style={{ marginTop: theme.spacing.md }}>
-              <AppText
-                selectable
-                style={{
-                  fontFamily: Platform.select({ ios: 'Menlo', default: 'monospace' }),
-                  fontSize: 11,
-                  lineHeight: 16,
-                  color: theme.colors.secondaryLabel,
-                }}
-              >
-                {formattedConfig}
-              </AppText>
+            <Card padded={false} style={{ marginTop: theme.spacing.xl }}>
+              <InfoRow label="分组" value={detail?.groupName ?? '未分组'} showDivider />
+              <InfoRow label="权重" value={String(source.weight)} showDivider />
+              <InfoRow label="书源地址" value={source.url} showDivider />
+              <InfoRow
+                label="失效等级"
+                value={describeSourceHealthLevel(healthLevel)}
+                valueColor={healthColor}
+              />
             </Card>
-          </View>
-        </>
-      )}
 
-      <SourceQrShareModal
-        visible={qrVisible && source !== null}
-        sourceName={source?.name ?? ''}
-        value={qrValue}
-        onClose={() => setQrVisible(false)}
-      />
+            {source.lastError ? (
+              <Card style={{ marginTop: theme.spacing.md, gap: theme.spacing.xs }}>
+                <View style={styles.noticeHeader}>
+                  <SymbolView
+                    name="exclamationmark.triangle.fill"
+                    size={14}
+                    tintColor={
+                      healthLevel === 'failed' ? theme.colors.danger : theme.colors.warning
+                    }
+                  />
+                  <AppText variant="footnote" color="secondaryLabel">
+                    最近错误
+                  </AppText>
+                </View>
 
-      {variablesVisible && source ? (
-        <SourceVariablesModal
-          sourceId={sourceId}
-          sourceName={source.name}
-          onClose={() => setVariablesVisible(false)}
+                <AppText
+                  variant="footnote"
+                  color={healthLevel === 'failed' ? 'danger' : 'warning'}
+                  selectable
+                >
+                  {source.lastError}
+                </AppText>
+
+                {source.lastErrorAt ? (
+                  <AppText variant="caption1" color="tertiaryLabel">
+                    {formatHealthTime(source.lastErrorAt)}
+                    {health && health.consecutiveFailures > 0
+                      ? ` · 连续失败 ${health.consecutiveFailures} 次`
+                      : ''}
+                  </AppText>
+                ) : null}
+              </Card>
+            ) : null}
+
+            {isAutoDisabled ? (
+              <Card style={{ marginTop: theme.spacing.md, gap: theme.spacing.xs }}>
+                <View style={styles.noticeHeader}>
+                  <SymbolView
+                    name="exclamationmark.triangle.fill"
+                    size={14}
+                    tintColor={theme.colors.danger}
+                  />
+                  <AppText variant="footnote" color="secondaryLabel">
+                    自动停用
+                  </AppText>
+                </View>
+
+                <AppText variant="caption1" color="danger">
+                  已连续失败达到阈值并自动停用；打开下方「启用书源」会重置失败计数，连续失败{' '}
+                  {SOURCE_HEALTH_AUTO_DISABLE_THRESHOLD} 次会再次自动停用。
+                </AppText>
+              </Card>
+            ) : null}
+
+            <View style={{ marginTop: theme.spacing.md }}>
+              <Card padded={false}>
+                <SourceEntryRow
+                  symbol="magnifyingglass"
+                  title="在该书源搜索"
+                  subtitle="只使用当前书源搜索书籍并进入详情预览"
+                  onPress={() =>
+                    router.push({ pathname: '/source/search/[id]', params: { id: sourceId } })
+                  }
+                  showDivider
+                />
+                <SourceEntryRow
+                  symbol="list.bullet"
+                  title="规则编辑"
+                  subtitle="可视化修改搜索、详情、目录、正文与发现规则"
+                  onPress={() =>
+                    router.push({ pathname: '/source/rules/[id]', params: { id: sourceId } })
+                  }
+                  showDivider
+                />
+                <SourceEntryRow
+                  symbol="curlybraces"
+                  title="书源变量"
+                  subtitle="查看脚本读写的源变量并清除"
+                  onPress={() => setVariablesVisible(true)}
+                  showDivider
+                />
+                <SourceEntryRow
+                  symbol="key"
+                  title="Cookie 管理"
+                  subtitle="查看当前书源保存的 Cookie 并清除"
+                  onPress={() => setCookiesVisible(true)}
+                  showDivider
+                />
+                <SourceEntryRow
+                  symbol="ladybug"
+                  title="书源调试"
+                  subtitle="测试搜索并查看请求头、响应体与规则逐步结果"
+                  onPress={() =>
+                    router.push({ pathname: '/source/test/[id]', params: { id: sourceId } })
+                  }
+                  showDivider
+                />
+                <SourceEntryRow
+                  symbol="person"
+                  title="登录书源"
+                  subtitle="按书源的登录界面填写账号，登录后自动保存凭证"
+                  onPress={() =>
+                    router.push({ pathname: '/source/login/[id]', params: { id: sourceId } })
+                  }
+                  showDivider
+                />
+                <SourceEntryRow
+                  symbol="safari"
+                  title="浏览发现页"
+                  subtitle="执行书源的发现页脚本，按分类查看书籍"
+                  onPress={() =>
+                    router.push({ pathname: '/source/explore/[id]', params: { id: sourceId } })
+                  }
+                  showDivider
+                />
+                <SourceEntryRow
+                  symbol="qrcode"
+                  title="二维码分享"
+                  subtitle="把当前书源 JSON 生成二维码，供其它设备扫码导入"
+                  onPress={() => setQrVisible(true)}
+                  showDivider
+                />
+                <SourceEntryRow
+                  symbol="doc.text"
+                  title="书源日志"
+                  subtitle="查看请求、登录与解析过程记录"
+                  onPress={() =>
+                    router.push({ pathname: '/source/logs/[id]', params: { id: sourceId } })
+                  }
+                />
+              </Card>
+            </View>
+
+            <View style={{ marginTop: theme.spacing.md }}>
+              <Card padded={false}>
+                <SwitchRow
+                  label="启用书源"
+                  description="关闭后不参与搜索与发现"
+                  value={source.enabled}
+                  onValueChange={(value) => void handleToggle({ enabled: value })}
+                  showDivider
+                />
+                <SwitchRow
+                  label="允许搜索"
+                  value={source.enabledSearch}
+                  onValueChange={(value) => void handleToggle({ enabledSearch: value })}
+                  showDivider
+                />
+                <SwitchRow
+                  label="允许发现"
+                  value={source.enabledExplore}
+                  onValueChange={(value) => void handleToggle({ enabledExplore: value })}
+                />
+              </Card>
+            </View>
+          </>
+        )}
+
+        <SourceQrShareModal
+          visible={qrVisible && source !== null}
+          sourceName={source?.name ?? ''}
+          value={qrValue}
+          onClose={() => setQrVisible(false)}
         />
-      ) : null}
 
-      {cookiesVisible && source ? (
-        <SourceCookiesModal
-          sourceId={sourceId}
-          sourceName={source.name}
-          onClose={() => setCookiesVisible(false)}
-        />
-      ) : null}
-    </Screen>
+        {variablesVisible && source ? (
+          <SourceVariablesModal
+            sourceId={sourceId}
+            sourceName={source.name}
+            onClose={() => setVariablesVisible(false)}
+          />
+        ) : null}
+
+        {cookiesVisible && source ? (
+          <SourceCookiesModal
+            sourceId={sourceId}
+            sourceName={source.name}
+            onClose={() => setCookiesVisible(false)}
+          />
+        ) : null}
+      </Screen>
+    </>
   );
 }
 
@@ -406,8 +380,6 @@ function InfoRow({
         {
           paddingVertical: theme.spacing.md,
           paddingHorizontal: theme.layout.cardPadding,
-          borderBottomWidth: showDivider ? theme.layout.hairline : 0,
-          borderBottomColor: theme.colors.separator,
         },
       ]}
     >
@@ -418,6 +390,20 @@ function InfoRow({
       <AppText variant="body" color={valueColor} numberOfLines={1} style={styles.rowValue}>
         {value}
       </AppText>
+
+      {showDivider ? (
+        <View
+          pointerEvents="none"
+          style={[
+            styles.divider,
+            {
+              left: theme.layout.cardPadding,
+              height: theme.layout.hairline,
+              backgroundColor: theme.colors.separator,
+            },
+          ]}
+        />
+      ) : null}
     </View>
   );
 }
@@ -453,8 +439,6 @@ function SwitchRow({
         {
           paddingVertical: theme.spacing.md,
           paddingHorizontal: theme.layout.cardPadding,
-          borderBottomWidth: showDivider ? theme.layout.hairline : 0,
-          borderBottomColor: theme.colors.separator,
         },
       ]}
     >
@@ -462,7 +446,7 @@ function SwitchRow({
         <AppText variant="body">{label}</AppText>
 
         {description ? (
-          <AppText variant="caption1" color="secondaryLabel" style={{ marginTop: 2 }}>
+          <AppText variant="footnote" color="secondaryLabel" style={{ marginTop: 2 }}>
             {description}
           </AppText>
         ) : null}
@@ -475,24 +459,33 @@ function SwitchRow({
         ios_backgroundColor={theme.colors.fill}
         accessibilityLabel={label}
       />
+
+      {showDivider ? (
+        <View
+          pointerEvents="none"
+          style={[
+            styles.divider,
+            {
+              left: theme.layout.cardPadding,
+              height: theme.layout.hairline,
+              backgroundColor: theme.colors.separator,
+            },
+          ]}
+        />
+      ) : null}
     </View>
   );
 }
 
 const styles = StyleSheet.create({
-  header: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-  },
   loading: {
     alignItems: 'center',
     gap: 8,
   },
-  sectionHeader: {
+  noticeHeader: {
     flexDirection: 'row',
-    alignItems: 'baseline',
-    justifyContent: 'space-between',
+    alignItems: 'center',
+    gap: 6,
   },
   row: {
     flexDirection: 'row',
@@ -505,5 +498,10 @@ const styles = StyleSheet.create({
   },
   rowValue: {
     flexShrink: 1,
+  },
+  divider: {
+    position: 'absolute',
+    right: 0,
+    bottom: 0,
   },
 });

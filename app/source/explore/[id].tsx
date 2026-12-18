@@ -1,18 +1,17 @@
 import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
-import { ChevronLeft, Compass, RefreshCw } from 'lucide-react-native';
 import { useCallback, useState } from 'react';
 import { ActivityIndicator, Linking, Pressable, StyleSheet, View } from 'react-native';
 
 import { AppText } from '@/components/ui/AppText';
 import { Card } from '@/components/ui/Card';
-import { EmptyState } from '@/components/ui/EmptyState';
-import { IconButton } from '@/components/ui/IconButton';
-import { ListRow } from '@/components/ui/ListRow';
 import { Screen } from '@/components/ui/Screen';
 import { SourceWebPage } from '@/components/ui/SourceWebPage';
 import type { LegadoBrowserRequest } from '@/engine/legado-js/types';
 import type { ExploreEntry } from '@/engine/source/legadoExplore';
 import type { SourceSearchBook } from '@/engine/source/legadoSearch';
+import { SourceEmptyState } from '@/features/source/components/SourceEmptyState';
+import { SourceEntryRow } from '@/features/source/components/SourceEntryRow';
+import { SourceNavButton } from '@/features/source/components/SourceNavButton';
 import { loadBookSource } from '@/services/bookSources';
 import { loadExploreBooks, loadExploreEntries, runExploreAction } from '@/services/sourceExplore';
 import { useAppTheme } from '@/theme';
@@ -177,13 +176,8 @@ export default function SourceExploreScreen() {
   return (
     <Screen scroll>
       <View style={[styles.header, { paddingTop: theme.spacing.sm }]}>
-        <IconButton icon={ChevronLeft} label="返回" onPress={goBack} />
-
-        {bookList ? (
-          <IconButton icon={RefreshCw} label="刷新发现页" onPress={() => void load()} />
-        ) : (
-          <IconButton icon={RefreshCw} label="刷新发现页" onPress={() => void load()} />
-        )}
+        <SourceNavButton symbol="chevron.left" label="返回" onPress={goBack} />
+        <SourceNavButton symbol="arrow.clockwise" label="刷新发现页" onPress={() => void load()} />
       </View>
 
       <AppText variant="title2" style={{ marginTop: theme.spacing.md }}>
@@ -221,8 +215,8 @@ export default function SourceExploreScreen() {
       ) : null}
 
       {!loading && !error && !bookList && entries.length === 0 ? (
-        <EmptyState
-          icon={Compass}
+        <SourceEmptyState
+          symbol="safari"
           title="该书源没有发现页"
           description="书源没有配置 exploreUrl，只能通过搜索查找书籍"
         />
@@ -232,9 +226,9 @@ export default function SourceExploreScreen() {
         <View style={{ marginTop: theme.spacing.lg }}>
           <Card padded={false}>
             {entries.map((entry, index) => (
-              <ListRow
+              <SourceEntryRow
                 key={`${entry.title}-${index}`}
-                icon={Compass}
+                symbol="safari"
                 title={plainLabel(entry.title)}
                 subtitle={entry.url ? '查看书籍列表' : '书源操作'}
                 showDivider={index < entries.length - 1}
@@ -255,7 +249,11 @@ export default function SourceExploreScreen() {
       {!loading && bookList ? (
         <View style={{ marginTop: theme.spacing.lg }}>
           {bookList.books.length === 0 ? (
-            <EmptyState icon={Compass} title="没有解析到书籍" description="该分类下暂时没有内容" />
+            <SourceEmptyState
+              symbol="books.vertical"
+              title="没有解析到书籍"
+              description="该分类下暂时没有内容"
+            />
           ) : (
             <Card padded={false}>
               {bookList.books.map((book, index) => (

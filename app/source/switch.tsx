@@ -1,15 +1,15 @@
 import { useLocalSearchParams, useRouter } from 'expo-router';
-import { ChevronLeft, ChevronRight, RefreshCw, Server } from 'lucide-react-native';
+import { ChevronRight } from 'lucide-react-native';
 import { useEffect, useState } from 'react';
 import { ActivityIndicator, Pressable, StyleSheet, View } from 'react-native';
 
 import { AppText } from '@/components/ui/AppText';
 import { Card } from '@/components/ui/Card';
-import { EmptyState } from '@/components/ui/EmptyState';
-import { IconButton } from '@/components/ui/IconButton';
 import { Screen } from '@/components/ui/Screen';
 import { BookCover } from '@/features/bookshelf/components/BookCover';
 import { coverToneIndex } from '@/features/bookshelf/utils/coverTone';
+import { SourceEmptyState } from '@/features/source/components/SourceEmptyState';
+import { SourceNavButton } from '@/features/source/components/SourceNavButton';
 import {
   loadPreviewSwitchCandidates,
   type PreviewSwitchCandidates,
@@ -122,24 +122,24 @@ export default function SourceSwitchScreen() {
   return (
     <Screen scroll>
       <View style={styles.header}>
-        <IconButton icon={ChevronLeft} label="返回" onPress={goBack} />
+        <SourceNavButton symbol="chevron.left" label="返回" onPress={goBack} />
         <AppText variant="headline">切换书源</AppText>
         <View style={styles.headerSpacer} />
       </View>
 
       {missingParams ? (
-        <EmptyState
-          icon={RefreshCw}
+        <SourceEmptyState
+          symbol="arrow.clockwise"
           title="缺少书籍参数"
           description="请从书源预览页进入切换书源"
         />
       ) : state.status === 'error' ? (
-        <EmptyState
-          icon={Server}
+        <SourceEmptyState
+          symbol="server.rack"
           title="搜索书源失败"
           description={state.error ?? '请稍后重试'}
           actionLabel="重试"
-          onActionPress={retry}
+          onAction={retry}
         />
       ) : (
         <>
@@ -178,12 +178,12 @@ export default function SourceSwitchScreen() {
               </Card>
 
               {candidates.length === 0 ? (
-                <EmptyState
-                  icon={RefreshCw}
+                <SourceEmptyState
+                  symbol="arrow.clockwise"
                   title="没有找到其它书源"
                   description="已搜索的全部书源都没有书名、作者一致的结果，可以稍后重试"
                   actionLabel="重新搜索"
-                  onActionPress={retry}
+                  onAction={retry}
                 />
               ) : (
                 <>

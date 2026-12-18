@@ -1,16 +1,27 @@
 import { useLocalSearchParams, useRouter } from 'expo-router';
-import { ChevronLeft, ChevronRight, Server } from 'lucide-react-native';
+import { Button, HStack, Host, Image, Text } from '@expo/ui/swift-ui';
+import {
+  accessibilityLabel,
+  background,
+  buttonStyle,
+  contentShape,
+  font,
+  foregroundStyle,
+  frame,
+  padding,
+  shapes,
+} from '@expo/ui/swift-ui/modifiers';
 import { useEffect, useMemo, useState } from 'react';
-import { ActivityIndicator, Alert, Pressable, StyleSheet, View } from 'react-native';
+import { ActivityIndicator, Alert, StyleSheet, View } from 'react-native';
 
 import { ActionSheet, type ActionSheetOption } from '@/components/ui/ActionSheet';
-import { AppButton } from '@/components/ui/AppButton';
 import { AppText } from '@/components/ui/AppText';
 import { Card } from '@/components/ui/Card';
-import { EmptyState } from '@/components/ui/EmptyState';
 import { FormField } from '@/components/ui/FormField';
-import { IconButton } from '@/components/ui/IconButton';
 import { Screen } from '@/components/ui/Screen';
+import { SourceActionButton } from '@/features/source/components/SourceActionButton';
+import { SourceEmptyState } from '@/features/source/components/SourceEmptyState';
+import { SourceNavButton } from '@/features/source/components/SourceNavButton';
 import type { BookSourceGroup } from '@/domain';
 import { loadBookSource, loadSourceGroups, updateBookSource } from '@/services/bookSources';
 import { useAppTheme } from '@/theme';
@@ -18,6 +29,8 @@ import type { AsyncStatus } from '@/types';
 import { getErrorMessage } from '@/utils/errors';
 
 const NO_GROUP = '__none__';
+/** 占满父容器宽度时给 frame 的上限，远大于屏宽即可 */
+const FIELD_MAX_WIDTH = 10000;
 
 export default function SourceEditScreen() {
   const theme = useAppTheme();
@@ -147,18 +160,18 @@ export default function SourceEditScreen() {
   return (
     <Screen scroll>
       <View style={[styles.header, { paddingTop: theme.spacing.sm }]}>
-        <IconButton icon={ChevronLeft} label="返回" onPress={goBack} />
+        <SourceNavButton symbol="chevron.left" label="返回" onPress={goBack} />
         <AppText variant="headline">编辑书源</AppText>
         <View style={styles.headerPlaceholder} />
       </View>
 
       {status === 'error' ? (
-        <EmptyState
-          icon={Server}
+        <SourceEmptyState
+          symbol="server.rack"
           title="书源加载失败"
           description={error ?? '请稍后重试'}
           actionLabel="重试"
-          onActionPress={retry}
+          onAction={retry}
         />
       ) : status !== 'success' ? (
         <View style={[styles.loading, { paddingVertical: theme.spacing.huge }]}>
@@ -191,24 +204,48 @@ export default function SourceEditScreen() {
                 分组
               </AppText>
 
-              <Pressable
-                onPress={() => setGroupSheetOpen(true)}
-                accessibilityRole="button"
-                accessibilityLabel="选择分组"
-                style={({ pressed }) => [
-                  styles.groupRow,
-                  {
-                    backgroundColor: theme.colors.fill,
-                    borderRadius: theme.radius.sm,
-                    paddingHorizontal: theme.spacing.md,
-                    marginTop: theme.spacing.xs,
-                    opacity: pressed ? 0.65 : 1,
-                  },
-                ]}
+              <Host
+                matchContents={{ vertical: true }}
+                colorScheme={theme.scheme}
+                seedColor={theme.colors.accent}
+                style={[styles.groupHost, { marginTop: theme.spacing.xs }]}
               >
-                <AppText variant="body">{groupLabel}</AppText>
-                <ChevronRight size={18} strokeWidth={2.2} color={theme.colors.tertiaryLabel} />
-              </Pressable>
+                <Button
+                  onPress={() => setGroupSheetOpen(true)}
+                  modifiers={[buttonStyle('plain'), accessibilityLabel('选择分组')]}
+                >
+                  <HStack
+                    spacing={theme.spacing.sm}
+                    alignment="center"
+                    modifiers={[
+                      padding({ horizontal: theme.spacing.md }),
+                      frame({ height: 44 }),
+                      frame({ maxWidth: FIELD_MAX_WIDTH }),
+                      background(
+                        theme.colors.fill,
+                        shapes.roundedRectangle({ cornerRadius: theme.radius.sm }),
+                      ),
+                      contentShape(shapes.roundedRectangle({ cornerRadius: theme.radius.sm })),
+                    ]}
+                  >
+                    <Text
+                      modifiers={[
+                        font({ size: theme.typography.body.fontSize, weight: 'regular' }),
+                        foregroundStyle(theme.colors.label),
+                        frame({ maxWidth: FIELD_MAX_WIDTH, alignment: 'leading' }),
+                      ]}
+                    >
+                      {groupLabel}
+                    </Text>
+
+                    <Image
+                      systemName="chevron.right"
+                      color={theme.colors.tertiaryLabel}
+                      modifiers={[font({ size: 15, weight: 'semibold' })]}
+                    />
+                  </HStack>
+                </Button>
+              </Host>
             </View>
 
             <FormField
@@ -222,9 +259,12 @@ export default function SourceEditScreen() {
           </Card>
 
           <View style={{ marginTop: theme.spacing.xl }}>
-            <AppButton
+            <SourceActionButton
+              fullWidth
               label={saving ? '保存中' : '保存修改'}
-              onPress={handleSave}
+              onPress={() => {
+                void handleSave();
+              }}
               disabled={saving}
             />
           </View>
@@ -261,10 +301,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 8,
   },
-  groupRow: {
-    height: 44,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
+  groupHost: {
+    alignSelf: 'stretch',
   },
 });

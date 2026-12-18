@@ -62,10 +62,10 @@ export function RuleCodeField({
   onEndEditing,
 }: RuleCodeFieldProps) {
   const theme = useAppTheme();
-  const [contentHeight, setContentHeight] = useState(0);
+  const [textHeight, setTextHeight] = useState(0);
 
   const tokens = useMemo(() => tokenizeRuleText(value, mode), [value, mode]);
-  const inputHeight = Math.max(minHeight, contentHeight > 0 ? contentHeight + 2 : minHeight);
+  const inputHeight = Math.max(minHeight, textHeight > 0 ? textHeight + 2 : minHeight);
 
   return (
     <View>
@@ -90,6 +90,10 @@ export function RuleCodeField({
         <View style={{ height: inputHeight }}>
           <Text
             pointerEvents="none"
+            onLayout={(event) => {
+              const next = Math.ceil(event.nativeEvent.layout.height);
+              setTextHeight((previous) => (previous === next ? previous : next));
+            }}
             style={[styles.code, styles.overlay, { color: theme.colors.label }]}
           >
             {value.length === 0 ? (
@@ -110,9 +114,6 @@ export function RuleCodeField({
             value={value}
             onChangeText={onChangeText}
             onEndEditing={onEndEditing}
-            onContentSizeChange={(event) => {
-              setContentHeight(Math.ceil(event.nativeEvent.contentSize.height));
-            }}
             multiline
             scrollEnabled={false}
             autoCapitalize="none"

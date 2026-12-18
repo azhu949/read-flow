@@ -1,14 +1,14 @@
 import { CameraView, useCameraPermissions, type BarcodeScanningResult } from 'expo-camera';
 import { useRouter } from 'expo-router';
-import { ChevronLeft, RefreshCw, ScanLine } from 'lucide-react-native';
+import { SymbolView } from 'expo-symbols';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, Alert, AppState, Linking, StyleSheet, View } from 'react-native';
 
-import { AppButton } from '@/components/ui/AppButton';
 import { AppText } from '@/components/ui/AppText';
 import { Card } from '@/components/ui/Card';
-import { IconButton } from '@/components/ui/IconButton';
 import { Screen } from '@/components/ui/Screen';
+import { SourceActionButton } from '@/features/source/components/SourceActionButton';
+import { SourceNavButton } from '@/features/source/components/SourceNavButton';
 import { confirmInsecureSourceUrl } from '@/features/source/insecureUrlConfirm';
 import {
   PRESERVE_LOCAL_SOURCE_STATE,
@@ -19,6 +19,9 @@ import {
 import { useAppTheme } from '@/theme';
 import { getErrorMessage } from '@/utils/errors';
 import { isLegadoDeepLink, readLegadoDeepLinkSource } from '@/utils/legadoDeepLink';
+
+/** 顶部导航按钮的可点区域 */
+const NAV_BUTTON_SIZE = 44;
 
 /**
  * 扫码导入书源。
@@ -145,7 +148,7 @@ export default function SourceScanScreen() {
     if (!permission) {
       return (
         <View style={[styles.centered, { gap: theme.spacing.sm }]}>
-          <ActivityIndicator color={theme.colors.accent} />
+          <ActivityIndicator color={theme.colors.secondaryLabel} />
           <AppText variant="footnote" color="secondaryLabel">
             正在检查相机权限
           </AppText>
@@ -160,7 +163,7 @@ export default function SourceScanScreen() {
         <View
           style={[styles.centered, { gap: theme.spacing.md, paddingHorizontal: theme.spacing.lg }]}
         >
-          <ScanLine size={32} color={theme.colors.tertiaryLabel} strokeWidth={1.8} />
+          <SymbolView name="qrcode.viewfinder" size={40} tintColor={theme.colors.tertiaryLabel} />
 
           <AppText variant="body" style={{ textAlign: 'center' }}>
             需要相机权限才能扫码
@@ -170,7 +173,7 @@ export default function SourceScanScreen() {
             相机只用于识别书源二维码，不会保存或上传画面。
           </AppText>
 
-          <AppButton
+          <SourceActionButton
             label={mustOpenSettings ? '打开系统设置后重试' : '授予相机权限'}
             onPress={() => {
               if (mustOpenSettings) {
@@ -201,6 +204,7 @@ export default function SourceScanScreen() {
 
           <AppText
             variant="footnote"
+            // 文字叠加在相机取景画面上，固定白色以保证任意画面下都可读
             style={{ color: '#FFFFFF', marginTop: theme.spacing.md, textAlign: 'center' }}
           >
             {busy ? '正在导入书源' : '把书源二维码放进框内'}
@@ -213,8 +217,10 @@ export default function SourceScanScreen() {
   return (
     <Screen>
       <View style={[styles.header, { paddingTop: theme.spacing.sm }]}>
-        <IconButton icon={ChevronLeft} label="返回" onPress={goBack} />
-        <AppText variant="headline">扫码导入</AppText>
+        <SourceNavButton symbol="chevron.left" label="返回" onPress={goBack} />
+        <AppText variant="headline" numberOfLines={1} style={styles.headerTitle}>
+          扫码导入
+        </AppText>
         <View style={styles.headerSpacer} />
       </View>
 
@@ -223,7 +229,7 @@ export default function SourceScanScreen() {
           styles.cameraBox,
           {
             backgroundColor: theme.colors.fill,
-            borderRadius: theme.radius.lg,
+            borderRadius: theme.radius.xl,
             marginTop: theme.spacing.md,
           },
         ]}
@@ -233,7 +239,7 @@ export default function SourceScanScreen() {
 
       {busy ? (
         <View style={[styles.status, { marginTop: theme.spacing.md }]}>
-          <ActivityIndicator color={theme.colors.accent} />
+          <ActivityIndicator color={theme.colors.secondaryLabel} />
           <AppText variant="footnote" color="secondaryLabel">
             正在写入书源
           </AppText>
@@ -242,36 +248,53 @@ export default function SourceScanScreen() {
 
       {result ? (
         <Card style={{ marginTop: theme.spacing.md, gap: theme.spacing.sm }}>
-          <AppText variant="subheadline">导入完成</AppText>
+          <View style={styles.cardHeader}>
+            <SymbolView name="checkmark.circle.fill" size={17} tintColor={theme.colors.accent} />
+            <AppText variant="subheadline">导入完成</AppText>
+          </View>
+
           <AppText variant="footnote" color="secondaryLabel">
             {result}
           </AppText>
 
-          <View style={[styles.actions, { marginTop: theme.spacing.xs }]}>
-            <AppButton
+          <View style={[styles.actions, { marginTop: theme.spacing.sm, gap: theme.spacing.sm }]}>
+            <SourceActionButton
               label="继续扫描"
-              icon={RefreshCw}
+              symbol="arrow.clockwise"
               variant="secondary"
+              flex
               onPress={resetScanner}
             />
-            <AppButton label="返回书源" onPress={goBack} />
+            <SourceActionButton label="返回书源" flex onPress={goBack} />
           </View>
         </Card>
       ) : null}
 
       {error ? (
         <Card style={{ marginTop: theme.spacing.md, gap: theme.spacing.sm }}>
-          <AppText variant="subheadline" color="danger">
-            扫描失败
-          </AppText>
+          <View style={styles.cardHeader}>
+            <SymbolView
+              name="exclamationmark.triangle.fill"
+              size={16}
+              tintColor={theme.colors.danger}
+            />
+            <AppText variant="subheadline" color="danger">
+              扫描失败
+            </AppText>
+          </View>
 
           <AppText variant="footnote" color="secondaryLabel">
             {error}
           </AppText>
 
-          <View style={[styles.actions, { marginTop: theme.spacing.xs }]}>
-            <AppButton label="重新扫描" icon={RefreshCw} onPress={resetScanner} />
-            <AppButton label="返回书源" variant="secondary" onPress={goBack} />
+          <View style={[styles.actions, { marginTop: theme.spacing.sm, gap: theme.spacing.sm }]}>
+            <SourceActionButton
+              label="重新扫描"
+              symbol="arrow.clockwise"
+              flex
+              onPress={resetScanner}
+            />
+            <SourceActionButton label="返回书源" variant="secondary" flex onPress={goBack} />
           </View>
         </Card>
       ) : null}
@@ -283,10 +306,13 @@ const styles = StyleSheet.create({
   header: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'space-between',
+  },
+  headerTitle: {
+    flex: 1,
+    textAlign: 'center',
   },
   headerSpacer: {
-    width: 44,
+    width: NAV_BUTTON_SIZE,
   },
   cameraBox: {
     flex: 1,
@@ -318,9 +344,12 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 8,
   },
+  cardHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
   actions: {
     flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 12,
   },
 });

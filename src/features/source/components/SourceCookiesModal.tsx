@@ -1,18 +1,19 @@
-import { X } from 'lucide-react-native';
+import { BottomSheet, RNHostView } from '@expo/ui';
 import { useEffect, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
-  Modal,
   Platform,
-  Pressable,
   ScrollView,
   StyleSheet,
   View,
+  useWindowDimensions,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { AppButton } from '@/components/ui/AppButton';
 import { AppText } from '@/components/ui/AppText';
+import { SourceActionButton } from '@/features/source/components/SourceActionButton';
+import { SourceIconButton } from '@/features/source/components/SourceIconButton';
 import {
   clearSourceCookies,
   loadSourceCookies,
@@ -38,6 +39,8 @@ interface SourceCookiesModalProps {
  */
 export function SourceCookiesModal({ sourceId, sourceName, onClose }: SourceCookiesModalProps) {
   const theme = useAppTheme();
+  const insets = useSafeAreaInsets();
+  const { height: windowHeight } = useWindowDimensions();
   const [groups, setGroups] = useState<SourceCookieGroup[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -115,19 +118,19 @@ export function SourceCookiesModal({ sourceId, sourceName, onClose }: SourceCook
   };
 
   return (
-    <Modal visible transparent animationType="fade" onRequestClose={onClose}>
-      <View style={[styles.overlay, { backgroundColor: theme.colors.overlay }]}>
-        <Pressable style={StyleSheet.absoluteFill} onPress={onClose} accessibilityLabel="关闭" />
-
+    <BottomSheet
+      isPresented
+      onDismiss={onClose}
+      containerColor={theme.colors.surface}
+      contentPadding={{ top: 16, bottom: 0 }}
+    >
+      <RNHostView matchContents={{ vertical: true }}>
         <View
-          style={[
-            styles.card,
-            {
-              backgroundColor: theme.colors.surface,
-              borderRadius: theme.radius.card,
-              padding: theme.layout.cardPadding,
-            },
-          ]}
+          style={{
+            backgroundColor: theme.colors.surface,
+            padding: theme.layout.cardPadding,
+            paddingBottom: insets.bottom + theme.layout.cardPadding,
+          }}
         >
           <View style={styles.header}>
             <View style={{ flex: 1 }}>
@@ -142,14 +145,15 @@ export function SourceCookiesModal({ sourceId, sourceName, onClose }: SourceCook
               </AppText>
             </View>
 
-            <Pressable
+            <SourceIconButton
+              symbol="xmark"
+              label="关闭 Cookie 管理"
+              size={15}
+              weight="semibold"
+              tintColor={theme.colors.tertiaryLabel}
               onPress={onClose}
-              hitSlop={8}
-              accessibilityRole="button"
-              accessibilityLabel="关闭 Cookie 管理"
-            >
-              <X size={18} strokeWidth={2.2} color={theme.colors.tertiaryLabel} />
-            </Pressable>
+              boxSize={36}
+            />
           </View>
 
           <AppText variant="caption1" color="tertiaryLabel" style={{ marginTop: theme.spacing.sm }}>
@@ -170,7 +174,7 @@ export function SourceCookiesModal({ sourceId, sourceName, onClose }: SourceCook
               </AppText>
 
               <View style={{ marginTop: theme.spacing.sm }}>
-                <AppButton label="重试" variant="secondary" onPress={retry} />
+                <SourceActionButton label="重试" variant="secondary" onPress={retry} />
               </View>
             </View>
           ) : groups.length === 0 ? (
@@ -197,7 +201,13 @@ export function SourceCookiesModal({ sourceId, sourceName, onClose }: SourceCook
                 共 {groups.length} 个域名 · {cookieCount} 个 Cookie
               </AppText>
 
-              <ScrollView style={{ marginTop: theme.spacing.xs, flexShrink: 1 }}>
+              <ScrollView
+                style={{
+                  marginTop: theme.spacing.xs,
+                  flexShrink: 1,
+                  maxHeight: Math.min(windowHeight * 0.5, 420),
+                }}
+              >
                 {groups.map((group, groupIndex) => (
                   <View
                     key={group.host}
@@ -248,33 +258,22 @@ export function SourceCookiesModal({ sourceId, sourceName, onClose }: SourceCook
           )}
 
           <View style={[styles.actions, { marginTop: theme.spacing.md }]}>
-            <AppButton
+            <SourceActionButton
               label={clearing ? '正在清空' : '清空全部 Cookie'}
               variant="secondary"
               onPress={confirmClearAll}
               disabled={loading || clearing || groups.length === 0}
             />
 
-            <AppButton label="关闭" onPress={onClose} />
+            <SourceActionButton label="关闭" onPress={onClose} />
           </View>
         </View>
-      </View>
-    </Modal>
+      </RNHostView>
+    </BottomSheet>
   );
 }
 
 const styles = StyleSheet.create({
-  overlay: {
-    flex: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-    padding: 24,
-  },
-  card: {
-    width: '100%',
-    maxWidth: 460,
-    maxHeight: '78%',
-  },
   header: {
     flexDirection: 'row',
     alignItems: 'center',

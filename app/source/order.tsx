@@ -1,29 +1,43 @@
+import { Button, Host, Image, Menu } from '@expo/ui/swift-ui';
+import {
+  accessibilityLabel,
+  contentShape,
+  disabled,
+  font,
+  frame,
+  shapes,
+} from '@expo/ui/swift-ui/modifiers';
 import { useFocusEffect, useRouter } from 'expo-router';
-import { ChevronDown, ChevronLeft, ChevronUp, GripVertical, Server } from 'lucide-react-native';
+import { SymbolView } from 'expo-symbols';
 import { useCallback, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
   Animated,
   FlatList,
-  Pressable,
   StyleSheet,
   View,
   type NativeScrollEvent,
   type NativeSyntheticEvent,
 } from 'react-native';
 
-import { AppButton } from '@/components/ui/AppButton';
 import { AppText } from '@/components/ui/AppText';
-import { EmptyState } from '@/components/ui/EmptyState';
-import { IconButton } from '@/components/ui/IconButton';
+import { Card } from '@/components/ui/Card';
 import { Screen } from '@/components/ui/Screen';
 import type { BookSource } from '@/domain';
+import { BookshelfEmptyState } from '@/features/bookshelf/components/BookshelfEmptyState';
+import { BookshelfGlass } from '@/features/bookshelf/components/BookshelfGlass';
+import { SourceGlassIconButton } from '@/features/source/components/SourceGlassIconButton';
+import { SourceIconButton } from '@/features/source/components/SourceIconButton';
 import { loadSourceOrder, updateSourceWeights } from '@/services/bookSources';
 import { useAppTheme } from '@/theme';
 import type { AsyncStatus } from '@/types';
 import { getErrorMessage } from '@/utils/errors';
 
+/** 玻璃胶囊里按钮的点击区域边长，即 iOS 要求的 44pt 最小触控尺寸 */
+const CONTROL_SIZE = 44;
+/** 图标字号，与系统导航栏按钮一致 */
+const ICON_POINT_SIZE = 17;
 /** 每行固定高度，拖拽时按位移换算目标位置 */
 const ROW_HEIGHT = 60;
 
@@ -286,8 +300,6 @@ export default function SourceOrderScreen() {
             styles.row,
             {
               paddingHorizontal: theme.layout.cardPadding,
-              borderBottomWidth: index < sources.length - 1 ? theme.layout.hairline : 0,
-              borderBottomColor: theme.colors.separator,
               backgroundColor: isTarget ? theme.colors.fill : 'transparent',
               opacity: isActive ? 0.25 : 1,
             },
@@ -302,7 +314,7 @@ export default function SourceOrderScreen() {
               {item.name}
             </AppText>
             <AppText
-              variant="caption1"
+              variant="footnote"
               color="secondaryLabel"
               numberOfLines={1}
               style={styles.meta}
@@ -313,47 +325,34 @@ export default function SourceOrderScreen() {
           </View>
 
           <View style={styles.arrows}>
-            <Pressable
+            <SourceIconButton
+              symbol="chevron.up"
+              label={`上移 ${item.name}`}
+              disabled={isFirst || controlsDisabled}
+              tintColor={
+                isFirst || controlsDisabled ? theme.colors.tertiaryLabel : theme.colors.label
+              }
+              size={14}
+              weight="semibold"
+              boxSize={34}
               onPress={() => {
                 void move(index, -1);
               }}
-              disabled={isFirst || controlsDisabled}
-              hitSlop={6}
-              accessibilityRole="button"
-              accessibilityLabel={`上移 ${item.name}`}
-              accessibilityState={{ disabled: isFirst || controlsDisabled }}
-              style={({ pressed }) => [
-                styles.arrowButton,
-                { backgroundColor: pressed ? theme.colors.fill : 'transparent' },
-              ]}
-            >
-              <ChevronUp
-                size={20}
-                strokeWidth={2}
-                color={isFirst ? theme.colors.tertiaryLabel : theme.colors.label}
-              />
-            </Pressable>
-
-            <Pressable
+            />
+            <SourceIconButton
+              symbol="chevron.down"
+              label={`下移 ${item.name}`}
+              disabled={isLast || controlsDisabled}
+              tintColor={
+                isLast || controlsDisabled ? theme.colors.tertiaryLabel : theme.colors.label
+              }
+              size={14}
+              weight="semibold"
+              boxSize={34}
               onPress={() => {
                 void move(index, 1);
               }}
-              disabled={isLast || controlsDisabled}
-              hitSlop={6}
-              accessibilityRole="button"
-              accessibilityLabel={`下移 ${item.name}`}
-              accessibilityState={{ disabled: isLast || controlsDisabled }}
-              style={({ pressed }) => [
-                styles.arrowButton,
-                { backgroundColor: pressed ? theme.colors.fill : 'transparent' },
-              ]}
-            >
-              <ChevronDown
-                size={20}
-                strokeWidth={2}
-                color={isLast ? theme.colors.tertiaryLabel : theme.colors.label}
-              />
-            </Pressable>
+            />
           </View>
 
           <DragHandle
@@ -363,6 +362,20 @@ export default function SourceOrderScreen() {
             onMove={updateDrag}
             onEnd={finishDrag}
           />
+
+          {!isLast ? (
+            <View
+              pointerEvents="none"
+              style={[
+                styles.divider,
+                {
+                  left: theme.layout.cardPadding,
+                  height: theme.layout.hairline,
+                  backgroundColor: theme.colors.separator,
+                },
+              ]}
+            />
+          ) : null}
         </View>
       );
     },
@@ -374,121 +387,170 @@ export default function SourceOrderScreen() {
 
   return (
     <Screen>
-      <View style={[styles.header, { paddingTop: theme.spacing.sm }]}>
-        <IconButton icon={ChevronLeft} label="返回" onPress={goBack} />
-        <AppText variant="headline">排序管理</AppText>
-        <View style={styles.headerSpacer} />
+      <View style={[styles.headerRow, { paddingTop: theme.spacing.md }]}>
+        <SourceGlassIconButton symbol="chevron.left" label="返回" onPress={goBack} />
+
+        <OrderHeaderMenu
+          onSortWeight={() => {
+            void handleQuickSort('weight');
+          }}
+          onSortName={() => {
+            void handleQuickSort('name');
+          }}
+          unavailable={busy || drag !== null || sources.length < 2}
+        />
       </View>
 
-      <AppText variant="caption1" color="tertiaryLabel" style={styles.hint}>
+      <AppText variant="largeTitle" style={{ marginTop: theme.spacing.md }}>
+        排序管理
+      </AppText>
+
+      <AppText
+        variant="footnote"
+        color="tertiaryLabel"
+        style={{
+          marginTop: theme.spacing.sm,
+          marginBottom: theme.spacing.lg,
+          marginHorizontal: theme.spacing.xs,
+        }}
+      >
         拖动右侧手柄或使用上下箭头调整顺序，越靠前的书源越优先使用。
       </AppText>
 
-      <View style={[styles.sortActions, { gap: theme.spacing.sm }]}>
-        <AppButton
-          label="按权重排序"
-          variant="secondary"
-          onPress={() => {
-            void handleQuickSort('weight');
-          }}
-          disabled={busy || drag !== null || sources.length < 2}
-        />
-
-        <AppButton
-          label="按名称排序"
-          variant="secondary"
-          onPress={() => {
-            void handleQuickSort('name');
-          }}
-          disabled={busy || drag !== null || sources.length < 2}
-        />
-      </View>
-
       {status === 'error' ? (
-        <EmptyState
-          icon={Server}
+        <BookshelfEmptyState
+          symbol="exclamationmark.triangle"
           title="书源加载失败"
           description={error ?? '请稍后重试'}
           actionLabel="重试"
-          onActionPress={load}
+          onAction={() => void load()}
         />
       ) : status !== 'success' ? (
         <View style={[styles.loading, { paddingVertical: theme.spacing.huge }]}>
-          <ActivityIndicator color={theme.colors.accent} />
+          <ActivityIndicator color={theme.colors.secondaryLabel} />
           <AppText variant="footnote" color="secondaryLabel">
             正在读取书源
           </AppText>
         </View>
       ) : sources.length === 0 ? (
-        <EmptyState icon={Server} title="还没有书源" description="导入书源后即可调整搜索顺序" />
+        <BookshelfEmptyState
+          symbol="antenna.radiowaves.left.and.right"
+          title="还没有书源"
+          description="导入书源后即可调整搜索顺序"
+        />
       ) : (
-        <View
-          style={[
-            styles.listWrapper,
-            {
-              backgroundColor: theme.colors.surface,
-              borderRadius: theme.radius.md,
-              marginBottom: theme.spacing.lg,
-            },
-          ]}
-        >
-          <FlatList
-            data={sources}
-            keyExtractor={(item) => item.id}
-            renderItem={renderItem}
-            style={styles.list}
-            onScroll={handleScroll}
-            scrollEventThrottle={16}
-            scrollEnabled={drag === null}
-            showsVerticalScrollIndicator={false}
-          />
-
-          {drag ? (
-            <Animated.View
-              pointerEvents="none"
-              style={[
-                styles.overlayRow,
-                {
-                  top: drag.baseTop,
-                  paddingHorizontal: theme.layout.cardPadding,
-                  backgroundColor: theme.colors.surface,
-                  borderColor: theme.colors.accent,
-                  borderRadius: theme.radius.md,
-                  transform: [{ translateY: dragTranslateY }],
-                },
-              ]}
-            >
-              <AppText variant="footnote" color="accent" style={styles.orderIndex}>
-                {drag.targetIndex + 1}
+        <>
+          <View
+            style={[
+              styles.sectionHeader,
+              { marginBottom: theme.spacing.md, marginHorizontal: theme.spacing.xs },
+            ]}
+          >
+            <View style={[styles.sectionTitle, { gap: theme.spacing.sm }]}>
+              <AppText variant="title3">书源顺序</AppText>
+              <AppText variant="footnote" color="secondaryLabel">
+                {sources.length} 个
               </AppText>
+            </View>
+          </View>
 
-              <View style={styles.rowText}>
-                <AppText variant="body" numberOfLines={1}>
-                  {drag.item.name}
-                </AppText>
-                <AppText
-                  variant="caption1"
-                  color="secondaryLabel"
-                  numberOfLines={1}
-                  style={styles.meta}
-                >
-                  {dragGroupName}
-                  {drag.item.enabled ? '' : ' · 已停用'}
-                </AppText>
-              </View>
+          <Card padded={false} style={[styles.listWrapper, { marginBottom: theme.spacing.lg }]}>
+            <FlatList
+              data={sources}
+              keyExtractor={(item) => item.id}
+              renderItem={renderItem}
+              style={styles.list}
+              onScroll={handleScroll}
+              scrollEventThrottle={16}
+              scrollEnabled={drag === null}
+              showsVerticalScrollIndicator={false}
+            />
 
-              <GripVertical size={20} strokeWidth={1.9} color={theme.colors.accent} />
-            </Animated.View>
-          ) : null}
-        </View>
+            {drag ? (
+              <Animated.View
+                pointerEvents="none"
+                style={[
+                  styles.overlayRow,
+                  {
+                    top: drag.baseTop,
+                    paddingHorizontal: theme.layout.cardPadding,
+                    backgroundColor: theme.colors.surface,
+                    borderColor: theme.colors.accent,
+                    borderRadius: theme.radius.md,
+                    shadowColor: theme.colors.shadow,
+                    transform: [{ translateY: dragTranslateY }],
+                  },
+                ]}
+              >
+                <AppText variant="footnote" color="accent" style={styles.orderIndex}>
+                  {drag.targetIndex + 1}
+                </AppText>
+
+                <View style={styles.rowText}>
+                  <AppText variant="body" numberOfLines={1}>
+                    {drag.item.name}
+                  </AppText>
+                  <AppText
+                    variant="footnote"
+                    color="secondaryLabel"
+                    numberOfLines={1}
+                    style={styles.meta}
+                  >
+                    {dragGroupName}
+                    {drag.item.enabled ? '' : ' · 已停用'}
+                  </AppText>
+                </View>
+
+                <View style={styles.dragHandle}>
+                  <SymbolView name="line.3.horizontal" size={18} tintColor={theme.colors.accent} />
+                </View>
+              </Animated.View>
+            ) : null}
+          </Card>
+        </>
       )}
     </Screen>
   );
 }
 
+interface OrderHeaderMenuProps {
+  onSortWeight: () => void;
+  onSortName: () => void;
+  unavailable: boolean;
+}
+
+/** 排序管理右上角的玻璃菜单：按权重排序、按名称排序 */
+function OrderHeaderMenu({ onSortWeight, onSortName, unavailable }: OrderHeaderMenuProps) {
+  const theme = useAppTheme();
+
+  return (
+    <BookshelfGlass style={styles.actionCapsule}>
+      <Host matchContents colorScheme={theme.scheme}>
+        <Menu
+          label={
+            <Image
+              systemName="arrow.up.arrow.down"
+              color={theme.colors.label}
+              modifiers={[
+                font({ size: ICON_POINT_SIZE, weight: 'medium' }),
+                frame({ width: CONTROL_SIZE, height: CONTROL_SIZE }),
+                contentShape(shapes.rectangle()),
+              ]}
+            />
+          }
+          modifiers={[disabled(unavailable), accessibilityLabel('排序方式')]}
+        >
+          <Button label="按权重排序" systemImage="arrow.up.arrow.down" onPress={onSortWeight} />
+          <Button label="按名称排序" systemImage="textformat" onPress={onSortName} />
+        </Menu>
+      </Host>
+    </BookshelfGlass>
+  );
+}
+
 function DragHandle({
   itemName,
-  disabled,
+  disabled: dragDisabled,
   onStart,
   onMove,
   onEnd,
@@ -504,8 +566,8 @@ function DragHandle({
 
   return (
     <View
-      onStartShouldSetResponder={() => !disabled}
-      onMoveShouldSetResponder={() => !disabled}
+      onStartShouldSetResponder={() => !dragDisabled}
+      onMoveShouldSetResponder={() => !dragDisabled}
       onResponderTerminationRequest={() => false}
       onResponderGrant={(event) => {
         startPageYRef.current = event.nativeEvent.pageY;
@@ -519,31 +581,32 @@ function DragHandle({
       accessible
       accessibilityRole="button"
       accessibilityLabel={`拖动排序 ${itemName}`}
-      accessibilityState={{ disabled }}
-      style={[styles.dragHandle, { opacity: disabled ? 0.35 : 1 }]}
+      accessibilityState={{ disabled: dragDisabled }}
+      style={[styles.dragHandle, { opacity: dragDisabled ? 0.35 : 1 }]}
     >
-      <GripVertical size={20} strokeWidth={1.9} color={theme.colors.tertiaryLabel} />
+      <SymbolView name="line.3.horizontal" size={18} tintColor={theme.colors.tertiaryLabel} />
     </View>
   );
 }
 
 const styles = StyleSheet.create({
-  header: {
+  headerRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
   },
-  headerSpacer: {
-    width: 44,
+  actionCapsule: {
+    borderRadius: CONTROL_SIZE / 2,
   },
-  hint: {
-    marginTop: 12,
-    marginBottom: 12,
-  },
-  sortActions: {
+  sectionHeader: {
     flexDirection: 'row',
-    flexWrap: 'wrap',
-    marginBottom: 12,
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  sectionTitle: {
+    flexDirection: 'row',
+    alignItems: 'baseline',
+    flexShrink: 1,
   },
   loading: {
     alignItems: 'center',
@@ -551,7 +614,6 @@ const styles = StyleSheet.create({
   },
   listWrapper: {
     flex: 1,
-    overflow: 'hidden',
   },
   list: {
     flex: 1,
@@ -577,18 +639,16 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 4,
   },
-  arrowButton: {
-    width: 34,
-    height: 34,
-    alignItems: 'center',
-    justifyContent: 'center',
-    borderRadius: 17,
-  },
   dragHandle: {
     width: 34,
     height: 44,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  divider: {
+    position: 'absolute',
+    right: 0,
+    bottom: 0,
   },
   overlayRow: {
     position: 'absolute',
@@ -599,7 +659,6 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 12,
     borderWidth: 1,
-    shadowColor: '#000000',
     shadowOpacity: 0.18,
     shadowRadius: 8,
     shadowOffset: { width: 0, height: 2 },

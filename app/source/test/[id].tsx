@@ -1,20 +1,19 @@
 import { useLocalSearchParams, useRouter } from 'expo-router';
-import { ChevronLeft, Search } from 'lucide-react-native';
 import { useCallback, useState } from 'react';
 import { ActivityIndicator, Pressable, StyleSheet, View } from 'react-native';
 
-import { AppButton } from '@/components/ui/AppButton';
 import { AppText } from '@/components/ui/AppText';
 import { Card } from '@/components/ui/Card';
-import { IconButton } from '@/components/ui/IconButton';
 import { Screen } from '@/components/ui/Screen';
-import { SearchInput } from '@/components/ui/SearchInput';
 import { SegmentedControl, type SegmentOption } from '@/components/ui/SegmentedControl';
 import type { SourceSearchBook } from '@/engine/source/legadoSearch';
+import { BookstoreSearchField } from '@/features/bookstore/components/BookstoreSearchField';
 import {
   SourceDebugExchangeCard,
   SourceDebugStepList,
 } from '@/features/source/components/SourceDebugPanels';
+import { SourceActionButton } from '@/features/source/components/SourceActionButton';
+import { SourceNavButton } from '@/features/source/components/SourceNavButton';
 import {
   SOURCE_DEBUG_RESPONSE_LIMIT,
   debugSource,
@@ -130,13 +129,13 @@ export default function SourceTestScreen() {
   return (
     <Screen scroll>
       <View style={[styles.header, { paddingTop: theme.spacing.sm }]}>
-        <IconButton icon={ChevronLeft} label="返回" onPress={goBack} />
+        <SourceNavButton symbol="chevron.left" label="返回" onPress={goBack} />
         <AppText variant="headline">书源调试</AppText>
         <View style={styles.headerSpacer} />
       </View>
 
       <Card style={{ marginTop: theme.spacing.lg }}>
-        <SearchInput
+        <BookstoreSearchField
           value={keyword}
           placeholder="输入书名或作者"
           onChangeText={setKeyword}
@@ -162,9 +161,11 @@ export default function SourceTestScreen() {
         </AppText>
 
         <View style={{ marginTop: theme.spacing.md }}>
-          <AppButton
+          <SourceActionButton
             label={running ? '正在调试' : '开始调试'}
-            icon={Search}
+            symbol="magnifyingglass"
+            busy={running}
+            fullWidth
             onPress={() => {
               void run();
             }}

@@ -1,33 +1,29 @@
 import { useRouter } from 'expo-router';
-import { ChevronRight, Compass, RefreshCw } from 'lucide-react-native';
 import { useState } from 'react';
-import {
-  ActivityIndicator,
-  FlatList,
-  Modal,
-  Pressable,
-  ScrollView,
-  StyleSheet,
-  View,
-  useWindowDimensions,
-} from 'react-native';
+import { FlatList, Pressable, StyleSheet, View, useWindowDimensions } from 'react-native';
 
 import { AppText } from '@/components/ui/AppText';
-import { Chip } from '@/components/ui/Chip';
-import { EmptyState } from '@/components/ui/EmptyState';
-import { IconButton } from '@/components/ui/IconButton';
+import { Spinner } from '@/components/ui/Spinner';
 import type { SourceSearchBook } from '@/engine/source/legadoSearch';
 import { BookCover } from '@/features/bookshelf/components/BookCover';
+import { SourceEmptyState } from '@/features/source/components/SourceEmptyState';
+import { SourceGlassIconButton } from '@/features/source/components/SourceGlassIconButton';
 import type {
   ExploreAggregatedBook,
   ExploreAggregatedBookSource,
 } from '@/services/exploreAggregate';
 import { useAppTheme } from '@/theme';
 
+import { PillTabs, type PillTab } from './components/PillTabs';
+import { SourcePickerSheet, type SourcePickerItem } from './components/SourcePickerSheet';
 import { useExploreAggregate } from './useExploreAggregate';
 import { useExploreFeed } from './useExploreFeed';
 
 const SYMBOL_PATTERN = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}\u{2B00}-\u{2BFF}]/gu;
+
+const AGGREGATE_TAB_KEY = '__aggregate__';
+const RANKING_TAB_KEY = '__ranking__';
+const CATEGORY_TAB_PREFIX = 'category:';
 
 /** 分类名称来自书源脚本，可能带装饰符号，展示前清洗成纯文本 */
 function plainLabel(value: string): string {
@@ -76,7 +72,7 @@ export function ExplorePane({ active }: ExplorePaneProps) {
     Math.min(width, theme.layout.maxContentWidth) - theme.layout.screenPadding * 2;
   const columnGap = theme.spacing.md;
   const itemWidth = Math.max(88, Math.floor((contentWidth - columnGap * 2) / 3));
-  const coverHeight = Math.round(itemWidth * 1.35);
+  const coverHeight = Math.round(itemWidth * 1.42);
 
   const busy =
     feed.sourceStatus === 'loading' ||
@@ -153,20 +149,20 @@ export function ExplorePane({ active }: ExplorePaneProps) {
 
     if (feed.categoryStatus === 'error') {
       return (
-        <EmptyState
-          icon={Compass}
+        <SourceEmptyState
+          symbol="exclamationmark.triangle"
           title="发现页加载失败"
           description={feed.categoryError ?? '书源脚本执行失败，可在书源页测试'}
           actionLabel="重试"
-          onActionPress={feed.retryCategories}
+          onAction={feed.retryCategories}
         />
       );
     }
 
     if (feed.categoryStatus === 'success' && feed.entries.length === 0) {
       return (
-        <EmptyState
-          icon={Compass}
+        <SourceEmptyState
+          symbol="safari"
           title="该书源没有可用的发现分类"
           description="exploreUrl 没有返回带地址的分类，可以换一个书源试试"
         />
@@ -175,12 +171,12 @@ export function ExplorePane({ active }: ExplorePaneProps) {
 
     if (feed.booksStatus === 'error') {
       return (
-        <EmptyState
-          icon={Compass}
+        <SourceEmptyState
+          symbol="exclamationmark.triangle"
           title="分类书籍加载失败"
           description={feed.booksError ?? '请稍后重试或换一个分类'}
           actionLabel="重试"
-          onActionPress={feed.retryBooks}
+          onAction={feed.retryBooks}
         />
       );
     }
@@ -191,8 +187,8 @@ export function ExplorePane({ active }: ExplorePaneProps) {
 
     if (feed.books.length === 0) {
       return (
-        <EmptyState
-          icon={Compass}
+        <SourceEmptyState
+          symbol="safari"
           title="该分类下暂无书籍"
           description="换一个分类，或刷新后再试"
         />
@@ -203,7 +199,7 @@ export function ExplorePane({ active }: ExplorePaneProps) {
       <>
         <View style={[styles.listHeader, { marginTop: theme.spacing.sm }]}>
           <AppText
-            variant="caption1"
+            variant="footnote"
             color="secondaryLabel"
             numberOfLines={1}
             style={styles.listTitle}
@@ -232,7 +228,7 @@ export function ExplorePane({ active }: ExplorePaneProps) {
                 styles.gridItem,
                 {
                   width: itemWidth,
-                  marginBottom: theme.spacing.lg,
+                  marginBottom: theme.spacing.xl,
                   opacity: pressed ? 0.7 : item.bookUrl ? 1 : 0.6,
                 },
               ]}
@@ -244,14 +240,19 @@ export function ExplorePane({ active }: ExplorePaneProps) {
                 toneIndex={index}
                 width={itemWidth}
                 height={coverHeight}
+                borderRadius={theme.radius.xs}
               />
 
-              <AppText variant="footnote" numberOfLines={2} style={{ marginTop: theme.spacing.sm }}>
+              <AppText
+                variant="subheadline"
+                numberOfLines={2}
+                style={{ marginTop: theme.spacing.sm }}
+              >
                 {item.name}
               </AppText>
 
               <AppText
-                variant="caption2"
+                variant="caption1"
                 color="secondaryLabel"
                 numberOfLines={1}
                 style={{ marginTop: 2 }}
@@ -272,20 +273,20 @@ export function ExplorePane({ active }: ExplorePaneProps) {
 
     if (aggregate.categoryStatus === 'error') {
       return (
-        <EmptyState
-          icon={Compass}
+        <SourceEmptyState
+          symbol="exclamationmark.triangle"
           title="聚合分类加载失败"
           description={aggregate.categoryError ?? '请稍后重试'}
           actionLabel="重试"
-          onActionPress={aggregate.retryCategories}
+          onAction={aggregate.retryCategories}
         />
       );
     }
 
     if (aggregate.categories.length === 0) {
       return (
-        <EmptyState
-          icon={Compass}
+        <SourceEmptyState
+          symbol="safari"
           title="没有可聚合的发现分类"
           description="启用发现能力的书源都没有返回带地址的分类"
         />
@@ -294,12 +295,12 @@ export function ExplorePane({ active }: ExplorePaneProps) {
 
     if (aggregate.booksStatus === 'error') {
       return (
-        <EmptyState
-          icon={Compass}
+        <SourceEmptyState
+          symbol="exclamationmark.triangle"
           title="聚合书籍加载失败"
           description={aggregate.booksError ?? '请稍后重试或换一个聚合分类'}
           actionLabel="重试"
-          onActionPress={aggregate.retryBooks}
+          onAction={aggregate.retryBooks}
         />
       );
     }
@@ -310,8 +311,8 @@ export function ExplorePane({ active }: ExplorePaneProps) {
 
     if (aggregate.books.length === 0) {
       return (
-        <EmptyState
-          icon={Compass}
+        <SourceEmptyState
+          symbol="safari"
           title="该分类下暂无书籍"
           description="换一个聚合分类，或刷新后再试"
         />
@@ -333,7 +334,7 @@ export function ExplorePane({ active }: ExplorePaneProps) {
       <>
         <View style={[styles.listHeader, { marginTop: theme.spacing.sm }]}>
           <AppText
-            variant="caption1"
+            variant="footnote"
             color="secondaryLabel"
             numberOfLines={1}
             style={styles.listTitle}
@@ -364,7 +365,7 @@ export function ExplorePane({ active }: ExplorePaneProps) {
                   styles.gridItem,
                   {
                     width: itemWidth,
-                    marginBottom: theme.spacing.lg,
+                    marginBottom: theme.spacing.xl,
                     opacity: pressed ? 0.7 : hasBookUrl ? 1 : 0.6,
                   },
                 ]}
@@ -376,10 +377,11 @@ export function ExplorePane({ active }: ExplorePaneProps) {
                   toneIndex={index}
                   width={itemWidth}
                   height={coverHeight}
+                  borderRadius={theme.radius.xs}
                 />
 
                 <AppText
-                  variant="footnote"
+                  variant="subheadline"
                   numberOfLines={2}
                   style={{ marginTop: theme.spacing.sm }}
                 >
@@ -387,7 +389,7 @@ export function ExplorePane({ active }: ExplorePaneProps) {
                 </AppText>
 
                 <AppText
-                  variant="caption2"
+                  variant="caption1"
                   color="secondaryLabel"
                   numberOfLines={1}
                   style={{ marginTop: 2 }}
@@ -421,24 +423,24 @@ export function ExplorePane({ active }: ExplorePaneProps) {
 
     if (feed.sourceStatus === 'error') {
       return (
-        <EmptyState
-          icon={Compass}
+        <SourceEmptyState
+          symbol="exclamationmark.triangle"
           title="发现书源加载失败"
           description={feed.sourceError ?? '请稍后重试'}
           actionLabel="重试"
-          onActionPress={() => void feed.refresh()}
+          onAction={() => void feed.refresh()}
         />
       );
     }
 
     if (feed.sources.length === 0) {
       return (
-        <EmptyState
-          icon={Compass}
+        <SourceEmptyState
+          symbol="safari"
           title="暂无发现书源"
           description="书源需要启用发现能力并配置 exploreUrl，才能在书城发现内容"
           actionLabel="去书源页"
-          onActionPress={() => router.push('/(tabs)/sources')}
+          onAction={() => router.push('/(tabs)/sources')}
         />
       );
     }
@@ -450,161 +452,142 @@ export function ExplorePane({ active }: ExplorePaneProps) {
   const aggregateCategories =
     view === 'aggregate' ? aggregate.categories.filter((category) => !category.ranking) : [];
 
+  const sourceTabs: PillTab[] = [
+    { key: AGGREGATE_TAB_KEY, label: '聚合', selected: view === 'aggregate' },
+    ...feed.sources.map((source) => ({
+      key: source.id,
+      label: source.name,
+      selected: view === 'source' && feed.activeSourceId === source.id,
+    })),
+  ];
+
+  const categoryTabs: PillTab[] =
+    view === 'aggregate' && aggregate.categories.length > 0
+      ? [
+          ...(aggregate.hasRanking
+            ? [{ key: RANKING_TAB_KEY, label: '榜单', selected: selection?.kind === 'ranking' }]
+            : []),
+          ...aggregateCategories.map((category) => ({
+            key: `${CATEGORY_TAB_PREFIX}${category.key}`,
+            label: `${plainLabel(category.title)} · ${category.sourceIds.length} 源`,
+            selected: selection?.kind === 'category' && selection.key === category.key,
+          })),
+        ]
+      : [];
+
+  const entryTabs: PillTab[] =
+    view === 'source' && feed.entries.length > 0
+      ? feed.entries.map((entry, index) => ({
+          key: `${entry.url ?? entry.title}-${index}`,
+          label: plainLabel(entry.title),
+          selected: feed.activeEntryUrl === entry.url,
+        }))
+      : [];
+
+  const handleSourceTab = (key: string) => {
+    if (key === AGGREGATE_TAB_KEY) {
+      setView('aggregate');
+      return;
+    }
+
+    setView('source');
+    feed.selectSource(key);
+  };
+
+  const handleCategoryTab = (key: string) => {
+    if (key === RANKING_TAB_KEY) {
+      aggregate.selectRanking();
+      return;
+    }
+
+    if (!key.startsWith(CATEGORY_TAB_PREFIX)) {
+      return;
+    }
+
+    const categoryKey = key.slice(CATEGORY_TAB_PREFIX.length);
+    const category = aggregate.categories.find((item) => item.key === categoryKey);
+
+    if (category) {
+      aggregate.selectCategory(category);
+    }
+  };
+
+  const handleEntryTab = (key: string) => {
+    const index = feed.entries.findIndex(
+      (entry, entryIndex) => `${entry.url ?? entry.title}-${entryIndex}` === key,
+    );
+    const entry = index >= 0 ? feed.entries[index] : undefined;
+
+    if (entry) {
+      feed.selectEntry(entry);
+    }
+  };
+
+  const sourcePickerItems: SourcePickerItem[] =
+    sourcePicker?.sources.map((source, index) => ({
+      key: `${source.sourceId}-${index}`,
+      title: source.sourceName,
+      meta:
+        [source.book.author, source.book.latestChapter]
+          .filter((value) => Boolean(value))
+          .join(' · ') || '无附加信息',
+      disabled: !source.book.bookUrl,
+      accessibilityLabel: `使用 ${source.sourceName} 查看 ${sourcePicker.book.name}`,
+      onPress: () => chooseAggregatedSource(source),
+    })) ?? [];
+
   return (
     <View style={styles.root}>
       <View style={[styles.toolbar, { marginTop: theme.spacing.lg }]}>
-        <AppText variant="subheadline" color="secondaryLabel">
+        <AppText variant="footnote" color="secondaryLabel">
           {view === 'aggregate' ? '多源聚合发现' : '多书源发现'}
         </AppText>
 
-        <IconButton
-          icon={RefreshCw}
+        <SourceGlassIconButton
+          symbol="arrow.clockwise"
           label="刷新发现"
-          size={32}
-          active={busy}
           onPress={handleRefresh}
+          busy={busy}
         />
       </View>
 
       {feed.sources.length > 0 ? (
-        <ScrollView
-          horizontal
-          showsHorizontalScrollIndicator={false}
-          style={styles.chipRow}
-          contentContainerStyle={{ gap: theme.spacing.sm, paddingVertical: theme.spacing.xs }}
-        >
-          <Chip label="聚合" selected={view === 'aggregate'} onPress={() => setView('aggregate')} />
-          {feed.sources.map((source) => (
-            <Chip
-              key={source.id}
-              label={source.name}
-              selected={view === 'source' && feed.activeSourceId === source.id}
-              onPress={() => {
-                setView('source');
-                feed.selectSource(source.id);
-              }}
-            />
-          ))}
-        </ScrollView>
+        <PillTabs
+          tabs={sourceTabs}
+          onSelect={handleSourceTab}
+          bleed
+          style={{ marginTop: theme.spacing.sm }}
+        />
       ) : null}
 
-      {view === 'aggregate' && aggregate.categories.length > 0 ? (
-        <ScrollView
-          horizontal
-          showsHorizontalScrollIndicator={false}
-          style={styles.chipRow}
-          contentContainerStyle={{ gap: theme.spacing.sm, paddingVertical: theme.spacing.xs }}
-        >
-          {aggregate.hasRanking ? (
-            <Chip
-              label="榜单"
-              selected={selection?.kind === 'ranking'}
-              onPress={aggregate.selectRanking}
-            />
-          ) : null}
-          {aggregateCategories.map((category) => (
-            <Chip
-              key={category.key}
-              label={`${plainLabel(category.title)} · ${category.sourceIds.length} 源`}
-              selected={selection?.kind === 'category' && selection.key === category.key}
-              onPress={() => aggregate.selectCategory(category)}
-            />
-          ))}
-        </ScrollView>
+      {categoryTabs.length > 0 ? (
+        <PillTabs
+          tabs={categoryTabs}
+          onSelect={handleCategoryTab}
+          bleed
+          style={{ marginTop: theme.spacing.sm }}
+        />
       ) : null}
 
-      {view === 'source' && feed.entries.length > 0 ? (
-        <ScrollView
-          horizontal
-          showsHorizontalScrollIndicator={false}
-          style={styles.chipRow}
-          contentContainerStyle={{ gap: theme.spacing.sm, paddingVertical: theme.spacing.xs }}
-        >
-          {feed.entries.map((entry, index) => (
-            <Chip
-              key={`${entry.url ?? entry.title}-${index}`}
-              label={plainLabel(entry.title)}
-              selected={feed.activeEntryUrl === entry.url}
-              onPress={() => feed.selectEntry(entry)}
-            />
-          ))}
-        </ScrollView>
+      {entryTabs.length > 0 ? (
+        <PillTabs
+          tabs={entryTabs}
+          onSelect={handleEntryTab}
+          bleed
+          style={{ marginTop: theme.spacing.sm }}
+        />
       ) : null}
 
-      <View style={styles.body}>{renderContent()}</View>
+      <View style={[styles.body, { marginTop: theme.spacing.sm }]}>{renderContent()}</View>
 
-      <Modal
-        visible={sourcePicker !== null}
-        transparent
-        animationType="fade"
-        statusBarTranslucent
-        onRequestClose={() => setSourcePicker(null)}
-      >
-        <View style={[styles.pickerOverlay, { backgroundColor: theme.colors.overlay }]}>
-          <Pressable
-            style={StyleSheet.absoluteFill}
-            onPress={() => setSourcePicker(null)}
-            accessibilityLabel="关闭书源选择"
-          />
-
-          <View
-            style={[
-              styles.pickerSheet,
-              { backgroundColor: theme.colors.surface, borderRadius: theme.radius.xl },
-            ]}
-          >
-            <View style={[styles.pickerHeader, { borderBottomColor: theme.colors.separator }]}>
-              <AppText variant="body" numberOfLines={1} style={{ fontWeight: '600' }}>
-                {sourcePicker?.book.name ?? ''}
-              </AppText>
-
-              <AppText variant="caption1" color="secondaryLabel" style={{ marginTop: 4 }}>
-                选择书源查看详情（共 {sourcePicker?.sources.length ?? 0} 个来源）
-              </AppText>
-            </View>
-
-            <ScrollView style={styles.pickerList} showsVerticalScrollIndicator={false}>
-              {sourcePicker?.sources.map((source, index) => (
-                <Pressable
-                  key={`${source.sourceId}-${index}`}
-                  onPress={() => chooseAggregatedSource(source)}
-                  disabled={!source.book.bookUrl}
-                  accessibilityRole="button"
-                  accessibilityLabel={`使用 ${source.sourceName} 查看 ${sourcePicker.book.name}`}
-                  style={({ pressed }) => [
-                    styles.candidateRow,
-                    {
-                      backgroundColor: pressed ? theme.colors.fill : 'transparent',
-                      borderTopWidth: index === 0 ? 0 : StyleSheet.hairlineWidth,
-                      borderTopColor: theme.colors.separator,
-                      opacity: source.book.bookUrl ? 1 : 0.6,
-                    },
-                  ]}
-                >
-                  <View style={styles.bookText}>
-                    <AppText variant="body" numberOfLines={1}>
-                      {source.sourceName}
-                    </AppText>
-
-                    <AppText
-                      variant="caption1"
-                      color="secondaryLabel"
-                      numberOfLines={1}
-                      style={{ marginTop: 2 }}
-                    >
-                      {[source.book.author, source.book.latestChapter]
-                        .filter((value) => Boolean(value))
-                        .join(' · ') || '无附加信息'}
-                    </AppText>
-                  </View>
-
-                  <ChevronRight size={16} strokeWidth={2.2} color={theme.colors.tertiaryLabel} />
-                </Pressable>
-              ))}
-            </ScrollView>
-          </View>
-        </View>
-      </Modal>
+      {sourcePicker ? (
+        <SourcePickerSheet
+          title={sourcePicker.book.name}
+          subtitle={`选择书源查看详情（共 ${sourcePicker.sources.length} 个来源）`}
+          items={sourcePickerItems}
+          onClose={() => setSourcePicker(null)}
+        />
+      ) : null}
     </View>
   );
 }
@@ -616,7 +599,7 @@ function LoadingView({ label }: { label: string }) {
     <View
       style={{ paddingVertical: theme.spacing.xxxl, alignItems: 'center', gap: theme.spacing.sm }}
     >
-      <ActivityIndicator color={theme.colors.accent} />
+      <Spinner color={theme.colors.secondaryLabel} />
       <AppText variant="footnote" color="secondaryLabel">
         {label}
       </AppText>
@@ -633,17 +616,14 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'space-between',
   },
-  chipRow: {
-    flexGrow: 0,
-  },
   body: {
     flex: 1,
-    marginTop: 4,
   },
   listHeader: {
     flexDirection: 'row',
     alignItems: 'center',
     paddingBottom: 6,
+    marginHorizontal: 4,
   },
   listTitle: {
     flex: 1,
@@ -652,34 +632,4 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   gridItem: {},
-  bookText: {
-    flex: 1,
-  },
-  pickerOverlay: {
-    flex: 1,
-    justifyContent: 'flex-end',
-    padding: 16,
-  },
-  pickerSheet: {
-    width: '100%',
-    maxWidth: 520,
-    alignSelf: 'center',
-    overflow: 'hidden',
-  },
-  pickerHeader: {
-    paddingHorizontal: 20,
-    paddingTop: 16,
-    paddingBottom: 12,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-  },
-  pickerList: {
-    maxHeight: 420,
-  },
-  candidateRow: {
-    minHeight: 60,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 12,
-    paddingHorizontal: 20,
-  },
 });

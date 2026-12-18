@@ -1,14 +1,15 @@
 import { useFocusEffect, useRouter } from 'expo-router';
-import { ChevronLeft, Folder, Plus, Trash } from 'lucide-react-native';
+import { SymbolView } from 'expo-symbols';
 import { useCallback, useState } from 'react';
 import { ActivityIndicator, Alert, Pressable, StyleSheet, View } from 'react-native';
 
 import { AppText } from '@/components/ui/AppText';
 import { Card } from '@/components/ui/Card';
-import { EmptyState } from '@/components/ui/EmptyState';
-import { IconButton } from '@/components/ui/IconButton';
 import { Screen } from '@/components/ui/Screen';
 import type { BookSourceGroup } from '@/domain';
+import { BookshelfEmptyState } from '@/features/bookshelf/components/BookshelfEmptyState';
+import { SourceGlassIconButton } from '@/features/source/components/SourceGlassIconButton';
+import { SourceIconButton } from '@/features/source/components/SourceIconButton';
 import {
   createSourceGroup,
   deleteSourceGroup,
@@ -18,6 +19,9 @@ import {
 import { useAppTheme } from '@/theme';
 import type { AsyncStatus } from '@/types';
 import { getErrorMessage } from '@/utils/errors';
+
+/** 分组行左侧图标槽宽度，分隔线从文字起始处开始 */
+const ICON_SLOT = 26;
 
 export default function SourceGroupsScreen() {
   const theme = useAppTheme();
@@ -156,93 +160,173 @@ export default function SourceGroupsScreen() {
 
   return (
     <Screen scroll>
-      <View style={[styles.header, { paddingTop: theme.spacing.sm }]}>
-        <IconButton icon={ChevronLeft} label="返回" onPress={goBack} />
-        <AppText variant="headline">分组管理</AppText>
-        <IconButton icon={Plus} label="新建分组" onPress={handleCreate} />
+      <View style={[styles.headerRow, { paddingTop: theme.spacing.md }]}>
+        <SourceGlassIconButton symbol="chevron.left" label="返回" onPress={goBack} />
+        <SourceGlassIconButton symbol="plus" label="新建分组" onPress={handleCreate} />
       </View>
 
-      <AppText variant="caption1" color="tertiaryLabel" style={{ marginTop: theme.spacing.md }}>
+      <AppText variant="largeTitle" style={{ marginTop: theme.spacing.md }}>
+        分组管理
+      </AppText>
+
+      <AppText
+        variant="footnote"
+        color="tertiaryLabel"
+        style={{ marginTop: theme.spacing.sm, marginHorizontal: theme.spacing.xs }}
+      >
         点击分组可重命名；删除分组只会把书源移到未分组。
       </AppText>
 
-      {status === 'error' ? (
-        <EmptyState
-          icon={Folder}
-          title="分组加载失败"
-          description={error ?? '请稍后重试'}
-          actionLabel="重试"
-          onActionPress={load}
-        />
-      ) : status !== 'success' ? (
-        <View style={[styles.loading, { paddingVertical: theme.spacing.huge }]}>
-          <ActivityIndicator color={theme.colors.accent} />
-          <AppText variant="footnote" color="secondaryLabel">
-            正在读取分组
-          </AppText>
-        </View>
-      ) : groups.length === 0 ? (
-        <EmptyState
-          icon={Folder}
-          title="还没有分组"
-          description="新建分组后，可以在编辑书源时选择"
-          actionLabel="新建分组"
-          onActionPress={handleCreate}
-        />
-      ) : (
-        <Card padded={false} style={{ marginTop: theme.spacing.lg }}>
-          {groups.map((group, index) => (
+      <View style={{ marginTop: theme.spacing.xl }}>
+        {status === 'error' ? (
+          <BookshelfEmptyState
+            symbol="exclamationmark.triangle"
+            title="分组加载失败"
+            description={error ?? '请稍后重试'}
+            actionLabel="重试"
+            onAction={() => void load()}
+          />
+        ) : status !== 'success' ? (
+          <View style={[styles.loading, { paddingVertical: theme.spacing.huge }]}>
+            <ActivityIndicator color={theme.colors.secondaryLabel} />
+            <AppText variant="footnote" color="secondaryLabel">
+              正在读取分组
+            </AppText>
+          </View>
+        ) : groups.length === 0 ? (
+          <BookshelfEmptyState
+            symbol="folder"
+            title="还没有分组"
+            description="新建分组后，可以在编辑书源时选择"
+            actionLabel="新建分组"
+            onAction={handleCreate}
+          />
+        ) : (
+          <>
             <View
-              key={group.id}
               style={[
-                styles.row,
-                {
-                  paddingVertical: theme.spacing.md,
-                  paddingHorizontal: theme.layout.cardPadding,
-                  borderBottomWidth: index < groups.length - 1 ? theme.layout.hairline : 0,
-                  borderBottomColor: theme.colors.separator,
-                },
+                styles.sectionHeader,
+                { marginBottom: theme.spacing.md, marginHorizontal: theme.spacing.xs },
               ]}
             >
-              <Pressable
-                onPress={() => handleRename(group)}
-                accessibilityRole="button"
-                accessibilityLabel={`重命名分组 ${group.name}`}
-                style={styles.rowMain}
-              >
-                <Folder size={18} strokeWidth={1.9} color={theme.colors.accent} />
-
-                <View style={styles.rowText}>
-                  <AppText variant="body" numberOfLines={1}>
-                    {group.name}
-                  </AppText>
-                  <AppText variant="caption1" color="secondaryLabel" style={{ marginTop: 2 }}>
-                    {counts[group.id] ?? 0} 个书源
-                  </AppText>
-                </View>
-              </Pressable>
-
-              <Pressable
-                onPress={() => handleDelete(group)}
-                hitSlop={10}
-                accessibilityRole="button"
-                accessibilityLabel={`删除分组 ${group.name}`}
-              >
-                <Trash size={18} strokeWidth={1.9} color={theme.colors.danger} />
-              </Pressable>
+              <View style={[styles.sectionTitle, { gap: theme.spacing.sm }]}>
+                <AppText variant="title3">分组</AppText>
+                <AppText variant="footnote" color="secondaryLabel">
+                  {groups.length} 个
+                </AppText>
+              </View>
             </View>
-          ))}
-        </Card>
-      )}
+
+            <Card padded={false}>
+              {groups.map((group, index) => (
+                <GroupRow
+                  key={group.id}
+                  group={group}
+                  count={counts[group.id] ?? 0}
+                  last={index === groups.length - 1}
+                  onRename={() => handleRename(group)}
+                  onDelete={() => handleDelete(group)}
+                />
+              ))}
+            </Card>
+          </>
+        )}
+      </View>
     </Screen>
   );
 }
 
+interface GroupRowProps {
+  group: BookSourceGroup;
+  count: number;
+  last: boolean;
+  onRename: () => void;
+  onDelete: () => void;
+}
+
+/** 单个分组行：点按重命名，行尾删除 */
+function GroupRow({ group, count, last, onRename, onDelete }: GroupRowProps) {
+  const theme = useAppTheme();
+  // 分隔线与 iOS 列表一样从文字起始处开始
+  const dividerInset = theme.layout.cardPadding + ICON_SLOT + theme.spacing.md;
+
+  return (
+    <View
+      style={[
+        styles.row,
+        {
+          paddingHorizontal: theme.layout.cardPadding,
+          paddingVertical: theme.spacing.md,
+        },
+      ]}
+    >
+      <Pressable
+        onPress={onRename}
+        accessibilityRole="button"
+        accessibilityLabel={`重命名分组 ${group.name}，${count} 个书源`}
+        style={({ pressed }) => [styles.rowMain, { opacity: pressed ? 0.55 : 1 }]}
+      >
+        <View style={[styles.iconSlot, { marginRight: theme.spacing.md }]}>
+          <SymbolView name="folder.fill" size={21} tintColor={theme.colors.accent} />
+        </View>
+
+        <View style={styles.rowText}>
+          <AppText variant="body" numberOfLines={1}>
+            {group.name}
+          </AppText>
+          <AppText
+            variant="footnote"
+            color="secondaryLabel"
+            numberOfLines={1}
+            style={{ marginTop: 2 }}
+          >
+            {count} 个书源
+          </AppText>
+        </View>
+      </Pressable>
+
+      <SourceIconButton
+        symbol="trash"
+        label={`删除分组 ${group.name}`}
+        tintColor={theme.colors.danger}
+        size={17}
+        weight="regular"
+        boxSize={36}
+        onPress={onDelete}
+      />
+
+      {!last ? (
+        <View
+          pointerEvents="none"
+          style={[
+            styles.divider,
+            {
+              left: dividerInset,
+              height: theme.layout.hairline,
+              backgroundColor: theme.colors.separator,
+            },
+          ]}
+        />
+      ) : null}
+    </View>
+  );
+}
+
 const styles = StyleSheet.create({
-  header: {
+  headerRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
+  },
+  sectionHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  sectionTitle: {
+    flexDirection: 'row',
+    alignItems: 'baseline',
+    flexShrink: 1,
   },
   loading: {
     alignItems: 'center',
@@ -251,15 +335,22 @@ const styles = StyleSheet.create({
   row: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 12,
   },
   rowMain: {
     flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 12,
+  },
+  iconSlot: {
+    width: ICON_SLOT,
+    alignItems: 'center',
   },
   rowText: {
     flex: 1,
+  },
+  divider: {
+    position: 'absolute',
+    right: 0,
+    bottom: 0,
   },
 });

@@ -1,16 +1,24 @@
 import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
-import { ChevronLeft, Server } from 'lucide-react-native';
+import { Button, Host, Text } from '@expo/ui/swift-ui';
+import {
+  accessibilityLabel,
+  buttonStyle,
+  disabled as disabledModifier,
+  font,
+  foregroundStyle,
+  padding,
+} from '@expo/ui/swift-ui/modifiers';
 import { useCallback, useMemo, useState } from 'react';
-import { ActivityIndicator, Alert, Pressable, StyleSheet, View } from 'react-native';
+import { ActivityIndicator, Alert, StyleSheet, View } from 'react-native';
 
 import { AppText } from '@/components/ui/AppText';
 import { Card } from '@/components/ui/Card';
-import { EmptyState } from '@/components/ui/EmptyState';
 import { FormField } from '@/components/ui/FormField';
-import { IconButton } from '@/components/ui/IconButton';
 import { Screen } from '@/components/ui/Screen';
 import { SegmentedControl, type SegmentOption } from '@/components/ui/SegmentedControl';
 import { RuleCodeField } from '@/features/source/components/RuleCodeField';
+import { SourceEmptyState } from '@/features/source/components/SourceEmptyState';
+import { SourceNavButton } from '@/features/source/components/SourceNavButton';
 import {
   ruleFieldKey,
   validateSourceRuleValues,
@@ -197,37 +205,46 @@ export default function SourceRulesScreen() {
     <Screen scroll>
       <View style={[styles.header, { paddingTop: theme.spacing.sm }]}>
         <View style={styles.headerSide}>
-          <IconButton icon={ChevronLeft} label="返回" onPress={goBack} />
+          <SourceNavButton symbol="chevron.left" label="返回" onPress={goBack} />
         </View>
 
         <AppText variant="headline">规则编辑</AppText>
 
         <View style={[styles.headerSide, styles.headerRight]}>
           {values ? (
-            <Pressable
-              onPress={() => {
-                void handleSave();
-              }}
-              disabled={saving}
-              hitSlop={8}
-              accessibilityRole="button"
-              accessibilityLabel="保存规则"
-            >
-              <AppText variant="body" color="accent">
-                {saving ? '保存中' : '保存'}
-              </AppText>
-            </Pressable>
+            <Host matchContents colorScheme={theme.scheme} seedColor={theme.colors.accent}>
+              <Button
+                onPress={() => {
+                  void handleSave();
+                }}
+                modifiers={[
+                  buttonStyle('plain'),
+                  disabledModifier(saving),
+                  accessibilityLabel('保存规则'),
+                ]}
+              >
+                <Text
+                  modifiers={[
+                    font({ size: theme.typography.body.fontSize, weight: 'semibold' }),
+                    foregroundStyle(saving ? theme.colors.tertiaryLabel : theme.colors.accent),
+                    padding({ vertical: 10 }),
+                  ]}
+                >
+                  {saving ? '保存中' : '保存'}
+                </Text>
+              </Button>
+            </Host>
           ) : null}
         </View>
       </View>
 
       {status === 'error' ? (
-        <EmptyState
-          icon={Server}
+        <SourceEmptyState
+          symbol="doc.text"
           title="书源加载失败"
           description={error ?? '请稍后重试'}
           actionLabel="重试"
-          onActionPress={() => {
+          onAction={() => {
             void load();
           }}
         />

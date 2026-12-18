@@ -1,18 +1,18 @@
 import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
-import { ChevronDown, ChevronLeft, ChevronRight, KeyRound, LogOut } from 'lucide-react-native';
 import { useCallback, useMemo, useRef, useState } from 'react';
-import { ActivityIndicator, Linking, Pressable, StyleSheet, View } from 'react-native';
+import { ActivityIndicator, Linking, StyleSheet, View } from 'react-native';
 
-import { AppButton } from '@/components/ui/AppButton';
 import { AppText } from '@/components/ui/AppText';
 import { Card } from '@/components/ui/Card';
-import { Chip } from '@/components/ui/Chip';
-import { EmptyState } from '@/components/ui/EmptyState';
 import { FormField } from '@/components/ui/FormField';
-import { IconButton } from '@/components/ui/IconButton';
 import { MessageDialog } from '@/components/ui/MessageDialog';
 import { Screen } from '@/components/ui/Screen';
 import { SourceWebPage } from '@/components/ui/SourceWebPage';
+import { SourceActionButton } from '@/features/source/components/SourceActionButton';
+import { SourceChoiceChip } from '@/features/source/components/SourceChoiceChip';
+import { SourceDisclosureHeader } from '@/features/source/components/SourceDisclosureHeader';
+import { SourceEmptyState } from '@/features/source/components/SourceEmptyState';
+import { SourceNavButton } from '@/features/source/components/SourceNavButton';
 import type { LegadoBrowserRequest } from '@/engine/legado-js/types';
 import { loadBookSource } from '@/services/bookSources';
 import {
@@ -310,7 +310,7 @@ export default function SourceLoginScreen() {
   if (!sourceId) {
     return (
       <Screen scroll>
-        <EmptyState icon={KeyRound} title="缺少书源参数" description="请返回书源列表重新进入" />
+        <SourceEmptyState symbol="key" title="缺少书源参数" description="请返回书源列表重新进入" />
       </Screen>
     );
   }
@@ -318,7 +318,7 @@ export default function SourceLoginScreen() {
   return (
     <Screen scroll>
       <View style={[styles.header, { paddingTop: theme.spacing.sm }]}>
-        <IconButton icon={ChevronLeft} label="返回" onPress={goBack} />
+        <SourceNavButton symbol="chevron.left" label="返回" onPress={goBack} />
       </View>
 
       <AppText variant="title2" style={{ marginTop: theme.spacing.md }}>
@@ -340,15 +340,15 @@ export default function SourceLoginScreen() {
           </AppText>
 
           <View style={{ marginTop: theme.spacing.md }}>
-            <AppButton label="重试" onPress={() => void load()} />
+            <SourceActionButton label="重试" onPress={() => void load()} />
           </View>
         </Card>
       ) : null}
 
       {status && !status.hasLoginUi ? (
         <View style={{ marginTop: theme.spacing.lg }}>
-          <EmptyState
-            icon={KeyRound}
+          <SourceEmptyState
+            symbol="key"
             title="该书源没有声明登录界面"
             description="书源没有提供 loginUrl 或 loginUi，可能不需要登录即可使用"
           />
@@ -383,11 +383,12 @@ export default function SourceLoginScreen() {
           >
             {status.loggedIn ? (
               <>
-                <AppButton
+                <SourceActionButton
                   fullWidth
                   label={busy ? '正在执行书源脚本' : '退出登录'}
                   variant="secondary"
-                  icon={LogOut}
+                  symbol="rectangle.portrait.and.arrow.right"
+                  busy={busy}
                   onPress={handleLogout}
                   disabled={busy}
                 />
@@ -397,9 +398,10 @@ export default function SourceLoginScreen() {
                 </AppText>
               </>
             ) : status.hasLoginScript ? (
-              <AppButton
+              <SourceActionButton
                 fullWidth
                 label={busy ? '正在执行登录脚本' : '登录'}
+                busy={busy}
                 onPress={handleLogin}
                 disabled={busy}
               />
@@ -410,26 +412,12 @@ export default function SourceLoginScreen() {
 
       {settingFields.length > 0 ? (
         <Card style={{ marginTop: theme.spacing.lg }}>
-          <Pressable
+          <SourceDisclosureHeader
+            title="书源设置"
+            meta={`${settingFields.length} 项`}
+            expanded={settingsOpen}
             onPress={() => setSettingsOpen((previous) => !previous)}
-            accessibilityRole="button"
-            accessibilityState={{ expanded: settingsOpen }}
-            style={styles.actionsHeader}
-          >
-            <AppText variant="headline">书源设置</AppText>
-
-            <View style={styles.actionsToggle}>
-              <AppText variant="footnote" color="secondaryLabel">
-                {settingFields.length} 项
-              </AppText>
-
-              {settingsOpen ? (
-                <ChevronDown size={16} strokeWidth={2.2} color={theme.colors.tertiaryLabel} />
-              ) : (
-                <ChevronRight size={16} strokeWidth={2.2} color={theme.colors.tertiaryLabel} />
-              )}
-            </View>
-          </Pressable>
+          />
 
           {settingsOpen ? (
             <View style={{ gap: theme.spacing.md, marginTop: theme.spacing.md }}>
@@ -451,7 +439,7 @@ export default function SourceLoginScreen() {
                       ]}
                     >
                       {field.options.map((option) => (
-                        <Chip
+                        <SourceChoiceChip
                           key={option}
                           label={option}
                           selected={(values[field.name] ?? field.defaultValue) === option}
@@ -485,26 +473,12 @@ export default function SourceLoginScreen() {
 
       {actionFields.length > 0 ? (
         <View style={{ marginTop: theme.spacing.lg }}>
-          <Pressable
+          <SourceDisclosureHeader
+            title="书源提供的操作"
+            meta={`${actionFields.length} 项`}
+            expanded={actionsOpen}
             onPress={() => setActionsOpen((previous) => !previous)}
-            accessibilityRole="button"
-            accessibilityState={{ expanded: actionsOpen }}
-            style={styles.actionsHeader}
-          >
-            <AppText variant="headline">书源提供的操作</AppText>
-
-            <View style={styles.actionsToggle}>
-              <AppText variant="footnote" color="secondaryLabel">
-                {actionFields.length} 项
-              </AppText>
-
-              {actionsOpen ? (
-                <ChevronDown size={16} strokeWidth={2.2} color={theme.colors.tertiaryLabel} />
-              ) : (
-                <ChevronRight size={16} strokeWidth={2.2} color={theme.colors.tertiaryLabel} />
-              )}
-            </View>
-          </Pressable>
+          />
 
           {actionsOpen ? (
             <View
@@ -512,7 +486,7 @@ export default function SourceLoginScreen() {
             >
               {actionFields.map((field) => (
                 <View key={`${field.name}-${field.action ?? ''}`} style={styles.actionCell}>
-                  <AppButton
+                  <SourceActionButton
                     fullWidth
                     label={actionLabel(field.name)}
                     variant="secondary"
@@ -565,18 +539,6 @@ const styles = StyleSheet.create({
   chipRow: {
     flexDirection: 'row',
     flexWrap: 'wrap',
-  },
-  actionsHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 12,
-  },
-  actionsToggle: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    paddingVertical: 2,
   },
   actionGrid: {
     flexDirection: 'row',
