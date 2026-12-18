@@ -1,74 +1,45 @@
-import { Tabs } from 'expo-router';
-import { Compass, LibraryBig, Rss, UserRound } from 'lucide-react-native';
+import { NativeTabs } from 'expo-router/native-tabs';
 
 import { useAppTheme } from '@/theme';
 
+/**
+ * 底部 Tab 使用系统原生 Tab 栏。
+ *
+ * iOS 26 起由系统绘制悬浮的液态玻璃胶囊，玻璃材质、选中底块与切换动效都交给系统；
+ * 更低版本退回贴底 Tab 栏，backgroundColor 与 disableTransparentOnScrollEdge 只在这时生效。
+ * 未选中的图标与文字保持系统默认颜色，玻璃随背后内容在深浅之间切换时才能自动适配；
+ * 选中态使用主题强调色。
+ *
+ * 根路径 `/` 对应的 index 不声明 Trigger：原生 Tabs 会把命中它的导航替换到第一个 Tab（书架）。
+ */
 export default function TabsLayout() {
   const theme = useAppTheme();
 
   return (
-    <Tabs
-      screenOptions={{
-        headerShown: false,
-        tabBarActiveTintColor: theme.colors.accent,
-        tabBarInactiveTintColor: theme.colors.tertiaryLabel,
-        tabBarStyle: {
-          backgroundColor: theme.colors.tabBar,
-          borderTopColor: theme.colors.separator,
-          borderTopWidth: theme.layout.hairline,
-        },
-        tabBarLabelStyle: {
-          fontSize: theme.typography.tabLabel.fontSize,
-          fontWeight: theme.typography.tabLabel.fontWeight,
-        },
-      }}
+    <NativeTabs
+      tintColor={theme.colors.accent}
+      backgroundColor={theme.colors.tabBar}
+      disableTransparentOnScrollEdge
     >
-      <Tabs.Screen
-        name="bookshelf"
-        options={{
-          title: '书架',
-          tabBarAccessibilityLabel: '书架',
-          tabBarIcon: ({ color, focused }) => (
-            <LibraryBig size={23} color={color} strokeWidth={focused ? 2.2 : 1.8} />
-          ),
-        }}
-      />
+      <NativeTabs.Trigger name="bookshelf">
+        <NativeTabs.Trigger.Icon sf="books.vertical.fill" />
+        <NativeTabs.Trigger.Label>书架</NativeTabs.Trigger.Label>
+      </NativeTabs.Trigger>
 
-      <Tabs.Screen
-        name="bookstore"
-        options={{
-          title: '书城',
-          tabBarAccessibilityLabel: '书城',
-          tabBarIcon: ({ color, focused }) => (
-            <Compass size={23} color={color} strokeWidth={focused ? 2.2 : 1.8} />
-          ),
-        }}
-      />
+      <NativeTabs.Trigger name="bookstore">
+        <NativeTabs.Trigger.Icon sf="safari.fill" />
+        <NativeTabs.Trigger.Label>书城</NativeTabs.Trigger.Label>
+      </NativeTabs.Trigger>
 
-      <Tabs.Screen
-        name="sources"
-        options={{
-          title: '书源',
-          tabBarAccessibilityLabel: '书源',
-          tabBarIcon: ({ color, focused }) => (
-            <Rss size={23} color={color} strokeWidth={focused ? 2.2 : 1.8} />
-          ),
-        }}
-      />
+      <NativeTabs.Trigger name="sources">
+        <NativeTabs.Trigger.Icon sf="antenna.radiowaves.left.and.right" />
+        <NativeTabs.Trigger.Label>书源</NativeTabs.Trigger.Label>
+      </NativeTabs.Trigger>
 
-      <Tabs.Screen
-        name="profile"
-        options={{
-          title: '我的',
-          tabBarAccessibilityLabel: '我的',
-          tabBarIcon: ({ color, focused }) => (
-            <UserRound size={23} color={color} strokeWidth={focused ? 2.2 : 1.8} />
-          ),
-        }}
-      />
-
-      {/* 首页已移除，仅保留根路径 `/` 到书架的重定向 */}
-      <Tabs.Screen name="index" options={{ href: null }} />
-    </Tabs>
+      <NativeTabs.Trigger name="profile">
+        <NativeTabs.Trigger.Icon sf="person.fill" />
+        <NativeTabs.Trigger.Label>我的</NativeTabs.Trigger.Label>
+      </NativeTabs.Trigger>
+    </NativeTabs>
   );
 }

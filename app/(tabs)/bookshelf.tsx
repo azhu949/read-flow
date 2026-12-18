@@ -22,6 +22,7 @@ import {
   View,
   useWindowDimensions,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { ActionSheet, type ActionSheetOption } from '@/components/ui/ActionSheet';
 import { AppButton } from '@/components/ui/AppButton';
@@ -81,6 +82,7 @@ const ADD_BOOK_OPTIONS: readonly ActionSheetOption<AddBookMethod>[] = [
 export default function BookshelfScreen() {
   const theme = useAppTheme();
   const router = useRouter();
+  const insets = useSafeAreaInsets();
   const { width } = useWindowDimensions();
 
   const viewMode = useBookshelfStore((state) => state.viewMode);
@@ -562,6 +564,8 @@ export default function BookshelfScreen() {
       <ScrollView
         showsVerticalScrollIndicator={false}
         style={{ flex: 1 }}
+        // 底部留白交给系统，按悬浮 Tab 栏的高度自动补上
+        contentInsetAdjustmentBehavior="automatic"
         contentContainerStyle={{ paddingBottom: theme.spacing.huge }}
       >
         {checkingUpdates ? (
@@ -668,6 +672,8 @@ export default function BookshelfScreen() {
             {
               paddingVertical: theme.spacing.sm,
               borderTopColor: theme.colors.separator,
+              // 悬浮 Tab 栏盖在页面底部；Tab 页的底部安全区已包含它的高度，操作栏整体让出来
+              marginBottom: insets.bottom,
             },
           ]}
         >

@@ -268,6 +268,29 @@ export function buildReaderToolbarVeil(background: string, alpha = 0.6): string 
   return toRgba(rgb, alpha);
 }
 
+/** 解析 rgb() / rgba() 颜色串，失败返回 null；自定义配色的正文色就是这种格式 */
+function parseRgbFunction(value: string): RgbColor | null {
+  const match =
+    /^rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})\s*(?:,\s*[\d.]+\s*)?\)$/i.exec(
+      value.trim(),
+    );
+
+  if (!match) {
+    return null;
+  }
+
+  return { r: Number(match[1]), g: Number(match[2]), b: Number(match[3]) };
+}
+
+/**
+ * 把配色中的颜色换成指定不透明度，原色自带的透明度会被覆盖；无法解析时原样返回。
+ * 阅读设置面板用它从正文色派生分组底板、控件轨道等填充色，让面板随阅读主题变化。
+ */
+export function withReaderColorAlpha(color: string, alpha: number): string {
+  const rgb = parseHexColor(color) ?? parseRgbFunction(color);
+  return rgb ? toRgba(rgb, alpha) : color;
+}
+
 /**
  * 朗读高亮只染文字，颜色按背景明暗二选一：
  * 浅色背景用深琥珀，深色背景用浅琥珀，保证在预设与自定义配色下都有对比。

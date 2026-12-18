@@ -17,6 +17,7 @@ import {
 } from 'lucide-react-native';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ActivityIndicator, Alert, Pressable, ScrollView, StyleSheet, View } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { ActionSheet } from '@/components/ui/ActionSheet';
 import { AppText } from '@/components/ui/AppText';
@@ -51,6 +52,7 @@ const SOURCE_GROUP_UNGROUPED = '__ungrouped__';
 export default function SourcesScreen() {
   const theme = useAppTheme();
   const router = useRouter();
+  const insets = useSafeAreaInsets();
 
   const [keyword, setKeyword] = useState('');
   const [activeGroup, setActiveGroup] = useState<string>(SOURCE_GROUP_ALL);
@@ -482,6 +484,8 @@ export default function SourcesScreen() {
       <ScrollView
         showsVerticalScrollIndicator={false}
         style={{ flex: 1 }}
+        // 底部留白交给系统，按悬浮 Tab 栏的高度自动补上
+        contentInsetAdjustmentBehavior="automatic"
         contentContainerStyle={{ paddingBottom: theme.spacing.huge }}
       >
         {status === 'error' ? (
@@ -592,6 +596,8 @@ export default function SourcesScreen() {
             {
               borderTopColor: theme.colors.separator,
               backgroundColor: theme.colors.surface,
+              // 悬浮 Tab 栏盖在页面底部；Tab 页的底部安全区已包含它的高度，操作栏整体让出来
+              marginBottom: insets.bottom,
             },
           ]}
         >

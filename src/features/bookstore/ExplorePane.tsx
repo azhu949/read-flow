@@ -217,6 +217,8 @@ export function ExplorePane({ active }: ExplorePaneProps) {
           keyExtractor={(book, index) => `${book.bookUrl ?? book.name}-${index}`}
           numColumns={3}
           style={styles.grid}
+          // 书城是原生 Tab 页，底部留白交给系统按悬浮 Tab 栏的高度自动补上
+          contentInsetAdjustmentBehavior="automatic"
           showsVerticalScrollIndicator={false}
           columnWrapperStyle={{ gap: columnGap }}
           contentContainerStyle={{ paddingBottom: theme.spacing.huge }}
@@ -345,6 +347,7 @@ export function ExplorePane({ active }: ExplorePaneProps) {
           keyExtractor={(item, index) => `${item.key}-${index}`}
           numColumns={3}
           style={styles.grid}
+          contentInsetAdjustmentBehavior="automatic"
           showsVerticalScrollIndicator={false}
           columnWrapperStyle={{ gap: columnGap }}
           contentContainerStyle={{ paddingBottom: theme.spacing.huge }}

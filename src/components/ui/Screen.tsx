@@ -11,6 +11,12 @@ interface ScreenProps {
   contentStyle?: StyleProp<ViewStyle>;
   /** 是否展示顶部安全区留白 */
   topInset?: boolean;
+  /**
+   * 滚动容器的上下安全区交给系统自动调整，仅在 scroll 模式下生效。
+   * 供原生 Tab 的根页面使用：内容能滚到悬浮的玻璃底栏下方，滚到底时又不会被底栏挡住。
+   * 开启后顶部安全区也由系统留出，topInset 只决定是否再加一点额外间距。
+   */
+  automaticInsets?: boolean;
 }
 
 /**
@@ -21,11 +27,14 @@ export function Screen({
   scroll = false,
   contentStyle,
   topInset = true,
+  automaticInsets = false,
 }: PropsWithChildren<ScreenProps>) {
   const theme = useAppTheme();
   const insets = useSafeAreaInsets();
 
-  const paddingTop = topInset ? insets.top + theme.spacing.xs : 0;
+  // 交给系统调整时，顶部安全区已计入滚动内容的留白，这里不再重复叠加
+  const systemInsets = scroll && automaticInsets;
+  const paddingTop = topInset ? (systemInsets ? 0 : insets.top) + theme.spacing.xs : 0;
   const bodyStyle: StyleProp<ViewStyle> = [
     styles.body,
     { maxWidth: theme.layout.maxContentWidth, paddingHorizontal: theme.layout.screenPadding },
@@ -36,6 +45,7 @@ export function Screen({
     return (
       <View style={[styles.root, { backgroundColor: theme.colors.background }]}>
         <ScrollView
+          contentInsetAdjustmentBehavior={systemInsets ? 'automatic' : undefined}
           contentContainerStyle={[
             styles.scrollContent,
             { paddingTop, paddingBottom: theme.spacing.huge },

@@ -1,15 +1,18 @@
 /**
- * 朗读语速滑块。
+ * 滑块：朗读语速与阅读设置共用。
  *
- * 拖动过程中只回调预览值，松手才提交，避免朗读被连续打断。
+ * 拖动过程中只回调预览值，松手才提交，避免朗读被连续打断或正文反复重排。
  * 触摸落在整条轨道上，滑块本身不接收事件，locationX 可以直接换算比例。
  */
 
 import { useCallback, useRef, useState } from 'react';
 import { StyleSheet, View, type GestureResponderEvent, type LayoutChangeEvent } from 'react-native';
 
-const THUMB_SIZE = 14;
-const THUMB_RADIUS = THUMB_SIZE / 2;
+/** 默认滑块直径 */
+const DEFAULT_THUMB_SIZE = 14;
+/** 轨道的最小触控高度 */
+const TRACK_MIN_HEIGHT = 28;
+const RAIL_HEIGHT = 4;
 
 interface RateSliderProps {
   value: number;
@@ -20,6 +23,12 @@ interface RateSliderProps {
   trackColor: string;
   /** 无障碍朗读标签，默认朗读语速 */
   accessibilityLabel?: string;
+  /** 滑块直径，默认 14 */
+  thumbSize?: number;
+  /** 滑块颜色，默认与已填充轨道同色 */
+  thumbColor?: string;
+  /** 传入时给滑块加投影，做出系统滑块浮在轨道上的效果 */
+  thumbShadowColor?: string;
   /** 拖动中的预览值 */
   onPreview: (value: number) => void;
   /** 松手后的最终值 */
@@ -43,12 +52,18 @@ export function RateSlider({
   accent,
   trackColor,
   accessibilityLabel = '朗读语速',
+  thumbSize = DEFAULT_THUMB_SIZE,
+  thumbColor,
+  thumbShadowColor,
   onPreview,
   onCommit,
 }: RateSliderProps) {
   const [width, setWidth] = useState(0);
   const widthRef = useRef(0);
   const latestRef = useRef(value);
+  const thumbRadius = thumbSize / 2;
+  const trackHeight = Math.max(TRACK_MIN_HEIGHT, thumbSize + 4);
+  const railTop = (trackHeight - RAIL_HEIGHT) / 2;
 
   const handleLayout = useCallback((event: LayoutChangeEvent) => {
     const next = event.nativeEvent.layout.width;
@@ -58,16 +73,16 @@ export function RateSlider({
 
   const valueFromX = useCallback(
     (x: number): number | null => {
-      const usable = widthRef.current - THUMB_SIZE;
+      const usable = widthRef.current - thumbSize;
 
       if (usable <= 0) {
         return null;
       }
 
-      const ratio = clamp((x - THUMB_RADIUS) / usable, 0, 1);
+      const ratio = clamp((x - thumbRadius) / usable, 0, 1);
       return quantize(min + ratio * (max - min), min, max, step);
     },
-    [max, min, step],
+    [max, min, step, thumbRadius, thumbSize],
   );
 
   const handleDrag = useCallback(
@@ -86,13 +101,13 @@ export function RateSlider({
     onCommit(latestRef.current);
   }, [onCommit]);
 
-  const usable = Math.max(0, width - THUMB_SIZE);
+  const usable = Math.max(0, width - thumbSize);
   const ratio = max > min ? clamp((value - min) / (max - min), 0, 1) : 0;
-  const center = THUMB_RADIUS + usable * ratio;
+  const center = thumbRadius + usable * ratio;
 
   return (
     <View
-      style={styles.track}
+      style={[styles.track, { height: trackHeight }]}
       onLayout={handleLayout}
       accessibilityRole="adjustable"
       accessibilityLabel={accessibilityLabel}
@@ -113,13 +128,27 @@ export function RateSlider({
       onResponderRelease={handleRelease}
       onResponderTerminate={handleRelease}
     >
-      <View style={[styles.rail, { backgroundColor: trackColor }]} pointerEvents="none" />
       <View
-        style={[styles.fill, { backgroundColor: accent, width: center }]}
+        style={[styles.rail, { top: railTop, backgroundColor: trackColor }]}
         pointerEvents="none"
       />
       <View
-        style={[styles.thumb, { backgroundColor: accent, left: center - THUMB_RADIUS }]}
+        style={[styles.fill, { top: railTop, backgroundColor: accent, width: center }]}
+        pointerEvents="none"
+      />
+      <View
+        style={[
+          styles.thumb,
+          {
+            top: (trackHeight - thumbSize) / 2,
+            left: center - thumbRadius,
+            width: thumbSize,
+            height: thumbSize,
+            borderRadius: thumbRadius,
+            backgroundColor: thumbColor ?? accent,
+          },
+          thumbShadowColor ? [styles.thumbShadow, { shadowColor: thumbShadowColor }] : null,
+        ]}
         pointerEvents="none"
       />
     </View>
@@ -129,29 +158,27 @@ export function RateSlider({
 const styles = StyleSheet.create({
   track: {
     flex: 1,
-    height: 28,
     justifyContent: 'center',
   },
   rail: {
     position: 'absolute',
     left: 0,
     right: 0,
-    top: 12,
-    height: 4,
-    borderRadius: 2,
+    height: RAIL_HEIGHT,
+    borderRadius: RAIL_HEIGHT / 2,
   },
   fill: {
     position: 'absolute',
     left: 0,
-    top: 12,
-    height: 4,
-    borderRadius: 2,
+    height: RAIL_HEIGHT,
+    borderRadius: RAIL_HEIGHT / 2,
   },
   thumb: {
     position: 'absolute',
-    top: 7,
-    width: THUMB_SIZE,
-    height: THUMB_SIZE,
-    borderRadius: THUMB_RADIUS,
+  },
+  thumbShadow: {
+    shadowOpacity: 1,
+    shadowRadius: 3,
+    shadowOffset: { width: 0, height: 1 },
   },
 });

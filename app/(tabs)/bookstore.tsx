@@ -798,6 +798,8 @@ export default function BookstoreScreen() {
                   data={rows}
                   keyExtractor={(item) => item.key}
                   style={{ flex: 1, marginTop: theme.spacing.sm }}
+                  // 底部留白交给系统，按悬浮 Tab 栏的高度自动补上
+                  contentInsetAdjustmentBehavior="automatic"
                   showsVerticalScrollIndicator={false}
                   keyboardShouldPersistTaps="handled"
                   ListHeaderComponent={
@@ -973,6 +975,7 @@ export default function BookstoreScreen() {
         ) : (
           <ScrollView
             style={{ flex: 1 }}
+            contentInsetAdjustmentBehavior="automatic"
             showsVerticalScrollIndicator={false}
             contentContainerStyle={{ paddingBottom: theme.spacing.huge }}
           >

@@ -5,7 +5,7 @@
  * 避免拖动过程中反复让 WebView 重排。
  */
 
-import { ChevronsLeft, ChevronsRight } from 'lucide-react-native';
+import { SymbolView } from 'expo-symbols';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Pressable,
@@ -170,10 +170,11 @@ export function ChapterProgressBar({
         accessibilityRole="button"
         accessibilityLabel="上一章"
       >
-        <ChevronsLeft
-          size={18}
-          color={canPrevious ? palette.text : palette.mutedText}
-          strokeWidth={2}
+        <SymbolView
+          name="chevron.left.2"
+          size={15}
+          weight="semibold"
+          tintColor={canPrevious ? palette.text : palette.mutedText}
         />
       </Pressable>
 
@@ -227,10 +228,11 @@ export function ChapterProgressBar({
         accessibilityRole="button"
         accessibilityLabel="下一章"
       >
-        <ChevronsRight
-          size={18}
-          color={canNext ? palette.text : palette.mutedText}
-          strokeWidth={2}
+        <SymbolView
+          name="chevron.right.2"
+          size={15}
+          weight="semibold"
+          tintColor={canNext ? palette.text : palette.mutedText}
         />
       </Pressable>
     </View>

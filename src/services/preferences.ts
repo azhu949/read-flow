@@ -114,8 +114,6 @@ export interface PersistedReaderSettings {
   customThemes: ReaderCustomThemeRecord[];
   /** 当前选中的自定义主题 id */
   activeCustomThemeId: string;
-  /** 阅读工具栏是否使用毛玻璃背景 */
-  toolbarBlur: boolean;
   /** 阅读配色是否跟随系统深浅色自动切换 */
   followSystemAppearance: boolean;
   /** 阅读背景图本地地址（持久化时仅保存文件名），空串表示未设置 */
@@ -158,8 +156,6 @@ export interface PersistedReaderSettings {
   hideStatusBar: boolean;
   /** 沉浸阅读时隐藏底部横条（iOS Home Indicator） */
   hideNavigationBar: boolean;
-  /** 阅读页底栏是否使用悬浮胶囊样式 */
-  floatingToolbar: boolean;
   /** 顶栏按钮显示与顺序 */
   toolbarTopActions: ReaderTopToolbarAction[];
   /** 底栏按钮显示与顺序（至少保留一个） */
@@ -484,7 +480,6 @@ export async function loadReaderSettings(): Promise<PersistedReaderSettings | nu
       theme: isOneOf(READER_THEMES, value.theme) ? value.theme : 'paper',
       customThemes,
       activeCustomThemeId,
-      toolbarBlur: value.toolbarBlur === true,
       followSystemAppearance: value.followSystemAppearance === true,
       backgroundImageUri: parseBackgroundImageUri(value.backgroundImageUri),
       speechRate: clampNumber(value.speechRate, 0.5, 2, 1),
@@ -519,7 +514,6 @@ export async function loadReaderSettings(): Promise<PersistedReaderSettings | nu
       screenOrientation: normalizeReaderScreenOrientation(value.screenOrientation),
       hideStatusBar: typeof value.hideStatusBar === 'boolean' ? value.hideStatusBar : true,
       hideNavigationBar: value.hideNavigationBar === true,
-      floatingToolbar: value.floatingToolbar === true,
       toolbarTopActions: normalizeReaderTopToolbarActions(value.toolbarTopActions),
       toolbarBottomActions: normalizeReaderBottomToolbarActions(value.toolbarBottomActions),
       pageTurnVibration: value.pageTurnVibration === true,

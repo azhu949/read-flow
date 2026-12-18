@@ -194,8 +194,6 @@ export interface ReaderSettingsState {
   customThemes: ReaderCustomThemeRecord[];
   /** 当前选中的自定义主题 id */
   activeCustomThemeId: string;
-  /** 阅读工具栏是否使用毛玻璃背景 */
-  toolbarBlur: boolean;
   /** 阅读配色是否跟随系统深浅色自动切换 */
   followSystemAppearance: boolean;
   /** 阅读背景图本地地址，空串表示未设置 */
@@ -251,8 +249,6 @@ export interface ReaderSettingsState {
   hideStatusBar: boolean;
   /** 沉浸阅读时隐藏底部横条（iOS Home Indicator） */
   hideNavigationBar: boolean;
-  /** 阅读页底栏是否使用悬浮胶囊样式 */
-  floatingToolbar: boolean;
   /** 顶栏按钮显示与顺序 */
   toolbarTopActions: ReaderTopToolbarAction[];
   /** 底栏按钮显示与顺序（排版固定保留，且至少保留一个） */
@@ -293,7 +289,6 @@ export interface ReaderSettingsState {
   addCustomTheme: () => void;
   removeCustomTheme: (id: string) => void;
   renameCustomTheme: (id: string, name: string) => void;
-  setToolbarBlur: (enabled: boolean) => void;
   setFollowSystemAppearance: (enabled: boolean) => void;
   setBackgroundImageUri: (uri: string) => void;
   setSpeechRate: (rate: number) => void;
@@ -331,7 +326,6 @@ export interface ReaderSettingsState {
   setScreenOrientation: (orientation: ReaderScreenOrientation) => void;
   setHideStatusBar: (enabled: boolean) => void;
   setHideNavigationBar: (enabled: boolean) => void;
-  setFloatingToolbar: (enabled: boolean) => void;
   /** 切换顶栏/底栏按钮显示；底栏排版按钮固定保留，且移除最后一个按钮时不生效 */
   toggleToolbarAction: (group: ReaderToolbarGroup, action: ReaderToolbarAction) => void;
   /** 上移（-1）或下移（1）当前显示按钮 */
@@ -363,7 +357,6 @@ const defaultSettings = {
   theme: 'paper' as ReaderThemeKey,
   customThemes: [...READER_CUSTOM_THEMES_DEFAULT],
   activeCustomThemeId: READER_CUSTOM_THEMES_DEFAULT[0].id,
-  toolbarBlur: false,
   followSystemAppearance: false,
   backgroundImageUri: '',
   speechRate: 1,
@@ -393,7 +386,6 @@ const defaultSettings = {
   screenOrientation: READER_SCREEN_ORIENTATION_DEFAULT,
   hideStatusBar: true,
   hideNavigationBar: false,
-  floatingToolbar: false,
   toolbarTopActions: [...READER_TOP_TOOLBAR_DEFAULT] as ReaderTopToolbarAction[],
   toolbarBottomActions: [...READER_BOTTOM_TOOLBAR_DEFAULT] as ReaderBottomToolbarAction[],
   pageTurnVibration: false,
@@ -618,8 +610,6 @@ export const useReaderSettingsStore = create<ReaderSettingsState>((set) => ({
       };
     }),
 
-  setToolbarBlur: (toolbarBlur) => set({ toolbarBlur }),
-
   setFollowSystemAppearance: (followSystemAppearance) => set({ followSystemAppearance }),
 
   setBackgroundImageUri: (backgroundImageUri) => set({ backgroundImageUri }),
@@ -819,8 +809,6 @@ export const useReaderSettingsStore = create<ReaderSettingsState>((set) => ({
 
   setHideNavigationBar: (hideNavigationBar) => set({ hideNavigationBar }),
 
-  setFloatingToolbar: (floatingToolbar) => set({ floatingToolbar }),
-
   toggleToolbarAction: (group, action) =>
     set((state) => {
       if (group === 'top') {
@@ -892,7 +880,6 @@ export const useReaderSettingsStore = create<ReaderSettingsState>((set) => ({
 
   resetToolbarLayout: () =>
     set({
-      floatingToolbar: false,
       toolbarTopActions: [...READER_TOP_TOOLBAR_DEFAULT],
       toolbarBottomActions: [...READER_BOTTOM_TOOLBAR_DEFAULT],
     }),
@@ -931,7 +918,6 @@ useReaderSettingsStore.subscribe((state, previous) => {
     state.theme === previous.theme &&
     state.customThemes === previous.customThemes &&
     state.activeCustomThemeId === previous.activeCustomThemeId &&
-    state.toolbarBlur === previous.toolbarBlur &&
     state.followSystemAppearance === previous.followSystemAppearance &&
     state.backgroundImageUri === previous.backgroundImageUri &&
     state.customFonts === previous.customFonts &&
@@ -962,7 +948,6 @@ useReaderSettingsStore.subscribe((state, previous) => {
     state.screenOrientation === previous.screenOrientation &&
     state.hideStatusBar === previous.hideStatusBar &&
     state.hideNavigationBar === previous.hideNavigationBar &&
-    state.floatingToolbar === previous.floatingToolbar &&
     state.toolbarTopActions === previous.toolbarTopActions &&
     state.toolbarBottomActions === previous.toolbarBottomActions &&
     state.pageTurnVibration === previous.pageTurnVibration &&
@@ -987,7 +972,6 @@ useReaderSettingsStore.subscribe((state, previous) => {
     theme: state.theme,
     customThemes: state.customThemes,
     activeCustomThemeId: state.activeCustomThemeId,
-    toolbarBlur: state.toolbarBlur,
     followSystemAppearance: state.followSystemAppearance,
     backgroundImageUri: state.backgroundImageUri,
     customFonts: state.customFonts,
@@ -1018,7 +1002,6 @@ useReaderSettingsStore.subscribe((state, previous) => {
     screenOrientation: state.screenOrientation,
     hideStatusBar: state.hideStatusBar,
     hideNavigationBar: state.hideNavigationBar,
-    floatingToolbar: state.floatingToolbar,
     toolbarTopActions: state.toolbarTopActions,
     toolbarBottomActions: state.toolbarBottomActions,
     pageTurnVibration: state.pageTurnVibration,

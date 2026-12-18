@@ -1,4 +1,4 @@
-import { Maximize2, Pause, Play, SkipBack, SkipForward, X } from 'lucide-react-native';
+import { SymbolView } from 'expo-symbols';
 import { useState } from 'react';
 import { Pressable, StyleSheet, View } from 'react-native';
 
@@ -71,7 +71,12 @@ export function TtsBar({
             accessibilityRole="button"
             accessibilityLabel="打开全屏听书"
           >
-            <Maximize2 size={13} color={palette.mutedText} strokeWidth={2} />
+            <SymbolView
+              name="arrow.up.left.and.arrow.down.right"
+              size={11}
+              weight="semibold"
+              tintColor={palette.mutedText}
+            />
             <AppText style={{ color: palette.mutedText, fontSize: 11 }}>全屏</AppText>
           </Pressable>
 
@@ -96,7 +101,7 @@ export function TtsBar({
           accessibilityRole="button"
           accessibilityLabel="朗读上一段"
         >
-          <SkipBack size={19} color={palette.text} strokeWidth={2} />
+          <SymbolView name="backward.end.fill" size={17} tintColor={palette.text} />
         </Pressable>
 
         <Pressable
@@ -106,11 +111,11 @@ export function TtsBar({
           accessibilityRole="button"
           accessibilityLabel={paused ? '继续朗读' : '暂停朗读'}
         >
-          {paused ? (
-            <Play size={20} color={palette.text} strokeWidth={2} />
-          ) : (
-            <Pause size={20} color={palette.text} strokeWidth={2} />
-          )}
+          <SymbolView
+            name={paused ? 'play.fill' : 'pause.fill'}
+            size={20}
+            tintColor={palette.text}
+          />
         </Pressable>
 
         <Pressable
@@ -120,7 +125,7 @@ export function TtsBar({
           accessibilityRole="button"
           accessibilityLabel="朗读下一段"
         >
-          <SkipForward size={19} color={palette.text} strokeWidth={2} />
+          <SymbolView name="forward.end.fill" size={17} tintColor={palette.text} />
         </Pressable>
 
         <View style={styles.slider}>
@@ -150,7 +155,7 @@ export function TtsBar({
           accessibilityRole="button"
           accessibilityLabel="停止朗读"
         >
-          <X size={18} color={palette.mutedText} strokeWidth={2} />
+          <SymbolView name="xmark" size={14} weight="semibold" tintColor={palette.mutedText} />
         </Pressable>
       </View>
     </View>
