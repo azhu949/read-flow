@@ -52,7 +52,7 @@ export default function SettingsScreen() {
 
   const [sheet, setSheet] = useState<SheetKey>(null);
 
-  const appVersion = Constants.expoConfig?.version ?? '0.1.6';
+  const appVersion = Constants.expoConfig?.version ?? '0.1.7';
 
   const themeMode = useThemeStore((state) => state.mode);
   const setThemeMode = useThemeStore((state) => state.setMode);

@@ -2,7 +2,7 @@
   "expo": {
     "name": "ReadFlow",
     "slug": "read-flow",
-    "version": "0.1.6",
+    "version": "0.1.7",
     "orientation": "default",
     "icon": "./assets/images/icon.png",
     "scheme": ["readflow", "legado"],
