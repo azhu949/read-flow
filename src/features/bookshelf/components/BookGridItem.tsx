@@ -1,20 +1,26 @@
-import { Check } from 'lucide-react-native';
+import { useState } from 'react';
 import { Pressable, StyleSheet, View } from 'react-native';
 
 import { AppText } from '@/components/ui/AppText';
-import { ProgressBar } from '@/components/ui/ProgressBar';
 import type { BookWithProgress } from '@/domain';
 import { useAppTheme } from '@/theme';
+import { formatPercent } from '@/utils/format';
 import { coverToneIndex } from '../utils/coverTone';
 import { BookCover } from './BookCover';
+import { BookSelectionMark } from './BookSelectionMark';
+
+/** 更新角标与勾选标记离封面边缘的距离 */
+const OVERLAY_INSET = 6;
 
 interface BookGridItemProps {
   book: BookWithProgress;
   width: number;
+  /**
+   * 点按。普通模式下由外层长按菜单的链接注入（打开阅读页），不必再传；
+   * 批量选择模式下传入，用于切换选中。
+   */
   onPress?: () => void;
-  /** 长按入口，用于打开书籍详情 */
-  onLongPress?: () => void;
-  /** 批量选择模式：封面右上角展示选中标记 */
+  /** 批量选择模式：封面右下角显示勾选标记 */
   selectionMode?: boolean;
   selected?: boolean;
 }
@@ -23,26 +29,28 @@ export function BookGridItem({
   book,
   width,
   onPress,
-  onLongPress,
   selectionMode = false,
   selected = false,
 }: BookGridItemProps) {
   const theme = useAppTheme();
+  const [pressed, setPressed] = useState(false);
   const coverHeight = Math.round(width * 1.42);
   const toneIndex = coverToneIndex(book.id, theme.coverTones.length);
+  // 打开过就算开始阅读，哪怕进度四舍五入后还是 0%
+  const started = book.lastReadAt !== null || book.percent > 0;
+  const percentText = formatPercent(book.percent);
 
   return (
     <Pressable
-      disabled={!onPress}
+      onPressIn={() => setPressed(true)}
+      onPressOut={() => setPressed(false)}
       onPress={onPress}
-      onLongPress={onLongPress}
       accessibilityRole="button"
-      accessibilityLabel={`${book.title}，${book.author ?? '未知作者'}`}
-      accessibilityHint={
-        selectionMode ? '点击选择或取消选择' : onLongPress ? '长按查看书籍详情' : undefined
-      }
+      accessibilityLabel={`${book.title}，${book.author ?? '未知作者'}${started ? `，已读 ${percentText}` : ''}`}
+      accessibilityHint={selectionMode ? '点击选择或取消选择' : '长按显示更多操作'}
       accessibilityState={selectionMode ? { selected } : undefined}
-      style={({ pressed }) => [{ width, opacity: pressed ? 0.7 : 1 }]}
+      // 不能写成函数式 style：外层长按菜单的链接用 Slot 合并 props 时会把函数展开成空对象，宽度会丢
+      style={{ width, opacity: pressed ? 0.7 : 1 }}
     >
       <View>
         <BookCover
@@ -52,23 +60,21 @@ export function BookGridItem({
           toneIndex={toneIndex}
           width={width}
           height={coverHeight}
+          borderRadius={theme.radius.xs}
         />
 
         {selectionMode ? (
-          <View
-            style={[
-              styles.check,
-              {
-                backgroundColor: selected ? theme.colors.accent : theme.colors.background,
-                borderColor: selected ? theme.colors.accent : theme.colors.separator,
-              },
-            ]}
-          >
-            {selected ? <Check size={14} color={theme.colors.onAccent} strokeWidth={3} /> : null}
+          <View style={styles.mark}>
+            <BookSelectionMark selected={selected} />
           </View>
         ) : book.newChapterCount > 0 ? (
-          <View style={[styles.updateBadge, { backgroundColor: theme.colors.accent }]}>
-            <AppText variant="caption2" color="onAccent">
+          <View
+            style={[
+              styles.updateBadge,
+              { backgroundColor: theme.colors.accent, borderRadius: theme.radius.pill },
+            ]}
+          >
+            <AppText variant="caption2" color="onAccent" style={styles.badgeLabel}>
               +{book.newChapterCount}
             </AppText>
           </View>
@@ -79,40 +85,46 @@ export function BookGridItem({
         {book.title}
       </AppText>
 
-      <AppText variant="caption1" color="secondaryLabel" numberOfLines={1}>
-        {book.author ?? '未知作者'}
-      </AppText>
+      <View style={[styles.meta, { gap: theme.spacing.xs }]}>
+        <AppText variant="caption1" color="secondaryLabel" numberOfLines={1} style={styles.author}>
+          {book.author ?? '未知作者'}
+        </AppText>
 
-      {book.percent > 0 ? (
-        <View style={{ marginTop: theme.spacing.xs }}>
-          <ProgressBar ratio={book.percent} height={3} />
-        </View>
-      ) : null}
+        {started ? (
+          <AppText variant="caption1" color="tertiaryLabel">
+            {percentText}
+          </AppText>
+        ) : null}
+      </View>
     </Pressable>
   );
 }
 
 const styles = StyleSheet.create({
-  check: {
+  mark: {
     position: 'absolute',
-    top: 6,
-    right: 6,
-    width: 22,
-    height: 22,
-    borderRadius: 11,
-    borderWidth: 1.5,
-    alignItems: 'center',
-    justifyContent: 'center',
+    right: OVERLAY_INSET,
+    bottom: OVERLAY_INSET,
   },
   updateBadge: {
     position: 'absolute',
-    top: 6,
-    right: 6,
+    top: OVERLAY_INSET,
+    right: OVERLAY_INSET,
     minWidth: 22,
-    paddingHorizontal: 5,
+    paddingHorizontal: 6,
     paddingVertical: 1,
-    borderRadius: 9,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  badgeLabel: {
+    fontWeight: '600',
+  },
+  meta: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginTop: 2,
+  },
+  author: {
+    flex: 1,
   },
 });

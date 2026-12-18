@@ -1,22 +1,12 @@
 import * as DocumentPicker from 'expo-document-picker';
 import { useRouter } from 'expo-router';
 import * as Sharing from 'expo-sharing';
-import {
-  Download,
-  FolderInput,
-  LibraryBig,
-  ListChecks,
-  RefreshCw,
-  Search,
-  SlidersHorizontal,
-  Trash2,
-  Upload,
-  X,
-} from 'lucide-react-native';
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useMemo, useState, type ReactElement } from 'react';
 import {
   ActivityIndicator,
   Alert,
+  Pressable,
+  RefreshControl,
   ScrollView,
   StyleSheet,
   View,
@@ -24,21 +14,31 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { ActionSheet, type ActionSheetOption } from '@/components/ui/ActionSheet';
-import { AppButton } from '@/components/ui/AppButton';
 import { AppText } from '@/components/ui/AppText';
 import { Card } from '@/components/ui/Card';
-import { Chip } from '@/components/ui/Chip';
-import { EmptyState } from '@/components/ui/EmptyState';
-import { IconButton } from '@/components/ui/IconButton';
-import { Screen } from '@/components/ui/Screen';
-import { SearchInput } from '@/components/ui/SearchInput';
-import { SegmentedControl } from '@/components/ui/SegmentedControl';
+import type { BookWithProgress } from '@/domain';
+import { BookContextMenu } from '@/features/bookshelf/components/BookContextMenu';
 import { BookGridItem } from '@/features/bookshelf/components/BookGridItem';
 import { BookListItem } from '@/features/bookshelf/components/BookListItem';
+import { BookshelfEmptyState } from '@/features/bookshelf/components/BookshelfEmptyState';
+import {
+  BookshelfFilterTabs,
+  type BookshelfFilterTab,
+} from '@/features/bookshelf/components/BookshelfFilterTabs';
+import { BookshelfGlass } from '@/features/bookshelf/components/BookshelfGlass';
+import {
+  BOOKSHELF_CONTROL_SIZE,
+  BookshelfHeaderActions,
+} from '@/features/bookshelf/components/BookshelfHeaderActions';
+import { BookshelfSearchBar } from '@/features/bookshelf/components/BookshelfSearchBar';
+import {
+  BOOKSHELF_SELECTION_TOOLBAR_HEIGHT,
+  BookshelfSelectionToolbar,
+} from '@/features/bookshelf/components/BookshelfSelectionToolbar';
+import { ContinueReadingCard } from '@/features/bookshelf/components/ContinueReadingCard';
 import { useBookshelfData } from '@/features/bookshelf/hooks/useBookshelfData';
 import { moveBooksToGroup } from '@/services/bookGroups';
-import { deleteBooks } from '@/services/bookshelf';
+import { deleteBooks, setBookFavorite } from '@/services/bookshelf';
 import {
   MAX_BATCH_EXPORT_BOOKS,
   MAX_BATCH_EXPORT_TOTAL_BYTES,
@@ -47,14 +47,7 @@ import {
 import { importEpubFile } from '@/services/epubImport';
 import { checkBookshelfUpdates } from '@/services/onlineBook';
 import { importTxtFile } from '@/services/txtImport';
-import {
-  BOOKSHELF_GROUP_ALL,
-  BOOKSHELF_SORT_LABELS,
-  BOOKSHELF_SORT_ORDER,
-  useBookshelfStore,
-  type BookshelfSortKey,
-  type BookshelfViewMode,
-} from '@/stores/bookshelfStore';
+import { BOOKSHELF_GROUP_ALL, useBookshelfStore } from '@/stores/bookshelfStore';
 import { useTxtTocRulesStore } from '@/stores/txtTocRulesStore';
 import { useBookshelfUpdateStore } from '@/stores/bookshelfUpdateStore';
 import { useAppTheme } from '@/theme';
@@ -62,23 +55,16 @@ import { getErrorMessage } from '@/utils/errors';
 
 /** 虚拟分组：未归入任何自定义分组的书籍 */
 const BOOKSHELF_GROUP_UNGROUPED = '__ungrouped__';
+/** 标签行里「收藏」的键，与分组 id 区分开 */
+const FAVORITE_TAB_KEY = '__favorite__';
 
-const VIEW_OPTIONS: readonly { value: BookshelfViewMode; label: string }[] = [
-  { value: 'grid', label: '网格' },
-  { value: 'list', label: '列表' },
-];
-
-const SORT_OPTIONS: readonly ActionSheetOption<BookshelfSortKey>[] = BOOKSHELF_SORT_ORDER.map(
-  (key) => ({ value: key, label: BOOKSHELF_SORT_LABELS[key] }),
-);
-
-type AddBookMethod = 'file' | 'url';
-
-const ADD_BOOK_OPTIONS: readonly ActionSheetOption<AddBookMethod>[] = [
-  { value: 'file', label: '导入 TXT / EPUB 文件' },
-  { value: 'url', label: '通过书籍链接导入' },
-];
-
+/**
+ * 书架。
+ *
+ * 版式仿 Apple Books：大标题与右上角玻璃胶囊（搜索、添加、更多）随内容一起滚动；
+ * 视图、排序、批量选择、管理分组收进「更多」的系统下拉菜单，下拉刷新即检查更新；
+ * 没有筛选时顶部显示最近在读的一本，长按书籍弹出系统上下文菜单。
+ */
 export default function BookshelfScreen() {
   const theme = useAppTheme();
   const router = useRouter();
@@ -98,8 +84,6 @@ export default function BookshelfScreen() {
   const setFavoriteOnly = useBookshelfStore((state) => state.setFavoriteOnly);
 
   const [searchOpen, setSearchOpen] = useState(false);
-  const [sortOpen, setSortOpen] = useState(false);
-  const [addSheetOpen, setAddSheetOpen] = useState(false);
   const [importing, setImporting] = useState(false);
   /** 批量管理：选择模式下点击书籍切换选中，不再进入阅读 */
   const [selecting, setSelecting] = useState(false);
@@ -107,7 +91,6 @@ export default function BookshelfScreen() {
   const [removing, setRemoving] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [moving, setMoving] = useState(false);
-  const [moveSheetOpen, setMoveSheetOpen] = useState(false);
   const [checkingUpdates, setCheckingUpdates] = useState(false);
   const [updateProgress, setUpdateProgress] = useState({ done: 0, total: 0 });
 
@@ -126,31 +109,88 @@ export default function BookshelfScreen() {
     refreshKey: updateRefreshTick,
   });
 
-  const groupOptions = useMemo(
+  /** 标签行：全部、收藏，后接各自定义分组；收藏与分组互斥 */
+  const filterTabs = useMemo<BookshelfFilterTab[]>(
     () => [
-      { value: BOOKSHELF_GROUP_ALL, label: '全部' },
-      ...groups.map((group) => ({ value: group.id, label: group.name })),
+      {
+        key: BOOKSHELF_GROUP_ALL,
+        label: '全部',
+        selected: !favoriteOnly && activeGroupId === BOOKSHELF_GROUP_ALL,
+      },
+      { key: FAVORITE_TAB_KEY, label: '收藏', selected: favoriteOnly },
+      ...groups.map((group) => ({
+        key: group.id,
+        label: group.name,
+        selected: !favoriteOnly && activeGroupId === group.id,
+      })),
     ],
-    [groups],
-  );
-
-  /** 批量移动分组的选择项，未分组排在最前 */
-  const groupSelectOptions = useMemo(
-    () => [
-      { value: BOOKSHELF_GROUP_UNGROUPED, label: '未分组' },
-      ...groups.map((group) => ({ value: group.id, label: group.name })),
-    ],
-    [groups],
+    [activeGroupId, favoriteOnly, groups],
   );
 
   const hasFilters =
     keyword.trim().length > 0 || activeGroupId !== BOOKSHELF_GROUP_ALL || favoriteOnly;
   const isInitialLoading = status === 'idle' || (status === 'loading' && books.length === 0);
 
+  /** 最近读过的一本；书架没有筛选时放进顶部的继续阅读卡片，网格里照常保留 */
+  const continueBook = useMemo(
+    () =>
+      books.reduce<BookWithProgress | null>((latest, book) => {
+        if (book.lastReadAt === null) {
+          return latest;
+        }
+
+        return latest === null || (latest.lastReadAt ?? 0) < book.lastReadAt ? book : latest;
+      }, null),
+    [books],
+  );
+  const showContinueCard = !selecting && !hasFilters && status !== 'error' && continueBook !== null;
+
+  const activeGroupName =
+    activeGroupId === BOOKSHELF_GROUP_UNGROUPED
+      ? '未分组'
+      : groups.find((group) => group.id === activeGroupId)?.name;
+  const sectionTitle =
+    keyword.trim().length > 0
+      ? '搜索结果'
+      : favoriteOnly
+        ? '收藏'
+        : (activeGroupName ?? '全部书籍');
+
   const clearFilters = () => {
     setKeyword('');
     setActiveGroup(BOOKSHELF_GROUP_ALL);
     setFavoriteOnly(false);
+  };
+
+  const handleSelectFilter = (key: string) => {
+    if (key === FAVORITE_TAB_KEY) {
+      const next = !favoriteOnly;
+      setFavoriteOnly(next);
+
+      // 收藏与分组共用一组筛选，开启收藏时回到「全部」
+      if (next) {
+        setActiveGroup(BOOKSHELF_GROUP_ALL);
+      }
+
+      return;
+    }
+
+    setFavoriteOnly(false);
+    setActiveGroup(key);
+  };
+
+  const closeSearch = () => {
+    setSearchOpen(false);
+    setKeyword('');
+  };
+
+  const toggleSearch = () => {
+    if (searchOpen) {
+      closeSearch();
+      return;
+    }
+
+    setSearchOpen(true);
   };
 
   const handleImport = useCallback(async () => {
@@ -216,8 +256,8 @@ export default function BookshelfScreen() {
       await reload();
 
       Alert.alert('导入成功', message);
-    } catch (error) {
-      Alert.alert('导入失败', getErrorMessage(error));
+    } catch (importError) {
+      Alert.alert('导入失败', getErrorMessage(importError));
     } finally {
       setImporting(false);
     }
@@ -228,7 +268,6 @@ export default function BookshelfScreen() {
   const gridGap = theme.spacing.md;
   const gridItemWidth = Math.floor((contentWidth - gridGap * 2) / 3);
 
-  /** 点击直接阅读，长按进入书籍详情 */
   const openReader = (bookId: string) => {
     router.push({ pathname: '/reader/[id]', params: { id: bookId } });
   };
@@ -241,6 +280,7 @@ export default function BookshelfScreen() {
   const selectedBooks = selecting ? books.filter((book) => selectedIds.has(book.id)) : [];
   const selectedCount = selectedBooks.length;
   const allSelected = books.length > 0 && selectedCount === books.length;
+  const busyLabel = removing ? '正在移出书架' : moving ? '正在移动' : exporting ? '正在导出' : null;
 
   const enterSelecting = () => {
     setSelectedIds(new Set());
@@ -299,8 +339,8 @@ export default function BookshelfScreen() {
       setSelecting(false);
       setSelectedIds(new Set());
       await reload();
-    } catch (error) {
-      Alert.alert('移出失败', getErrorMessage(error));
+    } catch (removeError) {
+      Alert.alert('移出失败', getErrorMessage(removeError));
     } finally {
       setRemoving(false);
     }
@@ -381,6 +421,7 @@ export default function BookshelfScreen() {
     }
   };
 
+  /** 下拉刷新触发：检查在线书籍的目录更新 */
   const handleCheckUpdates = async () => {
     if (checkingUpdates) {
       return;
@@ -416,19 +457,19 @@ export default function BookshelfScreen() {
             : '所有在线书籍都是最新目录。',
         );
       }
-    } catch (error) {
-      Alert.alert('检查更新失败', getErrorMessage(error));
+    } catch (updateError) {
+      Alert.alert('检查更新失败', getErrorMessage(updateError));
     } finally {
       setCheckingUpdates(false);
     }
   };
 
-  const handleMoveSelected = async (target: string) => {
+  /** groupId 为 null 表示移出分组 */
+  const handleMoveSelected = async (groupId: string | null) => {
     if (moving || selectedBooks.length === 0) {
       return;
     }
 
-    const groupId = target === BOOKSHELF_GROUP_UNGROUPED ? null : target;
     setMoving(true);
 
     try {
@@ -439,346 +480,404 @@ export default function BookshelfScreen() {
       setSelecting(false);
       setSelectedIds(new Set());
       await reload();
-    } catch (error) {
-      Alert.alert('移动失败', getErrorMessage(error));
+    } catch (moveError) {
+      Alert.alert('移动失败', getErrorMessage(moveError));
     } finally {
       setMoving(false);
     }
   };
 
+  // 以下为长按菜单里的单本操作
+
+  const handleToggleFavorite = async (book: BookWithProgress) => {
+    try {
+      await setBookFavorite(book.id, !book.isFavorite);
+      await reload();
+    } catch (favoriteError) {
+      Alert.alert(book.isFavorite ? '取消收藏失败' : '收藏失败', getErrorMessage(favoriteError));
+    }
+  };
+
+  const handleMoveBook = async (book: BookWithProgress, groupId: string | null) => {
+    if ((book.groupId ?? null) === groupId) {
+      return;
+    }
+
+    try {
+      await moveBooksToGroup([book.id], groupId);
+      await reload();
+    } catch (moveError) {
+      Alert.alert('移动失败', getErrorMessage(moveError));
+    }
+  };
+
+  const runRemoveBook = async (bookId: string) => {
+    try {
+      await deleteBooks([bookId]);
+      await reload();
+    } catch (removeError) {
+      Alert.alert('移出失败', getErrorMessage(removeError));
+    }
+  };
+
+  const handleRemoveBook = (book: BookWithProgress) => {
+    Alert.alert(
+      '移出书架',
+      `确定将《${book.title}》移出书架吗？\n\n章节目录、正文缓存、阅读进度与书签都会删除，无法恢复。`,
+      [
+        { text: '取消', style: 'cancel' },
+        {
+          text: '移出书架',
+          style: 'destructive',
+          onPress: () => {
+            void runRemoveBook(book.id);
+          },
+        },
+      ],
+    );
+  };
+
+  /** 普通模式下给书籍包上长按菜单；点按由菜单的链接直接打开阅读页 */
+  const withBookMenu = (book: BookWithProgress, content: ReactElement) => (
+    <BookContextMenu
+      key={book.id}
+      book={book}
+      groups={groups}
+      onRead={(target) => openReader(target.id)}
+      onOpenDetail={(target) => openDetail(target.id)}
+      onToggleFavorite={(target) => void handleToggleFavorite(target)}
+      onMoveToGroup={(target, groupId) => void handleMoveBook(target, groupId)}
+      onRemove={handleRemoveBook}
+    >
+      {content}
+    </BookContextMenu>
+  );
+
   return (
-    <Screen>
-      <View style={[styles.header, { paddingTop: theme.spacing.md }]}>
-        <AppText variant="largeTitle">{selecting ? `已选 ${selectedCount} 本` : '书架'}</AppText>
-
-        <View style={styles.headerActions}>
-          {selecting ? (
-            <>
-              <AppText variant="subheadline" color="accent" onPress={toggleSelectAll}>
-                {allSelected ? '取消全选' : '全选'}
-              </AppText>
-              <IconButton icon={X} label="退出批量管理" onPress={exitSelecting} />
-            </>
-          ) : (
-            <>
-              <IconButton icon={Upload} label="添加书籍" onPress={() => setAddSheetOpen(true)} />
-              <IconButton
-                icon={RefreshCw}
-                label="检查更新"
-                active={checkingUpdates}
-                onPress={() => void handleCheckUpdates()}
-              />
-              <IconButton
-                icon={Search}
-                label="搜索书架"
-                active={searchOpen}
-                onPress={() => {
-                  setSearchOpen((value) => !value);
-                  if (searchOpen) {
-                    setKeyword('');
-                  }
-                }}
-              />
-              <IconButton
-                icon={SlidersHorizontal}
-                label="排序方式"
-                active={sortOpen}
-                onPress={() => setSortOpen(true)}
-              />
-              <IconButton icon={ListChecks} label="批量管理书架" onPress={enterSelecting} />
-            </>
-          )}
-        </View>
-      </View>
-
-      {searchOpen ? (
-        <View style={{ marginTop: theme.spacing.md }}>
-          <SearchInput
-            value={keyword}
-            placeholder="搜索书名或作者"
-            autoFocus
-            onChangeText={setKeyword}
-          />
-        </View>
-      ) : null}
-
-      {importing ? (
+    <View style={[styles.root, { backgroundColor: theme.colors.background }]}>
+      <ScrollView
+        style={styles.root}
+        // 上下留白交给系统：顶部让出状态栏，底部按悬浮 Tab 栏的高度自动补上
+        contentInsetAdjustmentBehavior="automatic"
+        contentContainerStyle={[
+          styles.scrollContent,
+          {
+            paddingTop: theme.spacing.xs,
+            // 选择模式下底部多出悬浮工具栏，留够空间让最后一行能滚到它上方
+            paddingBottom:
+              theme.spacing.huge +
+              (selecting ? BOOKSHELF_SELECTION_TOOLBAR_HEIGHT + theme.spacing.sm : 0),
+          },
+        ]}
+        showsVerticalScrollIndicator={false}
+        keyboardShouldPersistTaps="handled"
+        keyboardDismissMode="on-drag"
+        refreshControl={
+          selecting ? undefined : (
+            <RefreshControl
+              refreshing={checkingUpdates}
+              onRefresh={() => void handleCheckUpdates()}
+              tintColor={theme.colors.secondaryLabel}
+              titleColor={theme.colors.secondaryLabel}
+              title={
+                checkingUpdates
+                  ? `正在检查更新 ${updateProgress.done}/${updateProgress.total || '…'}`
+                  : '下拉检查更新'
+              }
+            />
+          )
+        }
+      >
         <View
           style={[
-            styles.importing,
+            styles.body,
             {
-              backgroundColor: theme.colors.accentSoft,
-              borderRadius: theme.radius.sm,
-              paddingHorizontal: theme.spacing.md,
-              paddingVertical: theme.spacing.sm,
-              marginTop: theme.spacing.md,
+              maxWidth: theme.layout.maxContentWidth,
+              paddingHorizontal: theme.layout.screenPadding,
             },
           ]}
         >
-          <ActivityIndicator size="small" color={theme.colors.accent} />
-          <AppText variant="footnote" color="accent">
-            正在导入并解析章节
-          </AppText>
-        </View>
-      ) : null}
-
-      <View style={{ marginTop: theme.spacing.md }}>
-        <SegmentedControl options={VIEW_OPTIONS} value={viewMode} onChange={setViewMode} />
-      </View>
-
-      <ScrollView
-        horizontal
-        showsHorizontalScrollIndicator={false}
-        contentContainerStyle={{ gap: theme.spacing.sm, paddingVertical: theme.spacing.md }}
-        style={{ flexGrow: 0 }}
-      >
-        <Chip
-          label="收藏"
-          selected={favoriteOnly}
-          onPress={() => {
-            const next = !favoriteOnly;
-            setFavoriteOnly(next);
-
-            // 收藏与分组共用一组筛选，开启收藏时回到「全部」
-            if (next) {
-              setActiveGroup(BOOKSHELF_GROUP_ALL);
-            }
-          }}
-        />
-
-        {groupOptions.map((option) => (
-          <Chip
-            key={option.value}
-            label={option.label}
-            selected={!favoriteOnly && activeGroupId === option.value}
-            onPress={() => {
-              setFavoriteOnly(false);
-              setActiveGroup(option.value);
-            }}
-          />
-        ))}
-
-        <Chip label="管理分组" onPress={() => router.push('/group/manage')} />
-      </ScrollView>
-
-      <ScrollView
-        showsVerticalScrollIndicator={false}
-        style={{ flex: 1 }}
-        // 底部留白交给系统，按悬浮 Tab 栏的高度自动补上
-        contentInsetAdjustmentBehavior="automatic"
-        contentContainerStyle={{ paddingBottom: theme.spacing.huge }}
-      >
-        {checkingUpdates ? (
-          <View
-            style={[
-              styles.importing,
-              {
-                backgroundColor: theme.colors.accentSoft,
-                borderRadius: theme.radius.sm,
-                paddingHorizontal: theme.spacing.md,
-                paddingVertical: theme.spacing.sm,
-                marginBottom: theme.spacing.sm,
-              },
-            ]}
-          >
-            <ActivityIndicator size="small" color={theme.colors.accent} />
-            <AppText variant="footnote" color="accent">
-              正在检查更新 {updateProgress.done}/{updateProgress.total || '…'}
+          <View style={[styles.header, { paddingTop: theme.spacing.md }]}>
+            <AppText
+              variant="largeTitle"
+              numberOfLines={1}
+              style={[styles.title, { marginRight: theme.spacing.md }]}
+            >
+              {selecting ? `已选 ${selectedCount} 本` : '书架'}
             </AppText>
+
+            {selecting ? (
+              <BookshelfGlass
+                style={[
+                  styles.selectionCapsule,
+                  { gap: theme.spacing.lg, paddingHorizontal: theme.spacing.lg },
+                ]}
+              >
+                <Pressable
+                  onPress={toggleSelectAll}
+                  disabled={books.length === 0}
+                  hitSlop={8}
+                  accessibilityRole="button"
+                >
+                  {({ pressed }) => (
+                    <AppText
+                      variant="body"
+                      color={books.length === 0 ? 'tertiaryLabel' : 'label'}
+                      style={{ opacity: pressed ? 0.5 : 1 }}
+                    >
+                      {allSelected ? '取消全选' : '全选'}
+                    </AppText>
+                  )}
+                </Pressable>
+
+                <Pressable
+                  onPress={exitSelecting}
+                  hitSlop={8}
+                  accessibilityRole="button"
+                  accessibilityLabel="完成，退出批量管理"
+                >
+                  {({ pressed }) => (
+                    <AppText
+                      variant="headline"
+                      color="accent"
+                      style={{ opacity: pressed ? 0.5 : 1 }}
+                    >
+                      完成
+                    </AppText>
+                  )}
+                </Pressable>
+              </BookshelfGlass>
+            ) : (
+              <BookshelfHeaderActions
+                viewMode={viewMode}
+                sortKey={sortKey}
+                onSearch={toggleSearch}
+                onImportFile={() => void handleImport()}
+                onImportUrl={() => router.push('/book/import-url')}
+                onSelectBooks={enterSelecting}
+                onViewModeChange={setViewMode}
+                onSortKeyChange={setSortKey}
+                onManageGroups={() => router.push('/group/manage')}
+              />
+            )}
           </View>
-        ) : null}
 
-        <View style={[styles.summary, { marginBottom: theme.spacing.sm }]}>
-          <AppText variant="footnote" color="secondaryLabel">
-            共 {books.length} 本 · 按{BOOKSHELF_SORT_LABELS[sortKey]}排序
-            {favoriteOnly ? ' · 仅收藏' : ''}
-          </AppText>
-
-          {hasFilters ? (
-            <AppText variant="footnote" color="accent" onPress={clearFilters}>
-              清除筛选
-            </AppText>
+          {searchOpen ? (
+            <View style={{ marginTop: theme.spacing.md }}>
+              <BookshelfSearchBar
+                value={keyword}
+                onChangeText={setKeyword}
+                onCancel={closeSearch}
+              />
+            </View>
           ) : null}
-        </View>
 
-        {status === 'error' ? (
-          <EmptyState
-            icon={LibraryBig}
-            title="书架加载失败"
-            description={error ?? '请稍后重试'}
-            actionLabel="重试"
-            onActionPress={reload}
-          />
-        ) : isInitialLoading ? (
-          <View style={[styles.loading, { paddingVertical: theme.spacing.huge }]}>
-            <ActivityIndicator color={theme.colors.accent} />
-            <AppText variant="footnote" color="secondaryLabel">
-              正在读取书架
-            </AppText>
+          <View style={{ marginTop: theme.spacing.md }}>
+            <BookshelfFilterTabs tabs={filterTabs} onSelect={handleSelectFilter} />
           </View>
-        ) : books.length === 0 ? (
-          hasFilters ? (
-            <EmptyState
-              icon={LibraryBig}
-              title="没有符合条件的书籍"
-              description="换个关键词、分组，或关闭收藏筛选再试试"
-              actionLabel="清除筛选"
-              onActionPress={clearFilters}
+
+          {importing ? (
+            <View
+              style={[
+                styles.importing,
+                {
+                  marginTop: theme.spacing.md,
+                  paddingHorizontal: theme.spacing.md,
+                  paddingVertical: theme.spacing.sm,
+                  borderRadius: theme.radius.sm,
+                  backgroundColor: theme.colors.accentSoft,
+                },
+              ]}
+            >
+              <ActivityIndicator size="small" color={theme.colors.accent} />
+              <AppText variant="footnote" color="accent">
+                正在导入并解析章节
+              </AppText>
+            </View>
+          ) : null}
+
+          {showContinueCard && continueBook ? (
+            <View style={{ marginTop: theme.spacing.lg }}>
+              {withBookMenu(continueBook, <ContinueReadingCard book={continueBook} />)}
+            </View>
+          ) : null}
+
+          {status === 'error' ? (
+            <BookshelfEmptyState
+              symbol="exclamationmark.triangle"
+              title="书架加载失败"
+              description={error ?? '请稍后重试'}
+              actionLabel="重试"
+              onAction={() => void reload()}
             />
+          ) : isInitialLoading ? (
+            <View style={[styles.loading, { paddingVertical: theme.spacing.huge }]}>
+              <ActivityIndicator color={theme.colors.secondaryLabel} />
+              <AppText variant="footnote" color="secondaryLabel">
+                正在读取书架
+              </AppText>
+            </View>
+          ) : books.length === 0 ? (
+            hasFilters ? (
+              <BookshelfEmptyState
+                symbol="magnifyingglass"
+                title="没有符合条件的书籍"
+                description="换个关键词、分组，或关闭收藏筛选再试试"
+                actionLabel="清除筛选"
+                onAction={clearFilters}
+              />
+            ) : (
+              <BookshelfEmptyState
+                symbol="books.vertical"
+                title="书架还是空的"
+                description="导入 TXT 文件后，书籍与章节目录会出现在这里"
+                actionLabel="导入 TXT 文件"
+                onAction={() => void handleImport()}
+              />
+            )
           ) : (
-            <EmptyState
-              icon={LibraryBig}
-              title="书架还是空的"
-              description="导入 TXT 文件后，书籍与章节目录会出现在这里"
-              actionLabel="导入 TXT 文件"
-              onActionPress={handleImport}
-            />
-          )
-        ) : viewMode === 'grid' ? (
-          <View style={[styles.grid, { columnGap: gridGap, rowGap: theme.spacing.xl }]}>
-            {books.map((book) => (
-              <BookGridItem
-                key={book.id}
-                book={book}
-                width={gridItemWidth}
-                selectionMode={selecting}
-                selected={selectedIds.has(book.id)}
-                onPress={() => (selecting ? toggleSelect(book.id) : openReader(book.id))}
-                onLongPress={selecting ? undefined : () => openDetail(book.id)}
-              />
-            ))}
-          </View>
-        ) : (
-          <Card padded={false}>
-            {books.map((book, index) => (
-              <BookListItem
-                key={book.id}
-                book={book}
-                showDivider={index < books.length - 1}
-                selectionMode={selecting}
-                selected={selectedIds.has(book.id)}
-                onPress={() => (selecting ? toggleSelect(book.id) : openReader(book.id))}
-                onLongPress={selecting ? undefined : () => openDetail(book.id)}
-              />
-            ))}
-          </Card>
-        )}
+            <>
+              <View
+                style={[
+                  styles.sectionHeader,
+                  { marginTop: theme.spacing.xl, marginBottom: theme.spacing.md },
+                ]}
+              >
+                <View style={[styles.sectionTitle, { gap: theme.spacing.sm }]}>
+                  <AppText variant="title3" numberOfLines={1} style={styles.sectionTitleText}>
+                    {sectionTitle}
+                  </AppText>
+
+                  <AppText variant="footnote" color="secondaryLabel">
+                    {books.length} 本
+                  </AppText>
+                </View>
+
+                {hasFilters ? (
+                  <Pressable onPress={clearFilters} hitSlop={8} accessibilityRole="button">
+                    {({ pressed }) => (
+                      <AppText
+                        variant="subheadline"
+                        color="accent"
+                        style={{ opacity: pressed ? 0.5 : 1 }}
+                      >
+                        清除筛选
+                      </AppText>
+                    )}
+                  </Pressable>
+                ) : null}
+              </View>
+
+              {viewMode === 'grid' ? (
+                <View style={[styles.grid, { columnGap: gridGap, rowGap: theme.spacing.xl }]}>
+                  {books.map((book) => (
+                    // 每本书包一层固定宽度：长按菜单的链接会把它内部的触发视图和菜单视图一起摊平成网格子项，
+                    // 看不见的菜单子项是 0 宽但也会占一份列间距，直接放网格里一行只能摆两本
+                    <View key={book.id} style={{ width: gridItemWidth }}>
+                      {selecting ? (
+                        <BookGridItem
+                          book={book}
+                          width={gridItemWidth}
+                          selectionMode
+                          selected={selectedIds.has(book.id)}
+                          onPress={() => toggleSelect(book.id)}
+                        />
+                      ) : (
+                        withBookMenu(book, <BookGridItem book={book} width={gridItemWidth} />)
+                      )}
+                    </View>
+                  ))}
+                </View>
+              ) : (
+                <Card padded={false}>
+                  {books.map((book, index) => {
+                    const showDivider = index < books.length - 1;
+
+                    return selecting ? (
+                      <BookListItem
+                        key={book.id}
+                        book={book}
+                        showDivider={showDivider}
+                        selectionMode
+                        selected={selectedIds.has(book.id)}
+                        onPress={() => toggleSelect(book.id)}
+                      />
+                    ) : (
+                      withBookMenu(book, <BookListItem book={book} showDivider={showDivider} />)
+                    );
+                  })}
+                </Card>
+              )}
+            </>
+          )}
+        </View>
       </ScrollView>
 
       {selecting ? (
         <View
-          style={[
-            styles.selectionBar,
-            {
-              paddingVertical: theme.spacing.sm,
-              borderTopColor: theme.colors.separator,
-              // 悬浮 Tab 栏盖在页面底部；Tab 页的底部安全区已包含它的高度，操作栏整体让出来
-              marginBottom: insets.bottom,
-            },
-          ]}
+          pointerEvents="box-none"
+          // 悬浮 Tab 栏盖在页面底部；Tab 页的底部安全区已包含它的高度，工具栏整体浮在它上方
+          style={[styles.toolbarDock, { bottom: insets.bottom + theme.spacing.sm }]}
         >
-          <View style={{ gap: theme.spacing.sm }}>
-            <View style={[styles.selectionActions, { gap: theme.spacing.sm }]}>
-              <View style={styles.selectionAction}>
-                <AppButton
-                  label={moving ? '正在移动' : '移动到分组'}
-                  variant="secondary"
-                  icon={FolderInput}
-                  disabled={removing || moving || exporting || selectedCount === 0}
-                  onPress={() => setMoveSheetOpen(true)}
-                  fullWidth
-                />
-              </View>
-
-              <View style={styles.selectionAction}>
-                <AppButton
-                  label={exporting ? '正在导出' : '导出选中'}
-                  variant="secondary"
-                  icon={Download}
-                  disabled={removing || moving || exporting || selectedCount === 0}
-                  onPress={() => void handleBatchExport()}
-                  fullWidth
-                />
-              </View>
-            </View>
-
-            <View style={[styles.selectionActions, { gap: theme.spacing.sm }]}>
-              <View style={styles.selectionAction}>
-                <AppButton
-                  label="批量换源"
-                  variant="secondary"
-                  icon={RefreshCw}
-                  disabled={removing || moving || exporting || selectedCount === 0}
-                  onPress={handleBatchSwitch}
-                  fullWidth
-                />
-              </View>
-
-              <View style={styles.selectionAction}>
-                <AppButton
-                  label={removing ? '正在移出书架' : `移出选中（${selectedCount}）`}
-                  variant="danger"
-                  icon={Trash2}
-                  disabled={removing || moving || exporting || selectedCount === 0}
-                  onPress={handleRemoveSelected}
-                  fullWidth
-                />
-              </View>
-            </View>
+          <View style={{ width: contentWidth }}>
+            <BookshelfSelectionToolbar
+              groups={groups}
+              selectedCount={selectedCount}
+              busyLabel={busyLabel}
+              onMoveToGroup={(groupId) => void handleMoveSelected(groupId)}
+              onExport={handleBatchExport}
+              onSwitchSource={handleBatchSwitch}
+              onRemove={handleRemoveSelected}
+            />
           </View>
         </View>
       ) : null}
-
-      <ActionSheet<BookshelfSortKey>
-        visible={sortOpen}
-        title="书籍排序"
-        options={SORT_OPTIONS}
-        value={sortKey}
-        onSelect={setSortKey}
-        onClose={() => setSortOpen(false)}
-      />
-
-      <ActionSheet<string>
-        visible={moveSheetOpen}
-        title="移动到分组"
-        options={groupSelectOptions}
-        onSelect={(value) => void handleMoveSelected(value)}
-        onClose={() => setMoveSheetOpen(false)}
-      />
-
-      <ActionSheet<AddBookMethod>
-        visible={addSheetOpen}
-        title="添加书籍"
-        options={ADD_BOOK_OPTIONS}
-        onSelect={(method) => {
-          if (method === 'url') {
-            router.push('/book/import-url');
-            return;
-          }
-
-          void handleImport();
-        }}
-        onClose={() => setAddSheetOpen(false)}
-      />
-    </Screen>
+    </View>
   );
 }
 
 const styles = StyleSheet.create({
+  root: {
+    flex: 1,
+  },
+  scrollContent: {
+    alignItems: 'center',
+  },
+  body: {
+    width: '100%',
+    alignSelf: 'center',
+  },
   header: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
   },
-  headerActions: {
+  title: {
+    flexShrink: 1,
+  },
+  selectionCapsule: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    height: BOOKSHELF_CONTROL_SIZE,
+    borderRadius: BOOKSHELF_CONTROL_SIZE / 2,
+  },
+  importing: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
   },
-  summary: {
+  sectionHeader: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
+  },
+  sectionTitle: {
+    flexDirection: 'row',
+    alignItems: 'baseline',
+    flexShrink: 1,
+  },
+  sectionTitleText: {
+    flexShrink: 1,
   },
   grid: {
     flexDirection: 'row',
@@ -788,18 +887,10 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 8,
   },
-  importing: {
-    flexDirection: 'row',
+  toolbarDock: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
     alignItems: 'center',
-    gap: 8,
-  },
-  selectionBar: {
-    borderTopWidth: StyleSheet.hairlineWidth,
-  },
-  selectionActions: {
-    flexDirection: 'row',
-  },
-  selectionAction: {
-    flex: 1,
   },
 });
