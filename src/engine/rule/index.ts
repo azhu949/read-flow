@@ -251,18 +251,86 @@ export function splitCleanRule(rule: string): { rule: string; cleans: CleanRule[
   return { rule: base || rule, cleans };
 }
 
+/** 解析 Java 风格的内联标志前缀 `(?m) (?s) (?i)` 并映射到 JS 正则标志 */
+function compileRegex(pattern: string, flags: string): RegExp | null {
+  let source = pattern;
+  let finalFlags = flags;
+  const leading = /^(?:\(\?[ims]+\))+/.exec(source);
+
+  if (leading) {
+    const inline = leading[0];
+
+    for (const match of inline.matchAll(/\(\?([ims]+)\)/g)) {
+      for (const flag of match[1] ?? '') {
+        if (!finalFlags.includes(flag)) {
+          finalFlags += flag;
+        }
+      }
+    }
+
+    source = source.slice(inline.length);
+  }
+
+  try {
+    return new RegExp(source, finalFlags);
+  } catch {
+    return null;
+  }
+}
+
 export function applyCleanRules(text: string, cleans: readonly CleanRule[]): string {
   let result = text;
 
   cleans.forEach(({ pattern, replacement }) => {
-    try {
-      result = result.replace(new RegExp(pattern, 'g'), replacement);
-    } catch {
-      // 非法正则跳过，不影响其余规则
+    const regex = compileRegex(pattern, 'g');
+
+    if (regex) {
+      result = result.replace(regex, replacement);
     }
   });
 
   return result;
+}
+
+export interface ReplaceRegexRule {
+  pattern: string;
+  replacement: string;
+  /** 只替换首个匹配（`##正则##替换###`） */
+  replaceFirst: boolean;
+}
+
+/**
+ * 解析 Legado 的 `##正则##替换` 替换规则。
+ *
+ * 替换内容可省略，表示删除匹配内容；末尾多带一组 `##`
+ * （`##正则##替换###`）表示只替换首个匹配。
+ */
+export function parseReplaceRegexRule(rule: string): ReplaceRegexRule | null {
+  const trimmed = rule.trim();
+
+  if (!trimmed.startsWith('##')) {
+    return null;
+  }
+
+  const segments = trimmed.slice(2).split('##');
+  const pattern = segments[0] ?? '';
+
+  if (!pattern) {
+    return null;
+  }
+
+  return {
+    pattern,
+    replacement: segments[1] ?? '',
+    replaceFirst: segments.length > 2,
+  };
+}
+
+/** 执行一条 `##正则##替换` 规则；非法正则按原文返回 */
+export function applyReplaceRegex(text: string, rule: ReplaceRegexRule): string {
+  const regex = compileRegex(rule.pattern, rule.replaceFirst ? '' : 'g');
+
+  return regex ? text.replace(regex, rule.replacement) : text;
 }
 
 /** 在单个条目上执行字段规则，支持 ##正则## 净化 */

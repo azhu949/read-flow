@@ -103,7 +103,7 @@ export async function exportBookFile(bookId: string): Promise<BookExportFile> {
       }
 
       // 缓存正文含段评/本章说占位符与不可见标签标记，导出前按阅读页同一套规则拆段清理
-      const paragraphs = formatChapterContent(chapter.title, content)
+      const paragraphs = formatChapterContent(chapter.title, content, { bookName: book.title })
         .blocks.map((block) => block.text.trim())
         .filter((text) => text.length > 0);
 

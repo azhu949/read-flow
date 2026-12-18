@@ -131,6 +131,8 @@ export interface PersistedReaderSettings {
   bgmTrackId: string;
   autoCacheEnabled: boolean;
   autoCacheCount: number;
+  /** 前向预读章数：读到当前章时向前补齐的章节数，0 表示不预读 */
+  autoCachePreviousCount: number;
   autoReadMode: PersistedAutoReadMode;
   autoReadSeconds: number;
   /** 0 表示跟随系统亮度 */
@@ -183,6 +185,8 @@ export interface PersistedBookshelfPreferences {
   viewMode: PersistedShelfViewMode;
   sortKey: PersistedShelfSortKey;
   favoriteOnly: boolean;
+  /** 用户是否在书架手动切换过排序；为 false 时启动使用默认书架排序 */
+  sortCustomized: boolean;
 }
 
 const READER_SETTINGS_KEY = 'preferences.reader';
@@ -497,7 +501,8 @@ export async function loadReaderSettings(): Promise<PersistedReaderSettings | nu
       bgmTracks,
       bgmTrackId,
       autoCacheEnabled: typeof value.autoCacheEnabled === 'boolean' ? value.autoCacheEnabled : true,
-      autoCacheCount: Math.round(clampNumber(value.autoCacheCount, 1, 10, 5)),
+      autoCacheCount: Math.round(clampNumber(value.autoCacheCount, 0, 20, 5)),
+      autoCachePreviousCount: Math.round(clampNumber(value.autoCachePreviousCount, 0, 20, 0)),
       autoReadMode: isOneOf(READER_AUTO_READ_MODES, value.autoReadMode)
         ? value.autoReadMode
         : 'scroll',
@@ -575,10 +580,15 @@ async function loadBookshelfPreferencesInternal(): Promise<PersistedBookshelfPre
     return null;
   }
 
+  const sortKey = isOneOf(SHELF_SORT_KEYS, value.sortKey) ? value.sortKey : 'lastReadAt';
+
   return {
     viewMode: isOneOf(SHELF_VIEW_MODES, value.viewMode) ? value.viewMode : 'grid',
-    sortKey: isOneOf(SHELF_SORT_KEYS, value.sortKey) ? value.sortKey : 'lastReadAt',
+    sortKey,
     favoriteOnly: typeof value.favoriteOnly === 'boolean' ? value.favoriteOnly : false,
+    // 旧记录没有该标记：非默认排序视为用户手动切换过，避免升级后被默认排序覆盖
+    sortCustomized:
+      typeof value.sortCustomized === 'boolean' ? value.sortCustomized : sortKey !== 'lastReadAt',
   };
 }
 

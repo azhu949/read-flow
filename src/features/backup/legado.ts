@@ -64,6 +64,11 @@ export function isBackupSettingKey(key: string): boolean {
     return false;
   }
 
+  // RSS 源会话与文章变量可能保存登录凭据或临时 token，不随明文备份导出
+  if (key.startsWith('rss.session.') || key === 'rss.articleVariables') {
+    return false;
+  }
+
   return BACKUP_SETTING_PREFIXES.some((prefix) => key.startsWith(prefix));
 }
 
@@ -632,6 +637,7 @@ export function buildRssSourcesJson(sources: readonly RssSource[]): string {
       sourceIcon: source.sourceIcon,
       sourceGroup: source.sourceGroup,
       sourceComment: source.sourceComment,
+      variableComment: source.variableComment,
       enabled: source.enabled,
       jsLib: source.jsLib,
       header: JSON.stringify(source.header),

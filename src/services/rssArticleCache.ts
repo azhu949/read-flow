@@ -7,6 +7,10 @@
  */
 
 interface CachedRssArticle {
+  title: string | null;
+  pubDate: string | null;
+  image: string | null;
+  sort: string | null;
   content: string | null;
   summary: string | null;
   expiresAt: number;
@@ -14,6 +18,10 @@ interface CachedRssArticle {
 
 interface RssArticleLike {
   link: string;
+  title?: string;
+  pubDate?: string | null;
+  image?: string | null;
+  sort?: string | null;
   content?: string | null;
   summary?: string | null;
 }
@@ -35,16 +43,24 @@ function pruneExpired(now: number): void {
   });
 }
 
-/** 记下列表里已经拿到的正文与摘要；空内容不占位置 */
+function readMetaText(value: string | null | undefined): string | null {
+  return value?.trim() ? value : null;
+}
+
+/** 记下列表里已经拿到的文章元数据、正文与摘要；空内容不占位置 */
 export function rememberRssArticles(sourceId: string, articles: readonly RssArticleLike[]): void {
   const now = Date.now();
 
   articles.forEach((article) => {
     const link = article.link.trim();
+    const title = readMetaText(article.title);
+    const pubDate = readMetaText(article.pubDate);
+    const image = readMetaText(article.image);
+    const sort = readMetaText(article.sort);
     const content = article.content?.trim() ? article.content : null;
     const summary = article.summary?.trim() ? article.summary : null;
 
-    if (!link || (!content && !summary)) {
+    if (!link || (!title && !pubDate && !image && !sort && !content && !summary)) {
       return;
     }
 
@@ -52,7 +68,15 @@ export function rememberRssArticles(sourceId: string, articles: readonly RssArti
 
     // 重新插入，让最近使用的条目排到末尾
     cache.delete(key);
-    cache.set(key, { content, summary, expiresAt: now + CACHE_TTL_MS });
+    cache.set(key, {
+      title,
+      pubDate,
+      image,
+      sort,
+      content,
+      summary,
+      expiresAt: now + CACHE_TTL_MS,
+    });
   });
 
   pruneExpired(now);
@@ -69,11 +93,15 @@ export function rememberRssArticles(sourceId: string, articles: readonly RssArti
 }
 
 export interface RssArticleSnapshot {
+  title: string | null;
+  pubDate: string | null;
+  image: string | null;
+  sort: string | null;
   content: string | null;
   summary: string | null;
 }
 
-/** 取列表缓存的正文/摘要；过期返回 null */
+/** 取列表缓存的文章元数据、正文与摘要；过期返回 null */
 export function getRssArticleSnapshot(sourceId: string, link: string): RssArticleSnapshot | null {
   const key = toKey(sourceId, link.trim());
   const entry = cache.get(key);
@@ -88,5 +116,12 @@ export function getRssArticleSnapshot(sourceId: string, link: string): RssArticl
     return null;
   }
 
-  return { content: entry.content, summary: entry.summary };
+  return {
+    title: entry.title,
+    pubDate: entry.pubDate,
+    image: entry.image,
+    sort: entry.sort,
+    content: entry.content,
+    summary: entry.summary,
+  };
 }

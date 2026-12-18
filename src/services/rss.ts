@@ -1,6 +1,14 @@
-import { createEmptySessionState, runLegadoScript } from '@/engine/legado-js/interpreter';
+import {
+  cloneSessionState,
+  createEmptySessionState,
+  runLegadoScript,
+} from '@/engine/legado-js/interpreter';
 import { fetchHttpSender } from '@/engine/legado-js/transport';
-import type { LegadoSessionState } from '@/engine/legado-js/types';
+import type {
+  LegadoRssArticleState,
+  LegadoScriptValues,
+  LegadoSessionState,
+} from '@/engine/legado-js/types';
 import { requestText } from '@/engine/network/client';
 import { resolveRuleUrl } from '@/engine/network/url';
 import {
@@ -14,6 +22,13 @@ import { decodeHtmlEntities, htmlToText } from '@/features/local-books/epub/html
 import { AppError } from '@/utils/errors';
 
 import { getRssArticleSnapshot, rememberRssArticles } from './rssArticleCache';
+import {
+  loadRssArticleVariables,
+  loadRssSession,
+  persistRssRuntimeSession,
+  saveRssArticleVariables,
+  type RssArticleVariableEntry,
+} from './rssSession';
 import { parseRssHeader, type RssSource } from './rssSources';
 
 /**
@@ -38,6 +53,18 @@ export interface RssArticle {
   /** feed 自带的正文 HTML，阅读时优先使用 */
   content: string | null;
   image: string | null;
+  /** 所属分类名称，对应 Legado 的 RssArticle.sort */
+  sort?: string;
+  /** 源地址，对应 Legado 的 RssArticle.origin */
+  origin?: string;
+  /** 文章级变量，对应 Legado 的 RssArticle.variable（列表规则写入、正文规则读取） */
+  variables?: Record<string, unknown>;
+}
+
+/** 分类列表项：脚本或 JSON 解析出的「名称::地址」 */
+export interface RssSort {
+  name: string;
+  url: string;
 }
 
 export interface RssArticlesResult {
@@ -56,10 +83,72 @@ interface RssRequestTemplate {
   options: Record<string, unknown>;
 }
 
-function createRssRunner(source: RssSource): RuleScriptRunner {
-  let state: LegadoSessionState = createEmptySessionState();
+type RssRunner = RuleScriptRunner & {
+  /** 把本次抓取期间改动的源会话写回存储 */
+  flush: () => Promise<void>;
+  /** 当前源会话里的变量，供 URL 模板替换 */
+  getVariables: () => Record<string, unknown>;
+};
 
-  return async (code, values) => {
+/**
+ * 把脚本执行后的文章上下文同步回调用方持有的对象。
+ *
+ * 脚本内核按重放轮次克隆 rssArticle，最终只返回成功轮次的上下文；
+ * 这里把结果覆盖到调用方传入的对象上，保证同一篇文章的多个字段规则共享变量。
+ */
+function applyRssArticleResult(
+  target: LegadoScriptValues['rssArticle'],
+  result: LegadoRssArticleState | undefined,
+): void {
+  if (!target || !result) {
+    return;
+  }
+
+  Object.assign(target, result);
+}
+
+function createRssArticleState(
+  fields: Partial<Omit<LegadoRssArticleState, 'variables'>> & {
+    variables?: Record<string, unknown>;
+  },
+): LegadoRssArticleState {
+  return {
+    origin: fields.origin ?? '',
+    sort: fields.sort ?? '',
+    title: fields.title ?? '',
+    order: fields.order ?? '',
+    link: fields.link ?? '',
+    pubDate: fields.pubDate ?? '',
+    description: fields.description ?? '',
+    content: fields.content ?? '',
+    image: fields.image ?? '',
+    group: fields.group ?? '',
+    read: fields.read ?? false,
+    type: fields.type ?? '',
+    durPos: fields.durPos ?? '',
+    variables: { ...(fields.variables ?? {}) },
+  };
+}
+
+/**
+ * 创建 RSS 脚本执行器。
+ *
+ * 运行时状态从 rss.session.<源 id> 加载，source.getVariable / setVariable 读写的
+ * 源变量在一次抓取内跨脚本调用共享，抓取结束后用 flush 合并写回存储。
+ * 变量是键值表（getVariable 返回 JSON 字符串），与书源侧的 source 语义保持一致。
+ */
+async function createRssRunner(source: RssSource): Promise<RssRunner> {
+  let base: LegadoSessionState;
+
+  try {
+    base = await loadRssSession(source.id);
+  } catch {
+    base = createEmptySessionState();
+  }
+
+  let state = cloneSessionState(base);
+
+  const run: RuleScriptRunner = async (code, values) => {
     try {
       const result = await runLegadoScript({
         input: {
@@ -76,6 +165,7 @@ function createRssRunner(source: RssSource): RuleScriptRunner {
       });
 
       state = result.state;
+      applyRssArticleResult(values.rssArticle, result.rssArticle);
 
       return result.value;
     } catch {
@@ -83,6 +173,31 @@ function createRssRunner(source: RssSource): RuleScriptRunner {
       return '';
     }
   };
+
+  const flush = async (): Promise<void> => {
+    let unchanged = false;
+
+    try {
+      unchanged = JSON.stringify(base) === JSON.stringify(state);
+    } catch {
+      unchanged = false;
+    }
+
+    if (unchanged) {
+      return;
+    }
+
+    try {
+      await persistRssRuntimeSession(source.id, base, state);
+    } catch {
+      // 源会话写盘失败不影响本次列表与正文展示，下次抓取仍以库里的最新会话为准
+    }
+  };
+
+  return Object.assign(run, {
+    flush,
+    getVariables: () => ({ ...state.variables }),
+  });
 }
 
 function splitUrlOptions(raw: string): RssRequestTemplate {
@@ -107,37 +222,165 @@ function splitUrlOptions(raw: string): RssRequestTemplate {
   }
 }
 
-/** 模板替换：{{page}} 与 {{key}} 都替换全部出现位置 */
-function applyTemplate(template: string, values: { page: number; key: string }): string {
-  return template
+/**
+ * 模板替换：{{page}}、{{key}} 与变量名 {{变量}}。
+ *
+ * 变量表来自源会话（source.getVariable 读到的键值表）；未命中的占位符原样保留，
+ * 避免把普通 URL 里的花括号改坏。
+ */
+function applyTemplate(
+  template: string,
+  values: { page: number; key: string; variables: Record<string, unknown> },
+): string {
+  const replaced = template
     .split('{{page}}')
     .join(String(values.page))
     .split('{{key}}')
     .join(encodeURIComponent(values.key));
-}
 
-async function resolveListTarget(
-  source: RssSource,
-  page: number,
-  runner: RuleScriptRunner,
-): Promise<string> {
-  const raw = (source.sortUrl.trim() || source.sourceUrl).trim();
-  const script = parseScriptRule(raw);
-
-  if (!script) {
-    return raw;
+  if (!replaced.includes('{{')) {
+    return replaced;
   }
 
-  // Legado 的 sortUrl 常写成「脚本 + 后续规则」（例如 </js>$.url、@js:... 之后
-  // 再跟 JSON 路径）。这里交给 evaluateContentAsync 处理 script.rest，
-  // 直接取脚本返回值会把整个 JSON/对象文本当成 URL。
-  const value = await evaluateContentAsync(raw, raw, {
-    runner,
-    baseUrl: source.sourceUrl,
-    values: { page },
+  return replaced.replace(/\{\{([^{}]+)\}\}/g, (match, expression: string) => {
+    const name = expression.trim();
+
+    if (!name || !Object.prototype.hasOwnProperty.call(values.variables, name)) {
+      return match;
+    }
+
+    const value = values.variables[name];
+
+    return value === null || value === undefined ? '' : String(value);
+  });
+}
+
+/** Legado 的 JSON 分类表 {"分类名":"分类地址"} */
+function parseSortJson(raw: string): RssSort[] | null {
+  const trimmed = raw.trim();
+
+  if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) {
+    return null;
+  }
+
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return null;
+    }
+
+    const sorts = Object.entries(parsed as Record<string, unknown>).flatMap(
+      ([name, url]): RssSort[] =>
+        typeof url === 'string' && url.trim() ? [{ name: name.trim(), url: url.trim() }] : [],
+    );
+
+    return sorts.length > 0 ? sorts : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 解析订阅源的分类列表。
+ *
+ * 对齐 Legado 的 sortUrls：
+ * - sortUrl 为空：使用 sourceUrl 作为唯一分类；
+ * - sortUrl 是 JSON 对象：按「名称 -> 地址」映射；
+ * - sortUrl 是脚本（@js: / <js>）：执行脚本，结果按 && 或换行拆分，
+ *   每段是「名称::地址」；结果只有一段且不含 :: 时当作单个匿名地址（兼容旧版）；
+ * - 其他情况：sortUrl 本身作为匿名分类地址。
+ */
+async function resolveRssSortsWithRunner(
+  source: RssSource,
+  runner: RuleScriptRunner,
+): Promise<RssSort[]> {
+  const fallback: RssSort[] = [{ name: '', url: source.sourceUrl }];
+  const raw = source.sortUrl.trim();
+
+  if (!raw) {
+    return fallback;
+  }
+
+  const jsonSorts = parseSortJson(raw);
+
+  if (jsonSorts) {
+    return jsonSorts;
+  }
+
+  if (!parseScriptRule(raw)) {
+    return [{ name: '', url: raw }];
+  }
+
+  let value = '';
+
+  try {
+    // Legado 的 sortUrl 常写成「脚本 + 后续规则」（例如 </js>$.url），
+    // 交给 evaluateContentAsync 处理 script.rest，避免把整个对象文本当成地址。
+    value = (
+      await evaluateContentAsync(raw, raw, {
+        runner,
+        baseUrl: source.sourceUrl,
+        values: {},
+      })
+    ).trim();
+  } catch {
+    return fallback;
+  }
+
+  if (!value) {
+    return fallback;
+  }
+
+  const scriptJson = parseSortJson(value);
+
+  if (scriptJson) {
+    return scriptJson;
+  }
+
+  const segments = value
+    .split(/(?:&&|\n)+/)
+    .map((segment) => segment.trim())
+    .filter((segment) => segment.length > 0);
+
+  if (segments.length === 0) {
+    return fallback;
+  }
+
+  // 兼容返回单个地址的脚本：没有 :: 且只有一段时当成匿名分类地址
+  if (segments.length === 1 && !segments[0].includes('::')) {
+    return [{ name: '', url: segments[0] }];
+  }
+
+  const sorts: RssSort[] = [];
+
+  segments.forEach((segment) => {
+    const index = segment.indexOf('::');
+
+    if (index < 0) {
+      return;
+    }
+
+    const name = segment.slice(0, index).trim();
+    const url = segment.slice(index + 2).trim();
+
+    if (url) {
+      sorts.push({ name, url });
+    }
   });
 
-  return value.trim();
+  return sorts.length > 0 ? sorts : fallback;
+}
+
+/** 解析订阅源的分类列表；脚本类 sortUrl 会使用源会话执行脚本 */
+export async function resolveRssSorts(source: RssSource): Promise<RssSort[]> {
+  const runner = await createRssRunner(source);
+
+  try {
+    return await resolveRssSortsWithRunner(source, runner);
+  } finally {
+    await runner.flush();
+  }
 }
 
 /**
@@ -311,6 +554,8 @@ async function parseRuleArticles(
   content: string,
   baseUrl: string,
   runner: RuleScriptRunner,
+  sortName: string,
+  page: number,
 ): Promise<RssArticle[]> {
   let rule = source.ruleArticles.trim();
   const reverse = rule.startsWith('-');
@@ -319,16 +564,32 @@ async function parseRuleArticles(
     rule = rule.slice(1);
   }
 
-  const items = await selectItemsAsync(content, rule, { runner, baseUrl });
-  const context = { runner, baseUrl };
+  // 列表规则阶段也有 rssArticle 上下文：这里写入的变量会作为每条文章的初始变量
+  const listState = createRssArticleState({ origin: source.sourceUrl, sort: sortName });
+  const items = await selectItemsAsync(content, rule, {
+    runner,
+    baseUrl,
+    values: { rssArticle: listState, page },
+  });
+  const sharedVariables = { ...listState.variables };
   const articles: RssArticle[] = [];
+  const variableEntries: RssArticleVariableEntry[] = [];
 
   for (const item of items) {
+    // 同一篇文章的标题、链接、时间等字段规则共享一个 rssArticle 上下文与变量表
+    const articleState = createRssArticleState({
+      origin: source.sourceUrl,
+      sort: sortName,
+      variables: sharedVariables,
+    });
+    const context = { runner, baseUrl, values: { rssArticle: articleState, page } };
     const title = cleanText((await extractFieldAsync(item, source.ruleTitle, context)) ?? '');
 
     if (!title) {
       continue;
     }
+
+    articleState.title = title;
 
     const linkValue = await extractFieldAsync(item, source.ruleLink, context);
     const link = linkValue ? resolveRuleUrl(baseUrl, linkValue) : '';
@@ -337,9 +598,19 @@ async function parseRuleArticles(
       continue;
     }
 
+    articleState.link = link;
+
     const pubDate = ((await extractFieldAsync(item, source.rulePubDate, context)) ?? '').trim();
     const description = (await extractFieldAsync(item, source.ruleDescription, context)) ?? '';
     const imageValue = await extractFieldAsync(item, source.ruleImage, context);
+    const image = imageValue ? resolveRuleUrl(baseUrl, imageValue) : null;
+
+    articleState.pubDate = pubDate;
+    articleState.description = description;
+    articleState.image = image ?? '';
+
+    const variables = { ...articleState.variables };
+    const hasVariables = Object.keys(variables).length > 0;
 
     articles.push({
       title,
@@ -347,12 +618,27 @@ async function parseRuleArticles(
       pubDate: pubDate || null,
       summary: description ? cleanText(description).slice(0, 600) : null,
       content: null,
-      image: imageValue ? resolveRuleUrl(baseUrl, imageValue) : null,
+      image,
+      sort: sortName,
+      origin: source.sourceUrl,
+      variables: hasVariables ? variables : undefined,
     });
+
+    if (hasVariables) {
+      variableEntries.push({ origin: source.sourceUrl, link, variables });
+    }
   }
 
   if (reverse) {
     articles.reverse();
+  }
+
+  if (variableEntries.length > 0) {
+    try {
+      await saveRssArticleVariables(variableEntries);
+    } catch {
+      // 文章变量写盘失败不影响列表展示，正文规则会拿到空变量
+    }
   }
 
   return articles;
@@ -376,7 +662,11 @@ async function resolveNextPage(
   }
 
   try {
-    const extracted = await evaluateContentAsync(content, rule, { runner, baseUrl });
+    const extracted = await evaluateContentAsync(content, rule, {
+      runner,
+      baseUrl,
+      values: { page },
+    });
     const value = extracted.trim();
 
     // 规则没命中时 evaluateContentAsync 会返回原文，不能当成下一页地址
@@ -409,6 +699,10 @@ export interface FetchRssArticlesOptions {
   page?: number;
   /** 上一页解析出的下一页地址 */
   nextUrl?: string | null;
+  /** 选中的分类名称，记录到文章的 sort 字段 */
+  sortName?: string;
+  /** 选中的分类地址（由 resolveRssSorts 得到）；不传时使用第一个分类 */
+  sortUrl?: string;
 }
 
 export async function fetchRssArticles(
@@ -416,80 +710,111 @@ export async function fetchRssArticles(
   options: FetchRssArticlesOptions = {},
 ): Promise<RssArticlesResult> {
   const page = Math.max(1, Math.round(options.page ?? 1));
-  const runner = createRssRunner(source);
+  const runner = await createRssRunner(source);
 
-  let target = options.nextUrl?.trim() ?? '';
-  const usingNextUrl = target.length > 0;
+  try {
+    let target = options.nextUrl?.trim() ?? '';
+    const usingNextUrl = target.length > 0;
+    let sortName = options.sortName ?? '';
 
-  if (!target) {
-    target = await resolveListTarget(source, page, runner);
-  }
+    if (!target) {
+      const explicitSortUrl = options.sortUrl?.trim() ?? '';
 
-  const { urlTemplate, options: requestOptions } = splitUrlOptions(target);
-  let resolvedPath = applyTemplate(urlTemplate, { page, key: '' });
+      if (explicitSortUrl) {
+        target = explicitSortUrl;
+      } else {
+        const sorts = await resolveRssSortsWithRunner(source, runner);
+        const first = sorts[0] ?? { name: '', url: source.sourceUrl };
 
-  // ruleNextPage 写 PAGE 但地址里没有 {{page}} 时，按常见 page 参数继续翻页。
-  // 地址已自带 page=1 时必须替换而不是追加，否则会拼成 ?page=1&page=2，
-  // 服务端取哪个参数不确定，常见结果是永远返回第 1 页。
-  if (!usingNextUrl && page > 1 && !urlTemplate.includes('{{page}}')) {
-    if (/([?&])page=\d+/i.test(resolvedPath)) {
-      resolvedPath = resolvedPath.replace(/([?&])page=\d+/gi, `$1page=${page}`);
-    } else {
-      resolvedPath += `${resolvedPath.includes('?') ? '&' : '?'}page=${page}`;
+        target = first.url;
+        sortName = options.sortName ?? first.name;
+      }
     }
-  }
 
-  const requestUrl = resolveRuleUrl(source.sourceUrl, resolvedPath);
+    const { urlTemplate, options: requestOptions } = splitUrlOptions(target);
+    let resolvedPath = applyTemplate(urlTemplate, {
+      page,
+      key: '',
+      variables: runner.getVariables(),
+    });
 
-  if (!requestUrl) {
-    throw new AppError('RULE_UNSUPPORTED', '订阅源地址为空或无法解析请求地址');
-  }
+    // ruleNextPage 写 PAGE 但地址里没有 {{page}} 时，按常见 page 参数继续翻页。
+    // 地址已自带 page=1 时必须替换而不是追加，否则会拼成 ?page=1&page=2，
+    // 服务端取哪个参数不确定，常见结果是永远返回第 1 页。
+    if (!usingNextUrl && page > 1 && !urlTemplate.includes('{{page}}')) {
+      if (/([?&])page=\d+/i.test(resolvedPath)) {
+        resolvedPath = resolvedPath.replace(/([?&])page=\d+/gi, `$1page=${page}`);
+      } else {
+        resolvedPath += `${resolvedPath.includes('?') ? '&' : '?'}page=${page}`;
+      }
+    }
 
-  const method =
-    typeof requestOptions.method === 'string' && requestOptions.method.toUpperCase() === 'POST'
-      ? 'POST'
-      : 'GET';
-  const body = typeof requestOptions.body === 'string' ? requestOptions.body : null;
-  const headers = { ...source.header, ...parseRssHeader(requestOptions.headers) };
-  const response = await requestText(requestUrl, { method, body, headers });
-  const content = response.text;
-  const baseUrl = response.url || requestUrl;
+    const requestUrl = resolveRuleUrl(source.sourceUrl, resolvedPath);
 
-  if (!source.ruleArticles.trim()) {
-    // 标准 feed 没有分页，一次返回全部条目
-    const articles = dedupeByLink(parseFeedArticles(content, baseUrl));
+    if (!requestUrl) {
+      throw new AppError('RULE_UNSUPPORTED', '订阅源地址为空或无法解析请求地址');
+    }
 
-    // 列表已经拿到正文/摘要，打开文章时不必再请求一次
+    const method =
+      typeof requestOptions.method === 'string' && requestOptions.method.toUpperCase() === 'POST'
+        ? 'POST'
+        : 'GET';
+    const body = typeof requestOptions.body === 'string' ? requestOptions.body : null;
+    const headers = { ...source.header, ...parseRssHeader(requestOptions.headers) };
+    const response = await requestText(requestUrl, { method, body, headers });
+    const content = response.text;
+    const baseUrl = response.url || requestUrl;
+
+    if (!source.ruleArticles.trim()) {
+      // 标准 feed 没有分页，一次返回全部条目
+      const articles = dedupeByLink(parseFeedArticles(content, baseUrl)).map((article) => ({
+        ...article,
+        sort: sortName,
+        origin: source.sourceUrl,
+      }));
+
+      // 列表已经拿到正文/摘要，打开文章时不必再请求一次
+      rememberRssArticles(source.id, articles);
+
+      return {
+        articles,
+        nextPage: null,
+        nextUrl: null,
+      };
+    }
+
+    const articles = dedupeByLink(
+      await parseRuleArticles(source, content, baseUrl, runner, sortName, page),
+    );
+
     rememberRssArticles(source.id, articles);
 
-    return {
-      articles,
-      nextPage: null,
-      nextUrl: null,
-    };
+    // 空页通常意味着已经翻到底（或页码越界）：不再给出下一页，
+    // 避免「加载更多」对没有数据的页码反复请求。
+    if (articles.length === 0) {
+      return { articles, nextPage: null, nextUrl: null };
+    }
+
+    const next = await resolveNextPage(source, content, baseUrl, page, runner);
+
+    return { articles, ...next };
+  } finally {
+    await runner.flush();
   }
-
-  const articles = dedupeByLink(await parseRuleArticles(source, content, baseUrl, runner));
-
-  rememberRssArticles(source.id, articles);
-
-  // 空页通常意味着已经翻到底（或页码越界）：不再给出下一页，
-  // 避免「加载更多」对没有数据的页码反复请求。
-  if (articles.length === 0) {
-    return { articles, nextPage: null, nextUrl: null };
-  }
-
-  const next = await resolveNextPage(source, content, baseUrl, page, runner);
-
-  return { articles, ...next };
 }
 
 export interface RssBodyArticle {
   link: string;
   title?: string;
+  pubDate?: string | null;
   summary?: string | null;
   content?: string | null;
+  image?: string | null;
+  sort?: string | null;
 }
+
+/** 章节阅读与文章详情页能提供的文章元数据 */
+export type RssChapterMeta = Omit<RssBodyArticle, 'link' | 'content'>;
 
 /** 正文来源：feed 自带正文 / 规则抓取 / 摘要回退 / 空 */
 export type RssBodyKind = 'content' | 'rule' | 'summary' | 'empty';
@@ -504,6 +829,40 @@ export interface RssArticleBodyOptions {
   skipRuleContent?: boolean;
 }
 
+/** 正文规则执行后若文章变量有变化，写回文章级变量存储 */
+async function persistArticleVariables(
+  origin: string,
+  link: string,
+  previous: Record<string, unknown>,
+  current: Record<string, unknown>,
+): Promise<void> {
+  if (!origin || !link) {
+    return;
+  }
+
+  let changed = false;
+
+  try {
+    changed = JSON.stringify(previous) !== JSON.stringify(current);
+  } catch {
+    changed = true;
+  }
+
+  if (!changed) {
+    return;
+  }
+
+  try {
+    if (Object.keys(current).length > 0) {
+      await saveRssArticleVariables([{ origin, link, variables: { ...current } }]);
+    } else {
+      await saveRssArticleVariables([{ origin, link, variables: {} }], { removeEmpty: true });
+    }
+  } catch {
+    // 文章变量写盘失败不影响正文展示
+  }
+}
+
 /**
  * 读取文章正文，并标明来源。
  *
@@ -516,6 +875,10 @@ export async function resolveRssArticleBody(
   options: RssArticleBodyOptions = {},
 ): Promise<RssBodyResult> {
   const cached = article.link ? getRssArticleSnapshot(source.id, article.link) : null;
+  const title = article.title?.trim() ? article.title : (cached?.title ?? '');
+  const pubDate = article.pubDate ?? cached?.pubDate ?? '';
+  const image = article.image ?? cached?.image ?? '';
+  const sort = article.sort ?? cached?.sort ?? '';
   const feedContent = article.content?.trim() ? article.content : (cached?.content ?? null);
   const summary = article.summary?.trim() ? article.summary : (cached?.summary ?? null);
 
@@ -531,21 +894,47 @@ export async function resolveRssArticleBody(
 
   if (rule && article.link) {
     try {
-      const runner = createRssRunner(source);
-      const response = await requestText(article.link, { headers: source.header });
-      const extracted = await evaluateContentAsync(response.text, rule, {
-        runner,
-        baseUrl: response.url || article.link,
-      });
+      const runner = await createRssRunner(source);
 
-      // 纯选择器未命中时 evaluateContentAsync 会返回原文，
-      // 整页 HTML 不能当成正文（否则导航、页脚会被缓存成章节内容）。
-      if (extracted.trim() && extracted.trim() !== response.text.trim()) {
-        const text = cleanText(extracted);
+      try {
+        // 列表解析保存的文章变量与源会话变量都带进正文规则
+        const loadedVariables = await loadRssArticleVariables(source.sourceUrl, article.link);
+        const articleState = createRssArticleState({
+          origin: source.sourceUrl,
+          sort,
+          title,
+          link: article.link,
+          pubDate,
+          description: summary ?? '',
+          content: feedContent ?? '',
+          image,
+          variables: loadedVariables,
+        });
+        const response = await requestText(article.link, { headers: source.header });
+        const extracted = await evaluateContentAsync(response.text, rule, {
+          runner,
+          baseUrl: response.url || article.link,
+          values: { rssArticle: articleState },
+        });
 
-        if (text) {
-          return { text, kind: 'rule' };
+        await persistArticleVariables(
+          source.sourceUrl,
+          article.link,
+          loadedVariables,
+          articleState.variables,
+        );
+
+        // 纯选择器未命中时 evaluateContentAsync 会返回原文，
+        // 整页 HTML 不能当成正文（否则导航、页脚会被缓存成章节内容）。
+        if (extracted.trim() && extracted.trim() !== response.text.trim()) {
+          const text = cleanText(extracted);
+
+          if (text) {
+            return { text, kind: 'rule' };
+          }
         }
+      } finally {
+        await runner.flush();
       }
     } catch {
       // 正文抓取失败时回退摘要，列表与阅读入口仍可用
@@ -580,8 +969,9 @@ export async function loadRssArticleBody(
 export async function resolveRssChapterBody(
   source: RssSource,
   link: string,
+  meta: RssChapterMeta = {},
 ): Promise<RssBodyResult> {
-  const direct = await resolveRssArticleBody(source, { link });
+  const direct = await resolveRssArticleBody(source, { ...meta, link });
 
   if (direct.kind === 'content' || direct.kind === 'rule') {
     return direct;
@@ -639,8 +1029,12 @@ export async function resolveRssChapterBody(
 }
 
 /** 只需要正文文本时的兼容入口 */
-export async function loadRssChapterBody(source: RssSource, link: string): Promise<string> {
-  return (await resolveRssChapterBody(source, link)).text;
+export async function loadRssChapterBody(
+  source: RssSource,
+  link: string,
+  meta: RssChapterMeta = {},
+): Promise<string> {
+  return (await resolveRssChapterBody(source, link, meta)).text;
 }
 
 /** 列表摘要的通用截断，供页面展示使用 */

@@ -340,6 +340,7 @@ export default function ReaderScreen() {
   const setHttpTtsEngineId = useReaderSettingsStore((state) => state.setHttpTtsEngineId);
   const autoCacheEnabled = useReaderSettingsStore((state) => state.autoCacheEnabled);
   const autoCacheCount = useReaderSettingsStore((state) => state.autoCacheCount);
+  const autoCachePreviousCount = useReaderSettingsStore((state) => state.autoCachePreviousCount);
   const autoReadMode = useReaderSettingsStore((state) => state.autoReadMode);
   const autoReadSeconds = useReaderSettingsStore((state) => state.autoReadSeconds);
   const setAutoReadMode = useReaderSettingsStore((state) => state.setAutoReadMode);
@@ -1150,12 +1151,14 @@ export default function ReaderScreen() {
     };
   }, [persistReadingProgress]);
 
+  const bookName = session?.book.title ?? '';
+
   const formatted = useMemo(
     () =>
       currentChapter && contentText !== null
-        ? formatChapterContent(currentChapter.title, contentText, { chineseTypography })
+        ? formatChapterContent(currentChapter.title, contentText, { chineseTypography, bookName })
         : null,
-    [chineseTypography, currentChapter, contentText],
+    [bookName, chineseTypography, currentChapter, contentText],
   );
 
   /** 本书停用的替换规则；没有设置时为空 */
@@ -1383,7 +1386,10 @@ export default function ReaderScreen() {
         return null;
       }
 
-      const nextFormatted = formatChapterContent(chapter.title, text, { chineseTypography });
+      const nextFormatted = formatChapterContent(chapter.title, text, {
+        chineseTypography,
+        bookName: current.book.title,
+      });
       const nextDisplay = applyReplaceRulesToFormatted(
         nextFormatted,
         replaceRules,
@@ -3511,7 +3517,7 @@ export default function ReaderScreen() {
     autoCacheAttemptedRef.current.clear();
   }, [bookId]);
 
-  // 正文就绪后自动缓存后续章节；同一时间只跑一个任务，切章时取消上一批
+  // 正文就绪后自动预读后续与前向章节；同一时间只跑一个任务，切章时取消上一批
   useEffect(() => {
     if (!isOnlineBook || !autoCacheEnabled || cacheBusy) {
       return;
@@ -3529,8 +3535,12 @@ export default function ReaderScreen() {
       return;
     }
 
-    const targets = (session?.chapters ?? [])
-      .slice(chapterIndex + 1, chapterIndex + 1 + autoCacheCount)
+    const chapters = session?.chapters ?? [];
+    const nextChapters = chapters.slice(chapterIndex + 1, chapterIndex + 1 + autoCacheCount);
+    const previousChapters = chapters
+      .slice(Math.max(chapterIndex - autoCachePreviousCount, 0), chapterIndex)
+      .reverse();
+    const targets = [...nextChapters, ...previousChapters]
       .filter(
         (chapter) =>
           !chapter.isCached && chapter.url && !autoCacheAttemptedRef.current.has(chapter.id),
@@ -3561,7 +3571,7 @@ export default function ReaderScreen() {
         .catch(() => undefined)
         .finally(() => {
           autoCacheRunningRef.current = false;
-          // 任务结束后重新评估，避免切章后漏掉后续章节
+          // 任务结束后重新评估，避免切章后漏掉预读章节
           setAutoCacheTick((tick) => tick + 1);
         });
     }, 800);
@@ -3573,6 +3583,7 @@ export default function ReaderScreen() {
   }, [
     autoCacheCount,
     autoCacheEnabled,
+    autoCachePreviousCount,
     autoCacheTick,
     bookId,
     cacheBusy,

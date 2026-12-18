@@ -10,7 +10,7 @@ import { useAppTheme } from '@/theme';
  * 未选中的图标与文字保持系统默认颜色，玻璃随背后内容在深浅之间切换时才能自动适配；
  * 选中态使用主题强调色。
  *
- * 根路径 `/` 对应的 index 不声明 Trigger：原生 Tabs 会把命中它的导航替换到第一个 Tab（书架）。
+ * 四个 Tab 都在此声明 Trigger；根路径 `/` 由 `app/index.tsx` 按启动页面设置重定向到对应 Tab。
  */
 export default function TabsLayout() {
   const theme = useAppTheme();

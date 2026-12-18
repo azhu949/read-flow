@@ -48,12 +48,19 @@ import {
   type BookListItem,
   type ImportBookListResult,
 } from '@/services/bookList';
+import { clearCachedChapterCacheLimit, loadChapterCacheLimit } from '@/services/chapterCacheLimit';
 import { clearCachedNetworkSettings, loadNetworkSettings } from '@/services/networkSettings';
 import {
   cancelPendingPreferenceSaves,
   loadBookshelfPreferences,
   loadReaderSettings,
 } from '@/services/preferences';
+import { clearRssArticleVariablesCache } from '@/services/rssSession';
+import {
+  clearCachedStartupSettings,
+  loadStartupSettings,
+  resolveStartupShelfSortKey,
+} from '@/services/startupSettings';
 import {
   downloadWebDavBackup,
   isWebDavConfigured,
@@ -171,8 +178,11 @@ function formatImportResult(result: ImportBookListResult): string {
 
 async function refreshRuleStores(): Promise<void> {
   cancelPendingPreferenceSaves();
-  // 网络设置以内存副本参与请求，恢复后必须丢弃，否则新配置要等重启才生效
+  // 网络设置与正文缓存上限以内存副本参与请求与写入，恢复后必须丢弃，否则新配置要等重启才生效
   clearCachedNetworkSettings();
+  clearCachedChapterCacheLimit();
+  clearCachedStartupSettings();
+  clearRssArticleVariablesCache();
   useReplaceRulesStore.setState({ loaded: false });
   useTxtTocRulesStore.setState({ loaded: false });
   useDictRulesStore.setState({ loaded: false });
@@ -180,10 +190,12 @@ async function refreshRuleStores(): Promise<void> {
   useRssSourcesStore.setState({ loaded: false });
   useNetworkSettingsStore.setState({ loaded: false });
 
-  const [readerSettings, shelfPreferences, networkSettings] = await Promise.all([
+  const [readerSettings, shelfPreferences, networkSettings, startupSettings] = await Promise.all([
     loadReaderSettings(),
     loadBookshelfPreferences(),
     loadNetworkSettings(),
+    loadStartupSettings(),
+    loadChapterCacheLimit(),
   ]);
 
   await Promise.all([
@@ -200,9 +212,11 @@ async function refreshRuleStores(): Promise<void> {
 
   useNetworkSettingsStore.setState({ settings: networkSettings, loaded: true });
 
-  if (shelfPreferences) {
-    useBookshelfStore.setState(shelfPreferences);
-  }
+  useBookshelfStore.setState({
+    ...(shelfPreferences ?? {}),
+    sortKey: resolveStartupShelfSortKey(shelfPreferences, startupSettings),
+    sortCustomized: shelfPreferences?.sortCustomized ?? false,
+  });
 
   // 恢复会重建分组并生成新 ID，重置依赖旧 ID 的会话级筛选
   useBookshelfStore.setState({ activeGroupId: BOOKSHELF_GROUP_ALL, keyword: '' });

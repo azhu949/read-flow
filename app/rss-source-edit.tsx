@@ -1,6 +1,6 @@
 import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 import { ChevronLeft, Trash2 } from 'lucide-react-native';
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useMemo, useRef, useState } from 'react';
 import { Alert, StyleSheet, Switch, View } from 'react-native';
 
 import { AppButton } from '@/components/ui/AppButton';
@@ -8,6 +8,7 @@ import { AppText } from '@/components/ui/AppText';
 import { FormField } from '@/components/ui/FormField';
 import { IconButton } from '@/components/ui/IconButton';
 import { Screen } from '@/components/ui/Screen';
+import { loadRssSourceVariables, saveRssSourceVariables } from '@/services/rssSession';
 import {
   RSS_SOURCE_FIELD_DEFAULTS,
   isValidRssSourceUrl,
@@ -37,6 +38,7 @@ function toDraft(target: RssSource | null): RssSourceDraft {
     sourceIcon: target.sourceIcon,
     sourceGroup: target.sourceGroup,
     sourceComment: target.sourceComment,
+    variableComment: target.variableComment,
     sortUrl: target.sortUrl,
     singleUrl: target.singleUrl,
     ruleArticles: target.ruleArticles,
@@ -92,11 +94,38 @@ export default function RssSourceEditScreen() {
 
   const [patch, setPatch] = useState<Partial<RssSourceDraft>>({});
   const [headerPatch, setHeaderPatch] = useState<string | null>(null);
+  const [variablesText, setVariablesText] = useState('');
+  const [variablesDirty, setVariablesDirty] = useState(false);
+  const variablesLoadedRef = useRef<string | null>(null);
 
   useFocusEffect(
     useCallback(() => {
       void load();
-    }, [load]),
+
+      if (!editingId) {
+        return undefined;
+      }
+
+      let canceled = false;
+
+      void loadRssSourceVariables(editingId)
+        .catch(() => ({}))
+        .then((variables) => {
+          if (canceled || variablesLoadedRef.current === editingId) {
+            return;
+          }
+
+          variablesLoadedRef.current = editingId;
+          setVariablesDirty(false);
+          setVariablesText(
+            Object.keys(variables).length > 0 ? JSON.stringify(variables, null, 2) : '',
+          );
+        });
+
+      return () => {
+        canceled = true;
+      };
+    }, [editingId, load]),
   );
 
   const draft = useMemo(() => ({ ...toDraft(target), ...patch }), [patch, target]);
@@ -158,6 +187,34 @@ export default function RssSourceEditScreen() {
       return;
     }
 
+    let parsedVariables: Record<string, unknown> | null = null;
+
+    if (editingId && variablesDirty) {
+      const rawVariables = variablesText.trim();
+
+      if (rawVariables) {
+        try {
+          const parsed: unknown = JSON.parse(rawVariables);
+
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            throw new Error('INVALID_VARIABLES');
+          }
+
+          parsedVariables = parsed as Record<string, unknown>;
+        } catch (error) {
+          Alert.alert(
+            '源变量有误',
+            error instanceof Error && error.message === 'INVALID_VARIABLES'
+              ? '源变量必须是 JSON 对象。'
+              : '请检查 JSON 格式。',
+          );
+          return;
+        }
+      } else {
+        parsedVariables = {};
+      }
+    }
+
     const payload: RssSourceDraft = { ...draft, sourceUrl, header };
 
     // 改地址会把已转书籍的绑定一起迁走；先告知并确认，避免误改常见域名或协议前缀
@@ -184,6 +241,15 @@ export default function RssSourceEditScreen() {
         if (!(await updateSource(editingId, payload))) {
           Alert.alert('无法保存', '订阅源不存在，或订阅地址与其它订阅源重复，请检查后重试。');
           return;
+        }
+
+        if (parsedVariables) {
+          try {
+            await saveRssSourceVariables(editingId, parsedVariables);
+          } catch (error) {
+            Alert.alert('源变量保存失败', getErrorMessage(error));
+            return;
+          }
         }
 
         goBack();
@@ -305,6 +371,15 @@ export default function RssSourceEditScreen() {
           placeholder="可留空"
           multiline
         />
+
+        <FormField
+          label="变量说明"
+          value={draft.variableComment}
+          onChangeText={(variableComment) => updateDraft({ variableComment })}
+          placeholder="描述源变量的用途，可留空"
+          hint="对应 Legado 的 variableComment，仅作说明"
+          multiline
+        />
       </View>
 
       <View style={{ gap: theme.spacing.lg }}>
@@ -317,7 +392,7 @@ export default function RssSourceEditScreen() {
           value={draft.sortUrl}
           onChangeText={(sortUrl) => updateDraft({ sortUrl })}
           placeholder="留空使用订阅地址"
-          hint="列表页地址，可写 {{page}} 表示页码"
+          hint="列表页地址；多个分类写成 名称::地址，用 && 或换行分隔，也可由脚本返回或写 JSON 对象；支持 {{page}} 与源变量"
           autoCapitalize="none"
         />
 
@@ -442,6 +517,21 @@ export default function RssSourceEditScreen() {
           multiline
           autoCapitalize="none"
         />
+
+        {editingId ? (
+          <FormField
+            label="源变量"
+            value={variablesText}
+            onChangeText={(value) => {
+              setVariablesText(value);
+              setVariablesDirty(true);
+            }}
+            placeholder={'{\n  "token": ""\n}'}
+            hint="JSON 对象，可留空；脚本里用 source.getVariable() 读取、setVariable() 写回，地址模板可用 {{变量名}}"
+            multiline
+            autoCapitalize="none"
+          />
+        ) : null}
 
         <View style={styles.switchRow}>
           <View style={styles.switchLabel}>

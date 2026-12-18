@@ -28,7 +28,14 @@ import {
 } from '@/stores/themeStore';
 import { useAppTheme } from '@/theme';
 
-type SheetKey = 'readerMode' | 'readerTheme' | 'fontSize' | 'appearance' | 'cacheCount' | null;
+type SheetKey =
+  | 'readerMode'
+  | 'readerTheme'
+  | 'fontSize'
+  | 'appearance'
+  | 'cacheCount'
+  | 'previousCacheCount'
+  | null;
 
 const FONT_SIZE_OPTIONS: readonly ActionSheetOption[] = [14, 16, 18, 20, 22, 24].map((size) => ({
   value: `${size}`,
@@ -65,8 +72,12 @@ export default function SettingsScreen() {
   const setFontSize = useReaderSettingsStore((state) => state.setFontSize);
   const autoCacheEnabled = useReaderSettingsStore((state) => state.autoCacheEnabled);
   const autoCacheCount = useReaderSettingsStore((state) => state.autoCacheCount);
+  const autoCachePreviousCount = useReaderSettingsStore((state) => state.autoCachePreviousCount);
   const setAutoCacheEnabled = useReaderSettingsStore((state) => state.setAutoCacheEnabled);
   const setAutoCacheCount = useReaderSettingsStore((state) => state.setAutoCacheCount);
+  const setAutoCachePreviousCount = useReaderSettingsStore(
+    (state) => state.setAutoCachePreviousCount,
+  );
 
   const bootstrapStatus = useAppStore((state) => state.bootstrapStatus);
   const databaseInfo = useAppStore((state) => state.databaseInfo);
@@ -146,7 +157,7 @@ export default function SettingsScreen() {
       <SettingsSection title="缓存">
         <ListRow
           title="自动缓存"
-          subtitle="阅读时自动缓存后续章节"
+          subtitle="阅读时自动预读后续与前向章节"
           showDivider={autoCacheEnabled}
           accessory={
             <Switch
@@ -158,11 +169,19 @@ export default function SettingsScreen() {
           }
         />
         {autoCacheEnabled ? (
-          <ListRow
-            title="缓存章节数"
-            trailing={`${autoCacheCount} 章`}
-            onPress={() => setSheet('cacheCount')}
-          />
+          <>
+            <ListRow
+              title="后续预读章数"
+              trailing={`${autoCacheCount} 章`}
+              showDivider
+              onPress={() => setSheet('cacheCount')}
+            />
+            <ListRow
+              title="前向预读章数"
+              trailing={`${autoCachePreviousCount} 章`}
+              onPress={() => setSheet('previousCacheCount')}
+            />
+          </>
         ) : null}
       </SettingsSection>
 
@@ -176,7 +195,12 @@ export default function SettingsScreen() {
 
       <SettingsSection title="关于">
         <ListRow title="应用版本" trailing={`v${appVersion}`} showDivider />
-        <ListRow title="本地数据库" trailing={databaseSummary} />
+        <ListRow title="本地数据库" trailing={databaseSummary} showDivider />
+        <ListRow
+          title="运行日志"
+          subtitle="查看运行日志并导出诊断报告"
+          onPress={() => router.push('/diagnostics')}
+        />
       </SettingsSection>
 
       <ActionSheet
@@ -211,13 +235,25 @@ export default function SettingsScreen() {
 
       <ActionSheet
         visible={sheet === 'cacheCount'}
-        title="自动缓存的章节数"
+        title="后续预读章数"
         options={AUTO_CACHE_COUNT_OPTIONS.map((count) => ({
           value: `${count}`,
           label: `${count} 章`,
         }))}
         value={`${autoCacheCount}`}
         onSelect={(value) => setAutoCacheCount(Number(value))}
+        onClose={() => setSheet(null)}
+      />
+
+      <ActionSheet
+        visible={sheet === 'previousCacheCount'}
+        title="前向预读章数"
+        options={AUTO_CACHE_COUNT_OPTIONS.map((count) => ({
+          value: `${count}`,
+          label: `${count} 章`,
+        }))}
+        value={`${autoCachePreviousCount}`}
+        onSelect={(value) => setAutoCachePreviousCount(Number(value))}
         onClose={() => setSheet(null)}
       />
 

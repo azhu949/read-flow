@@ -1,4 +1,5 @@
 import { createRepositories, getDatabase } from '@/database';
+import { protectSpecialContent } from '@/engine/rule/specialContent';
 import type { ChapterBlock, FormattedChapterText } from '@/features/reader/utils/formatChapter';
 import { createId } from '@/utils/id';
 
@@ -283,13 +284,17 @@ export function applyReplaceRulesToFormatted(
       return block;
     }
 
-    const result = applyReplaceRules(block.text, activeRules);
+    // 图片、段评占位符与 [newpage] 不属于正文文字，执行规则前先保护起来
+    const protectedBlock = protectSpecialContent(block.text);
+    const result = applyReplaceRules(protectedBlock.text, activeRules);
+    const restoredText = protectedBlock.restore(result.text);
+
     mergeHits(hits, result.hits);
 
     // 正文被改写后，原标签区间与行内样式区间不再对应，直接丢弃避免错位
-    return result.text === block.text
+    return restoredText === block.text
       ? block
-      : { ...block, text: result.text, tagMarks: undefined, inlineStyles: undefined };
+      : { ...block, text: restoredText, tagMarks: undefined, inlineStyles: undefined };
   });
 
   const totalHits = hits.reduce((sum, hit) => sum + hit.count, 0);

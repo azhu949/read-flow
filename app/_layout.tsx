@@ -17,10 +17,13 @@ import { AppText } from '@/components/ui/AppText';
 import { useDatabaseBootstrap } from '@/hooks/useDatabaseBootstrap';
 import { lockPortraitOrientation } from '@/services/screenOrientation';
 import { AppThemeProvider, useAppTheme } from '@/theme';
+import { installGlobalErrorLogging } from '@/utils/logger';
 
 SplashScreen.preventAutoHideAsync().catch(() => {
   // 启动屏可能已经隐藏，忽略重复调用
 });
+
+installGlobalErrorLogging();
 
 export default function RootLayout() {
   return (
@@ -114,6 +117,7 @@ function RootNavigator() {
           contentStyle: { backgroundColor: theme.colors.background },
         }}
       >
+        <Stack.Screen name="index" />
         <Stack.Screen name="(tabs)" />
         <Stack.Screen name="book/[id]" />
         <Stack.Screen name="book/switch-source" />
@@ -158,6 +162,7 @@ function RootNavigator() {
         <Stack.Screen name="rss-article" />
         <Stack.Screen name="backup" />
         <Stack.Screen name="storage" />
+        <Stack.Screen name="diagnostics" />
         <Stack.Screen name="webdav" />
         <Stack.Screen name="network" />
         <Stack.Screen name="bookshelf-settings" />

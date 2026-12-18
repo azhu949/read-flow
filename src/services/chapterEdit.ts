@@ -4,6 +4,7 @@ import { createRepositories, getDatabase, type Repositories } from '@/database';
 import type { Book, Chapter } from '@/domain';
 import { decodeTextFile } from '@/features/local-books/txt/decoding';
 import { parseTxtChapters } from '@/features/local-books/txt/parser';
+import { scheduleChapterCacheLimitCleanup } from '@/services/chapterCacheLimit';
 import { fetchOnlineChapter } from '@/services/onlineBook';
 import { loadTxtTocRules } from '@/services/txtTocRules';
 import { AppError, getErrorMessage, toAppError } from '@/utils/errors';
@@ -96,6 +97,7 @@ export async function restoreChapterContent(input: RestoreChapterInput): Promise
           overwriteEdited: true,
         }),
       );
+      scheduleChapterCacheLimitCleanup({ protectChapterIds: [chapter.id] });
 
       return content;
     }

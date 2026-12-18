@@ -77,6 +77,7 @@ function normalizeDraft(draft: RssSourceDraft): RssSourceDraft {
     sourceIcon: draft.sourceIcon.trim().slice(0, 2000),
     sourceGroup: draft.sourceGroup.trim().slice(0, 80),
     sourceComment: draft.sourceComment.trim().slice(0, 400),
+    variableComment: draft.variableComment.trim().slice(0, 2000),
     sortUrl: draft.sortUrl.trim().slice(0, 2000),
     ruleArticles: draft.ruleArticles.trim().slice(0, 4000),
     ruleNextPage: draft.ruleNextPage.trim().slice(0, 4000),

@@ -3,6 +3,7 @@ import type { Book, Chapter } from '@/domain';
 import { requestSourceContent } from '@/engine/legado-js/transport';
 import { parseContent, type SourceChapter } from '@/engine/source/legadoBook';
 import { scriptValueToText } from '@/engine/rule/script';
+import { scheduleChapterCacheLimitCleanup } from '@/services/chapterCacheLimit';
 import { loadSourceCatalog, type SourceCatalogPreview } from '@/services/sourcePreview';
 import { createRuleRunner, loadSourceRuntime, runSourceScript } from '@/services/sourceScript';
 import { AppError, getErrorMessage, toAppError } from '@/utils/errors';
@@ -440,6 +441,8 @@ export interface CheckBookshelfUpdatesOptions {
   /** 每本书开始检查前回调，便于页面展示进度 */
   onProgress?: (done: number, total: number) => void;
   shouldCancel?: () => boolean;
+  /** 只检查已读至最新章的在线书（用于启动自动更新） */
+  onlyReadToLatest?: boolean;
   /** 单本发现新章后回调，用于后台自动下载新章正文 */
   onBookUpdated?: (info: BookshelfBookUpdateInfo) => void | Promise<void>;
 }
@@ -466,9 +469,23 @@ export async function checkBookshelfUpdates(
   try {
     const db = await getDatabase();
     const repositories = createRepositories(db);
-    const books = (await repositories.books.list({ limit: 500 })).filter(
+    let books = (await repositories.books.list({ limit: 500 })).filter(
       (book) => book.format === 'online' && Boolean(book.sourceId) && Boolean(book.originUrl),
     );
+
+    if (options.onlyReadToLatest) {
+      const caughtUp: Book[] = [];
+
+      for (const book of books) {
+        const progress = await repositories.progress.get(book.id);
+
+        if (progress && progress.chapterIndex >= Math.max(book.totalChapters, 1) - 1) {
+          caughtUp.push(book);
+        }
+      }
+
+      books = caughtUp;
+    }
 
     for (let index = 0; index < books.length; index += 1) {
       if (options.shouldCancel?.()) {
@@ -630,10 +647,26 @@ async function runCacheOnlineBookContent(
     const sourceId = book.sourceId;
     const chapters = await repositories.chapters.listByBook(bookId);
     const allowed = options.chapterIds ? new Set(options.chapterIds) : null;
-    const pending = chapters.filter(
-      (chapter): chapter is Chapter & { url: string } =>
-        Boolean(chapter.url) && !chapter.isCached && (allowed === null || allowed.has(chapter.id)),
-    );
+    const requestedOrder = options.chapterIds
+      ? new Map(options.chapterIds.map((id, order) => [id, order]))
+      : null;
+    const pending = chapters
+      .filter(
+        (chapter): chapter is Chapter & { url: string } =>
+          Boolean(chapter.url) &&
+          !chapter.isCached &&
+          (allowed === null || allowed.has(chapter.id)),
+      )
+      .sort((left, right) => {
+        if (!requestedOrder) {
+          return 0;
+        }
+
+        return (
+          (requestedOrder.get(left.id) ?? Number.MAX_SAFE_INTEGER) -
+          (requestedOrder.get(right.id) ?? Number.MAX_SAFE_INTEGER)
+        );
+      });
 
     if (pending.length === 0) {
       return { cached: 0, failed: 0, canceled: false, failedChapterIds: [] };
@@ -684,6 +717,10 @@ async function runCacheOnlineBookContent(
         failed += 1;
         failedChapterIds.push(chapter.id);
       }
+    }
+
+    if (cached > 0) {
+      scheduleChapterCacheLimitCleanup();
     }
 
     options.onProgress?.(cached + failed, pending.length);

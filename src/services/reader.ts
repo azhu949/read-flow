@@ -6,6 +6,7 @@ import {
   type Chapter,
   type ReadingProgress,
 } from '@/domain';
+import { scheduleChapterCacheLimitCleanup } from '@/services/chapterCacheLimit';
 import { fetchOnlineChapter } from '@/services/onlineBook';
 import { resolveRssChapterBody } from '@/services/rss';
 import { findRssSourceByUrl } from '@/services/rssSources';
@@ -105,7 +106,10 @@ export async function loadChapterContent(input: LoadChapterInput): Promise<strin
         return cached;
       }
 
-      const result = await resolveRssChapterBody(source, input.chapter.url);
+      const result = await resolveRssChapterBody(source, input.chapter.url, {
+        title: input.chapter.title,
+        pubDate: input.chapter.chapterUpdatedAt,
+      });
 
       if (!result.text) {
         return cached;
@@ -132,6 +136,8 @@ export async function loadChapterContent(input: LoadChapterInput): Promise<strin
     await withRepositories((repositories) =>
       repositories.chapters.saveContent(input.chapter.id, content),
     );
+
+    scheduleChapterCacheLimitCleanup({ protectChapterIds: [input.chapter.id] });
 
     return content;
   } catch (error) {

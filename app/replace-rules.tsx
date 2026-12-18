@@ -6,6 +6,7 @@ import {
   Filter,
   Link2,
   Plus,
+  Share,
   Trash,
   X,
 } from 'lucide-react-native';
@@ -37,6 +38,7 @@ import {
   type ReplaceRule,
   type ReplaceRuleDraft,
 } from '@/services/replaceRules';
+import { exportReplaceRules } from '@/services/ruleExport';
 import { useReplaceRulesStore } from '@/stores/replaceRulesStore';
 import { useAppTheme } from '@/theme';
 import { getErrorMessage } from '@/utils/errors';
@@ -77,6 +79,7 @@ export default function ReplaceRulesScreen() {
   const [importOpen, setImportOpen] = useState(false);
   const [importUrl, setImportUrl] = useState('');
   const [importBusy, setImportBusy] = useState(false);
+  const [exportBusy, setExportBusy] = useState(false);
 
   useFocusEffect(
     useCallback(() => {
@@ -227,6 +230,31 @@ export default function ReplaceRulesScreen() {
     }
   };
 
+  const handleExport = async () => {
+    if (exportBusy) {
+      return;
+    }
+
+    if (rules.length === 0) {
+      Alert.alert('没有可导出的规则');
+      return;
+    }
+
+    setExportBusy(true);
+
+    try {
+      const result = await exportReplaceRules(rules);
+
+      if (result === 'unavailable') {
+        Alert.alert('无法导出', '当前设备不支持系统分享');
+      }
+    } catch (error) {
+      Alert.alert('导出失败', getErrorMessage(error));
+    } finally {
+      setExportBusy(false);
+    }
+  };
+
   return (
     <Screen scroll>
       <View style={[styles.header, { paddingTop: theme.spacing.sm }]}>
@@ -236,6 +264,13 @@ export default function ReplaceRulesScreen() {
         <AppText variant="headline">替换净化</AppText>
         <View style={[styles.headerSide, styles.headerActions]}>
           <IconButton icon={Link2} label="从地址导入" onPress={() => setImportOpen(true)} />
+          <IconButton
+            icon={Share}
+            label="导出规则"
+            onPress={() => {
+              void handleExport();
+            }}
+          />
           <IconButton icon={Plus} label="新建规则" onPress={openCreate} />
         </View>
       </View>
@@ -551,7 +586,7 @@ const styles = StyleSheet.create({
     justifyContent: 'flex-end',
   },
   headerSide: {
-    width: 96,
+    width: 112,
     flexDirection: 'row',
     alignItems: 'center',
   },

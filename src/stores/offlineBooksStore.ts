@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 
+import { enforceChapterCacheLimit, suspendChapterCacheLimit } from '@/services/chapterCacheLimit';
 import {
   clearAllOfflineCaches,
   clearOfflineBookCache,
@@ -121,6 +122,7 @@ export const useOfflineBooksStore = create<OfflineBooksState>((set, get) => {
       });
 
       let result: OfflineTaskResult;
+      const releaseCacheLimitSuspend = suspendChapterCacheLimit();
 
       try {
         const cacheResult = await cacheOnlineBookContent(bookId, {
@@ -159,12 +161,15 @@ export const useOfflineBooksStore = create<OfflineBooksState>((set, get) => {
           error: getErrorMessage(error),
         };
       } finally {
+        releaseCacheLimitSuspend();
         invalidateStorageOverview();
       }
 
       cancelRequested.delete(bookId);
       finishTask(bookId, result);
     }
+
+    void enforceChapterCacheLimit();
   };
 
   const hasQueuedTask = () => Object.values(get().tasks).some((task) => task.status === 'queued');

@@ -20,10 +20,17 @@ import RawWebView from 'react-native-webview';
 import { AppButton } from '@/components/ui/AppButton';
 import { AppText } from '@/components/ui/AppText';
 import { Card } from '@/components/ui/Card';
+import { Chip } from '@/components/ui/Chip';
 import { IconButton } from '@/components/ui/IconButton';
 import { ListRow } from '@/components/ui/ListRow';
 import { MessageDialog } from '@/components/ui/MessageDialog';
 import { Screen } from '@/components/ui/Screen';
+import {
+  CHAPTER_CACHE_LIMIT_OPTIONS,
+  enforceChapterCacheLimit,
+  loadChapterCacheLimit,
+  saveChapterCacheLimit,
+} from '@/services/chapterCacheLimit';
 import {
   clearChapterCache,
   clearOldBackups,
@@ -83,6 +90,8 @@ export default function StorageScreen() {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [busy, setBusy] = useState<BusyKey>(null);
   const [tablesOpen, setTablesOpen] = useState(false);
+  const [cacheLimitBytes, setCacheLimitBytes] = useState(0);
+  const [limitSaving, setLimitSaving] = useState(false);
 
   const webRef = useRef<StorageWebViewHandle | null>(null);
   /** Android 上 WebView 尚未就绪时的排队标记，由 onLoadEnd 补执行 */
@@ -100,6 +109,9 @@ export default function StorageScreen() {
   useFocusEffect(
     useCallback(() => {
       void refresh();
+      loadChapterCacheLimit()
+        .then((bytes) => setCacheLimitBytes(bytes))
+        .catch(() => undefined);
     }, [refresh]),
   );
 
@@ -141,6 +153,35 @@ export default function StorageScreen() {
 
     pendingWebClearRef.current = true;
     return { freed, requested: false, queued: true };
+  };
+
+  const handleSelectCacheLimit = (bytes: number) => {
+    if (limitSaving || bytes === cacheLimitBytes) {
+      return;
+    }
+
+    void (async () => {
+      setLimitSaving(true);
+
+      try {
+        const saved = await saveChapterCacheLimit(bytes);
+        setCacheLimitBytes(saved);
+
+        const result = saved > 0 ? await enforceChapterCacheLimit() : null;
+        await refresh();
+
+        if (result && result.removedChapters > 0) {
+          Alert.alert(
+            '已保存',
+            `已按新上限自动清理 ${result.removedChapters} 章在线书正文缓存，释放 ${formatFileSize(result.freedBytes)}。`,
+          );
+        }
+      } catch (error) {
+        Alert.alert('保存失败', getErrorMessage(error));
+      } finally {
+        setLimitSaving(false);
+      }
+    })();
   };
 
   const handleClearChapterCache = () => {
@@ -531,6 +572,36 @@ export default function StorageScreen() {
           color="secondaryLabel"
           style={{ marginBottom: theme.spacing.sm, marginLeft: theme.spacing.xs }}
         >
+          自动清理
+        </AppText>
+
+        <Card style={{ gap: theme.spacing.sm }}>
+          <AppText variant="subheadline">正文缓存上限</AppText>
+
+          <View style={[styles.limitOptions, { gap: theme.spacing.sm }]}>
+            {CHAPTER_CACHE_LIMIT_OPTIONS.map((option) => (
+              <Chip
+                key={option.label}
+                label={option.label}
+                selected={option.bytes === cacheLimitBytes}
+                onPress={limitSaving ? undefined : () => handleSelectCacheLimit(option.bytes)}
+              />
+            ))}
+          </View>
+
+          <AppText variant="footnote" color="secondaryLabel">
+            仅统计可重新下载的在线书正文。超过上限后，在写入章节正文或调整上限时按最久未缓存顺序自动删除；手动编辑过的章节、当前阅读章节、导入书与
+            RSS 正文不会被删除，整书离线任务进行期间暂缓清理。选「不限」关闭自动清理。
+          </AppText>
+        </Card>
+      </View>
+
+      <View style={{ marginTop: theme.layout.sectionGap }}>
+        <AppText
+          variant="footnote"
+          color="secondaryLabel"
+          style={{ marginBottom: theme.spacing.sm, marginLeft: theme.spacing.xs }}
+        >
           清理
         </AppText>
 
@@ -658,6 +729,10 @@ const styles = StyleSheet.create({
   headerSide: {
     width: 44,
     alignItems: 'flex-start',
+  },
+  limitOptions: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
   },
   hiddenWeb: {
     position: 'absolute',

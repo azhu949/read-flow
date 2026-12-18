@@ -18,6 +18,7 @@ const MAX_NAME_LENGTH = 80;
 const MAX_URL_LENGTH = 2000;
 const MAX_RULE_LENGTH = 4000;
 const MAX_COMMENT_LENGTH = 400;
+const MAX_VARIABLE_COMMENT_LENGTH = 2000;
 const MAX_IMPORT_CHARS = 4_000_000;
 /** 解码前的字节上限：content-length 超限时直接拒绝，避免先缓冲整个响应 */
 const MAX_IMPORT_BYTES = 4_000_000;
@@ -30,6 +31,8 @@ export interface RssSource {
   sourceIcon: string;
   sourceGroup: string;
   sourceComment: string;
+  /** 源变量说明，对应 Legado 的 variableComment */
+  variableComment: string;
   enabled: boolean;
   /** 分类/列表页地址，留空使用 sourceUrl */
   sortUrl: string;
@@ -59,6 +62,7 @@ export interface RssSourceDraft {
   sourceIcon: string;
   sourceGroup: string;
   sourceComment: string;
+  variableComment: string;
   sortUrl: string;
   singleUrl: boolean;
   ruleArticles: string;
@@ -82,6 +86,7 @@ export const RSS_SOURCE_FIELD_DEFAULTS: Omit<RssSourceDraft, 'sourceUrl'> = {
   sourceIcon: '',
   sourceGroup: '',
   sourceComment: '',
+  variableComment: '',
   sortUrl: '',
   singleUrl: false,
   ruleArticles: '',
@@ -189,6 +194,7 @@ export function normalizeRssSourceDraft(
     sourceIcon: readText(record.sourceIcon ?? record.icon, MAX_URL_LENGTH),
     sourceGroup: readText(record.sourceGroup ?? record.group, MAX_NAME_LENGTH),
     sourceComment: readText(record.sourceComment ?? record.comment, MAX_COMMENT_LENGTH),
+    variableComment: readText(record.variableComment, MAX_VARIABLE_COMMENT_LENGTH),
     sortUrl: readText(record.sortUrl, MAX_URL_LENGTH),
     singleUrl: readBoolean(record.singleUrl, false),
     ruleArticles: readText(record.ruleArticles, MAX_RULE_LENGTH),
@@ -244,6 +250,7 @@ export function normalizeRssSources(value: unknown): RssSource[] {
           sourceIcon: draft.sourceIcon,
           sourceGroup: draft.sourceGroup,
           sourceComment: draft.sourceComment,
+          variableComment: draft.variableComment,
           enabled: draft.enabled ?? true,
           sortUrl: draft.sortUrl,
           singleUrl: draft.singleUrl,
@@ -331,6 +338,7 @@ export async function saveRssSources(sources: readonly RssSource[]): Promise<voi
         sourceIcon: source.sourceIcon,
         sourceGroup: source.sourceGroup,
         sourceComment: source.sourceComment,
+        variableComment: source.variableComment,
         enabled: source.enabled,
         sortUrl: source.sortUrl,
         singleUrl: source.singleUrl,

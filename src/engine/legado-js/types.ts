@@ -43,6 +43,25 @@ export interface LegadoSessionState {
   deviceId: string;
 }
 
+/** RSS 文章上下文，对应 Legado 的 RssArticle（字段 + 文章级变量） */
+export interface LegadoRssArticleState {
+  origin: string;
+  sort: string;
+  title: string;
+  order: string;
+  link: string;
+  pubDate: string;
+  description: string;
+  content: string;
+  image: string;
+  group: string;
+  read: boolean;
+  type: string;
+  durPos: string;
+  /** 文章级变量，对应 Legado 的 RuleDataInterface 变量表（列表规则写入、正文规则读取） */
+  variables: Record<string, unknown>;
+}
+
 export interface LegadoScriptValues {
   /** 上一步结果，对应脚本里的 result */
   result?: unknown;
@@ -58,6 +77,8 @@ export interface LegadoScriptValues {
   chapter?: Record<string, unknown>;
   /** 登录界面取值，对应脚本里的 infoMap */
   infoMap?: Record<string, string>;
+  /** RSS 文章上下文，对应脚本里的 rssArticle；书源脚本不传 */
+  rssArticle?: LegadoRssArticleState;
 }
 
 export interface LegadoScriptInput {
@@ -116,6 +137,8 @@ export interface LegadoScriptResult {
   value: unknown;
   /** 执行结束后的状态，调用方据此持久化变量、登录信息与 Cookie */
   state: LegadoSessionState;
+  /** 传入 rssArticle 时，脚本结束后（最终重放轮次）的文章上下文 */
+  rssArticle?: LegadoRssArticleState;
   /** 实际执行的轮数，用于调试 */
   rounds: number;
 }

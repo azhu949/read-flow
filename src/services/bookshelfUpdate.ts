@@ -17,6 +17,8 @@ import { useBookshelfUpdateStore } from '@/stores/bookshelfUpdateStore';
 export interface BookshelfUpdateSettings {
   /** 每次冷启动在后台检查在线书目录 */
   autoUpdateOnLaunch: boolean;
+  /** 自动更新只检查已读至最新章的在线书 */
+  onlyUpdateRead: boolean;
   /** 发现新章后自动缓存正文 */
   autoDownloadNewChapters: boolean;
   /** 每本书每次最多自动缓存的新章数（1-20） */
@@ -29,6 +31,7 @@ export const BOOKSHELF_UPDATE_COUNT_DEFAULT = 5;
 
 export const DEFAULT_BOOKSHELF_UPDATE_SETTINGS: BookshelfUpdateSettings = {
   autoUpdateOnLaunch: true,
+  onlyUpdateRead: false,
   autoDownloadNewChapters: true,
   autoDownloadCount: BOOKSHELF_UPDATE_COUNT_DEFAULT,
 };
@@ -36,6 +39,7 @@ export const DEFAULT_BOOKSHELF_UPDATE_SETTINGS: BookshelfUpdateSettings = {
 /** 设置读取或解析失败时的安全兜底：关闭自动更新与自动下载，避免误发起后台请求 */
 const SAFE_BOOKSHELF_UPDATE_SETTINGS: BookshelfUpdateSettings = {
   autoUpdateOnLaunch: false,
+  onlyUpdateRead: false,
   autoDownloadNewChapters: false,
   autoDownloadCount: BOOKSHELF_UPDATE_COUNT_DEFAULT,
 };
@@ -59,6 +63,10 @@ function normalizeSettings(value: Partial<BookshelfUpdateSettings>): BookshelfUp
       typeof value.autoUpdateOnLaunch === 'boolean'
         ? value.autoUpdateOnLaunch
         : DEFAULT_BOOKSHELF_UPDATE_SETTINGS.autoUpdateOnLaunch,
+    onlyUpdateRead:
+      typeof value.onlyUpdateRead === 'boolean'
+        ? value.onlyUpdateRead
+        : DEFAULT_BOOKSHELF_UPDATE_SETTINGS.onlyUpdateRead,
     autoDownloadNewChapters:
       typeof value.autoDownloadNewChapters === 'boolean'
         ? value.autoDownloadNewChapters
@@ -138,6 +146,7 @@ async function runStartupBookshelfUpdateInternal(
     // 先完成目录检查并立即刷新书架，正文下载放到第二阶段
     const summary = await checkBookshelfUpdates({
       shouldCancel: options.shouldCancel,
+      onlyReadToLatest: settings.onlyUpdateRead,
       onBookUpdated: ({ bookId, addedChapterIds }) => {
         if (!settings.autoDownloadNewChapters || addedChapterIds.length === 0) {
           return;

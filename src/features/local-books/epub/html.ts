@@ -14,6 +14,12 @@ const NAMED_ENTITIES: Record<string, string> = {
   quot: '"',
   apos: "'",
   nbsp: ' ',
+  ensp: ' ',
+  emsp: ' ',
+  thinsp: ' ',
+  zwnj: '',
+  zwj: '',
+  shy: '',
   ldquo: '“',
   rdquo: '”',
   lsquo: '‘',
@@ -25,6 +31,24 @@ const NAMED_ENTITIES: Record<string, string> = {
   copy: '©',
   reg: '®',
   trade: '™',
+  bull: '•',
+  laquo: '«',
+  raquo: '»',
+  times: '×',
+  divide: '÷',
+  deg: '°',
+  plusmn: '±',
+  sect: '§',
+  para: '¶',
+  yen: '¥',
+  euro: '€',
+  pound: '£',
+  cent: '¢',
+  larr: '←',
+  rarr: '→',
+  uarr: '↑',
+  darr: '↓',
+  harr: '↔',
 };
 
 function decodeNumericEntity(entity: string): string | null {
@@ -55,26 +79,35 @@ export function decodeHtmlEntities(input: string): string {
 /** 单行片段转文本：去标签、解实体、压缩空白 */
 export function decodeInlineHtml(fragment: string): string {
   return decodeHtmlEntities(fragment.replace(/<[^>]+>/g, ' '))
+    .replace(/[\u200b-\u200d\u2060\ufeff]/g, '')
     .replace(/\s+/g, ' ')
     .trim();
 }
 
 const BLOCK_END_TAG = /<\/(?:p|div|section|article|li|h[1-6]|blockquote|pre|tr|td|title)\s*>/gi;
+const NOISE_TAG = /<(script|style|head|noscript|template)\b[\s\S]*?<\/\1\s*>/gi;
 
 export function htmlToText(html: string): string {
   const withoutNoise = html
     .replace(/<!--[\s\S]*?-->/g, ' ')
-    .replace(/<(script|style|head)\b[\s\S]*?<\/\1\s*>/gi, ' ')
+    .replace(NOISE_TAG, ' ')
     .replace(/<br\s*\/?>/gi, '\n')
     .replace(BLOCK_END_TAG, '\n')
     .replace(/<[^>]+>/g, ' ');
 
-  return decodeHtmlEntities(withoutNoise)
+  const normalized = decodeHtmlEntities(withoutNoise)
     .replace(/\r\n?/g, '\n')
-    .replace(/[ \t\u00a0]+/g, ' ')
-    .replace(/ *\n */g, '\n')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
+    // 零宽字符不可见，残留会把相邻文字粘连在一起
+    .replace(/[\u200b-\u200d\u2060\ufeff]/g, '')
+    // NBSP 与全角空格统一成普通空白，再由逐行 trim 去掉
+    .replace(/[ \t\u00a0\u3000]+/g, ' ')
+    .replace(/ *\n */g, '\n');
+
+  return normalized
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)
+    .join('\n');
 }
 
 /**

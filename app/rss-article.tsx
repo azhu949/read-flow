@@ -153,7 +153,12 @@ export default function RssArticleScreen() {
 
         setSourceName(snapshot?.sourceName || source.sourceName || '');
 
-        const result = await resolveRssChapterBody(source, link);
+        const result = await resolveRssChapterBody(source, link, {
+          title: snapshot?.title || title || undefined,
+          pubDate: snapshot?.pubDate || pubDate || null,
+          summary: snapshot?.summary ?? null,
+          image: snapshot?.image ?? null,
+        });
 
         if (canceled) {
           return;
@@ -185,7 +190,7 @@ export default function RssArticleScreen() {
     return () => {
       canceled = true;
     };
-  }, [link, reloadKey, sourceId]);
+  }, [link, pubDate, reloadKey, sourceId, title]);
 
   const html = useMemo(
     () =>

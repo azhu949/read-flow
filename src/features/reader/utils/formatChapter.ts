@@ -77,9 +77,52 @@ export interface FormattedChapterText {
 export interface FormatChapterOptions {
   /** 中文排版优化：标点规范化、[newpage] 分页与 <usehtml> HTML 片段 */
   chineseTypography?: boolean;
+  /** 书名，用于识别正文首行里重复出现的「书名 + 章节名」 */
+  bookName?: string;
 }
 
 export const PARAGRAPH_INDENT = '　　';
+
+/** 去重比较用：忽略空白与标点并转小写 */
+function normalizeTitleForCompare(value: string): string {
+  return value.replace(/[\s\p{P}]/gu, '').toLowerCase();
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * 首行带着标题前缀（例如「第一章 标题 正文……」）时返回需要删掉的前缀长度。
+ * 书源常在标题与正文之间拼空格、标点或书名，这里与参考实现保持一致地放宽匹配。
+ */
+function matchDuplicateTitlePrefix(content: string, title: string, bookName: string): number {
+  const trimmedTitle = title.trim();
+
+  if (!trimmedTitle) {
+    return 0;
+  }
+
+  const titlePattern = trimmedTitle
+    .split(/\s+/)
+    .filter((part) => part.length > 0)
+    .map(escapeRegExp)
+    .join('\\s*');
+  const bookPattern = bookName.trim() ? `|${escapeRegExp(bookName.trim())}` : '';
+
+  try {
+    // 标题后必须是行尾、空白或标点，避免「标题是正文词前缀」时误删正文开头
+    const regex = new RegExp(
+      `^(?:\\s|\\p{P}${bookPattern})*${titlePattern}(?=$|[\\s\\p{P}])\\s*`,
+      'u',
+    );
+    const match = regex.exec(content);
+
+    return match && match[0].length > 0 ? match[0].length : 0;
+  } catch {
+    return 0;
+  }
+}
 
 /** 拆出段首缩进：朗读与高亮只处理正文，缩进空白不参与 */
 export function splitParagraphIndent(text: string): { indent: string; body: string } {
@@ -464,10 +507,33 @@ export function formatChapterContent(
   const parsed = splitTagMarks(normalized);
   const lines = parsed.text.split('\n');
   const firstLine = lines[0]?.trim() ?? '';
-  const dropFirstLine = firstLine === normalize(title.trim());
-  const content = dropFirstLine ? lines.slice(1).join('\n') : parsed.text;
-  // 去掉与标题重复的首行后，标签区间整体前移
-  const shift = dropFirstLine ? (lines[0]?.length ?? 0) + 1 : 0;
+  const displayTitle = normalize(title.trim());
+  const compareTitles = [
+    displayTitle,
+    options.bookName && displayTitle ? normalize(options.bookName.trim()) + displayTitle : '',
+  ]
+    .map((value) => normalizeTitleForCompare(value))
+    .filter((value) => value.length > 0);
+  const dropFirstLine =
+    firstLine.length > 0 && compareTitles.includes(normalizeTitleForCompare(firstLine));
+
+  let content: string;
+  let shift: number;
+
+  if (dropFirstLine) {
+    content = lines.slice(1).join('\n');
+    // 去掉与标题重复的首行后，标签区间整体前移
+    shift = (lines[0]?.length ?? 0) + 1;
+  } else {
+    const prefixLength = matchDuplicateTitlePrefix(
+      parsed.text,
+      displayTitle,
+      options.bookName ?? '',
+    );
+    content = prefixLength > 0 ? parsed.text.slice(prefixLength) : parsed.text;
+    shift = prefixLength;
+  }
+
   const contentMarks = parsed.marks
     .map((mark) => ({ start: mark.start - shift, end: mark.end - shift, tag: mark.tag }))
     .filter((mark) => mark.end > 0 && mark.start < content.length);

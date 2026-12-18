@@ -30,6 +30,7 @@ import type {
   LegadoHttpRequest,
   LegadoHttpResponse,
   LegadoHttpSender,
+  LegadoRssArticleState,
   LegadoScriptEngine,
   LegadoScriptInput,
   LegadoScriptOptions,
@@ -53,6 +54,7 @@ const HOST_GLOBAL_KEYS = [
   'key',
   'page',
   'infoMap',
+  'rssArticle',
 ] as const;
 
 class PendingHttpError extends Error {
@@ -708,6 +710,146 @@ interface ExecutionContext {
   pendingBrowsers: PendingBrowserError[];
 }
 
+/** RSS 文章字段，与 Legado 的 RssArticle / BaseRssArticle 对应 */
+const RSS_ARTICLE_FIELDS = [
+  'origin',
+  'sort',
+  'title',
+  'order',
+  'link',
+  'pubDate',
+  'description',
+  'content',
+  'image',
+  'group',
+  'read',
+  'type',
+  'durPos',
+] as const;
+
+function cloneRssArticleState(article: LegadoRssArticleState): LegadoRssArticleState {
+  return {
+    ...article,
+    variables: cloneSessionEntry(article.variables) as Record<string, unknown>,
+  };
+}
+
+/**
+ * 脚本里的 rssArticle 宿主对象。
+ *
+ * 对齐 Legado 的 BaseRssArticle 与 iOS 桥接脚本：字段可直接读写，同时提供
+ * getXxx / setXxx；变量读写走 getVariable / putVariable / variableMap；
+ * variable 属性是变量表的 JSON 字符串。
+ *
+ * 注意：Hermes 不保证 Proxy 可用，variableMap 只提供方法，不支持下标直接读写。
+ */
+function createRssArticleHost(article: LegadoRssArticleState): Record<string, unknown> {
+  const parseVariables = (value: unknown): Record<string, unknown> => {
+    try {
+      const source = typeof value === 'string' ? value : JSON.stringify(value ?? {});
+      const parsed: unknown = JSON.parse(source || '{}');
+      return isRecord(parsed) ? { ...parsed } : {};
+    } catch {
+      return {};
+    }
+  };
+
+  const getVariable = (key?: unknown): unknown => {
+    if (key === undefined || key === null || key === '') {
+      return JSON.stringify(article.variables);
+    }
+
+    const value = article.variables[String(key)];
+
+    return value === undefined ? '' : value;
+  };
+
+  const setVariable = (value: unknown): void => {
+    article.variables = parseVariables(value);
+  };
+
+  const putVariable = (key: unknown, value: unknown): unknown => {
+    article.variables[String(key)] = value;
+
+    return value;
+  };
+
+  const variableMap = {
+    get: (key: unknown) => {
+      const value = article.variables[String(key)];
+
+      return value === undefined ? null : value;
+    },
+    put: (key: unknown, value: unknown) => putVariable(key, value),
+    remove: (key: unknown) => {
+      const name = String(key);
+      const previous = article.variables[name];
+
+      delete article.variables[name];
+
+      return previous === undefined ? null : previous;
+    },
+    containsKey: (key: unknown) =>
+      Object.prototype.hasOwnProperty.call(article.variables, String(key)),
+    size: () => Object.keys(article.variables).length,
+    isEmpty: () => Object.keys(article.variables).length === 0,
+    clear: () => {
+      article.variables = {};
+    },
+    putAll: (value: unknown) => {
+      article.variables = { ...article.variables, ...parseVariables(value) };
+    },
+    keySet: () => Object.keys(article.variables),
+    values: () => Object.values(article.variables),
+  };
+
+  const host: Record<string, unknown> = {
+    getVariable,
+    setVariable,
+    // 单机不落文件，大数据变量与普通变量一样保存在内存变量表里
+    getBigVariable: (key: unknown) => getVariable(key),
+    putVariable,
+    putBigVariable: putVariable,
+    variableMap,
+    getVariableMap: () => ({ ...article.variables }),
+  };
+
+  const writeField = (field: (typeof RSS_ARTICLE_FIELDS)[number], value: unknown): void => {
+    if (field === 'read') {
+      article.read = value === true || value === 'true';
+      return;
+    }
+
+    article[field] = value === null || value === undefined ? '' : String(value);
+  };
+
+  RSS_ARTICLE_FIELDS.forEach((field) => {
+    const capitalized = field.charAt(0).toUpperCase() + field.slice(1);
+
+    Object.defineProperty(host, field, {
+      enumerable: true,
+      get: () => article[field],
+      set: (value: unknown) => {
+        writeField(field, value);
+      },
+    });
+    host[`get${capitalized}`] = () => article[field];
+    host[`set${capitalized}`] = (value: unknown) => {
+      writeField(field, value);
+    };
+  });
+
+  Object.defineProperty(host, 'variable', {
+    enumerable: true,
+    get: () => JSON.stringify(article.variables),
+    set: (value: unknown) => {
+      article.variables = parseVariables(value);
+    },
+  });
+
+  return host;
+}
+
 function createHostObjects(context: ExecutionContext): Record<string, unknown> {
   const { input, state, cache, counters, options, pending } = context;
   const { browserCache, browserCounters, pendingBrowsers } = context;
@@ -949,7 +1091,9 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
     ...(values.chapter ?? {}),
   };
 
-  return { java, cookie, source, cache: cacheApi, book, chapter };
+  const rssArticle = values.rssArticle ? createRssArticleHost(values.rssArticle) : undefined;
+
+  return { java, cookie, source, cache: cacheApi, book, chapter, rssArticle };
 }
 
 /**
@@ -1202,9 +1346,18 @@ async function runWithReplay(options: LegadoScriptOptions): Promise<LegadoScript
   const initial = cloneSessionState(options.state);
   const cache = new Map<string, LegadoHttpResponse>();
   const browserCache = new Map<string, string>();
+  // 文章上下文按轮次从初始值克隆，重放时不会带着失败轮次的修改继续执行
+  const initialArticle = options.input.values.rssArticle
+    ? cloneRssArticleState(options.input.values.rssArticle)
+    : undefined;
 
   for (let round = 1; round <= maxRounds; round += 1) {
     const state = cloneSessionState(initial);
+    const roundArticle = initialArticle ? cloneRssArticleState(initialArticle) : undefined;
+    const roundInput =
+      roundArticle === undefined
+        ? options.input
+        : { ...options.input, values: { ...options.input.values, rssArticle: roundArticle } };
     const counters = new Map<string, number>();
     const pending: PendingHttpError[] = [];
     const browserCounters = new Map<string, number>();
@@ -1221,7 +1374,7 @@ async function runWithReplay(options: LegadoScriptOptions): Promise<LegadoScript
       const value = await runExclusive(() =>
         executeOnce(
           {
-            input: options.input,
+            input: roundInput,
             state,
             cache,
             counters,
@@ -1261,7 +1414,12 @@ async function runWithReplay(options: LegadoScriptOptions): Promise<LegadoScript
 
       messages.forEach((message) => options.onToast?.(message));
 
-      return { value: normalizeValue(value), state, rounds: round };
+      return {
+        value: normalizeValue(value),
+        state,
+        rssArticle: roundArticle,
+        rounds: round,
+      };
     } catch (error) {
       if (error instanceof AppError && error.code === 'CANCELLED') {
         throw error;

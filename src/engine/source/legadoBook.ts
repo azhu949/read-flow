@@ -3,8 +3,9 @@ import { AppError } from '@/utils/errors';
 
 import { resolveRuleUrl, resolveUrl } from '../network/url';
 import { parseHtml } from '../rule/html';
-import { parseRuleJson, type RuleItem } from '../rule';
+import { applyReplaceRegex, parseReplaceRegexRule, parseRuleJson, type RuleItem } from '../rule';
 import {
+  evaluateContentAsync,
   extractFieldAsync,
   selectItemsAsync,
   tracedEvaluateContent,
@@ -12,6 +13,7 @@ import {
   tracedSelectItems,
   type RuleEvaluationContext,
 } from '../rule/script';
+import { protectSpecialContent } from '../rule/specialContent';
 import type { LegadoSourceConfig } from './legadoConfig';
 
 /**
@@ -286,7 +288,7 @@ function resolveContentImageUrl(rawSrc: string, baseUrl: string): string | null 
 function extractContentImages(html: string, baseUrl: string): string {
   const cleaned = html
     .replace(/<!--[\s\S]*?-->/g, ' ')
-    .replace(/<(script|style|head)\b[\s\S]*?<\/\1\s*>/gi, ' ');
+    .replace(/<(script|style|head|noscript|template)\b[\s\S]*?<\/\1\s*>/gi, ' ');
 
   return cleaned.replace(CONTENT_IMAGE_TAG, (tag: string) => {
     const width = Number.parseFloat(readImageAttribute(tag, 'width'));
@@ -359,6 +361,52 @@ function extractBubbles(html: string, origin: string): string {
   return extractContentImages(withBubbles, origin);
 }
 
+/**
+ * 应用书源级 `ruleContent.replaceRegex`。
+ *
+ * 兼容三种 Legado 写法：`##正则##替换`（`###` 结尾只替换首个匹配）、
+ * `@js:` / `<js>` 脚本与 `{{ }}` 模板；执行前保护图片、段评占位符与分页标记。
+ */
+async function applySourceReplaceRegex(
+  text: string,
+  rule: string,
+  context: RuleEvaluationContext,
+): Promise<string> {
+  const trimmed = rule.trim();
+
+  if (!trimmed) {
+    return text;
+  }
+
+  if (trimmed.startsWith('@js:') || trimmed.includes('<js>')) {
+    const protectedContent = protectSpecialContent(text);
+    const output = await evaluateContentAsync(protectedContent.text, trimmed, context);
+
+    return protectedContent.restore(output);
+  }
+
+  if (trimmed.startsWith('##')) {
+    const parsed = parseReplaceRegexRule(trimmed);
+
+    if (!parsed) {
+      return text;
+    }
+
+    const protectedContent = protectSpecialContent(text);
+
+    return protectedContent.restore(applyReplaceRegex(protectedContent.text, parsed));
+  }
+
+  if (trimmed.includes('{{')) {
+    const protectedContent = protectSpecialContent(text);
+    const output = await evaluateContentAsync(protectedContent.text, trimmed, context);
+
+    return protectedContent.restore(output);
+  }
+
+  return text;
+}
+
 export async function parseContent(
   content: string,
   config: LegadoSourceConfig,
@@ -385,10 +433,43 @@ export async function parseContent(
   // 阅读页据此按高亮标签规则给指定内容着色。
   const marked = extractBubbles(raw, baseUrl);
   const text = marked.includes('<') ? htmlToTextWithTagMarks(marked) : marked;
-  const normalized = text
+  const replaceRegexRule = config.ruleContent.replaceRegex ?? '';
+  let replacedText = text;
+
+  if (replaceRegexRule.trim()) {
+    const startedAt = Date.now();
+
+    try {
+      replacedText = await applySourceReplaceRegex(text, replaceRegexRule, context);
+      context.trace?.({
+        field: 'ruleContent.replaceRegex',
+        rule: replaceRegexRule,
+        status: replacedText !== text ? 'success' : 'empty',
+        output: replacedText,
+        elapsedMs: Date.now() - startedAt,
+      });
+    } catch (error) {
+      context.trace?.({
+        field: 'ruleContent.replaceRegex',
+        rule: replaceRegexRule,
+        status: 'error',
+        error: error instanceof Error ? error.message : '替换规则执行失败',
+        elapsedMs: Date.now() - startedAt,
+      });
+      replacedText = text;
+    }
+  }
+
+  // 纯文本与 HTML 两条路径都做同样的尾部清理：清理零宽字符、统一换行，
+  // 逐行 trim 并丢弃空行；替换规则可能删掉整行或留下额外空白，这里一并收敛。
+  const normalized = replacedText
     .replace(/\r\n?/g, '\n')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
+    .replace(/[\u200b-\u200d\u2060\ufeff]/g, '')
+    .replace(/\u00a0/g, ' ')
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)
+    .join('\n');
 
   if (!normalized) {
     throw new AppError('VALIDATION_FAILED', '正文内容为空');

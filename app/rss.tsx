@@ -17,7 +17,13 @@ import { AppText } from '@/components/ui/AppText';
 import { Chip } from '@/components/ui/Chip';
 import { EmptyState } from '@/components/ui/EmptyState';
 import { IconButton } from '@/components/ui/IconButton';
-import { fetchRssArticles, truncateRssSummary, type RssArticle } from '@/services/rss';
+import {
+  fetchRssArticles,
+  resolveRssSorts,
+  truncateRssSummary,
+  type RssArticle,
+  type RssSort,
+} from '@/services/rss';
 import { loadRssReadLinks } from '@/services/rssFavorites';
 import type { RssSource } from '@/services/rssSources';
 import { convertRssSourceToBook, findRssBookId } from '@/services/rssToBook';
@@ -44,6 +50,11 @@ export default function RssScreen() {
 
   const [activeSourceId, setActiveSourceId] = useState<string | null>(null);
   const [articles, setArticles] = useState<RssArticle[]>([]);
+  /** 分类列表带源 id，切源后旧源的分类自然失效；无多分类时不显示分类行 */
+  const [sortsState, setSortsState] = useState<{ sourceId: string; list: RssSort[] } | null>(null);
+  const [sortSelection, setSortSelection] = useState<{ sourceId: string; index: number } | null>(
+    null,
+  );
   /** 当前文章列表属于哪个源，切换源时避免短暂显示上一个源的文章 */
   const [loadedSourceId, setLoadedSourceId] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
@@ -59,6 +70,8 @@ export default function RssScreen() {
   const nextPageRef = useRef<number | null>(null);
   const nextUrlRef = useRef<string | null>(null);
   const requestTokenRef = useRef(0);
+  /** 用户选中的分类；为 null 时由抓取层使用第一个分类 */
+  const selectedSortRef = useRef<RssSort | null>(null);
   /** articles 当前属于哪个源，用于切源时清空列表 */
   const articlesSourceRef = useRef<string | null>(null);
 
@@ -76,6 +89,10 @@ export default function RssScreen() {
       enabledSources.find((source) => source.id === activeSourceId) ?? enabledSources[0] ?? null,
     [activeSourceId, enabledSources],
   );
+
+  const sorts = sortsState && sortsState.sourceId === activeSource?.id ? sortsState.list : [];
+  const sortIndex =
+    sortSelection && sortSelection.sourceId === activeSource?.id ? sortSelection.index : 0;
 
   /**
    * 最新一次渲染的源对象。
@@ -99,87 +116,138 @@ export default function RssScreen() {
   const visibleError = loadedSourceId === activeSource?.id ? error : null;
   const rssBookId = rssBook && rssBook.sourceId === activeSource?.id ? rssBook.bookId : null;
 
-  const loadArticles = useCallback(async (source: RssSource, mode: 'refresh' | 'more') => {
-    const token = requestTokenRef.current + 1;
-    requestTokenRef.current = token;
+  const loadArticles = useCallback(
+    async (source: RssSource, mode: 'refresh' | 'more', sort: RssSort | null) => {
+      const token = requestTokenRef.current + 1;
+      requestTokenRef.current = token;
 
-    if (mode === 'refresh') {
-      setLoadingMore(false);
-      setRefreshing(true);
-      setError(null);
+      if (mode === 'refresh') {
+        setLoadingMore(false);
+        setRefreshing(true);
+        setError(null);
 
-      // 切换订阅源时先清空上一个源的文章，并让加载/错误状态归属新源；
-      // 同一源下拉刷新时保留现有文章，刷新失败也仍可阅读。
-      if (articlesSourceRef.current !== source.id) {
-        articlesSourceRef.current = source.id;
-        setArticles([]);
-      }
-
-      setLoadedSourceId(source.id);
-    } else {
-      setRefreshing(false);
-      setLoadingMore(true);
-    }
-
-    try {
-      const page = mode === 'refresh' ? 1 : (nextPageRef.current ?? pageRef.current + 1);
-      const result = await fetchRssArticles(source, {
-        page,
-        nextUrl: mode === 'refresh' ? null : nextUrlRef.current,
-      });
-
-      if (token !== requestTokenRef.current) {
-        return;
-      }
-
-      pageRef.current = page;
-      nextPageRef.current = result.nextPage;
-      nextUrlRef.current = result.nextUrl;
-      setHasMore(result.nextUrl !== null || result.nextPage !== null);
-      setLoadedSourceId(source.id);
-      setArticles((current) => {
-        if (mode === 'refresh') {
-          return result.articles;
+        // 切换订阅源时先清空上一个源的文章，并让加载/错误状态归属新源；
+        // 同一源下拉刷新时保留现有文章，刷新失败也仍可阅读。
+        if (articlesSourceRef.current !== source.id) {
+          articlesSourceRef.current = source.id;
+          setArticles([]);
         }
 
-        const seen = new Set(current.map((article) => article.link));
-
-        return [...current, ...result.articles.filter((article) => !seen.has(article.link))];
-      });
-    } catch (unknownError) {
-      if (token === requestTokenRef.current) {
-        setError(getErrorMessage(unknownError));
+        setLoadedSourceId(source.id);
+      } else {
+        setRefreshing(false);
+        setLoadingMore(true);
       }
-    } finally {
-      // 只有最新请求才复位自己的指示器，避免旧请求关掉新请求的转圈
-      if (token === requestTokenRef.current) {
-        if (mode === 'refresh') {
-          setRefreshing(false);
-        } else {
-          setLoadingMore(false);
+
+      try {
+        const page = mode === 'refresh' ? 1 : (nextPageRef.current ?? pageRef.current + 1);
+        const result = await fetchRssArticles(source, {
+          page,
+          nextUrl: mode === 'refresh' ? null : nextUrlRef.current,
+          sortName: sort?.name,
+          sortUrl: sort?.url,
+        });
+
+        if (token !== requestTokenRef.current) {
+          return;
+        }
+
+        pageRef.current = page;
+        nextPageRef.current = result.nextPage;
+        nextUrlRef.current = result.nextUrl;
+        setHasMore(result.nextUrl !== null || result.nextPage !== null);
+        setLoadedSourceId(source.id);
+        setArticles((current) => {
+          if (mode === 'refresh') {
+            return result.articles;
+          }
+
+          const seen = new Set(current.map((article) => article.link));
+
+          return [...current, ...result.articles.filter((article) => !seen.has(article.link))];
+        });
+      } catch (unknownError) {
+        if (token === requestTokenRef.current) {
+          setError(getErrorMessage(unknownError));
+        }
+      } finally {
+        // 只有最新请求才复位自己的指示器，避免旧请求关掉新请求的转圈
+        if (token === requestTokenRef.current) {
+          if (mode === 'refresh') {
+            setRefreshing(false);
+          } else {
+            setLoadingMore(false);
+          }
         }
       }
-    }
-  }, []);
+    },
+    [],
+  );
 
   useEffect(() => {
     const source = activeSourceRef.current;
 
-    if (!source) {
-      return;
-    }
-
+    selectedSortRef.current = null;
+    requestTokenRef.current += 1;
     pageRef.current = 1;
     nextPageRef.current = null;
     nextUrlRef.current = null;
 
-    // 放到下一个任务里启动，避免在 effect 同步阶段触发状态更新
-    const timer = setTimeout(() => {
-      void loadArticles(source, 'refresh');
-    }, 0);
+    if (!source) {
+      return undefined;
+    }
 
-    return () => clearTimeout(timer);
+    let canceled = false;
+
+    void (async () => {
+      let list: RssSort[] = [];
+
+      // 分类脚本只在这里解析一次，结果供首次加载、刷新与加载更多复用
+      try {
+        list = await resolveRssSorts(source);
+      } catch {
+        list = [];
+      }
+
+      if (canceled) {
+        return;
+      }
+
+      const safeList = list.length > 0 ? list : [{ name: '', url: source.sourceUrl }];
+      const first = safeList[0] ?? { name: '', url: source.sourceUrl };
+
+      setSortsState({ sourceId: source.id, list: safeList });
+      selectedSortRef.current = first;
+      setSortSelection({ sourceId: source.id, index: 0 });
+      setHasMore(false);
+      setError(null);
+
+      void loadArticles(source, 'refresh', first);
+    })();
+
+    return () => {
+      canceled = true;
+    };
   }, [activeSourceKey, activeSourceUrl, loadArticles]);
+
+  const selectSort = (index: number) => {
+    const source = activeSourceRef.current;
+    const sort = sorts[index];
+
+    if (!source || !sort) {
+      return;
+    }
+
+    selectedSortRef.current = sort;
+    setSortSelection({ sourceId: source.id, index });
+    pageRef.current = 1;
+    nextPageRef.current = null;
+    nextUrlRef.current = null;
+    setHasMore(false);
+    setArticles([]);
+
+    void loadArticles(source, 'refresh', sort);
+  };
 
   useEffect(() => {
     const source = activeSourceRef.current;
@@ -248,7 +316,12 @@ export default function RssScreen() {
     setConvertBusy(true);
 
     try {
-      const result = await convertRssSourceToBook(activeSource);
+      const sort = selectedSortRef.current;
+      const result = await convertRssSourceToBook(
+        activeSource,
+        undefined,
+        sort ? { sortName: sort.name, sortUrl: sort.url } : undefined,
+      );
 
       setRssBook({ sourceId, bookId: result.bookId });
       Alert.alert(
@@ -343,6 +416,23 @@ export default function RssScreen() {
                 />
               ))}
             </ScrollView>
+
+            {sorts.length > 1 || sorts.some((sort) => sort.name.trim().length > 0) ? (
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                contentContainerStyle={styles.sortBar}
+              >
+                {sorts.map((sort, index) => (
+                  <Chip
+                    key={`${sort.name}-${sort.url}-${index}`}
+                    label={sort.name.trim() || '默认'}
+                    selected={sortIndex === index}
+                    onPress={() => selectSort(index)}
+                  />
+                ))}
+              </ScrollView>
+            ) : null}
           </View>
 
           <FlatList
@@ -354,7 +444,7 @@ export default function RssScreen() {
                 refreshing={refreshing}
                 onRefresh={() => {
                   if (activeSource) {
-                    void loadArticles(activeSource, 'refresh');
+                    void loadArticles(activeSource, 'refresh', selectedSortRef.current);
                   }
                 }}
                 tintColor={theme.colors.accent}
@@ -401,7 +491,7 @@ export default function RssScreen() {
                     <Pressable
                       onPress={() => {
                         if (activeSource) {
-                          void loadArticles(activeSource, 'refresh');
+                          void loadArticles(activeSource, 'refresh', selectedSortRef.current);
                         }
                       }}
                       hitSlop={8}
@@ -490,7 +580,7 @@ export default function RssScreen() {
                 <Pressable
                   onPress={() => {
                     if (activeSource) {
-                      void loadArticles(activeSource, 'more');
+                      void loadArticles(activeSource, 'more', selectedSortRef.current);
                     }
                   }}
                   accessibilityRole="button"
@@ -534,6 +624,12 @@ const styles = StyleSheet.create({
   headerActions: {
     flexDirection: 'row',
     alignItems: 'center',
+  },
+  sortBar: {
+    gap: 8,
+    paddingHorizontal: 16,
+    paddingTop: 2,
+    paddingBottom: 10,
   },
   sourceBar: {
     flexDirection: 'row',

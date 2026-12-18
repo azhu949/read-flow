@@ -128,8 +128,10 @@ export const SPEECH_ENGINE_LABELS: Record<SpeechEngine, string> = {
 };
 
 export const HTTP_TTS_METHOD_ORDER: readonly HttpTtsMethod[] = ['GET', 'POST'];
-/** 自动缓存后续章节时可选的数量 */
-export const AUTO_CACHE_COUNT_OPTIONS = [1, 3, 5, 10] as const;
+/** 后续与前向预读章数可选数量：0 表示不预读该方向 */
+export const AUTO_CACHE_COUNT_OPTIONS = [
+  0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+] as const;
 
 export type AutoReadMode = 'scroll' | 'cover' | 'direct';
 
@@ -219,10 +221,12 @@ export interface ReaderSettingsState {
   httpTtsEngines: HttpTtsEngineRecord[];
   /** 当前选中的 HTTP TTS 引擎 id，空串表示未选择 */
   httpTtsEngineId: string;
-  /** 阅读时自动缓存后续章节 */
+  /** 阅读时自动预读后续与前向章节 */
   autoCacheEnabled: boolean;
-  /** 自动缓存的后文章节数 */
+  /** 自动预读的后续章节数，0 表示不预读 */
   autoCacheCount: number;
+  /** 自动预读的前向（上一章方向）章节数，0 表示不预读 */
+  autoCachePreviousCount: number;
   autoReadMode: AutoReadMode;
   autoReadSeconds: number;
   /** 0 表示跟随系统亮度 */
@@ -311,6 +315,7 @@ export interface ReaderSettingsState {
   removeHttpTtsEngine: (id: string) => void;
   setAutoCacheEnabled: (enabled: boolean) => void;
   setAutoCacheCount: (count: number) => void;
+  setAutoCachePreviousCount: (count: number) => void;
   setAutoReadMode: (mode: AutoReadMode) => void;
   setAutoReadSeconds: (seconds: number) => void;
   setBrightness: (value: number) => void;
@@ -372,6 +377,7 @@ const defaultSettings = {
   httpTtsEngineId: '',
   autoCacheEnabled: true,
   autoCacheCount: 5,
+  autoCachePreviousCount: 0,
   autoReadMode: 'scroll' as AutoReadMode,
   autoReadSeconds: AUTO_READ_DEFAULT_SECONDS,
   brightness: 0,
@@ -735,6 +741,15 @@ export const useReaderSettingsStore = create<ReaderSettingsState>((set) => ({
       ),
     }),
 
+  setAutoCachePreviousCount: (autoCachePreviousCount) =>
+    set({
+      autoCachePreviousCount: clamp(
+        Math.round(autoCachePreviousCount),
+        AUTO_CACHE_COUNT_OPTIONS[0],
+        AUTO_CACHE_COUNT_OPTIONS[AUTO_CACHE_COUNT_OPTIONS.length - 1],
+      ),
+    }),
+
   setAutoReadMode: (autoReadMode) => set({ autoReadMode }),
 
   setAutoReadSeconds: (autoReadSeconds) =>
@@ -934,6 +949,7 @@ useReaderSettingsStore.subscribe((state, previous) => {
     state.httpTtsEngineId === previous.httpTtsEngineId &&
     state.autoCacheEnabled === previous.autoCacheEnabled &&
     state.autoCacheCount === previous.autoCacheCount &&
+    state.autoCachePreviousCount === previous.autoCachePreviousCount &&
     state.autoReadMode === previous.autoReadMode &&
     state.autoReadSeconds === previous.autoReadSeconds &&
     state.brightness === previous.brightness &&
@@ -988,6 +1004,7 @@ useReaderSettingsStore.subscribe((state, previous) => {
     httpTtsEngineId: state.httpTtsEngineId,
     autoCacheEnabled: state.autoCacheEnabled,
     autoCacheCount: state.autoCacheCount,
+    autoCachePreviousCount: state.autoCachePreviousCount,
     autoReadMode: state.autoReadMode,
     autoReadSeconds: state.autoReadSeconds,
     brightness: state.brightness,

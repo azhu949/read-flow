@@ -6,6 +6,7 @@ import {
   FileText,
   Link2,
   Plus,
+  Share,
   Trash,
   X,
 } from 'lucide-react-native';
@@ -41,6 +42,7 @@ import {
   parseImportedTxtTocRules,
   type TxtTocRuleDraft,
 } from '@/services/txtTocRules';
+import { exportTxtTocRules } from '@/services/ruleExport';
 import { useTxtTocRulesStore } from '@/stores/txtTocRulesStore';
 import { useAppTheme } from '@/theme';
 import { getErrorMessage } from '@/utils/errors';
@@ -82,6 +84,7 @@ export default function TxtTocRulesScreen() {
   const [importOpen, setImportOpen] = useState(false);
   const [importInput, setImportInput] = useState('');
   const [importBusy, setImportBusy] = useState(false);
+  const [exportBusy, setExportBusy] = useState(false);
 
   useFocusEffect(
     useCallback(() => {
@@ -251,6 +254,31 @@ export default function TxtTocRulesScreen() {
     }
   };
 
+  const handleExport = async () => {
+    if (exportBusy) {
+      return;
+    }
+
+    if (rules.length === 0) {
+      Alert.alert('没有可导出的规则');
+      return;
+    }
+
+    setExportBusy(true);
+
+    try {
+      const result = await exportTxtTocRules(rules);
+
+      if (result === 'unavailable') {
+        Alert.alert('无法导出', '当前设备不支持系统分享');
+      }
+    } catch (error) {
+      Alert.alert('导出失败', getErrorMessage(error));
+    } finally {
+      setExportBusy(false);
+    }
+  };
+
   return (
     <Screen scroll>
       <View style={[styles.header, { paddingTop: theme.spacing.sm }]}>
@@ -260,6 +288,13 @@ export default function TxtTocRulesScreen() {
         <AppText variant="headline">TXT 目录规则</AppText>
         <View style={[styles.headerSide, styles.headerActions]}>
           <IconButton icon={Link2} label="导入规则" onPress={() => setImportOpen(true)} />
+          <IconButton
+            icon={Share}
+            label="导出规则"
+            onPress={() => {
+              void handleExport();
+            }}
+          />
           <IconButton icon={Plus} label="新建规则" onPress={openCreate} />
         </View>
       </View>
@@ -569,7 +604,7 @@ const styles = StyleSheet.create({
     justifyContent: 'flex-end',
   },
   headerSide: {
-    width: 96,
+    width: 112,
     flexDirection: 'row',
     alignItems: 'center',
   },

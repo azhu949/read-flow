@@ -31,6 +31,8 @@ export const BOOKSHELF_GROUP_ALL = 'all';
 export interface BookshelfState {
   viewMode: BookshelfViewMode;
   sortKey: BookshelfSortKey;
+  /** 用户是否在书架手动切换过排序；为 false 时启动使用「书架设置」里的默认排序 */
+  sortCustomized: boolean;
   activeGroupId: string;
   keyword: string;
   /** 只看收藏书籍 */
@@ -46,12 +48,13 @@ export interface BookshelfState {
 export const useBookshelfStore = create<BookshelfState>((set) => ({
   viewMode: 'grid',
   sortKey: 'lastReadAt',
+  sortCustomized: false,
   activeGroupId: BOOKSHELF_GROUP_ALL,
   keyword: '',
   favoriteOnly: false,
 
   setViewMode: (viewMode) => set({ viewMode }),
-  setSortKey: (sortKey) => set({ sortKey }),
+  setSortKey: (sortKey) => set({ sortKey, sortCustomized: true }),
   setActiveGroup: (activeGroupId) => set({ activeGroupId }),
   setKeyword: (keyword) => set({ keyword }),
   setFavoriteOnly: (favoriteOnly) => set({ favoriteOnly }),
@@ -66,6 +69,7 @@ useBookshelfStore.subscribe((state, previous) => {
   if (
     state.viewMode === previous.viewMode &&
     state.sortKey === previous.sortKey &&
+    state.sortCustomized === previous.sortCustomized &&
     state.favoriteOnly === previous.favoriteOnly
   ) {
     return;
@@ -75,5 +79,6 @@ useBookshelfStore.subscribe((state, previous) => {
     viewMode: state.viewMode,
     sortKey: state.sortKey,
     favoriteOnly: state.favoriteOnly,
+    sortCustomized: state.sortCustomized,
   });
 });

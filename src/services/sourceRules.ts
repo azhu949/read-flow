@@ -79,8 +79,15 @@ export const SOURCE_RULE_GROUPS: readonly SourceRuleGroupDef[] = [
   {
     key: 'ruleContent',
     title: '正文',
-    description: '章节正文的提取规则',
-    fields: [{ key: 'content', label: '正文内容 content' }],
+    description: '章节正文的提取与净化规则',
+    fields: [
+      { key: 'content', label: '正文内容 content' },
+      {
+        key: 'replaceRegex',
+        label: '合并后替换 replaceRegex',
+        hint: '##正则##替换 替换全部，末尾加 ### 只替换首个匹配',
+      },
+    ],
   },
   {
     key: 'ruleExplore',

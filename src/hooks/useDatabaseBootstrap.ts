@@ -5,6 +5,7 @@ import { runStartupBookshelfUpdate } from '@/services/bookshelfUpdate';
 import { bootstrapDatabase } from '@/services/database';
 import { loadNetworkSettings } from '@/services/networkSettings';
 import { loadBookshelfPreferences, loadReaderSettings } from '@/services/preferences';
+import { loadStartupSettings, resolveStartupShelfSortKey } from '@/services/startupSettings';
 import { useAppStore } from '@/stores/appStore';
 import { useBookshelfStore } from '@/stores/bookshelfStore';
 import { useNetworkSettingsStore } from '@/stores/networkSettingsStore';
@@ -36,20 +37,27 @@ export function useDatabaseBootstrap() {
 
     try {
       const result = await bootstrapDatabase();
-      const [readerSettings, shelfPreferences, networkSettings] = await Promise.all([
-        loadReaderSettings(),
-        loadBookshelfPreferences(),
-        // 预热网络设置：书源请求与脚本里的 java.getWebViewUA() 都读这份内存副本
-        loadNetworkSettings(),
-      ]);
+      const [readerSettings, shelfPreferences, networkSettings, startupSettings] =
+        await Promise.all([
+          loadReaderSettings(),
+          loadBookshelfPreferences(),
+          // 预热网络设置：书源请求与脚本里的 java.getWebViewUA() 都读这份内存副本
+          loadNetworkSettings(),
+          // 预热启动行为设置：根路径重定向在启动阶段就要决定进入哪个 Tab
+          loadStartupSettings(),
+        ]);
 
       if (readerSettings) {
         useReaderSettingsStore.setState(readerSettings);
       }
 
-      if (shelfPreferences) {
-        useBookshelfStore.setState(shelfPreferences);
-      }
+      const initialSortKey = resolveStartupShelfSortKey(shelfPreferences, startupSettings);
+
+      useBookshelfStore.setState({
+        ...(shelfPreferences ?? {}),
+        sortKey: initialSortKey,
+        sortCustomized: shelfPreferences?.sortCustomized ?? false,
+      });
 
       useNetworkSettingsStore.setState({ settings: networkSettings, loaded: true });
 

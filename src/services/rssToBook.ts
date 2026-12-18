@@ -124,6 +124,12 @@ function enqueueConvert<T>(task: () => Promise<T>): Promise<T> {
   return next;
 }
 
+/** 转书/同步时使用的分类：不传时抓取第一个分类 */
+export interface RssCollectOptions {
+  sortName?: string;
+  sortUrl?: string;
+}
+
 /**
  * 连续拉取订阅源文章，最多翻 3 页。
  *
@@ -133,6 +139,7 @@ function enqueueConvert<T>(task: () => Promise<T>): Promise<T> {
 export async function collectRssArticles(
   source: RssSource,
   maxPages = RSS_BOOK_MAX_PAGES,
+  options: RssCollectOptions = {},
 ): Promise<RssArticle[]> {
   const collected: RssArticle[] = [];
   let page = 1;
@@ -143,6 +150,8 @@ export async function collectRssArticles(
     const result = await fetchRssArticles(source, {
       page,
       nextUrl: mode === 'url' ? nextUrl : null,
+      sortName: options.sortName,
+      sortUrl: options.sortUrl,
     });
 
     collected.push(...result.articles);
@@ -174,17 +183,21 @@ async function findBookByOriginUrl(originUrl: string): Promise<Book | null> {
 export function convertRssSourceToBook(
   source: RssSource,
   articles?: readonly RssArticle[],
+  options: RssCollectOptions = {},
 ): Promise<RssBookResult> {
   // 串行执行：前端 convertBusy 只能防单页重复点击，多入口并发时仍可能
   // 同时查不到已有书、各自建一本相同 origin_url 的书。
-  return enqueueConvert(() => runConvertRssSourceToBook(source, articles));
+  return enqueueConvert(() => runConvertRssSourceToBook(source, articles, options));
 }
 
 async function runConvertRssSourceToBook(
   source: RssSource,
   articles?: readonly RssArticle[],
+  options: RssCollectOptions = {},
 ): Promise<RssBookResult> {
-  const list = articles ? dedupeArticles(articles) : await collectRssArticles(source);
+  const list = articles
+    ? dedupeArticles(articles)
+    : await collectRssArticles(source, RSS_BOOK_MAX_PAGES, options);
   const existing = await findBookByOriginUrl(source.sourceUrl);
 
   if (existing) {
