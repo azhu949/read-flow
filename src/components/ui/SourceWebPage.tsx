@@ -28,6 +28,7 @@ interface WebViewProps {
   originWhitelist?: string[];
   javaScriptEnabled?: boolean;
   domStorageEnabled?: boolean;
+  sharedCookiesEnabled?: boolean;
   setSupportMultipleWindows?: boolean;
   onLoadEnd?: () => void;
   onMessage?: (event: { nativeEvent: { data: string } }) => void;
@@ -44,14 +45,16 @@ export interface SourceWebPageRequest {
   /** data:text/html 伪地址，或真实的 http(s) 地址 */
   url: string;
   title: string;
+  /** startBrowser / startBrowserAwait 传入的初始 HTML，优先于地址加载 */
+  html?: string;
 }
 
 interface SourceWebPageProps {
   page: SourceWebPageRequest | null;
   /** 书源是否在等待页面结果（startBrowserAwait） */
   capture?: boolean;
-  /** 关闭时回传最终 HTML；点右上角关闭回传空串 */
-  onClose: (html: string) => void;
+  /** 关闭时回传最终 HTML 与页面 Cookie、地址；点右上角关闭回传空串 */
+  onClose: (html: string, meta?: { cookie?: string; url?: string }) => void;
 }
 
 /**
@@ -119,12 +122,21 @@ export function SourceWebPage({ page, capture = false, onClose }: SourceWebPageP
     };
   }, [page]);
 
-  const html = page ? decodeDataPage(page.url) : null;
-  const source = html !== null ? { html, baseUrl: 'about:blank' } : page ? { uri: page.url } : null;
+  const dataHtml = page ? decodeDataPage(page.url) : null;
+  const html = dataHtml ?? (page?.html && page.html.trim() ? page.html : null);
+  const source =
+    html !== null
+      ? {
+          html,
+          baseUrl: page?.url && !page.url.startsWith('data:') ? page.url : 'about:blank',
+        }
+      : page
+        ? { uri: page.url }
+        : null;
   const loading = page !== null && loadedUrl !== page.url;
 
   const settle = useCallback(
-    (html: string) => {
+    (resultHtml: string, meta?: { cookie?: string; url?: string }) => {
       if (settledRef.current) {
         return;
       }
@@ -136,7 +148,7 @@ export function SourceWebPage({ page, capture = false, onClose }: SourceWebPageP
         timerRef.current = null;
       }
 
-      onClose(html);
+      onClose(resultHtml, meta);
     },
     [onClose],
   );
@@ -148,9 +160,15 @@ export function SourceWebPage({ page, capture = false, onClose }: SourceWebPageP
       return;
     }
 
-    webRef.current.injectJavaScript(
-      'window.ReactNativeWebView.postMessage(document.documentElement.outerHTML); true;',
-    );
+    const resultScript = [
+      '(function(){try{',
+      'var ck=document.cookie;',
+      'var payload={type:"rf-source-page",html:document.documentElement.outerHTML,url:location.href};',
+      'payload["cookie"]=ck;',
+      'window.ReactNativeWebView.postMessage(JSON.stringify(payload));',
+      '}catch(e){window.ReactNativeWebView.postMessage(document.documentElement.outerHTML);}})(); true;',
+    ].join('');
+    webRef.current.injectJavaScript(resultScript);
 
     // 注入失败时回传页面原始内容：书源解析到的是打开时的默认值，
     // 不会把它误当成"用户清空了设置"。
@@ -205,9 +223,38 @@ export function SourceWebPage({ page, capture = false, onClose }: SourceWebPageP
               originWhitelist={['*']}
               javaScriptEnabled
               domStorageEnabled
+              sharedCookiesEnabled
               setSupportMultipleWindows={false}
               onLoadEnd={() => setLoadedUrl(page.url)}
-              onMessage={(event) => settle(event.nativeEvent.data)}
+              onMessage={(event) => {
+                const raw = event.nativeEvent.data;
+
+                try {
+                  const parsed: unknown = JSON.parse(raw);
+
+                  if (
+                    parsed &&
+                    typeof parsed === 'object' &&
+                    (parsed as { type?: unknown }).type === 'rf-source-page'
+                  ) {
+                    const result = parsed as {
+                      html?: unknown;
+                      cookie?: unknown;
+                      url?: unknown;
+                    };
+
+                    settle(typeof result.html === 'string' ? result.html : raw, {
+                      cookie: typeof result.cookie === 'string' ? result.cookie : undefined,
+                      url: typeof result.url === 'string' ? result.url : undefined,
+                    });
+                    return;
+                  }
+                } catch {
+                  // 非 JSON 消息按页面 HTML 处理
+                }
+
+                settle(raw);
+              }}
               style={styles.web}
             />
           ) : null}

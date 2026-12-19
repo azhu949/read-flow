@@ -75,6 +75,10 @@ export async function testSourceSearch(
       method: request.method,
       headers: request.headers,
       body: request.body,
+      charset: request.charset ?? undefined,
+      webView: request.webView,
+      webViewDelayMs: request.webViewDelayMs,
+      webViewJs: request.webViewJs,
       signal: options.signal,
     });
 

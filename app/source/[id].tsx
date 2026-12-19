@@ -25,6 +25,7 @@ import {
   SOURCE_HEALTH_AUTO_DISABLE_THRESHOLD,
   type SourceHealthRecord,
 } from '@/services/sourceHealth';
+import { readSourceVariableComment } from '@/services/sourceRules';
 import { useAppTheme } from '@/theme';
 import type { AsyncStatus } from '@/types';
 import { getErrorMessage } from '@/utils/errors';
@@ -101,6 +102,11 @@ export default function SourceDetailScreen() {
 
     return buildLegadoSourceJson(source, detail?.groupName ?? null, false);
   }, [qrVisible, source, detail?.groupName]);
+
+  const variableComment = useMemo(
+    () => (source ? readSourceVariableComment(source.rawConfig) : ''),
+    [source],
+  );
 
   return (
     <>
@@ -252,7 +258,7 @@ export default function SourceDetailScreen() {
                 <SourceEntryRow
                   symbol="curlybraces"
                   title="书源变量"
-                  subtitle="查看脚本读写的源变量并清除"
+                  subtitle="查看、编辑脚本读写的源变量并清除"
                   onPress={() => setVariablesVisible(true)}
                   showDivider
                 />
@@ -344,6 +350,7 @@ export default function SourceDetailScreen() {
           <SourceVariablesModal
             sourceId={sourceId}
             sourceName={source.name}
+            variableComment={variableComment}
             onClose={() => setVariablesVisible(false)}
           />
         ) : null}

@@ -1,6 +1,7 @@
 import { splitUrlOptions } from '@/engine/legado-js/interpreter';
 import { requestSourceContent } from '@/engine/legado-js/transport';
-import type { LegadoBrowserRequest } from '@/engine/legado-js/types';
+import type { LegadoBrowserHandler } from '@/engine/legado-js/types';
+import { isWebViewEnabled, parseWebViewDelay } from '@/engine/network/webView';
 import {
   readLegadoExploreConfig,
   resolveExploreUrl,
@@ -65,6 +66,9 @@ export async function loadExploreBooks(
       typeof options.method === 'string' && options.method.toUpperCase() === 'POST'
         ? 'POST'
         : 'GET';
+    const optionCharset =
+      typeof options.charset === 'string' && options.charset.trim() ? options.charset.trim() : '';
+    const inlineWebJs = typeof options.webJs === 'string' ? options.webJs.trim() : '';
     const response = await requestSourceContent(url, {
       method,
       headers: {
@@ -74,6 +78,10 @@ export async function loadExploreBooks(
           : {}),
       },
       body: typeof options.body === 'string' ? options.body : null,
+      charset: optionCharset || config.charset || undefined,
+      webView: isWebViewEnabled(options.webView),
+      webViewDelayMs: parseWebViewDelay(options.webViewDelayTime),
+      webViewJs: inlineWebJs || undefined,
       signal,
     });
     const books = await parseBookList(
@@ -114,8 +122,8 @@ export async function loadExploreBooks(
 export async function runExploreAction(
   sourceId: string,
   action: string,
-  onOpenUrl?: (url: string, title?: string) => void,
-  openBrowser?: (request: LegadoBrowserRequest) => Promise<string>,
+  onOpenUrl?: (url: string, title?: string, html?: string) => void,
+  openBrowser?: LegadoBrowserHandler,
 ): Promise<string> {
   const runtime = await loadSourceRuntime(sourceId);
   const messages: string[] = [];

@@ -41,7 +41,7 @@ export type SourceDebugDepth = 'search' | 'catalog' | 'content';
 export type SourceDebugStage = 'search' | 'detail' | 'toc' | 'content';
 
 export interface SourceDebugRequest {
-  method: 'GET' | 'POST';
+  method: 'GET' | 'POST' | 'HEAD';
   url: string;
   /** 已脱敏的请求头 */
   headers: Record<string, string>;
@@ -152,7 +152,7 @@ function previewResponseBody(text: string): { body: string; truncated: boolean }
 function buildExchange(
   stage: SourceDebugStage,
   request: {
-    method: 'GET' | 'POST';
+    method: 'GET' | 'POST' | 'HEAD';
     url: string;
     headers: Record<string, string>;
     body: string | null;
@@ -208,9 +208,13 @@ async function captureExchange(
   stage: SourceDebugStage,
   url: string,
   options: {
-    method?: 'GET' | 'POST';
+    method?: 'GET' | 'POST' | 'HEAD';
     headers?: Record<string, string>;
     body?: string | null;
+    charset?: string;
+    webView?: boolean;
+    webViewDelayMs?: number;
+    webViewJs?: string;
   },
   exchanges: SourceDebugExchange[],
 ): Promise<SourceContentResponse> {
@@ -318,7 +322,15 @@ export async function debugSource(
       const response = await captureExchange(
         'search',
         request.url,
-        { method: request.method, headers: request.headers, body: request.body },
+        {
+          method: request.method,
+          headers: request.headers,
+          body: request.body,
+          charset: request.charset ?? undefined,
+          webView: request.webView,
+          webViewDelayMs: request.webViewDelayMs,
+          webViewJs: request.webViewJs,
+        },
         exchanges,
       );
       books = await parseSearchResults(
@@ -352,7 +364,7 @@ export async function debugSource(
           const detailResponse = await captureExchange(
             'detail',
             bookUrl,
-            { headers: fullConfig.header },
+            { headers: fullConfig.header, charset: fullConfig.charset ?? undefined },
             exchanges,
           );
           const detail = await parseBookDetail(
@@ -375,7 +387,7 @@ export async function debugSource(
             const tocResponse = await captureExchange(
               'toc',
               tocUrl,
-              { headers: fullConfig.header },
+              { headers: fullConfig.header, charset: fullConfig.charset ?? undefined },
               exchanges,
             );
             tocHtml = tocResponse.text;
@@ -406,7 +418,7 @@ export async function debugSource(
               const contentResponse = await captureExchange(
                 'content',
                 firstChapter.url,
-                { headers: fullConfig.header },
+                { headers: fullConfig.header, charset: fullConfig.charset ?? undefined },
                 exchanges,
               );
               const content = await parseContent(

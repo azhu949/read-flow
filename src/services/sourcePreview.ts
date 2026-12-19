@@ -78,6 +78,7 @@ export async function loadSourceCatalog(
     throwIfCancelled(options);
     const detailResponse = await requestSourceContent(bookUrl, {
       headers: config.header,
+      charset: config.charset ?? undefined,
       signal: options.signal,
     });
     throwIfCancelled(options);
@@ -95,6 +96,7 @@ export async function loadSourceCatalog(
       tocHtml = (
         await requestSourceContent(tocUrl, {
           headers: config.header,
+          charset: config.charset ?? undefined,
           signal: options.signal,
         })
       ).text;
@@ -154,6 +156,7 @@ export async function loadSourceContent(
     throwIfCancelled(options);
     const response = await requestSourceContent(chapterUrl, {
       headers: preview.runtime.config.header,
+      charset: preview.runtime.config.charset ?? undefined,
       signal: options.signal,
     });
     throwIfCancelled(options);

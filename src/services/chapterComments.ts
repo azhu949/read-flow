@@ -98,6 +98,7 @@ interface ReviewRequest {
   method: 'GET' | 'POST';
   headers: Record<string, string>;
   body: string | null;
+  charset: string | null;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -420,8 +421,16 @@ async function buildReviewRequest(
     runtime.state,
     url,
   );
+  const optionCharset =
+    typeof options.charset === 'string' && options.charset.trim() ? options.charset.trim() : '';
 
-  return { url, method, headers, body };
+  return {
+    url,
+    method,
+    headers,
+    body,
+    charset: optionCharset || runtime.config.charset || null,
+  };
 }
 
 async function loadCommentPage(
@@ -465,6 +474,7 @@ async function loadCommentPage(
       method: 'GET',
       headers: attachSessionCookies(headers, runtime.state, url),
       body: null,
+      charset: firstRequest.charset,
     };
   }
 
@@ -472,6 +482,7 @@ async function loadCommentPage(
     method: request.method,
     headers: request.headers,
     body: request.body,
+    charset: request.charset ?? undefined,
   });
 
   if (response.status === 202) {

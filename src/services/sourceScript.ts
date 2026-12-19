@@ -12,7 +12,7 @@ import {
   sanitizeRequestHeaders,
 } from '@/engine/legado-js/transport';
 import type {
-  LegadoBrowserRequest,
+  LegadoBrowserHandler,
   LegadoHttpSender,
   LegadoScriptOptions,
   LegadoScriptValues,
@@ -22,6 +22,12 @@ import { cloneSessionState, runLegadoScript } from '@/engine/legado-js/interpret
 import type { RuleScriptRunner } from '@/engine/rule/script';
 import { readLegadoSourceConfig, type LegadoSourceConfig } from '@/engine/source/legadoConfig';
 import type { BookSource } from '@/domain';
+
+import {
+  openSourceBrowserAwait,
+  openSourceBrowserPage,
+  requestSourceVerification,
+} from './sourceBrowser';
 
 /**
  * 书源脚本执行服务。
@@ -55,7 +61,7 @@ export async function createSourceRuntime(source: BookSource): Promise<SourceRun
 /** 脚本内部一次 HTTP 请求/响应的原始调试记录，由调试页出口统一脱敏展示 */
 export interface SourceScriptHttpExchange {
   request: {
-    method: 'GET' | 'POST';
+    method: 'GET' | 'POST' | 'HEAD';
     url: string;
     headers: Record<string, string>;
     body: string | null;
@@ -74,6 +80,12 @@ export interface RuleRunnerHooks {
   onHttpExchange?: (exchange: SourceScriptHttpExchange) => void;
   /** 外部取消信号，用于批量测源停止时中止脚本执行与脚本内部请求 */
   signal?: AbortSignal;
+  /** 打开书源网页并取回最终 HTML，未传时使用全局网页弹层 */
+  openBrowser?: LegadoBrowserHandler;
+  /** 打开书源网页浏览 */
+  onOpenUrl?: (url: string, title?: string, html?: string) => void;
+  /** 图片验证码输入，未传时使用全局验证码弹窗 */
+  requestVerificationCode?: (imageUrl: string) => Promise<string>;
 }
 
 function throwIfCancelled(signal?: AbortSignal): void {
@@ -99,6 +111,9 @@ export function createRuleRunner(
         persist: false,
         onHttpExchange: hooks?.onHttpExchange,
         signal: hooks?.signal,
+        openBrowser: hooks?.openBrowser,
+        onOpenUrl: hooks?.onOpenUrl,
+        requestVerificationCode: hooks?.requestVerificationCode,
       });
 
       throwIfCancelled(hooks?.signal);
@@ -349,9 +364,11 @@ export interface RunSourceScriptOptions {
   values?: LegadoScriptValues;
   onLog?: (message: string) => void;
   onToast?: (message: string) => void;
-  onOpenUrl?: (url: string, title?: string) => void;
-  /** 打开书源网页并取回最终 HTML */
-  openBrowser?: (request: LegadoBrowserRequest) => Promise<string>;
+  onOpenUrl?: (url: string, title?: string, html?: string) => void;
+  /** 打开书源网页并取回最终 HTML 或页面结果，未传时使用全局网页弹层 */
+  openBrowser?: LegadoBrowserHandler;
+  /** 图片验证码输入，未传时使用全局验证码弹窗 */
+  requestVerificationCode?: (imageUrl: string) => Promise<string>;
   /** 调试用：记录脚本内部发出的每次 HTTP 请求与响应 */
   onHttpExchange?: (exchange: SourceScriptHttpExchange) => void;
   /** 外部取消信号，用于批量测源停止时中止脚本内部请求 */
@@ -385,16 +402,22 @@ export async function runSourceScript(
       sourceName: runtime.source.name,
       sourceUrl: runtime.source.url,
       loginUi: runtime.config.loginUi,
+      sourceHeaders: runtime.config.header,
     },
     state: runtime.state,
     send: createLoggedSender(runtime.source.id, options.onHttpExchange, options.signal),
     // 书源声明了 enabledCookieJar 时，响应里的 Set-Cookie 要被保存并在后续
     // 请求中自动带上，与 Legado 的 CookieJar 行为一致。
     enabledCookieJar: runtime.config.enabledCookieJar,
-    openBrowser: options.openBrowser,
+    openBrowser:
+      options.openBrowser ?? ((request) => openSourceBrowserAwait(request, options.signal)),
+    signal: options.signal,
     onLog: options.onLog,
     onToast: options.onToast,
-    onOpenUrl: options.onOpenUrl,
+    onOpenUrl: options.onOpenUrl ?? openSourceBrowserPage,
+    requestVerificationCode:
+      options.requestVerificationCode ??
+      ((imageUrl) => requestSourceVerification(imageUrl, options.signal)),
   };
 
   try {

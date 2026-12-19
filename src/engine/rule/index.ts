@@ -1,10 +1,29 @@
 import { AppError } from '@/utils/errors';
 
 import { resolveUrl } from '../network/url';
-import { attributeOf, htmlOf, parseHtml, selectNodes, textOf, type HtmlNode } from './html';
+import {
+  attributeOf,
+  htmlOf,
+  outerHtmlOf,
+  ownTextOf,
+  parseHtml,
+  selectNodes,
+  textNodesOf,
+  textOf,
+  type HtmlNode,
+} from './html';
 import { jsonValueToText, queryJsonPath } from './jsonpath';
-import { parseFieldRule, parseSelectorChain } from './legadoSelector';
+import {
+  parseCssFieldRule,
+  parseCssStages,
+  parseFieldRule,
+  parseSelectorStages,
+  splitCombinedRule,
+  type CombineOperator,
+  type SelectorStage,
+} from './legadoSelector';
 import { extractByRegex } from './regex';
+import { xpathToElements, xpathToStrings } from './xpath';
 
 /**
  * 规则执行入口。
@@ -13,8 +32,8 @@ import { extractByRegex } from './regex';
  *   @css:      CSS 选择器
  *   @json:     JSONPath
  *   @regex:    正则
- *   @xpath:    XPath（暂不支持）
- *   @js:       JavaScript（暂不支持）
+ *   @xpath:    XPath（以 `/`、`//` 开头的规则自动按 XPath 处理）
+ *   @js:       JavaScript（由 script.ts 处理，这里不支持）
  * 没有前缀时按 Legado 选择器语法处理。
  */
 
@@ -26,12 +45,29 @@ const JS_PREFIX = '@js:';
 
 export type RuleItem = { kind: 'html'; node: HtmlNode } | { kind: 'json'; value: unknown };
 
-function assertSupported(rule: string): void {
-  if (rule.startsWith(XPATH_PREFIX)) {
-    throw new AppError('RULE_UNSUPPORTED', '暂不支持 XPath 规则');
-  }
+function startsWithPrefix(value: string, prefix: string): boolean {
+  return value.slice(0, prefix.length).toLowerCase() === prefix;
+}
 
-  if (rule.startsWith(JS_PREFIX)) {
+function stripPrefix(prefix: string, value: string): string {
+  return startsWithPrefix(value, prefix) ? value.slice(prefix.length) : value;
+}
+
+function isXPathRule(value: string): boolean {
+  return (
+    startsWithPrefix(value, XPATH_PREFIX) ||
+    value.startsWith('/') ||
+    value.startsWith('./') ||
+    value.startsWith('../')
+  );
+}
+
+function xpathExpression(value: string): string {
+  return stripPrefix(XPATH_PREFIX, value).trim();
+}
+
+function assertSupported(rule: string): void {
+  if (startsWithPrefix(rule, JS_PREFIX)) {
     throw new AppError('RULE_UNSUPPORTED', '暂不支持 JavaScript 规则');
   }
 }
@@ -44,20 +80,216 @@ export function parseRuleJson(content: string): unknown {
   }
 }
 
-function pickNodes(nodes: HtmlNode[], index: number | null, reverse: boolean): HtmlNode[] {
-  if (reverse) {
+function combineItemLists(lists: RuleItem[][], operator: CombineOperator): RuleItem[] {
+  if (operator === '||') {
+    return lists.find((list) => list.length > 0) ?? [];
+  }
+
+  if (operator === '&&') {
+    return lists.flat();
+  }
+
+  const result: RuleItem[] = [];
+  const longest = lists.reduce((max, list) => Math.max(max, list.length), 0);
+
+  for (let index = 0; index < longest; index += 1) {
+    for (const list of lists) {
+      const item = list[index];
+
+      if (item) {
+        result.push(item);
+      }
+    }
+  }
+
+  return result;
+}
+
+function combineStringLists(lists: string[][], operator: CombineOperator): string[] {
+  if (operator === '||') {
+    return lists.find((list) => list.length > 0) ?? [];
+  }
+
+  if (operator === '&&') {
+    return lists.flat();
+  }
+
+  const result: string[] = [];
+  const longest = lists.reduce((max, list) => Math.max(max, list.length), 0);
+
+  for (let index = 0; index < longest; index += 1) {
+    for (const list of lists) {
+      const value = list[index];
+
+      if (value !== undefined) {
+        result.push(value);
+      }
+    }
+  }
+
+  return result;
+}
+
+function combineFieldValues(values: (string | null)[], operator: CombineOperator): string | null {
+  if (operator === '||') {
+    return values.find((value) => value !== null && value !== '') ?? null;
+  }
+
+  if (operator === '&&') {
+    const present = values.filter((value): value is string => value !== null && value !== '');
+
+    return present.length > 0 ? present.join('\n') : null;
+  }
+
+  const lines = values.map((value) => (value ? value.split('\n') : []));
+  const longest = lines.reduce((max, list) => Math.max(max, list.length), 0);
+  const merged: string[] = [];
+
+  for (let index = 0; index < longest; index += 1) {
+    for (const list of lines) {
+      const line = list[index];
+
+      if (line !== undefined && line !== '') {
+        merged.push(line);
+      }
+    }
+  }
+
+  return merged.length > 0 ? merged.join('\n') : null;
+}
+
+function selectStageCandidates(parent: HtmlNode, stage: SelectorStage): HtmlNode[] {
+  switch (stage.kind) {
+    case 'children':
+      return parent.children;
+
+    case 'text': {
+      const needle = stage.raw.toLowerCase();
+
+      if (!needle) {
+        return [];
+      }
+
+      return parent
+        .querySelectorAll('*')
+        .filter((node) => ownTextOf(node).toLowerCase().includes(needle));
+    }
+
+    default:
+      return stage.css ? selectNodes(parent, stage.css) : [];
+  }
+}
+
+function applyStageIndex(nodes: HtmlNode[], stage: SelectorStage): HtmlNode[] {
+  if (nodes.length === 0) {
+    return nodes;
+  }
+
+  if (stage.reverse) {
     const last = nodes[nodes.length - 1];
     return last ? [last] : [];
   }
 
-  if (index === null) {
+  const index = stage.index;
+
+  if (!index) {
     return nodes;
   }
 
-  const position = index < 0 ? nodes.length + index : index;
-  const target = nodes[position];
+  const length = nodes.length;
+  const selected: number[] = [];
+  const seen = new Set<number>();
 
-  return target ? [target] : [];
+  const addIndex = (raw: number) => {
+    const value = raw < 0 ? length + raw : raw;
+
+    if (value >= 0 && value < length && !seen.has(value)) {
+      seen.add(value);
+      selected.push(value);
+    }
+  };
+
+  for (const item of index.items) {
+    if (item.kind === 'index') {
+      addIndex(item.value);
+      continue;
+    }
+
+    let start = item.start ?? 0;
+    let end = item.end ?? length - 1;
+
+    if (start < 0) {
+      start += length;
+    }
+
+    if (end < 0) {
+      end += length;
+    }
+
+    if ((start < 0 && end < 0) || (start >= length && end >= length)) {
+      continue;
+    }
+
+    start = Math.min(Math.max(start, 0), length - 1);
+    end = Math.min(Math.max(end, 0), length - 1);
+
+    const direction = end >= start ? 1 : -1;
+    let step = item.step;
+
+    if (step === 0) {
+      continue;
+    }
+
+    if ((step > 0 ? 1 : -1) !== direction) {
+      step = -step;
+    }
+
+    let cursor = start;
+    let guard = length * 2 + 4;
+
+    while ((step > 0 ? cursor <= end : cursor >= end) && guard > 0) {
+      addIndex(cursor);
+      cursor += step;
+      guard -= 1;
+    }
+  }
+
+  if (index.exclude) {
+    return nodes.filter((_, position) => !seen.has(position));
+  }
+
+  return selected
+    .map((position) => nodes[position])
+    .filter((node): node is HtmlNode => node !== undefined);
+}
+
+/** 逐段执行选择器链，每段选择后应用该段索引，再交给下一段 */
+function runSelectorChain(parents: HtmlNode[], stages: SelectorStage[]): HtmlNode[] {
+  let current = parents;
+
+  for (const stage of stages) {
+    const next: HtmlNode[] = [];
+    const seen = new Set<HtmlNode>();
+
+    for (const parent of current) {
+      const candidates = applyStageIndex(selectStageCandidates(parent, stage), stage);
+
+      for (const node of candidates) {
+        if (!seen.has(node)) {
+          seen.add(node);
+          next.push(node);
+        }
+      }
+    }
+
+    current = next;
+
+    if (current.length === 0) {
+      break;
+    }
+  }
+
+  return current;
 }
 
 function readHtmlValue(node: HtmlNode, extractor: string, baseUrl?: string): string | null {
@@ -71,17 +303,105 @@ function readHtmlValue(node: HtmlNode, extractor: string, baseUrl?: string): str
     return htmlOf(node) || null;
   }
 
+  if (key === 'all') {
+    return outerHtmlOf(node) || null;
+  }
+
+  if (key === 'owntext') {
+    return ownTextOf(node) || null;
+  }
+
+  if (key === 'textnodes') {
+    return textNodesOf(node) || null;
+  }
+
   const value = attributeOf(node, extractor);
 
   if (!value) {
     return null;
   }
 
-  if (key === 'href' || key === 'src' || key === 'data-src' || key === 'data-original') {
+  if (
+    key === 'href' ||
+    key === 'src' ||
+    key === 'xlink:href' ||
+    key === 'data-src' ||
+    key === 'data-original'
+  ) {
     return baseUrl ? resolveUrl(baseUrl, value) : value;
   }
 
   return value;
+}
+
+function evaluateJsonField(data: unknown, rule: string): string | null {
+  const value = rule.trim();
+
+  if (!value) {
+    return null;
+  }
+
+  const combined = splitCombinedRule(value);
+
+  if (combined.operator) {
+    return combineFieldValues(
+      combined.parts.map((part) => evaluateJsonField(data, stripPrefix(JSON_PREFIX, part))),
+      combined.operator,
+    );
+  }
+
+  const results = queryJsonPath(data, stripPrefix(JSON_PREFIX, value));
+  const first = results[0];
+  const text = first === undefined ? '' : jsonValueToText(first);
+
+  return text || null;
+}
+
+function evaluateJsonAll(data: unknown, rule: string): string[] {
+  const value = rule.trim();
+
+  if (!value) {
+    return [];
+  }
+
+  const combined = splitCombinedRule(value);
+
+  if (combined.operator) {
+    return combineStringLists(
+      combined.parts.map((part) => evaluateJsonAll(data, stripPrefix(JSON_PREFIX, part))),
+      combined.operator,
+    );
+  }
+
+  return queryJsonPath(data, stripPrefix(JSON_PREFIX, value))
+    .map((item) => jsonValueToText(item))
+    .filter((text) => text.length > 0);
+}
+
+function jsonItemsFromPath(data: unknown, rule: string): RuleItem[] {
+  const values = queryJsonPath(data, stripPrefix(JSON_PREFIX, rule.trim()));
+  const items = values.length === 1 && Array.isArray(values[0]) ? values[0] : values;
+
+  return items.map((item) => ({ kind: 'json', value: item }));
+}
+
+function selectJsonItems(data: unknown, rule: string): RuleItem[] {
+  const value = rule.trim();
+
+  if (!value) {
+    return [];
+  }
+
+  const combined = splitCombinedRule(value);
+
+  if (combined.operator) {
+    return combineItemLists(
+      combined.parts.map((part) => selectJsonItems(data, stripPrefix(JSON_PREFIX, part))),
+      combined.operator,
+    );
+  }
+
+  return jsonItemsFromPath(data, value);
 }
 
 /** 按 bookList 规则把响应拆成条目 */
@@ -94,34 +414,48 @@ export function selectItems(content: string, rule: string): RuleItem[] {
 
   assertSupported(value);
 
-  if (value.startsWith(JSON_PREFIX)) {
+  if (startsWithPrefix(value, JSON_PREFIX)) {
     const data = parseRuleJson(content);
-    const values = queryJsonPath(data, value.slice(JSON_PREFIX.length));
-    const items = values.length === 1 && Array.isArray(values[0]) ? values[0] : values;
 
-    return items.map((item) => ({ kind: 'json', value: item }));
+    return selectJsonItems(data, value.slice(JSON_PREFIX.length));
   }
 
-  if (value.startsWith(REGEX_PREFIX)) {
+  if (startsWithPrefix(value, REGEX_PREFIX)) {
     throw new AppError('RULE_UNSUPPORTED', 'bookList 暂不支持正则规则');
   }
 
-  if (value.startsWith(CSS_PREFIX)) {
-    return selectNodes(parseHtml(content), value.slice(CSS_PREFIX.length)).map((node) => ({
-      kind: 'html',
-      node,
-    }));
+  const combined = splitCombinedRule(value);
+
+  if (combined.operator) {
+    return combineItemLists(
+      combined.parts.map((part) => selectItems(content, part)),
+      combined.operator,
+    );
   }
 
-  const chain = parseSelectorChain(value);
+  const root = parseHtml(content);
 
-  if (!chain) {
+  if (isXPathRule(value)) {
+    const expression = xpathExpression(value);
+
+    return expression
+      ? xpathToElements(root, expression).map((node) => ({ kind: 'html' as const, node }))
+      : [];
+  }
+
+  if (startsWithPrefix(value, CSS_PREFIX)) {
+    const stages = parseCssStages(value.slice(CSS_PREFIX.length));
+
+    return runSelectorChain([root], stages).map((node) => ({ kind: 'html' as const, node }));
+  }
+
+  const stages = parseSelectorStages(value);
+
+  if (stages.length === 0) {
     return [];
   }
 
-  return pickNodes(selectNodes(parseHtml(content), chain.selector), chain.index, chain.reverse).map(
-    (node) => ({ kind: 'html', node }),
-  );
+  return runSelectorChain([root], stages).map((node) => ({ kind: 'html' as const, node }));
 }
 
 /** 在单个条目上执行字段规则 */
@@ -134,36 +468,52 @@ function extractFieldRaw(item: RuleItem, rule: string, baseUrl?: string): string
 
   assertSupported(value);
 
-  if (item.kind === 'json') {
-    if (value.startsWith(REGEX_PREFIX)) {
-      const text = jsonValueToText(item.value);
-      return extractByRegex(text, value.slice(REGEX_PREFIX.length))[0] ?? null;
+  if (startsWithPrefix(value, REGEX_PREFIX)) {
+    const source = item.kind === 'json' ? jsonValueToText(item.value) : textOf(item.node);
+
+    return extractByRegex(source, value.slice(REGEX_PREFIX.length))[0] ?? null;
+  }
+
+  if (startsWithPrefix(value, JSON_PREFIX)) {
+    const body = value.slice(JSON_PREFIX.length);
+
+    if (item.kind === 'json') {
+      return evaluateJsonField(item.value, body);
     }
 
-    const path = value.startsWith(JSON_PREFIX) ? value.slice(JSON_PREFIX.length) : value;
-    const results = queryJsonPath(item.value, path);
-    const first = results[0];
-    const text = first === undefined ? '' : jsonValueToText(first);
-
-    return text || null;
+    return evaluateJsonField(parseRuleJson(textOf(item.node)), body);
   }
 
-  if (value.startsWith(JSON_PREFIX)) {
-    const data = parseRuleJson(textOf(item.node));
-    const results = queryJsonPath(data, value.slice(JSON_PREFIX.length));
-    const first = results[0];
-    const text = first === undefined ? '' : jsonValueToText(first);
+  const combined = splitCombinedRule(value);
 
-    return text || null;
+  if (combined.operator) {
+    return combineFieldValues(
+      combined.parts.map((part) => extractFieldRaw(item, part, baseUrl)),
+      combined.operator,
+    );
   }
 
-  if (value.startsWith(REGEX_PREFIX)) {
-    return extractByRegex(textOf(item.node), value.slice(REGEX_PREFIX.length))[0] ?? null;
+  if (item.kind === 'json') {
+    return evaluateJsonField(item.value, value);
   }
 
-  if (value.startsWith(CSS_PREFIX)) {
-    const target = selectNodes(item.node, value.slice(CSS_PREFIX.length))[0];
-    return target ? textOf(target) || null : null;
+  if (isXPathRule(value)) {
+    const expression = xpathExpression(value);
+
+    if (!expression) {
+      return null;
+    }
+
+    const values = xpathToStrings(item.node, expression);
+
+    return values.length > 0 ? values.join('\n') : null;
+  }
+
+  if (startsWithPrefix(value, CSS_PREFIX)) {
+    const parsed = parseCssFieldRule(value.slice(CSS_PREFIX.length));
+    const target = runSelectorChain([item.node], parsed.stages)[0];
+
+    return target ? readHtmlValue(target, parsed.extractor, baseUrl) : null;
   }
 
   const parsed = parseFieldRule(value);
@@ -172,10 +522,90 @@ function extractFieldRaw(item: RuleItem, rule: string, baseUrl?: string): string
     return null;
   }
 
-  const nodes = parsed.selector ? selectNodes(item.node, parsed.selector) : [item.node];
-  const target = pickNodes(nodes, parsed.index, parsed.reverse)[0];
+  const nodes =
+    parsed.stages.length > 0 ? runSelectorChain([item.node], parsed.stages) : [item.node];
+  const target = nodes[0];
 
   return target ? readHtmlValue(target, parsed.extractor, baseUrl) : null;
+}
+
+/** 在单个条目上执行字段规则并返回全部取值，对应 Legado 的 getStringList */
+function extractAllRawFromItem(item: RuleItem, rule: string, baseUrl?: string): string[] {
+  const value = rule.trim();
+
+  if (!value) {
+    return [];
+  }
+
+  assertSupported(value);
+
+  if (startsWithPrefix(value, REGEX_PREFIX)) {
+    const source = item.kind === 'json' ? jsonValueToText(item.value) : textOf(item.node);
+
+    return extractByRegex(source, value.slice(REGEX_PREFIX.length));
+  }
+
+  if (startsWithPrefix(value, JSON_PREFIX)) {
+    const body = value.slice(JSON_PREFIX.length);
+
+    if (item.kind === 'json') {
+      return evaluateJsonAll(item.value, body);
+    }
+
+    return evaluateJsonAll(parseRuleJson(textOf(item.node)), body);
+  }
+
+  const combined = splitCombinedRule(value);
+
+  if (combined.operator) {
+    return combineStringLists(
+      combined.parts.map((part) => extractAllRawFromItem(item, part, baseUrl)),
+      combined.operator,
+    );
+  }
+
+  if (item.kind === 'json') {
+    return evaluateJsonAll(item.value, value);
+  }
+
+  if (isXPathRule(value)) {
+    const expression = xpathExpression(value);
+
+    return expression ? xpathToStrings(item.node, expression) : [];
+  }
+
+  if (startsWithPrefix(value, CSS_PREFIX)) {
+    const parsed = parseCssFieldRule(value.slice(CSS_PREFIX.length));
+    const nodes = runSelectorChain([item.node], parsed.stages);
+
+    return nodes
+      .map((node) => readHtmlValue(node, parsed.extractor, baseUrl))
+      .filter((text): text is string => text !== null && text.length > 0);
+  }
+
+  const parsed = parseFieldRule(value);
+
+  if (!parsed) {
+    return [];
+  }
+
+  const nodes =
+    parsed.stages.length > 0 ? runSelectorChain([item.node], parsed.stages) : [item.node];
+
+  return nodes
+    .map((node) => readHtmlValue(node, parsed.extractor, baseUrl))
+    .filter((text): text is string => text !== null && text.length > 0);
+}
+
+export function extractAllFromItem(item: RuleItem, rule: string, baseUrl?: string): string[] {
+  const cleaned = splitCleanRule(rule);
+  const values = extractAllRawFromItem(item, cleaned.rule, baseUrl);
+
+  if (cleaned.cleans.length === 0) {
+    return values;
+  }
+
+  return values.map((value) => applyCleanRules(value, cleaned.cleans));
 }
 
 /** 对整段文本执行规则，返回全部取值 */
@@ -188,33 +618,51 @@ function extractAllRaw(content: string, rule: string, baseUrl?: string): string[
 
   assertSupported(value);
 
-  if (value.startsWith(JSON_PREFIX)) {
-    const data = parseRuleJson(content);
-
-    return queryJsonPath(data, value.slice(JSON_PREFIX.length))
-      .map((item) => jsonValueToText(item))
-      .filter((text) => text.length > 0);
-  }
-
-  if (value.startsWith(REGEX_PREFIX)) {
+  if (startsWithPrefix(value, REGEX_PREFIX)) {
     return extractByRegex(content, value.slice(REGEX_PREFIX.length));
   }
 
-  if (value.startsWith(CSS_PREFIX)) {
-    return selectNodes(parseHtml(content), value.slice(CSS_PREFIX.length))
-      .map((node) => textOf(node))
-      .filter((text) => text.length > 0);
+  if (startsWithPrefix(value, JSON_PREFIX)) {
+    return evaluateJsonAll(parseRuleJson(content), value.slice(JSON_PREFIX.length));
   }
 
-  const chain = parseSelectorChain(value);
+  const combined = splitCombinedRule(value);
 
-  if (!chain) {
+  if (combined.operator) {
+    return combineStringLists(
+      combined.parts.map((part) => extractAllRaw(content, part, baseUrl)),
+      combined.operator,
+    );
+  }
+
+  const root = parseHtml(content);
+
+  if (isXPathRule(value)) {
+    const expression = xpathExpression(value);
+
+    return expression ? xpathToStrings(root, expression) : [];
+  }
+
+  if (startsWithPrefix(value, CSS_PREFIX)) {
+    const parsed = parseCssFieldRule(value.slice(CSS_PREFIX.length));
+    const nodes = runSelectorChain([root], parsed.stages);
+
+    return nodes
+      .map((node) => readHtmlValue(node, parsed.extractor, baseUrl))
+      .filter((text): text is string => text !== null && text.length > 0);
+  }
+
+  const parsed = parseFieldRule(value);
+
+  if (!parsed) {
     return [];
   }
 
-  return pickNodes(selectNodes(parseHtml(content), chain.selector), chain.index, chain.reverse)
-    .map((node) => textOf(node))
-    .filter((text) => text.length > 0);
+  const nodes = parsed.stages.length > 0 ? runSelectorChain([root], parsed.stages) : [root];
+
+  return nodes
+    .map((node) => readHtmlValue(node, parsed.extractor, baseUrl))
+    .filter((text): text is string => text !== null && text.length > 0);
 }
 
 export interface CleanRule {

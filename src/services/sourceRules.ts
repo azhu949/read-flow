@@ -7,8 +7,8 @@ import { AppError } from '@/utils/errors';
 /**
  * 书源规则编辑器数据层。
  *
- * 只暴露当前引擎真正会读取的常用字段（搜索 / 详情 / 目录 / 正文 / 发现），
- * 其余字段（书源变量、段评、词典、发现按钮等）原样保留在 raw_config 里，
+ * 只暴露当前引擎真正会读取的常用字段（搜索 / 详情 / 目录 / 正文 / 发现、变量说明），
+ * 源变量值存在书源会话里，段评、词典、发现按钮等其余字段原样保留在 raw_config 里，
  * 保存时做「合并」而不是整体覆盖，避免编辑器把不认识的规则写丢。
  */
 
@@ -113,6 +113,8 @@ export interface SourceRuleValues {
   /** 请求头 JSON 文本，编辑时按原文展示 */
   headerText: string;
   loginUrl: string;
+  /** 源变量说明，对应 Legado 的 variableComment，显示在书源变量弹层 */
+  variableComment: string;
   rules: Record<SourceRuleGroupKey, Record<string, string>>;
 }
 
@@ -187,8 +189,20 @@ export function readSourceRuleValues(rawConfig: string): SourceRuleValues {
     charset: readText(config.charset),
     headerText: readHeaderText(config.header),
     loginUrl: readText(config.loginUrl),
+    variableComment: readText(config.variableComment),
     rules,
   };
+}
+
+/** 读取书源变量说明，原始配置损坏时返回空串，避免详情页被展示逻辑拖垮 */
+export function readSourceVariableComment(rawConfig: string): string {
+  try {
+    const config = parseRawConfig(rawConfig);
+
+    return readText(config.variableComment).trim();
+  } catch {
+    return '';
+  }
 }
 
 /** 统计已填写的规则字段数，用于页面概览 */
@@ -279,6 +293,14 @@ export async function saveSourceRuleValues(
         config.loginUrl = loginUrl;
       } else {
         delete config.loginUrl;
+      }
+
+      const variableComment = values.variableComment.trim();
+
+      if (variableComment) {
+        config.variableComment = variableComment;
+      } else {
+        delete config.variableComment;
       }
 
       // 请求头只在用户真正改动时写回：未改动完全保留原值（字符串仍是字符串），

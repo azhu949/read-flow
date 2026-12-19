@@ -1,4 +1,4 @@
-import type { LegadoBrowserRequest, LegadoSessionState } from '@/engine/legado-js/types';
+import type { LegadoBrowserHandler, LegadoSessionState } from '@/engine/legado-js/types';
 import { scriptValueToText } from '@/engine/rule/script';
 import { AppError, getErrorMessage } from '@/utils/errors';
 
@@ -447,8 +447,8 @@ export async function readSourceLoginStatus(sourceId: string): Promise<SourceLog
 export interface SourceLoginInput {
   values: Record<string, string>;
   onToast?: (message: string) => void;
-  onOpenUrl?: (url: string, title?: string) => void;
-  openBrowser?: (request: LegadoBrowserRequest) => Promise<string>;
+  onOpenUrl?: (url: string, title?: string, html?: string) => void;
+  openBrowser?: LegadoBrowserHandler;
 }
 
 export interface SourceLoginResult {
@@ -527,8 +527,8 @@ export async function logoutSource(sourceId: string): Promise<void> {
 
 export interface SourceActionOptions {
   onToast?: (message: string) => void;
-  onOpenUrl?: (url: string, title?: string) => void;
-  openBrowser?: (request: LegadoBrowserRequest) => Promise<string>;
+  onOpenUrl?: (url: string, title?: string, html?: string) => void;
+  openBrowser?: LegadoBrowserHandler;
   /** 界面上已填写但尚未保存的 loginUi 取值，按钮脚本通过 result 读取 */
   values?: Record<string, string>;
 }

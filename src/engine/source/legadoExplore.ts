@@ -15,6 +15,7 @@ import { readLegadoSourceConfig } from './legadoConfig';
 export interface LegadoExploreConfig {
   exploreUrl: string;
   header: Record<string, string>;
+  charset: string | null;
   rules: Record<string, string>;
 }
 
@@ -31,6 +32,7 @@ export function readLegadoExploreConfig(rawConfig: string): LegadoExploreConfig 
   return {
     exploreUrl: config.exploreUrl,
     header: config.header,
+    charset: config.charset,
     rules: config.ruleExplore,
   };
 }

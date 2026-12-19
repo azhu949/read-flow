@@ -1,6 +1,8 @@
 import { AppError } from '@/utils/errors';
 
+import { encodeQueryValue } from '../network/charset';
 import { resolveRuleUrl, resolveUrl } from '../network/url';
+import { isWebViewEnabled, parseWebViewDelay } from '../network/webView';
 import {
   extractFieldAsync,
   parseScriptRule,
@@ -34,6 +36,14 @@ export interface SearchRequest {
   method: 'GET' | 'POST';
   body: string | null;
   headers: Record<string, string>;
+  /** 搜索规则选项或书源配置声明的字符集，用于关键词编码与响应解码 */
+  charset: string | null;
+  /** URL 选项声明用 WebView 加载页面获取渲染后的源码 */
+  webView: boolean;
+  /** WebView 页面加载完成后的额外等待（毫秒） */
+  webViewDelayMs: number;
+  /** WebView 页面加载完成后执行的 JS */
+  webViewJs?: string;
 }
 
 export interface SourceSearchBook {
@@ -131,7 +141,10 @@ export async function buildSearchRequest(
   const safePage = Number.isFinite(page) && page >= 1 ? Math.floor(page) : 1;
   const resolved = await resolveSearchUrl(raw, keyword, runner, safePage);
   const { urlTemplate, options } = splitTemplate(resolved);
-  const encodedKey = encodeURIComponent(keyword);
+  const optionCharset =
+    typeof options.charset === 'string' && options.charset.trim() ? options.charset.trim() : '';
+  const charset = optionCharset || config.charset || null;
+  const encodedKey = encodeQueryValue(keyword, charset);
   const pageText = String(safePage);
   const method =
     typeof options.method === 'string' && options.method.toUpperCase() === 'POST' ? 'POST' : 'GET';
@@ -145,11 +158,17 @@ export async function buildSearchRequest(
     urlPart += encodedKey;
   }
 
+  const webViewJs = typeof options.webJs === 'string' ? options.webJs.trim() : '';
+
   return {
     url: resolveUrl(sourceUrl, urlPart),
     method,
     body,
     headers: { ...config.header, ...parseSourceHeaders(options.headers) },
+    charset,
+    webView: isWebViewEnabled(options.webView),
+    webViewDelayMs: parseWebViewDelay(options.webViewDelayTime),
+    webViewJs: webViewJs || undefined,
   };
 }
 

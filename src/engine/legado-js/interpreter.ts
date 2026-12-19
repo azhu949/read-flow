@@ -19,14 +19,55 @@ import { getNetworkSettings, resolveUserAgent } from '@/services/networkSettings
 import { AppError, getErrorMessage } from '@/utils/errors';
 
 import {
+  extractAll,
+  extractAllFromItem,
+  extractField,
+  selectItems,
+  type HtmlNode,
+  type RuleItem,
+} from '@/engine/rule';
+import {
+  attributeOf,
+  htmlOf,
+  outerHtmlOf,
+  ownTextOf,
+  selectNodes,
+  textOf,
+} from '@/engine/rule/html';
+import { resolveUrl } from '@/engine/network/url';
+import {
+  isWebViewEnabled,
+  parseWebViewDelay,
+  runSourceWebView,
+  type SourceWebViewRequest,
+  type SourceWebViewResult,
+} from '@/engine/network/webView';
+
+import { digestBytes, hmacBytes, md5Hex, md5Hex16 } from './crypto';
+import {
+  base64DecodeList,
+  base64EncodeList,
+  bytesToText,
+  convertChapterNumber,
+  createJavaBridgeGlobals,
+  createSymmetricCryptoApi,
+  formUrlEncode,
+  formatJavaTime,
+  hexDecodeList,
+  hexEncodeList,
+  toByteList,
+} from './javaBridge';
+import {
   base64Decode,
   base64Encode,
   hexDecodeToString,
   hexEncodeToString,
   utf8Decode,
+  utf8Encode,
 } from './encoding';
 import type {
   LegadoBrowserRequest,
+  LegadoBrowserResult,
   LegadoHttpRequest,
   LegadoHttpResponse,
   LegadoHttpSender,
@@ -55,6 +96,10 @@ const HOST_GLOBAL_KEYS = [
   'page',
   'infoMap',
   'rssArticle',
+  'Packages',
+  'JavaImporter',
+  'importClass',
+  'importPackage',
 ] as const;
 
 class PendingHttpError extends Error {
@@ -83,6 +128,45 @@ class PendingBrowserError extends Error {
   }
 }
 
+/** 脚本要求后台 WebView 加载页面并执行 JS，或嗅探资源与跳转地址 */
+class PendingWebViewError extends Error {
+  readonly key: string;
+  readonly request: SourceWebViewRequest;
+
+  constructor(key: string, request: SourceWebViewRequest) {
+    super('LEGADO_WEBVIEW_PENDING');
+    this.key = key;
+    this.request = request;
+  }
+}
+
+/** 脚本要求弹出图片验证码输入框 */
+class PendingVerificationError extends Error {
+  readonly key: string;
+  readonly imageUrl: string;
+
+  constructor(key: string, imageUrl: string) {
+    super('LEGADO_VERIFICATION_PENDING');
+    this.key = key;
+    this.imageUrl = imageUrl;
+  }
+}
+
+type CachedWebView = SourceWebViewResult & { error?: string };
+type CachedVerification = { value: string; error?: string };
+
+/** 轻量 FNV-1a 字符串哈希，给 WebView 请求生成稳定的缓存键 */
+function hashString(source: string): string {
+  let hash = 0x811c9dc5;
+
+  for (let index = 0; index < source.length; index += 1) {
+    hash ^= source.charCodeAt(index);
+    hash = Math.imul(hash, 0x01000193);
+  }
+
+  return (hash >>> 0).toString(36);
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -108,6 +192,323 @@ function toTextMap(value: unknown): Record<string, string> {
 function hasHeader(headers: Record<string, string>, name: string): boolean {
   const target = name.toLowerCase();
   return Object.keys(headers).some((key) => key.toLowerCase() === target);
+}
+
+interface RequestOverrides {
+  method?: LegadoHttpRequest['method'];
+  headers?: Record<string, string>;
+  body?: string | null;
+  timeoutMs?: number;
+}
+
+function headersArgument(value: unknown): Record<string, string> {
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+
+    if (!trimmed) {
+      return {};
+    }
+
+    try {
+      return toTextMap(JSON.parse(trimmed));
+    } catch {
+      return {};
+    }
+  }
+
+  return toTextMap(value);
+}
+
+function timeoutArgument(value: unknown): number | undefined {
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+    return value;
+  }
+
+  if (typeof value === 'string' && value.trim()) {
+    const parsed = Number(value);
+
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return parsed;
+    }
+  }
+
+  return undefined;
+}
+
+function firstUrlString(value: unknown): string {
+  if (Array.isArray(value)) {
+    return value.length > 0 ? String(value[0] ?? '') : '';
+  }
+
+  return value === null || value === undefined ? '' : String(value);
+}
+
+type CallableValue<T> = (() => T) & { toString: () => string; valueOf: () => T };
+
+function callableValue<T extends string | number>(value: T): CallableValue<T> {
+  const callable = (() => value) as unknown as CallableValue<T>;
+  callable.toString = () => String(value);
+  callable.valueOf = () => value;
+  return callable;
+}
+
+function statusMessageOf(status: number): string {
+  const messages: Record<number, string> = {
+    200: 'OK',
+    201: 'Created',
+    204: 'No Content',
+    301: 'Moved Permanently',
+    302: 'Found',
+    304: 'Not Modified',
+    400: 'Bad Request',
+    401: 'Unauthorized',
+    403: 'Forbidden',
+    404: 'Not Found',
+    405: 'Method Not Allowed',
+    500: 'Internal Server Error',
+    502: 'Bad Gateway',
+    503: 'Service Unavailable',
+  };
+
+  return messages[status] ?? '';
+}
+
+function headerValueOf(headers: Record<string, string>, name: string): string | null {
+  const target = name.toLowerCase();
+  const key = Object.keys(headers).find((item) => item.toLowerCase() === target);
+
+  return key === undefined ? null : (headers[key] ?? null);
+}
+
+const RESPONSE_BODY_FORWARDERS = [
+  'trim',
+  'includes',
+  'indexOf',
+  'lastIndexOf',
+  'substring',
+  'substr',
+  'slice',
+  'split',
+  'replace',
+  'match',
+  'search',
+  'startsWith',
+  'endsWith',
+  'toLowerCase',
+  'toUpperCase',
+  'charAt',
+  'charCodeAt',
+  'concat',
+  'repeat',
+];
+
+/**
+ * 模拟 Legado 的 StrResponse / Jsoup Connection.Response。
+ *
+ * 书源里同时存在 `res.body()` 和 `res.body` 两种写法：这里把 body / code / url
+ * 做成可调用对象，并覆盖 toString 与 valueOf，字符串拼接或比较时也能拿到原值。
+ */
+function createResponseObject(response: LegadoHttpResponse): Record<string, unknown> {
+  const text = response.text ?? '';
+  const status = response.status;
+  const urlText = response.url ?? '';
+  const headers = response.headers ?? {};
+  const body = callableValue(text);
+
+  RESPONSE_BODY_FORWARDERS.forEach((name) => {
+    (body as unknown as Record<string, unknown>)[name] = (...args: unknown[]) => {
+      const method = (text as unknown as Record<string, (...inputs: unknown[]) => unknown>)[name];
+      return typeof method === 'function' ? method.apply(text, args) : undefined;
+    };
+  });
+
+  const headersObject: Record<string, unknown> = { ...headers };
+  Object.defineProperty(headersObject, 'get', {
+    value: (name: unknown) => headerValueOf(headers, String(name ?? '')),
+    enumerable: false,
+  });
+  Object.defineProperty(headersObject, 'getOrDefault', {
+    value: (name: unknown, fallback: unknown) =>
+      headerValueOf(headers, String(name ?? '')) ?? fallback,
+    enumerable: false,
+  });
+
+  const result: Record<string, unknown> = {
+    body,
+    code: callableValue(status),
+    statusCode: callableValue(status),
+    url: callableValue(urlText),
+    message: () => statusMessageOf(status),
+    header: (name: unknown) => headerValueOf(headers, String(name ?? '')),
+    headers: () => headersObject,
+    bodyBytes: () => Array.from(utf8Encode(text)),
+    callTime: 0,
+    isSuccessful: () => status >= 200 && status < 300,
+    raw: () => result,
+    toString: () => text,
+    valueOf: () => text,
+  };
+
+  // 旧实现里 ajaxAll 返回字符串数组，这里让响应对象也能直接当响应体字符串用
+  RESPONSE_BODY_FORWARDERS.forEach((name) => {
+    if (name in result) {
+      return;
+    }
+
+    result[name] = (...args: unknown[]) => {
+      const method = (text as unknown as Record<string, (...inputs: unknown[]) => unknown>)[name];
+      return typeof method === 'function' ? method.apply(text, args) : undefined;
+    };
+  });
+
+  Object.defineProperty(result, 'length', {
+    get: () => text.length,
+    enumerable: false,
+    configurable: true,
+  });
+
+  return result;
+}
+
+function decorateList<T>(items: T[]): T[] {
+  Object.defineProperties(items, {
+    get: { value: (index: number) => items[index], enumerable: false },
+    size: { value: () => items.length, enumerable: false },
+    isEmpty: { value: () => items.length === 0, enumerable: false },
+  });
+
+  return items;
+}
+
+function isJsonContent(text: string): boolean {
+  const trimmed = text.trim();
+
+  if (!trimmed || (trimmed[0] !== '{' && trimmed[0] !== '[')) {
+    return false;
+  }
+
+  try {
+    JSON.parse(trimmed);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function decodeQueryComponent(value: string): string {
+  try {
+    return decodeURIComponent(value.replace(/\+/g, ' '));
+  } catch {
+    return value.replace(/\+/g, ' ');
+  }
+}
+
+function createJsUrl(urlValue: unknown, baseValue?: unknown): Record<string, unknown> {
+  const raw = String(urlValue ?? '').trim();
+  const base = baseValue === undefined || baseValue === null ? '' : String(baseValue);
+  let href = raw;
+
+  if (raw && !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw)) {
+    href = base ? resolveUrl(base, raw) : raw;
+  }
+
+  const match = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\/([^/?#]*)([^?#]*)(?:\?([^#]*))?(?:#(.*))?$/.exec(
+    href,
+  );
+  let protocol = '';
+  let host = '';
+  let port = 0;
+  let pathname = '';
+  let query = '';
+
+  if (match) {
+    protocol = (match[1] ?? '').toLowerCase();
+    let authority = match[2] ?? '';
+    const at = authority.lastIndexOf('@');
+
+    if (at >= 0) {
+      authority = authority.slice(at + 1);
+    }
+
+    if (authority.startsWith('[')) {
+      const close = authority.indexOf(']');
+      host = close >= 0 ? authority.slice(0, close + 1) : authority;
+      const rest = close >= 0 ? authority.slice(close + 1) : '';
+
+      if (rest.startsWith(':')) {
+        port = Number(rest.slice(1)) || 0;
+      }
+    } else {
+      const colon = authority.lastIndexOf(':');
+
+      if (colon >= 0 && /^\d+$/.test(authority.slice(colon + 1))) {
+        host = authority.slice(0, colon);
+        port = Number(authority.slice(colon + 1));
+      } else {
+        host = authority;
+      }
+    }
+
+    pathname = match[3] || '/';
+    query = match[4] ?? '';
+  }
+
+  const origin = protocol ? `${protocol}://${host}${port > 0 ? `:${port}` : ''}` : '';
+  const params: Record<string, unknown> = {};
+
+  query
+    .split('&')
+    .filter((part) => part.length > 0)
+    .forEach((part) => {
+      const equal = part.indexOf('=');
+      const key = decodeQueryComponent(equal < 0 ? part : part.slice(0, equal));
+      const value = equal < 0 ? '' : decodeQueryComponent(part.slice(equal + 1));
+      params[key] = value;
+    });
+
+  Object.defineProperty(params, 'get', {
+    value: (key: unknown) => {
+      const name = String(key ?? '');
+      return Object.prototype.hasOwnProperty.call(params, name) ? params[name] : null;
+    },
+    enumerable: false,
+  });
+  Object.defineProperty(params, 'containsKey', {
+    value: (key: unknown) => Object.prototype.hasOwnProperty.call(params, String(key ?? '')),
+    enumerable: false,
+  });
+
+  return {
+    host,
+    hostname: host,
+    origin,
+    pathname,
+    searchParams: params,
+    href,
+    protocol,
+    port,
+    toString: () => href,
+    valueOf: () => href,
+  };
+}
+
+function createUuidString(): string {
+  const hex = '0123456789abcdef';
+  let value = '';
+
+  for (let index = 0; index < 36; index += 1) {
+    if (index === 8 || index === 13 || index === 18 || index === 23) {
+      value += '-';
+    } else if (index === 14) {
+      value += '4';
+    } else if (index === 19) {
+      value += hex[((Math.random() * 4) | 0) + 8];
+    } else {
+      value += hex[(Math.random() * 16) | 0];
+    }
+  }
+
+  return value;
 }
 
 export function createEmptySessionState(): LegadoSessionState {
@@ -591,15 +992,21 @@ function buildRequest(
   raw: string,
   state: LegadoSessionState,
   enabledCookieJar: boolean,
+  overrides: RequestOverrides = {},
 ): LegadoHttpRequest {
   const { url, options } = splitUrlOptions(raw);
-  const method =
+  const optionMethod =
     typeof options.method === 'string' && options.method.toUpperCase() === 'POST' ? 'POST' : 'GET';
-  const headers = toTextMap(options.headers);
+  const method: LegadoHttpRequest['method'] = overrides.method ?? optionMethod;
+  const rawCharset = typeof options.charset === 'string' ? options.charset.trim() : '';
+  const charset = rawCharset && rawCharset.toLowerCase() !== 'escape' ? rawCharset : undefined;
+  const headers = { ...toTextMap(options.headers), ...(overrides.headers ?? {}) };
 
   let body: string | null = null;
 
-  if (options.body !== undefined && options.body !== null) {
+  if (overrides.body !== undefined) {
+    body = overrides.body;
+  } else if (options.body !== undefined && options.body !== null) {
     body = typeof options.body === 'string' ? options.body : JSON.stringify(options.body);
   }
 
@@ -643,7 +1050,20 @@ function buildRequest(
     }
   }
 
-  return { url, method, headers, body };
+  const webViewEnabled = method === 'GET' && isWebViewEnabled(options.webView);
+  const rawWebJs = typeof options.webJs === 'string' ? options.webJs.trim() : '';
+
+  return {
+    url,
+    method,
+    headers,
+    body,
+    timeoutMs: overrides.timeoutMs,
+    charset,
+    webView: webViewEnabled || undefined,
+    webViewDelayMs: webViewEnabled ? parseWebViewDelay(options.webViewDelayTime) : undefined,
+    webViewJs: webViewEnabled && rawWebJs ? rawWebJs : undefined,
+  };
 }
 
 function signatureOf(request: LegadoHttpRequest): string {
@@ -708,6 +1128,16 @@ interface ExecutionContext {
   browserCounters: Map<string, number>;
   /** 本轮要求打开的网页 */
   pendingBrowsers: PendingBrowserError[];
+  /** 后台 WebView 执行结果，按请求签名与调用序号区分，跨重放轮次复用 */
+  webViewCache: Map<string, CachedWebView>;
+  webViewCounters: Map<string, number>;
+  /** 本轮要求执行的 WebView 任务 */
+  pendingWebViews: PendingWebViewError[];
+  /** 图片验证码输入结果 */
+  verificationCache: Map<string, CachedVerification>;
+  verificationCounters: Map<string, number>;
+  /** 本轮要求输入的图片验证码 */
+  pendingVerifications: PendingVerificationError[];
 }
 
 /** RSS 文章字段，与 Legado 的 RssArticle / BaseRssArticle 对应 */
@@ -852,7 +1282,17 @@ function createRssArticleHost(article: LegadoRssArticleState): Record<string, un
 
 function createHostObjects(context: ExecutionContext): Record<string, unknown> {
   const { input, state, cache, counters, options, pending } = context;
-  const { browserCache, browserCounters, pendingBrowsers } = context;
+  const {
+    browserCache,
+    browserCounters,
+    pendingBrowsers,
+    webViewCache,
+    webViewCounters,
+    pendingWebViews,
+    verificationCache,
+    verificationCounters,
+    pendingVerifications,
+  } = context;
 
   interface LocatedRequest {
     key: string;
@@ -860,8 +1300,7 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
     hit: LegadoHttpResponse | undefined;
   }
 
-  const locateRequest = (raw: string): LocatedRequest => {
-    const request = buildRequest(raw, state, options.enabledCookieJar !== false);
+  const locateRequest = (request: LegadoHttpRequest): LocatedRequest => {
     const signature = signatureOf(request);
     const ordinal = (counters.get(signature) ?? 0) + 1;
     counters.set(signature, ordinal);
@@ -895,8 +1334,8 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
     return response;
   };
 
-  const requestOnce = (raw: string): LegadoHttpResponse => {
-    const located = locateRequest(raw);
+  const runRequest = (request: LegadoHttpRequest): LegadoHttpResponse => {
+    const located = locateRequest(request);
 
     if (located.hit) {
       return resolveHit(located.hit);
@@ -913,23 +1352,29 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
     throw error;
   };
 
+  const requestOnce = (raw: string, overrides?: RequestOverrides): LegadoHttpResponse => {
+    const request = buildRequest(raw, state, options.enabledCookieJar !== false, overrides);
+    return runRequest(request);
+  };
+
   /**
    * 批量请求。
    *
    * Legado 的 ajaxAll 会把整批地址交给宿主并行请求。这里同样先把整批
    * 未命中的请求全部登记下来再中断，宿主一次发完，重放轮数不会随批量增大。
    */
-  const requestAll = (urls: unknown): string[] => {
+  const requestAll = (urls: unknown): LegadoHttpResponse[] => {
     const list = Array.isArray(urls) ? urls : [];
-    const texts: string[] = [];
+    const responses: LegadoHttpResponse[] = [];
     let firstMiss: PendingHttpError | null = null;
 
     for (const item of list) {
-      const located = locateRequest(String(item));
+      const request = buildRequest(String(item), state, options.enabledCookieJar !== false);
+      const located = locateRequest(request);
       const response = located.hit ?? synthesize(located);
 
       if (response) {
-        texts.push(resolveHit(response).text);
+        responses.push(resolveHit(response));
         continue;
       }
 
@@ -945,45 +1390,622 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
       throw firstMiss;
     }
 
-    return texts;
+    return responses;
+  };
+
+  const webViewSignature = (request: SourceWebViewRequest): string =>
+    hashString(
+      JSON.stringify([
+        request.html ?? '',
+        request.url ?? '',
+        request.js ?? '',
+        request.sourceRegex ?? '',
+        request.overrideUrlRegex ?? '',
+        request.delayMs ?? 0,
+        request.headers ?? {},
+      ]),
+    );
+
+  /**
+   * 同步语义的后台 WebView 调用：未命中缓存时抛出挂起异常，由内核在轮次之间
+   * 交给宿主执行并缓存结果，重放时直接返回。
+   */
+  const runWebView = (request: SourceWebViewRequest): SourceWebViewResult => {
+    const signature = webViewSignature(request);
+    const ordinal = (webViewCounters.get(signature) ?? 0) + 1;
+    webViewCounters.set(signature, ordinal);
+
+    const key = `webview:${signature}#${ordinal}`;
+    const hit = webViewCache.get(key);
+
+    if (hit) {
+      if (hit.error) {
+        throw new Error(hit.error);
+      }
+
+      return hit;
+    }
+
+    const pendingError = new PendingWebViewError(key, request);
+    pendingWebViews.push(pendingError);
+    throw pendingError;
+  };
+
+  /** 后台 WebView 加载页面时携带的请求头：书源 header、登录 header、CookieJar 与全局 UA */
+  const sourceHeaderMap = (url?: string): Record<string, string> => {
+    const headers: Record<string, string> = { ...(input.sourceHeaders ?? {}) };
+    const stored = state.locals[`loginHeader.${input.sourceUrl}`];
+
+    if (typeof stored === 'string' && stored.trim()) {
+      try {
+        Object.assign(headers, toTextMap(JSON.parse(stored)));
+      } catch {
+        // 非 JSON 请求头忽略
+      }
+    }
+
+    const targetUrl = url?.trim();
+
+    if (targetUrl) {
+      const jarCookie =
+        options.enabledCookieJar !== false
+          ? jarCookieFor(state, hostOfUrl(targetUrl))
+          : (state.cookies[hostOfUrl(targetUrl)] ?? '');
+
+      if (jarCookie) {
+        const cookieKey = Object.keys(headers).find((key) => key.toLowerCase() === 'cookie');
+
+        if (cookieKey && headers[cookieKey]) {
+          headers[cookieKey] = mergeCookieStrings(jarCookie, headers[cookieKey]);
+        } else if (cookieKey) {
+          headers[cookieKey] = jarCookie;
+        } else {
+          headers.Cookie = jarCookie;
+        }
+      }
+    }
+
+    const cookieKey = Object.keys(headers).find((key) => key.toLowerCase() === 'cookie');
+
+    if (cookieKey) {
+      const compact = compactCookieHeader(headers[cookieKey] ?? '');
+
+      if (compact) {
+        headers[cookieKey] = compact;
+      } else {
+        delete headers[cookieKey];
+      }
+    }
+
+    if (!hasHeader(headers, 'user-agent')) {
+      headers['User-Agent'] = resolveUserAgent(getNetworkSettings());
+    }
+
+    return headers;
+  };
+
+  /** 图片验证码输入：未命中缓存时挂起，等待宿主弹窗返回 */
+  const requestVerificationCode = (imageUrl: string): string => {
+    const signature = hashString(imageUrl);
+    const ordinal = (verificationCounters.get(signature) ?? 0) + 1;
+    verificationCounters.set(signature, ordinal);
+
+    const key = `verification:${signature}#${ordinal}`;
+    const hit = verificationCache.get(key);
+
+    if (hit) {
+      if (hit.error) {
+        throw new Error(hit.error);
+      }
+
+      return hit.value;
+    }
+
+    const pendingError = new PendingVerificationError(key, imageUrl);
+    pendingVerifications.push(pendingError);
+    throw pendingError;
+  };
+
+  let ruleContent: string | null = null;
+  let ruleBaseUrl: string | undefined;
+
+  const ruleBase = (): string => ruleBaseUrl || input.values.baseUrl || input.sourceUrl || '';
+
+  const contentTextOf = (content?: unknown): string => {
+    if (content === undefined || content === null) {
+      if (ruleContent !== null) {
+        return ruleContent;
+      }
+
+      const result = input.values.result;
+
+      if (typeof result === 'string') {
+        return result;
+      }
+
+      if (result === undefined || result === null) {
+        return '';
+      }
+
+      try {
+        return JSON.stringify(result);
+      } catch {
+        return String(result);
+      }
+    }
+
+    if (typeof content === 'string') {
+      return content;
+    }
+
+    if (isRecord(content)) {
+      const node = (content as { __legadoNode?: unknown }).__legadoNode;
+
+      if (node && typeof node === 'object') {
+        return outerHtmlOf(node as HtmlNode);
+      }
+    }
+
+    try {
+      return JSON.stringify(content);
+    } catch {
+      return String(content);
+    }
+  };
+
+  const contentNodeOf = (content: unknown): HtmlNode | null => {
+    if (isRecord(content)) {
+      const node = (content as { __legadoNode?: unknown }).__legadoNode;
+
+      if (node && typeof node === 'object') {
+        return node as HtmlNode;
+      }
+    }
+
+    return null;
+  };
+
+  const normalizeRuleForContent = (rule: string, content: string): string => {
+    const trimmed = rule.trim();
+
+    if (/^@(?:json|css|regex|xpath):/i.test(trimmed)) {
+      return trimmed;
+    }
+
+    if (isJsonContent(content) && trimmed.startsWith('$')) {
+      return `@json:${trimmed}`;
+    }
+
+    return trimmed;
+  };
+
+  const extractRuleValues = (
+    rule: string,
+    content?: unknown,
+    isUrl = false,
+    allValues = false,
+  ): string[] => {
+    const trimmed = rule.trim();
+
+    if (!trimmed) {
+      return [];
+    }
+
+    const node = contentNodeOf(content);
+
+    if (node) {
+      let values: string[];
+
+      if (allValues) {
+        values = extractAllFromItem({ kind: 'html', node }, trimmed, ruleBase());
+      } else {
+        const item: RuleItem = { kind: 'html', node };
+        const value = extractField(item, trimmed, ruleBase());
+        values = value === null || value === '' ? [] : [value];
+      }
+
+      return isUrl ? values.map((entry) => resolveUrl(ruleBase(), entry)) : values;
+    }
+
+    const text = contentTextOf(content);
+    const normalized = normalizeRuleForContent(trimmed, text);
+    const values = extractAll(text, normalized, ruleBase());
+
+    if (!isUrl) {
+      return values;
+    }
+
+    const base = ruleBase();
+    return values.map((entry) => (entry ? resolveUrl(base, entry) : base));
+  };
+
+  const selectRuleNodes = (rule: string, content?: unknown): HtmlNode[] => {
+    const trimmed = rule.trim();
+
+    if (!trimmed) {
+      return [];
+    }
+
+    const node = contentNodeOf(content);
+
+    if (node) {
+      try {
+        const direct = selectNodes(node, trimmed);
+
+        if (direct.length > 0) {
+          return direct;
+        }
+      } catch {
+        // 非 CSS 规则交给完整规则引擎处理
+      }
+    }
+
+    const text = contentTextOf(content);
+    const normalized = normalizeRuleForContent(trimmed, text);
+    const items = selectItems(text, normalized);
+
+    return items
+      .filter((item): item is { kind: 'html'; node: HtmlNode } => item.kind === 'html')
+      .map((item) => item.node);
+  };
+
+  function wrapElements(nodes: HtmlNode[]): Record<string, unknown>[] {
+    const wrapped = decorateList(nodes.map((item) => wrapElement(item)));
+
+    Object.defineProperties(wrapped, {
+      text: {
+        value: () =>
+          nodes
+            .map((item) => textOf(item))
+            .filter((item) => item.length > 0)
+            .join(' '),
+        enumerable: false,
+      },
+      eachText: {
+        value: () => nodes.map((item) => textOf(item)),
+        enumerable: false,
+      },
+      attr: {
+        value: (name: unknown) =>
+          nodes.map((item) => attributeOf(item, String(name ?? '')) ?? '')[0] ?? '',
+        enumerable: false,
+      },
+      select: {
+        value: (selector: unknown) =>
+          wrapElements(nodes.flatMap((item) => selectNodes(item, String(selector ?? '')))),
+        enumerable: false,
+      },
+      first: { value: () => (nodes[0] ? wrapElement(nodes[0]) : null), enumerable: false },
+      last: {
+        value: () => (nodes.length > 0 ? wrapElement(nodes[nodes.length - 1]!) : null),
+        enumerable: false,
+      },
+    });
+
+    return wrapped;
+  }
+
+  function wrapElement(node: HtmlNode): Record<string, unknown> {
+    return {
+      __legadoNode: node,
+      text: () => textOf(node),
+      ownText: () => ownTextOf(node),
+      attr: (name: unknown) => attributeOf(node, String(name ?? '')) ?? '',
+      select: (selector: unknown) => wrapElements(selectNodes(node, String(selector ?? ''))),
+      outerHtml: () => outerHtmlOf(node),
+      html: () => htmlOf(node),
+      children: () => wrapElements((node.children ?? []) as unknown as HtmlNode[]),
+      toString: () => textOf(node),
+      valueOf: () => textOf(node),
+    };
+  }
+
+  const isHttpUrlTarget = (value: unknown): boolean => {
+    if (typeof value !== 'string') {
+      return false;
+    }
+
+    const trimmed = value.trim();
+
+    return (
+      /^(?:https?:|data:)/i.test(trimmed) ||
+      trimmed.startsWith('/') ||
+      trimmed.startsWith('./') ||
+      trimmed.startsWith('../')
+    );
+  };
+
+  const requestDirect = (
+    method: LegadoHttpRequest['method'],
+    urlValue: unknown,
+    headersValue?: unknown,
+    bodyValue?: unknown,
+    timeoutValue?: unknown,
+  ): Record<string, unknown> => {
+    const overrides: RequestOverrides = {
+      method,
+      headers: headersArgument(headersValue),
+      timeoutMs: timeoutArgument(timeoutValue),
+    };
+
+    if (method === 'POST') {
+      overrides.body =
+        bodyValue === undefined || bodyValue === null
+          ? null
+          : typeof bodyValue === 'string'
+            ? bodyValue
+            : JSON.stringify(bodyValue);
+    }
+
+    const response = requestOnce(firstUrlString(urlValue), overrides);
+    return createResponseObject(response);
+  };
+
+  const readJavaValue = (key: unknown): unknown => {
+    const name = String(key ?? '');
+
+    if (name === 'bookName') {
+      return (input.values.book as Record<string, unknown> | undefined)?.name ?? '';
+    }
+
+    if (name === 'title') {
+      return (input.values.chapter as Record<string, unknown> | undefined)?.title ?? '';
+    }
+
+    const value = state.locals[name];
+    return value === undefined || value === null ? '' : value;
   };
 
   const java: Record<string, unknown> = {
-    ajax: (raw: string) => requestOnce(String(raw)).text,
-    ajaxAll: (urls: unknown) => requestAll(urls),
-    log: (message: unknown) => options.onLog?.(String(message ?? '')),
+    ajax: (raw: unknown, timeout?: unknown) =>
+      requestOnce(
+        firstUrlString(raw),
+        timeout === undefined ? undefined : { timeoutMs: timeoutArgument(timeout) },
+      ).text,
+    ajaxAll: (urls: unknown) => requestAll(urls).map((response) => createResponseObject(response)),
+    ajaxTestAll: (urls: unknown, timeout?: unknown) => {
+      void timeout;
+      return requestAll(urls).map((response) => createResponseObject(response));
+    },
+    connect: (url: unknown, header?: unknown, timeout?: unknown) =>
+      requestDirect('GET', url, header, undefined, timeout),
+    get: (keyOrUrl: unknown, ...rest: unknown[]) => {
+      if (rest.length > 0 || isHttpUrlTarget(keyOrUrl)) {
+        return requestDirect('GET', keyOrUrl, rest[0], undefined, rest[1]);
+      }
+
+      return readJavaValue(keyOrUrl);
+    },
+    head: (url: unknown, headers?: unknown, timeout?: unknown) =>
+      requestDirect('HEAD', url, headers, undefined, timeout),
+    post: (url: unknown, body?: unknown, headers?: unknown, timeout?: unknown) =>
+      requestDirect('POST', url, headers, body, timeout),
+    log: (message: unknown) => {
+      options.onLog?.(String(message ?? ''));
+      return message;
+    },
+    logType: (value: unknown) => {
+      options.onLog?.(value === null || value === undefined ? 'null' : typeof value);
+    },
     toast: (message: unknown) => options.onToast?.(String(message ?? '')),
     longToast: (message: unknown) => options.onToast?.(String(message ?? '')),
     base64Encode: (value: unknown) => base64Encode(String(value ?? '')),
     base64Decode: (value: unknown) => base64Decode(String(value ?? '')),
+    base64DecodeToByteArray: (value: unknown) =>
+      value === null || value === undefined || value === '' ? null : base64DecodeList(value),
     hexEncodeToString: (value: unknown) => hexEncodeToString(String(value ?? '')),
     hexDecodeToString: (value: unknown) => hexDecodeToString(String(value ?? '')),
-    encodeURI: (value: unknown) => encodeURIComponent(String(value ?? '')),
+    hexDecodeToByteArray: (value: unknown) => hexDecodeList(String(value ?? '')),
+    strToBytes: (value: unknown) => toByteList(String(value ?? '')),
+    bytesToStr: (value: unknown) => bytesToText(value),
+    md5Encode: (value: unknown) => md5Hex(String(value ?? '')),
+    md5Encode16: (value: unknown) => md5Hex16(String(value ?? '')),
+    digestHex: (data: unknown, algorithm: unknown) => {
+      const output = digestBytes(String(algorithm ?? ''), utf8Encode(String(data ?? '')));
+      return output ? hexEncodeList(Array.from(output)) : '';
+    },
+    digestBase64Str: (data: unknown, algorithm: unknown) => {
+      const output = digestBytes(String(algorithm ?? ''), utf8Encode(String(data ?? '')));
+      return output ? base64EncodeList(Array.from(output)) : '';
+    },
+    HMacHex: (data: unknown, algorithm: unknown, key: unknown) => {
+      const output = hmacBytes(
+        String(algorithm ?? ''),
+        utf8Encode(String(key ?? '')),
+        utf8Encode(String(data ?? '')),
+      );
+      return output ? hexEncodeList(Array.from(output)) : '';
+    },
+    HMacBase64: (data: unknown, algorithm: unknown, key: unknown) => {
+      const output = hmacBytes(
+        String(algorithm ?? ''),
+        utf8Encode(String(key ?? '')),
+        utf8Encode(String(data ?? '')),
+      );
+      return output ? base64EncodeList(Array.from(output)) : '';
+    },
+    createSymmetricCrypto: (transformation: unknown, key: unknown, iv?: unknown) =>
+      createSymmetricCryptoApi(transformation, key, iv),
+    randomUUID: () => createUuidString(),
+    encodeURI: (value: unknown) => formUrlEncode(String(value ?? '')),
     htmlFormat: (value: unknown) => String(value ?? '').replace(/<[^>]*>/g, ''),
     utf8ToGbk: (value: unknown) => String(value ?? ''),
     timeFormat: (value: unknown) => formatTime(value),
+    timeFormatUTC: (time: unknown, format: unknown, sh: unknown) => {
+      const milliseconds = Number(time);
+      const rawOffset = sh === undefined || sh === null || sh === '' ? NaN : Number(sh);
+      const offsetHours = Number.isFinite(rawOffset) ? rawOffset : 8;
+
+      return formatJavaTime(
+        Number.isFinite(milliseconds) ? milliseconds : 0,
+        String(format ?? 'yyyy-MM-dd HH:mm:ss'),
+        offsetHours * 3600000,
+      );
+    },
     getCookie: (tag: unknown, key?: unknown) =>
       readCookie(state, String(tag ?? ''), key ? String(key) : undefined),
     // 对应 Legado 的 java.androidId()，书源用它拼 Cookie 里的 deviceId
     androidId: () => readAndroidId(),
     // 书源常用它拼请求头，跟随「网络设置」里的全局 UA
     getWebViewUA: () => resolveUserAgent(getNetworkSettings()),
+    // 后台 WebView：加载页面并执行 JS，js 为空时返回整个页面源码
+    webView: (html?: unknown, url?: unknown, js?: unknown, cacheFirst?: unknown) => {
+      const targetUrl = url === undefined || url === null ? '' : String(url);
+      const result = runWebView({
+        html: html === undefined || html === null ? '' : String(html),
+        url: targetUrl,
+        js: js === undefined || js === null ? '' : String(js),
+        headers: sourceHeaderMap(targetUrl),
+        cacheFirst: cacheFirst === true || cacheFirst === 'true',
+      });
+
+      return result.body;
+    },
+    // 后台 WebView：嗅探页面加载的资源地址，按正则返回第一个匹配项
+    webViewGetSource: (
+      html?: unknown,
+      url?: unknown,
+      js?: unknown,
+      sourceRegex?: unknown,
+      cacheFirst?: unknown,
+      delayTime?: unknown,
+    ) => {
+      const targetUrl = url === undefined || url === null ? '' : String(url);
+      const result = runWebView({
+        html: html === undefined || html === null ? '' : String(html),
+        url: targetUrl,
+        js: js === undefined || js === null ? '' : String(js),
+        sourceRegex: String(sourceRegex ?? ''),
+        delayMs: parseWebViewDelay(delayTime),
+        headers: sourceHeaderMap(targetUrl),
+        cacheFirst: cacheFirst === true || cacheFirst === 'true',
+      });
+
+      return result.body;
+    },
+    // 后台 WebView：嗅探页面跳转地址，按正则返回第一个匹配项
+    webViewGetOverrideUrl: (
+      html?: unknown,
+      url?: unknown,
+      js?: unknown,
+      overrideUrlRegex?: unknown,
+      cacheFirst?: unknown,
+      delayTime?: unknown,
+    ) => {
+      const targetUrl = url === undefined || url === null ? '' : String(url);
+      const result = runWebView({
+        html: html === undefined || html === null ? '' : String(html),
+        url: targetUrl,
+        js: js === undefined || js === null ? '' : String(js),
+        overrideUrlRegex: String(overrideUrlRegex ?? ''),
+        delayMs: parseWebViewDelay(delayTime),
+        headers: sourceHeaderMap(targetUrl),
+        cacheFirst: cacheFirst === true || cacheFirst === 'true',
+      });
+
+      return result.body;
+    },
+    getVerificationCode: (imageUrl: unknown) => requestVerificationCode(String(imageUrl ?? '')),
     put: (key: unknown, value: unknown) => {
       state.locals[String(key)] = value;
       return value;
     },
-    get: (key: unknown) => state.locals[String(key)],
-    startBrowser: (url: unknown, title?: unknown) =>
-      options.onOpenUrl?.(String(url ?? ''), title === undefined ? undefined : String(title)),
+    getTag: () => input.sourceUrl,
+    getSource: () => source,
+    toNumChapter: (value: unknown) => convertChapterNumber(value),
+    toURL: (url: unknown, baseUrl?: unknown) => createJsUrl(url, baseUrl),
+    openUrl: (url: unknown) => options.onOpenUrl?.(String(url ?? '')),
+    clearTtsCache: () => true,
+    setContent: (content: unknown, baseUrl?: unknown) => {
+      ruleContent = content === undefined || content === null ? '' : contentTextOf(content);
+
+      if (baseUrl !== undefined && baseUrl !== null && baseUrl !== '') {
+        ruleBaseUrl = String(baseUrl);
+      }
+
+      return java;
+    },
+    getString: (rule: unknown, content?: unknown, isUrl?: unknown) => {
+      let actualContent = content;
+      let actualIsUrl = isUrl === true;
+
+      if (typeof content === 'boolean') {
+        actualContent = undefined;
+        actualIsUrl = false;
+      }
+
+      return extractRuleValues(String(rule ?? ''), actualContent, actualIsUrl).join('\n');
+    },
+    getStringList: (rule: unknown, content?: unknown, isUrl?: unknown) => {
+      let actualContent = content;
+      let actualIsUrl = isUrl === true;
+
+      if (typeof content === 'boolean') {
+        actualContent = undefined;
+        actualIsUrl = false;
+      }
+
+      return decorateList(extractRuleValues(String(rule ?? ''), actualContent, actualIsUrl, true));
+    },
+    getElement: (rule: unknown, content?: unknown) => {
+      const nodes = selectRuleNodes(String(rule ?? ''), content);
+      return nodes[0] ? wrapElement(nodes[0]) : null;
+    },
+    getElements: (rule: unknown, content?: unknown) =>
+      wrapElements(selectRuleNodes(String(rule ?? ''), content)),
+    startBrowser: (url: unknown, title?: unknown, html?: unknown) => {
+      const initialHtml =
+        html === undefined || html === null || html === '' ? undefined : String(html);
+
+      options.onOpenUrl?.(
+        String(url ?? ''),
+        title === undefined ? undefined : String(title),
+        initialHtml,
+      );
+    },
     showBrowser: (url: unknown) => options.onOpenUrl?.(String(url ?? '')),
     /**
      * 书源设置页依赖网页里的操作结果：先把网页交给界面，
      * 用户完成后把最终 HTML 缓存下来，重放时直接返回。
+     *
+     * 对齐 Legado：默认在用户完成后用 HTTP 重新请求原地址，拿到验证
+     * 通过后的服务端响应；传 refetchAfterSuccess = false 时直接使用
+     * WebView 返回的 HTML。第四个参数是 startBrowserAwait 的 html 初始页面。
      */
-    startBrowserAwait: (url: unknown, title?: unknown) => {
+    startBrowserAwait: (
+      url: unknown,
+      title?: unknown,
+      refetchAfterSuccess?: unknown,
+      html?: unknown,
+    ) => {
+      const targetUrl = String(url ?? '');
+      let refetch = true;
+      let initialHtml: string | undefined;
+
+      if (typeof refetchAfterSuccess === 'boolean') {
+        refetch = refetchAfterSuccess;
+      } else if (typeof refetchAfterSuccess === 'string' && refetchAfterSuccess) {
+        // 兼容书源把 html 作为第三个参数传入的写法
+        const lowered = refetchAfterSuccess.toLowerCase();
+
+        if (lowered === 'true') {
+          refetch = true;
+        } else if (lowered === 'false') {
+          refetch = false;
+        } else {
+          initialHtml = refetchAfterSuccess;
+        }
+      }
+
+      if (html !== undefined && html !== null && html !== '') {
+        initialHtml = String(html);
+      }
+
       const request: LegadoBrowserRequest = {
-        url: String(url ?? ''),
+        url: targetUrl,
         title: String(title ?? ''),
+        html: initialHtml,
+        refetchAfterSuccess: refetch,
       };
       const ordinal = (browserCounters.get(request.url) ?? 0) + 1;
       browserCounters.set(request.url, ordinal);
@@ -997,7 +2019,7 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
         throw error;
       }
 
-      return { body: () => hit, toString: () => hit };
+      return createResponseObject({ url: request.url, status: 200, text: hit });
     },
     reLoginView: () => undefined,
     refreshExplore: () => undefined,
@@ -1014,6 +2036,15 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
       removeCookie(state, String(tag ?? ''), key ? String(key) : undefined),
   };
 
+  const assignSourceVariables = (value: unknown) => {
+    try {
+      const parsed: unknown = JSON.parse(String(value ?? '{}'));
+      state.variables = isRecord(parsed) ? parsed : {};
+    } catch {
+      state.variables = {};
+    }
+  };
+
   const source = {
     bookSourceName: input.sourceName,
     bookSourceUrl: input.sourceUrl,
@@ -1026,14 +2057,8 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
 
       return state.variables[String(key)];
     },
-    setVariable: (value: unknown) => {
-      try {
-        const parsed: unknown = JSON.parse(String(value ?? '{}'));
-        state.variables = isRecord(parsed) ? parsed : {};
-      } catch {
-        state.variables = {};
-      }
-    },
+    setVariable: assignSourceVariables,
+    putVariable: assignSourceVariables,
     getLoginInfo: () => JSON.stringify(state.loginInfo),
     getLoginInfoMap: () => ({ ...state.loginInfo }),
     putLoginInfo: (value: unknown) => {
@@ -1043,6 +2068,81 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
       } catch {
         state.loginInfo = {};
       }
+    },
+    getLoginHeader: () => {
+      const value = state.locals[`loginHeader.${input.sourceUrl}`];
+      return typeof value === 'string' ? value : null;
+    },
+    putLoginHeader: (value: unknown) => {
+      const text = String(value ?? '');
+      state.locals[`loginHeader.${input.sourceUrl}`] = text;
+
+      try {
+        const parsed: unknown = JSON.parse(text);
+
+        if (isRecord(parsed)) {
+          const map = toTextMap(parsed);
+          const cookieKey = Object.keys(map).find((key) => key.toLowerCase() === 'cookie');
+
+          if (cookieKey && map[cookieKey]) {
+            removeCookie(state, input.sourceUrl);
+            writeCookie(state, input.sourceUrl, map[cookieKey]);
+          }
+        }
+      } catch {
+        // 非 JSON 请求头不影响保存
+      }
+
+      return text;
+    },
+    removeLoginHeader: () => {
+      delete state.locals[`loginHeader.${input.sourceUrl}`];
+      removeCookie(state, input.sourceUrl);
+    },
+    getHeaderMap: (includeLoginHeader?: unknown) => {
+      const map: Record<string, unknown> = {};
+
+      if (includeLoginHeader !== false) {
+        const stored = state.locals[`loginHeader.${input.sourceUrl}`];
+
+        if (typeof stored === 'string' && stored.trim()) {
+          try {
+            Object.assign(map, toTextMap(JSON.parse(stored)));
+          } catch {
+            // 忽略非 JSON 请求头
+          }
+        }
+      }
+
+      const hasUserAgent = Object.keys(map).some((key) => key.toLowerCase() === 'user-agent');
+
+      if (!hasUserAgent) {
+        map['User-Agent'] = resolveUserAgent(getNetworkSettings());
+      }
+
+      Object.defineProperties(map, {
+        put: {
+          value: (key: unknown, value: unknown) => {
+            map[String(key ?? '')] = String(value ?? '');
+            return map[String(key ?? '')];
+          },
+          enumerable: false,
+        },
+        putAll: {
+          value: (other: unknown) => {
+            if (isRecord(other)) {
+              Object.keys(other).forEach((key) => {
+                if (typeof other[key] !== 'function') {
+                  map[key] = other[key];
+                }
+              });
+            }
+          },
+          enumerable: false,
+        },
+      });
+
+      return map;
     },
   };
 
@@ -1124,6 +2224,7 @@ function executeOnce(context: ExecutionContext, includeLib: boolean): unknown {
   const globals = globalThis as unknown as Record<string, unknown>;
   const injected: Record<string, unknown> = {
     ...host,
+    ...createJavaBridgeGlobals(),
     result: input.values.result,
     baseUrl: input.values.baseUrl ?? '',
     key: input.values.key ?? '',
@@ -1138,15 +2239,37 @@ function executeOnce(context: ExecutionContext, includeLib: boolean): unknown {
     globals[key] = injected[key];
   });
 
-  // jsLib 也是普通脚本，加载时必须能看到 java / source 这些宿主对象。
-  if (includeLib) {
-    ensureLibLoaded(input.lib);
+  // Node 等环境里的 globalThis.crypto 是只读 getter，书源若写 var crypto = ... 会静默失败。
+  // 执行期间换成可写属性，结束后恢复原定义。
+  const cryptoDescriptor = Object.getOwnPropertyDescriptor(globals, 'crypto');
+  let overrideCrypto = false;
+
+  if (
+    cryptoDescriptor &&
+    cryptoDescriptor.configurable &&
+    typeof cryptoDescriptor.get === 'function' &&
+    !cryptoDescriptor.set
+  ) {
+    Object.defineProperty(globals, 'crypto', {
+      value: undefined,
+      writable: true,
+      configurable: true,
+      enumerable: cryptoDescriptor.enumerable,
+    });
+    overrideCrypto = true;
   }
 
-  // jsLib 声明的全局函数此时已经存在，不会被下面的清理逻辑删除。
-  const before = new Set(Object.getOwnPropertyNames(globals));
+  let before: Set<string> | null = null;
 
   try {
+    // jsLib 也是普通脚本，加载时必须能看到 java / source 这些宿主对象。
+    if (includeLib) {
+      ensureLibLoaded(input.lib);
+    }
+
+    // jsLib 声明的全局函数此时已经存在，不会被下面的清理逻辑删除。
+    before = new Set(Object.getOwnPropertyNames(globals));
+
     if (typeof eval !== 'function') {
       throw new AppError('RULE_UNSUPPORTED', '当前运行环境不支持动态执行书源脚本');
     }
@@ -1178,15 +2301,27 @@ function executeOnce(context: ExecutionContext, includeLib: boolean): unknown {
       }
     });
 
-    Object.getOwnPropertyNames(globals).forEach((key) => {
-      if (!before.has(key)) {
-        try {
-          delete globals[key];
-        } catch {
-          // var 与 function 声明创建的全局属性不可删除，交给下一次执行覆盖
+    if (before) {
+      const snapshot = before;
+
+      Object.getOwnPropertyNames(globals).forEach((key) => {
+        if (!snapshot.has(key)) {
+          try {
+            delete globals[key];
+          } catch {
+            // var 与 function 声明创建的全局属性不可删除，交给下一次执行覆盖
+          }
         }
+      });
+    }
+
+    if (overrideCrypto && cryptoDescriptor) {
+      try {
+        Object.defineProperty(globals, 'crypto', cryptoDescriptor);
+      } catch {
+        // 脚本声明为不可配置属性时忽略恢复
       }
-    });
+    }
   }
 }
 
@@ -1238,19 +2373,180 @@ async function openPendingBrowsers(
   items: PendingBrowserError[],
   cache: Map<string, string>,
   openBrowser: LegadoScriptOptions['openBrowser'],
+  context?: {
+    state: LegadoSessionState;
+    send: LegadoHttpSender;
+  },
 ): Promise<void> {
   for (const item of items) {
-    let html = '';
+    let result: LegadoBrowserResult = { html: '' };
 
     if (openBrowser) {
       try {
-        html = await openBrowser(item.request);
+        const raw = await openBrowser(item.request);
+        result = typeof raw === 'string' ? { html: raw } : raw;
       } catch {
-        html = '';
+        result = { html: '' };
+      }
+    }
+
+    const targetUrl = item.request.url;
+
+    // 网页弹层里拿到的 Cookie 写回 CookieJar，后续请求与重新请求都会带上
+    if (context && result.cookie) {
+      const cookies = result.cookie
+        .split(';')
+        .map((part) => part.trim())
+        .filter((part) => part.includes('='));
+
+      if (cookies.length > 0) {
+        applyResponseCookies(context.state, targetUrl, cookies);
+      }
+    }
+
+    let html = result.html ?? '';
+    const refetch = item.request.refetchAfterSuccess !== false;
+    const canRefetch =
+      refetch &&
+      Boolean(openBrowser) &&
+      Boolean(context) &&
+      Boolean(targetUrl) &&
+      !/^data:/i.test(targetUrl) &&
+      !targetUrl.startsWith('about:');
+
+    if (canRefetch && context) {
+      try {
+        const headers: Record<string, string> = {};
+        const cookie = jarCookieFor(context.state, hostOfUrl(targetUrl));
+
+        if (cookie) {
+          headers.Cookie = cookie;
+        }
+
+        if (!hasHeader(headers, 'user-agent')) {
+          headers['User-Agent'] = resolveUserAgent(getNetworkSettings());
+        }
+
+        const response = await context.send({
+          url: targetUrl,
+          method: 'GET',
+          headers,
+          body: null,
+        });
+
+        if (response.setCookie && response.setCookie.length > 0) {
+          applyResponseCookies(context.state, targetUrl, response.setCookie);
+        }
+
+        if (response.text) {
+          html = response.text;
+        }
+      } catch {
+        // 重新请求失败时回退到弹层返回的 HTML
       }
     }
 
     cache.set(item.key, html);
+  }
+}
+
+/** 收集本轮尚未拿到结果的 WebView 任务（按 key 去重） */
+function collectUnresolvedWebViews(
+  pending: PendingWebViewError[],
+  cache: Map<string, CachedWebView>,
+): PendingWebViewError[] {
+  const result: PendingWebViewError[] = [];
+  const seen = new Set<string>();
+
+  pending.forEach((item) => {
+    if (cache.has(item.key) || seen.has(item.key)) {
+      return;
+    }
+
+    seen.add(item.key);
+    result.push(item);
+  });
+
+  return result;
+}
+
+async function runPendingWebViews(
+  items: PendingWebViewError[],
+  cache: Map<string, CachedWebView>,
+  runWebView: LegadoScriptOptions['runWebView'],
+  signal?: AbortSignal,
+): Promise<void> {
+  for (const item of items) {
+    if (signal?.aborted) {
+      throw new AppError('CANCELLED', '已停止测试');
+    }
+
+    try {
+      const result = await (runWebView ?? runSourceWebView)({ ...item.request, signal });
+
+      if (signal?.aborted) {
+        throw new AppError('CANCELLED', '已停止测试');
+      }
+
+      cache.set(item.key, {
+        url: result.url ?? '',
+        body: result.body ?? '',
+        cookie: result.cookie,
+      });
+    } catch (error) {
+      if (error instanceof AppError && error.code === 'CANCELLED') {
+        throw error;
+      }
+
+      if (signal?.aborted) {
+        throw new AppError('CANCELLED', '已停止测试');
+      }
+
+      cache.set(item.key, {
+        url: item.request.url ?? '',
+        body: '',
+        error: getErrorMessage(error),
+      });
+    }
+  }
+}
+
+/** 收集本轮尚未输入的图片验证码（按 key 去重） */
+function collectUnresolvedVerifications(
+  pending: PendingVerificationError[],
+  cache: Map<string, CachedVerification>,
+): PendingVerificationError[] {
+  const result: PendingVerificationError[] = [];
+  const seen = new Set<string>();
+
+  pending.forEach((item) => {
+    if (cache.has(item.key) || seen.has(item.key)) {
+      return;
+    }
+
+    seen.add(item.key);
+    result.push(item);
+  });
+
+  return result;
+}
+
+async function runPendingVerifications(
+  items: PendingVerificationError[],
+  cache: Map<string, CachedVerification>,
+  requestCode: LegadoScriptOptions['requestVerificationCode'],
+): Promise<void> {
+  for (const item of items) {
+    try {
+      if (!requestCode) {
+        throw new Error('当前环境不支持弹出图片验证码输入框');
+      }
+
+      const value = await requestCode(item.imageUrl);
+      cache.set(item.key, { value: String(value ?? '') });
+    } catch (error) {
+      cache.set(item.key, { value: '', error: getErrorMessage(error) });
+    }
   }
 }
 
@@ -1346,12 +2642,18 @@ async function runWithReplay(options: LegadoScriptOptions): Promise<LegadoScript
   const initial = cloneSessionState(options.state);
   const cache = new Map<string, LegadoHttpResponse>();
   const browserCache = new Map<string, string>();
+  const webViewCache = new Map<string, CachedWebView>();
+  const verificationCache = new Map<string, CachedVerification>();
   // 文章上下文按轮次从初始值克隆，重放时不会带着失败轮次的修改继续执行
   const initialArticle = options.input.values.rssArticle
     ? cloneRssArticleState(options.input.values.rssArticle)
     : undefined;
 
   for (let round = 1; round <= maxRounds; round += 1) {
+    if (options.signal?.aborted) {
+      throw new AppError('CANCELLED', '已停止测试');
+    }
+
     const state = cloneSessionState(initial);
     const roundArticle = initialArticle ? cloneRssArticleState(initialArticle) : undefined;
     const roundInput =
@@ -1362,6 +2664,10 @@ async function runWithReplay(options: LegadoScriptOptions): Promise<LegadoScript
     const pending: PendingHttpError[] = [];
     const browserCounters = new Map<string, number>();
     const pendingBrowsers: PendingBrowserError[] = [];
+    const webViewCounters = new Map<string, number>();
+    const pendingWebViews: PendingWebViewError[] = [];
+    const verificationCounters = new Map<string, number>();
+    const pendingVerifications: PendingVerificationError[] = [];
     const messages: string[] = [];
     const roundOptions: LegadoScriptOptions = {
       ...options,
@@ -1383,6 +2689,12 @@ async function runWithReplay(options: LegadoScriptOptions): Promise<LegadoScript
             browserCache,
             browserCounters,
             pendingBrowsers,
+            webViewCache,
+            webViewCounters,
+            pendingWebViews,
+            verificationCache,
+            verificationCounters,
+            pendingVerifications,
           },
           // jsLib 按书源缓存：同一书源只在首次执行时加载，
           // 重放轮与后续章节脚本直接复用全局函数。
@@ -1408,6 +2720,33 @@ async function runWithReplay(options: LegadoScriptOptions): Promise<LegadoScript
           unresolvedBrowsers.slice(0, 1),
           browserCache,
           options.openBrowser,
+          { state: initial, send: options.send },
+        );
+        continue;
+      }
+
+      const unresolvedWebViews = collectUnresolvedWebViews(pendingWebViews, webViewCache);
+
+      if (unresolvedWebViews.length > 0) {
+        await runPendingWebViews(
+          unresolvedWebViews,
+          webViewCache,
+          options.runWebView,
+          options.signal,
+        );
+        continue;
+      }
+
+      const unresolvedVerifications = collectUnresolvedVerifications(
+        pendingVerifications,
+        verificationCache,
+      );
+
+      if (unresolvedVerifications.length > 0) {
+        await runPendingVerifications(
+          unresolvedVerifications,
+          verificationCache,
+          options.requestVerificationCode,
         );
         continue;
       }
@@ -1449,7 +2788,39 @@ async function runWithReplay(options: LegadoScriptOptions): Promise<LegadoScript
           );
         }
 
-        await openPendingBrowsers(unresolved.slice(0, 1), browserCache, options.openBrowser);
+        await openPendingBrowsers(unresolved.slice(0, 1), browserCache, options.openBrowser, {
+          state: initial,
+          send: options.send,
+        });
+        continue;
+      }
+
+      if (error instanceof PendingWebViewError) {
+        const unresolved = collectUnresolvedWebViews(pendingWebViews, webViewCache);
+
+        if (unresolved.length === 0) {
+          throw new AppError(
+            'RULE_UNSUPPORTED',
+            `书源脚本重复执行 WebView 但未拿到结果：${error.request.url ?? ''}`,
+          );
+        }
+
+        await runPendingWebViews(unresolved, webViewCache, options.runWebView, options.signal);
+        continue;
+      }
+
+      if (error instanceof PendingVerificationError) {
+        const unresolved = collectUnresolvedVerifications(pendingVerifications, verificationCache);
+
+        if (unresolved.length === 0) {
+          throw new AppError('RULE_UNSUPPORTED', '书源脚本重复请求图片验证码但未拿到结果');
+        }
+
+        await runPendingVerifications(
+          unresolved,
+          verificationCache,
+          options.requestVerificationCode,
+        );
         continue;
       }
 
@@ -1470,6 +2841,33 @@ async function runWithReplay(options: LegadoScriptOptions): Promise<LegadoScript
           unresolvedBrowserTasks.slice(0, 1),
           browserCache,
           options.openBrowser,
+          { state: initial, send: options.send },
+        );
+        continue;
+      }
+
+      const unresolvedWebViewTasks = collectUnresolvedWebViews(pendingWebViews, webViewCache);
+
+      if (unresolvedWebViewTasks.length > 0) {
+        await runPendingWebViews(
+          unresolvedWebViewTasks,
+          webViewCache,
+          options.runWebView,
+          options.signal,
+        );
+        continue;
+      }
+
+      const unresolvedVerificationTasks = collectUnresolvedVerifications(
+        pendingVerifications,
+        verificationCache,
+      );
+
+      if (unresolvedVerificationTasks.length > 0) {
+        await runPendingVerifications(
+          unresolvedVerificationTasks,
+          verificationCache,
+          options.requestVerificationCode,
         );
         continue;
       }

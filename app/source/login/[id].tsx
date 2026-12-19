@@ -13,7 +13,7 @@ import { SourceChoiceChip } from '@/features/source/components/SourceChoiceChip'
 import { SourceDisclosureHeader } from '@/features/source/components/SourceDisclosureHeader';
 import { SourceEmptyState } from '@/features/source/components/SourceEmptyState';
 import { SourceNavButton } from '@/features/source/components/SourceNavButton';
-import type { LegadoBrowserRequest } from '@/engine/legado-js/types';
+import type { LegadoBrowserRequest, LegadoBrowserResult } from '@/engine/legado-js/types';
 import { loadBookSource } from '@/services/bookSources';
 import {
   applySourceLoginField,
@@ -63,7 +63,8 @@ export default function SourceLoginScreen() {
   const [webPage, setWebPage] = useState<{
     url: string;
     title: string;
-    resolve: ((html: string) => void) | null;
+    html?: string;
+    resolve: ((result: LegadoBrowserResult) => void) | null;
   } | null>(null);
   /** 本轮操作是否打开过网页：网页本身就是反馈，关闭后不再补弹窗 */
   const pageOpenedRef = useRef(false);
@@ -124,22 +125,27 @@ export default function SourceLoginScreen() {
     router.replace('/(tabs)/sources');
   };
 
-  /** 书源要求打开网页时，把页面交给 SourceWebPage 并等待最终 HTML */
+  /** 书源要求打开网页时，把页面交给 SourceWebPage 并等待最终 HTML 与 Cookie */
   const openBrowser = useCallback(
     (request: LegadoBrowserRequest) =>
-      new Promise<string>((resolve) => {
+      new Promise<LegadoBrowserResult>((resolve) => {
         pageOpenedRef.current = true;
-        setWebPage({ url: request.url, title: request.title, resolve });
+        setWebPage({
+          url: request.url,
+          title: request.title,
+          html: request.html,
+          resolve,
+        });
       }),
     [],
   );
 
-  const openUrl = useCallback((url: string, title?: string) => {
+  const openUrl = useCallback((url: string, title?: string, html?: string) => {
     const target = url.trim();
 
     // 书源的 startBrowser 与设置页保持一致，统一在应用内打开
-    if (target.startsWith('data:') || /^https?:\/\//i.test(target)) {
-      setWebPage({ url: target, title: title || '书源页面', resolve: null });
+    if (target.startsWith('data:') || /^https?:\/\//i.test(target) || Boolean(html?.trim())) {
+      setWebPage({ url: target, title: title || '书源页面', html, resolve: null });
       return;
     }
 
@@ -521,8 +527,8 @@ export default function SourceLoginScreen() {
       <SourceWebPage
         page={webPage}
         capture={webPage?.resolve != null}
-        onClose={(html) => {
-          webPage?.resolve?.(html);
+        onClose={(html, meta) => {
+          webPage?.resolve?.({ html, cookie: meta?.cookie, url: meta?.url });
           setWebPage(null);
         }}
       />

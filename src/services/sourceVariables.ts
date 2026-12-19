@@ -7,7 +7,7 @@ import { loadSourceSession, updateSourceSession } from './sourceSession';
  *
  * 变量由书源脚本通过 source.getVariable() / source.setVariable() 读写，
  * 存在会话状态的 variables 字段里（app_settings 的 source.session.<书源 id>）。
- * 这里提供界面需要的查看、单项清除与清空全部，只改动 variables，
+ * 这里提供界面需要的查看、JSON 整体编辑、单项清除与清空全部，只改动 variables，
  * 不改动登录信息、Cookie 与 java.put 的临时数据。
  */
 
@@ -72,6 +72,50 @@ function toEntries(variables: Record<string, unknown>): SourceVariableEntry[] {
     });
 }
 
+/**
+ * 解析界面编辑的源变量文本。
+ *
+ * Legado 的源变量是整段 JSON 字符串：source.getVariable() 返回它，
+ * source.setVariable(JSON) 整体写回。这里要求必须是 JSON 对象，
+ * 解析失败时给出明确提示，避免把错误内容写进会话。
+ */
+export function parseSourceVariablesText(text: string): Record<string, unknown> {
+  const trimmed = text.trim();
+
+  if (!trimmed) {
+    return {};
+  }
+
+  let parsed: unknown;
+
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    throw new AppError('VALIDATION_FAILED', '书源变量必须是合法 JSON，例如 {"token": ""}');
+  }
+
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new AppError('VALIDATION_FAILED', '书源变量必须是 JSON 对象');
+  }
+
+  return parsed as Record<string, unknown>;
+}
+
+function toVariablesObject(entries: SourceVariableEntry[]): Record<string, unknown> {
+  const variables: Record<string, unknown> = {};
+
+  entries.forEach((entry) => {
+    variables[entry.key] = entry.value;
+  });
+
+  return variables;
+}
+
+/** 把变量条目格式化成编辑框文本 */
+export function formatSourceVariables(entries: SourceVariableEntry[]): string {
+  return JSON.stringify(toVariablesObject(entries), null, 2);
+}
+
 export async function loadSourceVariables(sourceId: string): Promise<SourceVariableEntry[]> {
   try {
     const state = await loadSourceSession(sourceId);
@@ -118,4 +162,14 @@ export async function removeSourceVariable(
 
 export async function clearSourceVariables(sourceId: string): Promise<SourceVariableEntry[]> {
   return persistVariables(sourceId, () => ({}), '清空书源变量失败');
+}
+
+/** 用界面编辑的 JSON 对象整体替换源变量，等价于脚本里的 source.setVariable(JSON) */
+export async function saveSourceVariablesText(
+  sourceId: string,
+  text: string,
+): Promise<SourceVariableEntry[]> {
+  const variables = parseSourceVariablesText(text);
+
+  return persistVariables(sourceId, () => variables, '保存书源变量失败');
 }

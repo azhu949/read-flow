@@ -739,7 +739,10 @@ async function runCacheOnlineBookContent(
 export async function fetchOnlineChapter(sourceId: string, chapterUrl: string): Promise<string> {
   const runtime = await loadSourceRuntime(sourceId);
   const runner = createRuleRunner(runtime);
-  const response = await requestSourceContent(chapterUrl, { headers: runtime.config.header });
+  const response = await requestSourceContent(chapterUrl, {
+    headers: runtime.config.header,
+    charset: runtime.config.charset ?? undefined,
+  });
 
   // 段评地址是相对路径，存储正文时就要拼成完整地址。书源当前线路由
   // jsLib 的 BaseUrl() 给出，正文规则本身就是基于它生成请求的。

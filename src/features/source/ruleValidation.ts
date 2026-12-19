@@ -33,6 +33,8 @@ export function ruleFieldKey(tab: RuleEditorTabKey, field: string): string {
   return `${tab}.${field}`;
 }
 
+const MAX_VARIABLE_COMMENT_LENGTH = 2000;
+
 function validateCharset(value: string): string | null {
   const trimmed = value.trim();
 
@@ -465,6 +467,19 @@ export function validateSourceRuleValues(
 
   if (changed(values.loginUrl, original?.loginUrl)) {
     push('base', 'loginUrl', '登录地址 loginUrl', validateUrlField(values.loginUrl, false));
+  }
+
+  if (changed(values.variableComment, original?.variableComment)) {
+    const length = values.variableComment.trim().length;
+
+    push(
+      'base',
+      'variableComment',
+      '变量说明 variableComment',
+      length > MAX_VARIABLE_COMMENT_LENGTH
+        ? `变量说明不能超过 ${MAX_VARIABLE_COMMENT_LENGTH} 个字符`
+        : null,
+    );
   }
 
   SOURCE_RULE_GROUPS.forEach((group) => {

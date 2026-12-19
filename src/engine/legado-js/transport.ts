@@ -1,6 +1,14 @@
-import { requestText } from '../network/client';
+import { AppError } from '@/utils/errors';
 
-import { decodeDataUrlPayload } from './interpreter';
+import { requestText } from '../network/client';
+import {
+  hasSourceWebViewExecutor,
+  isWebViewEnabled,
+  parseWebViewDelay,
+  runSourceWebView,
+} from '../network/webView';
+
+import { decodeDataUrlPayload, splitUrlOptions } from './interpreter';
 import type { LegadoHttpSender } from './types';
 
 /**
@@ -299,18 +307,84 @@ export function maskSensitiveResponse(text: string | null | undefined): string {
   }
 }
 
+function toSetCookieList(cookie: string | undefined): string[] {
+  if (!cookie) {
+    return [];
+  }
+
+  return cookie
+    .split(';')
+    .map((part) => part.trim())
+    .filter((part) => part.includes('='));
+}
+
+function readOptionHeaders(value: unknown): Record<string, string> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return {};
+  }
+
+  const headers: Record<string, string> = {};
+
+  Object.entries(value as Record<string, unknown>).forEach(([name, item]) => {
+    if (item !== undefined && item !== null) {
+      headers[name] = String(item);
+    }
+  });
+
+  return headers;
+}
+
 /**
  * 把书源脚本里的网络请求交给应用统一网络层。
  *
  * 这里不受浏览器同源策略限制，可以按书源要求设置 Cookie、
  * Content-Type 等任意请求头，与 Legado 的 java.ajax 行为一致：
  * 4xx/5xx 也把响应体交给脚本判断，不当作网络异常。
+ * 规则声明 webView 时先走后台 WebView 渲染，取不到执行器再退回普通请求。
  */
 export const fetchHttpSender: LegadoHttpSender = async (request, options) => {
+  if (request.webView && hasSourceWebViewExecutor()) {
+    const signal = options?.signal;
+
+    try {
+      const result = await runSourceWebView({
+        url: request.url,
+        headers: request.headers,
+        js: request.webViewJs,
+        delayMs: request.webViewDelayMs,
+        signal,
+      });
+
+      if (signal?.aborted) {
+        throw new AppError('CANCELLED', '已停止测试');
+      }
+
+      return {
+        url: result.url || request.url,
+        status: 200,
+        text: result.body,
+        headers: {},
+        setCookie: toSetCookieList(result.cookie),
+      };
+    } catch (error) {
+      if (error instanceof AppError && error.code === 'CANCELLED') {
+        throw error;
+      }
+
+      if (signal?.aborted) {
+        throw new AppError('CANCELLED', '已停止测试');
+      }
+
+      // 后台 WebView 不可用时退回普通请求，避免整本书源直接失败
+    }
+  }
+
   const response = await requestText(request.url, {
     method: request.method,
     headers: request.headers,
     body: request.body,
+    timeoutMs: request.timeoutMs,
+    charset: request.charset,
     throwOnHttpError: false,
     signal: options?.signal,
   });
@@ -320,6 +394,7 @@ export const fetchHttpSender: LegadoHttpSender = async (request, options) => {
     status: response.status,
     text: response.text,
     setCookie: response.setCookie,
+    headers: response.headers,
   };
 };
 
@@ -335,13 +410,20 @@ export interface SourceContentResponse {
  *
  * data: 伪地址不发起网络请求，直接把内容按 Legado 的约定
  * 转成十六进制字符串交给后续脚本（脚本里用 hexDecodeToString 还原）。
+ *
+ * 地址可以带选项 JSON（,{...}），这里统一解析其中的 method / headers / body /
+ * charset / webView / webViewDelayTime / webJs；显式传入的 options 优先。
  */
 export async function requestSourceContent(
   url: string,
   options: {
-    method?: 'GET' | 'POST';
+    method?: 'GET' | 'POST' | 'HEAD';
     headers?: Record<string, string>;
     body?: string | null;
+    charset?: string;
+    webView?: boolean;
+    webViewDelayMs?: number;
+    webViewJs?: string;
     signal?: AbortSignal;
   } = {},
 ): Promise<SourceContentResponse> {
@@ -351,7 +433,71 @@ export async function requestSourceContent(
     return { url, status: 200, text: dataPayload, setCookie: [] };
   }
 
-  const response = await requestText(url, options);
+  const { url: targetUrl, options: inline } = splitUrlOptions(url);
+  const inlineMethod = typeof inline.method === 'string' ? inline.method.toUpperCase() : '';
+  const method: 'GET' | 'POST' | 'HEAD' =
+    options.method ?? (inlineMethod === 'POST' ? 'POST' : inlineMethod === 'HEAD' ? 'HEAD' : 'GET');
+  const inlineCharset =
+    typeof inline.charset === 'string' &&
+    inline.charset.trim() &&
+    inline.charset.trim().toLowerCase() !== 'escape'
+      ? inline.charset.trim()
+      : undefined;
+  const headers = { ...readOptionHeaders(inline.headers), ...(options.headers ?? {}) };
+  const body =
+    options.body !== undefined
+      ? options.body
+      : inline.body === undefined || inline.body === null
+        ? null
+        : typeof inline.body === 'string'
+          ? inline.body
+          : JSON.stringify(inline.body);
+  const charset = inlineCharset ?? options.charset;
+  const webView = (options.webView ?? isWebViewEnabled(inline.webView)) && method === 'GET';
+  const webViewDelayMs = options.webViewDelayMs ?? parseWebViewDelay(inline.webViewDelayTime);
+  const inlineWebJs = typeof inline.webJs === 'string' ? inline.webJs.trim() : '';
+  const webViewJs = options.webViewJs ?? (inlineWebJs || undefined);
+
+  if (webView && hasSourceWebViewExecutor()) {
+    try {
+      const result = await runSourceWebView({
+        url: targetUrl,
+        headers,
+        js: webViewJs,
+        delayMs: webViewDelayMs,
+        signal: options.signal,
+      });
+
+      if (options.signal?.aborted) {
+        throw new AppError('CANCELLED', '已停止测试');
+      }
+
+      return {
+        url: result.url || targetUrl,
+        status: 200,
+        text: result.body,
+        setCookie: toSetCookieList(result.cookie),
+      };
+    } catch (error) {
+      if (error instanceof AppError && error.code === 'CANCELLED') {
+        throw error;
+      }
+
+      if (options.signal?.aborted) {
+        throw new AppError('CANCELLED', '已停止测试');
+      }
+
+      // 后台 WebView 不可用时退回普通请求
+    }
+  }
+
+  const response = await requestText(targetUrl, {
+    method,
+    headers,
+    body,
+    charset,
+    signal: options.signal,
+  });
 
   return {
     url: response.url,

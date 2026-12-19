@@ -50,8 +50,8 @@ const MULTILINE_FIELDS = new Set(['bookList', 'init', 'content', 'chapterList', 
 /**
  * 书源规则编辑器。
  *
- * 只编辑引擎真正会读取的常用字段：地址、请求头与五类规则。
- * 其余字段（书源变量、段评、发现按钮等）保存在原始 JSON 里，保存时原样保留。
+ * 只编辑引擎真正会读取的常用字段：地址、请求头、变量说明与五类规则。
+ * 源变量值存在书源会话里，段评、发现按钮等其余字段保存在原始 JSON 里，保存时原样保留。
  * 规则类输入框带轻量语法高亮，每个字段失焦或保存时独立校验。
  */
 export default function SourceRulesScreen() {
@@ -331,6 +331,18 @@ export default function SourceRulesScreen() {
                 autoCapitalize="none"
                 error={errorFor('base', 'loginUrl')}
                 onEndEditing={() => markTouched(ruleFieldKey('base', 'loginUrl'))}
+              />
+
+              <FormField
+                label="变量说明 variableComment"
+                value={values.variableComment}
+                onChangeText={(variableComment) => patchBase({ variableComment })}
+                placeholder="描述源变量的用途与格式，可留空"
+                hint="保存后显示在「书源变量」弹层；脚本用 source.getVariable() / source.setVariable() 读写"
+                multiline
+                autoCapitalize="none"
+                error={errorFor('base', 'variableComment')}
+                onEndEditing={() => markTouched(ruleFieldKey('base', 'variableComment'))}
               />
             </Card>
           ) : null}

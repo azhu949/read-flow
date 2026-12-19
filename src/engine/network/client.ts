@@ -1,16 +1,16 @@
-import { decodeTextFile } from '@/features/local-books/txt/decoding';
+import { decodeResponseText } from '@/engine/network/charset';
 import { loadNetworkSettings, resolveUserAgent } from '@/services/networkSettings';
 import { AppError, getErrorMessage } from '@/utils/errors';
 
 /**
  * 书源网络请求。
  *
- * 响应先读成字节，再走与本地 TXT 相同的解码流程，
- * 这样 GBK / GB18030 编码的老站点也能正确解析。
+ * 响应先读成字节，再按显式 charset、响应头、BOM、HTML meta 与字节内容识别编码，
+ * 这样 GBK / GB18030 / Big5 编码的老站点也能正确解析。
  */
 
 export interface SourceRequestOptions {
-  method?: 'GET' | 'POST';
+  method?: 'GET' | 'POST' | 'HEAD';
   headers?: Record<string, string>;
   body?: string | null;
   timeoutMs?: number;
@@ -30,6 +30,8 @@ export interface SourceRequestOptions {
   maxBytes?: number;
   /** 外部取消信号，用于停止批量下载等长任务 */
   signal?: AbortSignal;
+  /** 书源规则选项或书源配置声明的字符集，不传时自动识别 */
+  charset?: string;
 }
 
 export interface SourceResponse {
@@ -38,6 +40,8 @@ export interface SourceResponse {
   text: string;
   /** 响应下发的 Set-Cookie，用于还原 Legado 的 CookieJar 行为 */
   setCookie: string[];
+  /** 响应头 */
+  headers?: Record<string, string>;
 }
 
 export interface SourceBytesResponse {
@@ -49,6 +53,7 @@ export interface SourceBytesResponse {
 
 interface SourceRawResponse extends SourceBytesResponse {
   setCookie: string[];
+  headers: Record<string, string>;
 }
 
 /** UA 与超时由「网络设置」决定，这里只放与站点无关的默认请求头 */
@@ -87,7 +92,7 @@ async function requestSource(
   options: SourceRequestOptions = {},
 ): Promise<SourceRawResponse> {
   const settings = await loadNetworkSettings();
-  const method = options.method === 'POST' ? 'POST' : 'GET';
+  const method = options.method === 'POST' ? 'POST' : options.method === 'HEAD' ? 'HEAD' : 'GET';
 
   // 书源规则或调用方显式给出的超时优先，其余走「网络设置」里的全局值
   const timeoutMs = options.timeoutMs ?? settings.requestTimeoutSeconds * 1000;
@@ -157,6 +162,10 @@ async function requestSource(
 
     const bytes = new Uint8Array(buffer);
     const setCookieHeader = response.headers.get('set-cookie');
+    const responseHeaders: Record<string, string> = {};
+    response.headers.forEach((value, key) => {
+      responseHeaders[key] = value;
+    });
 
     return {
       url: response.url || url,
@@ -164,6 +173,7 @@ async function requestSource(
       bytes,
       contentType: response.headers.get('content-type'),
       setCookie: setCookieHeader ? [setCookieHeader] : [],
+      headers: responseHeaders,
     };
   } catch (error) {
     if (error instanceof AppError) {
@@ -191,13 +201,21 @@ export async function requestText(
 ): Promise<SourceResponse> {
   const response = await requestSource(url, options);
   // 204 和空响应没有可解码内容，不能按文件导入的空内容规则报错
-  const decoded = response.bytes.byteLength === 0 ? null : decodeTextFile(response.bytes);
+  const decoded =
+    response.bytes.byteLength === 0
+      ? null
+      : decodeResponseText(response.bytes, {
+          charset: options.charset,
+          contentType: response.contentType,
+          headers: response.headers,
+        });
 
   return {
     url: response.url,
     status: response.status,
     text: decoded?.text ?? '',
     setCookie: response.setCookie,
+    headers: response.headers,
   };
 }
 

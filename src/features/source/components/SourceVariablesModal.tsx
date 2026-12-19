@@ -12,12 +12,15 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { AppText } from '@/components/ui/AppText';
+import { RuleCodeField } from '@/features/source/components/RuleCodeField';
 import { SourceActionButton } from '@/features/source/components/SourceActionButton';
 import { SourceIconButton } from '@/features/source/components/SourceIconButton';
 import {
   clearSourceVariables,
+  formatSourceVariables,
   loadSourceVariables,
   removeSourceVariable,
+  saveSourceVariablesText,
   type SourceVariableEntry,
   type SourceVariableType,
 } from '@/services/sourceVariables';
@@ -38,17 +41,25 @@ const TYPE_LABELS: Record<SourceVariableType, string> = {
 interface SourceVariablesModalProps {
   sourceId: string;
   sourceName: string;
+  /** 书源的 variableComment，显示在弹层顶部作为变量说明 */
+  variableComment?: string | null;
   onClose: () => void;
 }
 
 /**
- * 书源变量查看与清除弹层。
+ * 书源变量查看、编辑与清除弹层。
  *
  * 列出当前书源会话里的 variables，显示类型与格式化取值；
- * 支持清除单个变量与清空全部变量，不影响登录信息与 Cookie。
+ * 支持以 JSON 对象整体编辑（新增或修改变量，等价于脚本里的 source.setVariable）、
+ * 清除单个变量与清空全部变量，不影响登录信息与 Cookie；顶部显示书源的变量说明。
  * 由父组件在需要展示时条件挂载，每次打开都会重新读取最新变量。
  */
-export function SourceVariablesModal({ sourceId, sourceName, onClose }: SourceVariablesModalProps) {
+export function SourceVariablesModal({
+  sourceId,
+  sourceName,
+  variableComment,
+  onClose,
+}: SourceVariablesModalProps) {
   const theme = useAppTheme();
   const insets = useSafeAreaInsets();
   const { height: windowHeight } = useWindowDimensions();
@@ -57,6 +68,10 @@ export function SourceVariablesModal({ sourceId, sourceName, onClose }: SourceVa
   const [error, setError] = useState<string | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [clearing, setClearing] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [editError, setEditError] = useState<string | null>(null);
   const [reloadToken, setReloadToken] = useState(0);
 
   useEffect(() => {
@@ -96,7 +111,7 @@ export function SourceVariablesModal({ sourceId, sourceName, onClose }: SourceVa
     setReloadToken((value) => value + 1);
   };
 
-  const busy = clearing || busyKey !== null;
+  const busy = clearing || busyKey !== null || saving;
 
   const confirmRemove = (entry: SourceVariableEntry) => {
     if (busy) {
@@ -156,6 +171,55 @@ export function SourceVariablesModal({ sourceId, sourceName, onClose }: SourceVa
     );
   };
 
+  const commentText = [
+    variableComment?.trim() || null,
+    '脚本通过 source.getVariable() / source.setVariable() 读写；这里可以查看、编辑与清除变量，不退出登录，也不清除 Cookie。',
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const startEdit = () => {
+    if (loading || busy || error) {
+      return;
+    }
+
+    setDraft(formatSourceVariables(entries));
+    setEditError(null);
+    setEditing(true);
+  };
+
+  const cancelEdit = () => {
+    if (saving) {
+      return;
+    }
+
+    setEditing(false);
+    setDraft('');
+    setEditError(null);
+  };
+
+  const saveEdit = () => {
+    if (saving) {
+      return;
+    }
+
+    setSaving(true);
+    setEditError(null);
+
+    void (async () => {
+      try {
+        const next = await saveSourceVariablesText(sourceId, draft);
+        setEntries(next);
+        setEditing(false);
+        setDraft('');
+      } catch (saveError) {
+        setEditError(getErrorMessage(saveError));
+      } finally {
+        setSaving(false);
+      }
+    })();
+  };
+
   return (
     <BottomSheet
       isPresented
@@ -195,12 +259,32 @@ export function SourceVariablesModal({ sourceId, sourceName, onClose }: SourceVa
             />
           </View>
 
-          <AppText variant="caption1" color="tertiaryLabel" style={{ marginTop: theme.spacing.sm }}>
-            脚本通过 source.getVariable() / source.setVariable()
-            读写；这里只清除变量，不退出登录，也不清除 Cookie。
+          <AppText
+            variant="caption1"
+            color="tertiaryLabel"
+            selectable
+            style={{ marginTop: theme.spacing.sm }}
+          >
+            {commentText}
           </AppText>
 
-          {loading ? (
+          {editing ? (
+            <ScrollView
+              style={{ marginTop: theme.spacing.md, maxHeight: Math.min(windowHeight * 0.4, 320) }}
+              keyboardShouldPersistTaps="handled"
+            >
+              <RuleCodeField
+                label="书源变量 JSON"
+                value={draft}
+                onChangeText={setDraft}
+                mode="json"
+                placeholder={'{\n  "token": ""\n}'}
+                hint="必须是 JSON 对象；保存会整体替换当前源变量，不影响登录信息与 Cookie。"
+                minHeight={140}
+                error={editError}
+              />
+            </ScrollView>
+          ) : loading ? (
             <View style={[styles.center, { paddingVertical: theme.spacing.xxl }]}>
               <ActivityIndicator color={theme.colors.accent} />
               <AppText variant="footnote" color="secondaryLabel">
@@ -301,14 +385,40 @@ export function SourceVariablesModal({ sourceId, sourceName, onClose }: SourceVa
           )}
 
           <View style={[styles.actions, { marginTop: theme.spacing.md }]}>
-            <SourceActionButton
-              label={clearing ? '正在清空' : '清空全部变量'}
-              variant="secondary"
-              onPress={confirmClearAll}
-              disabled={loading || busy || entries.length === 0}
-            />
+            {editing ? (
+              <>
+                <SourceActionButton
+                  label={saving ? '正在保存' : '保存变量'}
+                  onPress={saveEdit}
+                  disabled={saving}
+                />
 
-            <SourceActionButton label="关闭" onPress={onClose} />
+                <SourceActionButton
+                  label="取消"
+                  variant="secondary"
+                  onPress={cancelEdit}
+                  disabled={saving}
+                />
+              </>
+            ) : (
+              <>
+                <SourceActionButton
+                  label="编辑变量"
+                  variant="secondary"
+                  onPress={startEdit}
+                  disabled={loading || busy || Boolean(error)}
+                />
+
+                <SourceActionButton
+                  label={clearing ? '正在清空' : '清空全部变量'}
+                  variant="secondary"
+                  onPress={confirmClearAll}
+                  disabled={loading || busy || entries.length === 0}
+                />
+
+                <SourceActionButton label="关闭" onPress={onClose} />
+              </>
+            )}
           </View>
         </View>
       </RNHostView>

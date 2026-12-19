@@ -6,7 +6,7 @@ import { AppText } from '@/components/ui/AppText';
 import { Card } from '@/components/ui/Card';
 import { Screen } from '@/components/ui/Screen';
 import { SourceWebPage } from '@/components/ui/SourceWebPage';
-import type { LegadoBrowserRequest } from '@/engine/legado-js/types';
+import type { LegadoBrowserRequest, LegadoBrowserResult } from '@/engine/legado-js/types';
 import type { ExploreEntry } from '@/engine/source/legadoExplore';
 import type { SourceSearchBook } from '@/engine/source/legadoSearch';
 import { SourceEmptyState } from '@/features/source/components/SourceEmptyState';
@@ -42,7 +42,8 @@ export default function SourceExploreScreen() {
   const [webPage, setWebPage] = useState<{
     url: string;
     title: string;
-    resolve: ((html: string) => void) | null;
+    html?: string;
+    resolve: ((result: LegadoBrowserResult) => void) | null;
   } | null>(null);
   const [bookList, setBookList] = useState<BookListView | null>(null);
 
@@ -116,18 +117,23 @@ export default function SourceExploreScreen() {
 
   const openBrowser = useCallback(
     (request: LegadoBrowserRequest) =>
-      new Promise<string>((resolve) => {
-        setWebPage({ url: request.url, title: request.title, resolve });
+      new Promise<LegadoBrowserResult>((resolve) => {
+        setWebPage({
+          url: request.url,
+          title: request.title,
+          html: request.html,
+          resolve,
+        });
       }),
     [],
   );
 
-  const openUrl = useCallback((url: string, title?: string) => {
+  const openUrl = useCallback((url: string, title?: string, html?: string) => {
     const target = url.trim();
 
     // 书源的 startBrowser 与设置页保持一致，统一在应用内打开
-    if (target.startsWith('data:') || /^https?:\/\//i.test(target)) {
-      setWebPage({ url: target, title: title || '书源页面', resolve: null });
+    if (target.startsWith('data:') || /^https?:\/\//i.test(target) || Boolean(html?.trim())) {
+      setWebPage({ url: target, title: title || '书源页面', html, resolve: null });
       return;
     }
 
@@ -300,8 +306,8 @@ export default function SourceExploreScreen() {
       <SourceWebPage
         page={webPage}
         capture={webPage?.resolve != null}
-        onClose={(html) => {
-          webPage?.resolve?.(html);
+        onClose={(html, meta) => {
+          webPage?.resolve?.({ html, cookie: meta?.cookie, url: meta?.url });
           setWebPage(null);
         }}
       />

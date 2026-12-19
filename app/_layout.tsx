@@ -14,6 +14,8 @@ import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { AppButton } from '@/components/ui/AppButton';
 import { AppText } from '@/components/ui/AppText';
+import { SourceBrowserHost } from '@/components/ui/SourceBrowserHost';
+import { SourceWebViewHost } from '@/components/ui/SourceWebViewHost';
 import { useDatabaseBootstrap } from '@/hooks/useDatabaseBootstrap';
 import { lockPortraitOrientation } from '@/services/screenOrientation';
 import { AppThemeProvider, useAppTheme } from '@/theme';
@@ -170,6 +172,10 @@ function RootNavigator() {
         <Stack.Screen name="bookmarks" />
         <Stack.Screen name="highlights" />
       </Stack>
+
+      {/* 全局书源网页弹层与后台 WebView，任意入口的 startBrowser / java.webView 共用 */}
+      <SourceBrowserHost />
+      <SourceWebViewHost />
     </NavigationThemeProvider>
   );
 }

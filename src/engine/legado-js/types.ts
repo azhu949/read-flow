@@ -6,17 +6,31 @@
  * 可中断、可重放的一次执行单元，由内核负责补齐。
  */
 
+import type { SourceWebViewRequest, SourceWebViewResult } from '../network/webView';
+
 export interface LegadoHttpRequest {
   url: string;
-  method: 'GET' | 'POST';
+  method: 'GET' | 'POST' | 'HEAD';
   headers: Record<string, string>;
   body: string | null;
+  /** 脚本传入的超时时间（毫秒），未传时跟随网络设置 */
+  timeoutMs?: number;
+  /** 规则 URL 选项（,{...}）里声明的字符集，用于响应解码 */
+  charset?: string;
+  /** 规则 URL 选项声明使用 WebView 加载页面获取渲染后的源码 */
+  webView?: boolean;
+  /** WebView 页面加载完成后的额外等待（毫秒） */
+  webViewDelayMs?: number;
+  /** WebView 页面加载完成后执行的 JS，用于取回页面内容 */
+  webViewJs?: string;
 }
 
 export interface LegadoHttpResponse {
   url: string;
   status: number;
   text: string;
+  /** 响应头，供 java.connect / java.post 等的 header() 方法读取 */
+  headers?: Record<string, string>;
   /**
    * 请求失败原因。
    *
@@ -93,6 +107,8 @@ export interface LegadoScriptInput {
   sourceUrl: string;
   /** 登录界面定义原文，对应 source.loginUi */
   loginUi: string;
+  /** 书源配置里的固定请求头，后台 WebView 与书源脚本请求头共用 */
+  sourceHeaders?: Record<string, string>;
 }
 
 export type LegadoHttpSender = (
@@ -104,7 +120,30 @@ export type LegadoHttpSender = (
 export interface LegadoBrowserRequest {
   url: string;
   title: string;
+  /** startBrowser 或 startBrowserAwait 传入的初始 HTML，直接载入页面 */
+  html?: string;
+  /**
+   * startBrowserAwait 是否在用户完成网页后重新请求原地址，默认 true。
+   *
+   * 对齐 Legado：重新请求能拿到验证通过后的服务端响应，书源要读取页面里
+   * 用户改过的表单值时传 false，直接使用 WebView 返回的 HTML。
+   */
+  refetchAfterSuccess?: boolean;
 }
+
+/** 网页弹层返回的结果 */
+export interface LegadoBrowserResult {
+  /** 页面最终 HTML */
+  html: string;
+  /** 页面最终地址 */
+  url?: string;
+  /** 页面 Cookie，用于写回 CookieJar 与后续重新请求 */
+  cookie?: string;
+}
+
+export type LegadoBrowserHandler = (
+  request: LegadoBrowserRequest,
+) => Promise<string | LegadoBrowserResult>;
 
 export interface LegadoScriptOptions {
   input: LegadoScriptInput;
@@ -116,10 +155,17 @@ export interface LegadoScriptOptions {
    * 对应 java.startBrowserAwait：书源设置页要在页面里改完再点确认，
    * 脚本随后解析返回的 HTML 取值，所以这里必须等待用户操作完成。
    */
-  openBrowser?: (request: LegadoBrowserRequest) => Promise<string>;
+  openBrowser?: LegadoBrowserHandler;
+  /** 打开网页浏览（不等待结果），对应 java.startBrowser */
+  onOpenUrl?: (url: string, title?: string, html?: string) => void;
+  /** 后台 WebView 执行器，未传时使用应用注册的全局执行器 */
+  runWebView?: (request: SourceWebViewRequest) => Promise<SourceWebViewResult>;
+  /** 图片验证码输入，对应 java.getVerificationCode */
+  requestVerificationCode?: (imageUrl: string) => Promise<string>;
+  /** 外部取消信号：批量测源停止时取消等待中的网页、验证码与后续重放 */
+  signal?: AbortSignal;
   onLog?: (message: string) => void;
   onToast?: (message: string) => void;
-  onOpenUrl?: (url: string, title?: string) => void;
   /**
    * 是否启用书源的 CookieJar。
    *

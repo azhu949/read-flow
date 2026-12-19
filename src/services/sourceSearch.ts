@@ -132,6 +132,10 @@ export async function searchAcrossSources(
           method: request.method,
           headers: request.headers,
           body: request.body,
+          charset: request.charset ?? undefined,
+          webView: request.webView,
+          webViewDelayMs: request.webViewDelayMs,
+          webViewJs: request.webViewJs,
           signal: options.signal,
         });
 
@@ -226,6 +230,10 @@ export async function searchSourcePage(
       method: request.method,
       headers: request.headers,
       body: request.body,
+      charset: request.charset ?? undefined,
+      webView: request.webView,
+      webViewDelayMs: request.webViewDelayMs,
+      webViewJs: request.webViewJs,
     });
     const books = await parseSearchResults(response.text, config, response.url, runner);
 

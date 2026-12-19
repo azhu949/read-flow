@@ -23,6 +23,11 @@ import { AppError } from '@/utils/errors';
 
 import { getRssArticleSnapshot, rememberRssArticles } from './rssArticleCache';
 import {
+  openSourceBrowserAwait,
+  openSourceBrowserPage,
+  requestSourceVerification,
+} from './sourceBrowser';
+import {
   loadRssArticleVariables,
   loadRssSession,
   persistRssRuntimeSession,
@@ -162,6 +167,9 @@ async function createRssRunner(source: RssSource): Promise<RssRunner> {
         state,
         send: fetchHttpSender,
         enabledCookieJar: false,
+        openBrowser: openSourceBrowserAwait,
+        onOpenUrl: openSourceBrowserPage,
+        requestVerificationCode: requestSourceVerification,
       });
 
       state = result.state;
@@ -761,7 +769,14 @@ export async function fetchRssArticles(
         : 'GET';
     const body = typeof requestOptions.body === 'string' ? requestOptions.body : null;
     const headers = { ...source.header, ...parseRssHeader(requestOptions.headers) };
-    const response = await requestText(requestUrl, { method, body, headers });
+    const optionCharset =
+      typeof requestOptions.charset === 'string' ? requestOptions.charset.trim() : '';
+    const response = await requestText(requestUrl, {
+      method,
+      body,
+      headers,
+      charset: optionCharset || source.charset || undefined,
+    });
     const content = response.text;
     const baseUrl = response.url || requestUrl;
 
@@ -910,7 +925,10 @@ export async function resolveRssArticleBody(
           image,
           variables: loadedVariables,
         });
-        const response = await requestText(article.link, { headers: source.header });
+        const response = await requestText(article.link, {
+          headers: source.header,
+          charset: source.charset || undefined,
+        });
         const extracted = await evaluateContentAsync(response.text, rule, {
           runner,
           baseUrl: response.url || article.link,
