@@ -6,7 +6,20 @@ import {
 } from '@/engine/legado-js/interpreter';
 import { requestSourceContent, type SourceContentResponse } from '@/engine/legado-js/transport';
 import type { LegadoScriptValues, LegadoSessionState } from '@/engine/legado-js/types';
-import { resolveRuleUrl } from '@/engine/network/url';
+import {
+  isEscapeCharset,
+  looksLikeUrl,
+  readOptionBody,
+  readOptionBodyJs,
+  readOptionCharset,
+  readOptionHeaders,
+  readOptionJs,
+  readOptionMethod,
+  readOptionRetry,
+  readOptionType,
+  splitUrlOptions,
+} from '@/engine/legado-js/urlOptions';
+import { resolveRuleUrl, resolveUrl } from '@/engine/network/url';
 import type { RuleItem } from '@/engine/rule';
 import { queryJsonPath } from '@/engine/rule/jsonpath';
 import {
@@ -18,6 +31,7 @@ import {
   type RuleScriptRunner,
 } from '@/engine/rule/script';
 import { createPageItem } from '@/engine/source/legadoBook';
+import { resolveSourceHeaders } from '@/engine/source/legadoHeader';
 import type { BookSource } from '@/domain';
 import { createRuleRunner, loadSourceRuntime, type SourceRuntime } from '@/services/sourceScript';
 import { AppError } from '@/utils/errors';
@@ -99,10 +113,11 @@ interface ReviewRequest {
   headers: Record<string, string>;
   body: string | null;
   charset: string | null;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
+  /** 请求参数编码方式（如 escape）；仅用于查询串/表单编码 */
+  encodeCharset?: string;
+  retry: number;
+  responseType?: string;
+  bodyJs?: string;
 }
 
 function readChapterReviewRule(config: SourceRuntime['config']): ChapterReviewRule {
@@ -296,26 +311,6 @@ function buildScriptValues(input: ChapterCommentRequest): LegadoScriptValues {
   };
 }
 
-function splitOptionSuffix(raw: string): { template: string; options: Record<string, unknown> } {
-  const index = raw.indexOf(',{');
-
-  if (index < 0) {
-    return { template: raw, options: {} };
-  }
-
-  try {
-    const parsed: unknown = JSON.parse(raw.slice(index + 1));
-
-    if (isRecord(parsed)) {
-      return { template: raw.slice(0, index), options: parsed };
-    }
-  } catch {
-    // 选项不是合法 JSON 时按普通地址处理
-  }
-
-  return { template: raw, options: {} };
-}
-
 async function renderUrlTemplate(
   template: string,
   variables: Record<string, string>,
@@ -370,22 +365,6 @@ function attachSessionCookies(
   return next;
 }
 
-function readOptionHeaders(value: unknown): Record<string, string> {
-  const headers: Record<string, string> = {};
-
-  if (!isRecord(value)) {
-    return headers;
-  }
-
-  Object.entries(value).forEach(([key, item]) => {
-    if (typeof item === 'string' || typeof item === 'number' || typeof item === 'boolean') {
-      headers[key] = String(item);
-    }
-  });
-
-  return headers;
-}
-
 async function buildReviewRequest(
   runtime: SourceRuntime,
   input: ChapterCommentRequest,
@@ -399,37 +378,71 @@ async function buildReviewRequest(
     baseUrl: runtime.source.url,
   };
   const variables = buildUrlVariables(runtime.source, input);
-  const { template, options } = splitOptionSuffix(rule.reviewUrl);
+  const { url: template, options } = splitUrlOptions(rule.reviewUrl);
   const rendered = await renderUrlTemplate(template, variables, runner, context);
-  const url = normalizeHttpUrl(resolveRuleUrl(runtime.source.url, rendered));
+  let url = normalizeHttpUrl(resolveRuleUrl(runtime.source.url, rendered));
 
   if (!url) {
     throw new AppError('VALIDATION_FAILED', '书源评论地址不是有效的 HTTP 或 HTTPS 网址');
   }
 
-  const method =
-    typeof options.method === 'string' && options.method.toUpperCase() === 'POST' ? 'POST' : 'GET';
-  let body: string | null = null;
+  const jsOption = readOptionJs(options);
 
-  if (method === 'POST' && options.body !== undefined && options.body !== null) {
-    const rawBody = typeof options.body === 'string' ? options.body : JSON.stringify(options.body);
-    body = replaceUrlVariables(rawBody, variables);
+  if (jsOption) {
+    try {
+      const result = await runner(jsOption, {
+        ...scriptValues,
+        baseUrl: runtime.source.url,
+        result: url,
+      });
+      const text = scriptValueToText(result).trim();
+
+      if (looksLikeUrl(text)) {
+        const next = normalizeHttpUrl(resolveUrl(url, text));
+
+        if (next) {
+          url = next;
+        }
+      }
+    } catch {
+      // js 选项执行失败时保留原地址
+    }
   }
 
+  const method = readOptionMethod(options) === 'POST' ? 'POST' : 'GET';
+  const optionBody = readOptionBody(options);
+  const body =
+    method === 'POST' && optionBody !== null ? replaceUrlVariables(optionBody, variables) : null;
+  const sourceHeaders = await resolveSourceHeaders(
+    runtime.config.headerText,
+    runtime.config.header,
+    runner,
+    { ...scriptValues, baseUrl: url },
+  );
   const headers = attachSessionCookies(
-    { ...runtime.config.header, ...readOptionHeaders(options.headers) },
+    { ...sourceHeaders, ...readOptionHeaders(options) },
     runtime.state,
     url,
   );
-  const optionCharset =
-    typeof options.charset === 'string' && options.charset.trim() ? options.charset.trim() : '';
+  const optionCharset = readOptionCharset(options) ?? '';
+  // charset=escape 只用于请求参数编码；响应解码使用真实的显式字符集或书源配置
+  const encodeCharset = optionCharset || runtime.config.charset || null;
+  const charset = isEscapeCharset(encodeCharset)
+    ? isEscapeCharset(runtime.config.charset)
+      ? null
+      : runtime.config.charset || null
+    : encodeCharset;
 
   return {
     url,
     method,
     headers,
     body,
-    charset: optionCharset || runtime.config.charset || null,
+    charset,
+    encodeCharset: isEscapeCharset(encodeCharset) ? (encodeCharset ?? undefined) : undefined,
+    retry: readOptionRetry(options),
+    responseType: readOptionType(options) ?? undefined,
+    bodyJs: readOptionBodyJs(options) ?? undefined,
   };
 }
 
@@ -475,6 +488,10 @@ async function loadCommentPage(
       headers: attachSessionCookies(headers, runtime.state, url),
       body: null,
       charset: firstRequest.charset,
+      encodeCharset: firstRequest.encodeCharset,
+      retry: firstRequest.retry,
+      responseType: firstRequest.responseType,
+      bodyJs: firstRequest.bodyJs,
     };
   }
 
@@ -483,6 +500,12 @@ async function loadCommentPage(
     headers: request.headers,
     body: request.body,
     charset: request.charset ?? undefined,
+    encodeCharset: request.encodeCharset,
+    retry: request.retry,
+    responseType: request.responseType,
+    bodyJs: request.bodyJs,
+    runScript: runner,
+    scriptValues: buildScriptValues(input),
   });
 
   if (response.status === 202) {

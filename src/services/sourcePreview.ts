@@ -1,12 +1,15 @@
 import { requestSourceContent } from '@/engine/legado-js/transport';
 import { resolveRuleUrl } from '@/engine/network/url';
 import {
+  createLegadoBookContext,
+  createLegadoChapterContext,
   parseBookDetail,
   parseCatalog,
   parseContent,
   type SourceBookDetail,
   type SourceChapter,
 } from '@/engine/source/legadoBook';
+import { resolveSourceHeaders } from '@/engine/source/legadoHeader';
 import { stripReaderImageMarkers } from '@/features/reader/utils/formatChapter';
 import { stripTagMarks } from '@/features/reader/utils/tagMarks';
 import {
@@ -44,6 +47,12 @@ export interface SourcePreviewOptions {
   signal?: AbortSignal;
   /** 批量任务停止检查，返回 true 时不再发起后续请求 */
   shouldStop?: () => boolean;
+  /** 规则脚本里的 book 上下文（字段与 Legado Book 一致） */
+  book?: Record<string, unknown>;
+  /** 规则脚本里的 chapter 上下文（字段与 Legado BookChapter 一致） */
+  chapter?: Record<string, unknown>;
+  /** 正文规则里的下一章地址 */
+  nextChapterUrl?: string;
 }
 
 function isCancelled(options: SourcePreviewOptions): boolean {
@@ -74,15 +83,37 @@ export async function loadSourceCatalog(
     preview = await loadPreviewRuntime(sourceId, options);
     const { runner } = preview;
     const config = preview.runtime.config;
-    const context = { runner };
+    const initialBook = createLegadoBookContext({ bookUrl }, options.book ?? {});
+    const context = { runner, values: { book: initialBook } };
     throwIfCancelled(options);
+    const detailHeaders = await resolveSourceHeaders(config.headerText, config.header, runner, {
+      book: initialBook,
+      baseUrl: bookUrl,
+    });
     const detailResponse = await requestSourceContent(bookUrl, {
-      headers: config.header,
+      headers: detailHeaders,
       charset: config.charset ?? undefined,
       signal: options.signal,
+      runScript: runner,
+      scriptValues: { book: initialBook, baseUrl: bookUrl },
     });
     throwIfCancelled(options);
     const detail = await parseBookDetail(detailResponse.text, config, detailResponse.url, context);
+    const bookContext = createLegadoBookContext(
+      {
+        bookUrl,
+        tocUrl: detail.tocUrl,
+        name: detail.name,
+        author: detail.author,
+        kind: detail.kind,
+        coverUrl: detail.coverUrl,
+        intro: detail.intro,
+        latestChapterTitle: detail.lastChapter,
+        wordCount: detail.wordCount,
+      },
+      initialBook,
+    );
+    const tocContext = { runner, values: { book: bookContext } };
 
     const tocUrl = detail.tocUrl
       ? resolveRuleUrl(detailResponse.url, detail.tocUrl)
@@ -90,20 +121,30 @@ export async function loadSourceCatalog(
     requestUrl = tocUrl;
 
     let tocHtml = detailResponse.text;
+    let tocPageUrl = detailResponse.url;
 
     if (tocUrl !== detailResponse.url) {
       throwIfCancelled(options);
-      tocHtml = (
-        await requestSourceContent(tocUrl, {
-          headers: config.header,
-          charset: config.charset ?? undefined,
-          signal: options.signal,
-        })
-      ).text;
+      const tocHeaders = await resolveSourceHeaders(config.headerText, config.header, runner, {
+        book: bookContext,
+        baseUrl: tocUrl,
+      });
+      const tocResponse = await requestSourceContent(tocUrl, {
+        headers: tocHeaders,
+        charset: config.charset ?? undefined,
+        signal: options.signal,
+        runScript: runner,
+        scriptValues: { book: bookContext, baseUrl: tocUrl },
+      });
+      tocHtml = tocResponse.text;
+      tocPageUrl = tocResponse.url;
     }
 
     throwIfCancelled(options);
-    const chapters = await parseCatalog(tocHtml, config, tocUrl, context);
+    const chapters = await parseCatalog(tocHtml, config, tocUrl, tocContext, {
+      firstPageUrl: tocPageUrl,
+      signal: options.signal,
+    });
     const chapterCount = chapters.filter((chapter) => !chapter.isVolume).length;
 
     await appendSourceDebugLog({
@@ -154,19 +195,45 @@ export async function loadSourceContent(
   try {
     preview = await loadPreviewRuntime(sourceId, options);
     throwIfCancelled(options);
-    const response = await requestSourceContent(chapterUrl, {
-      headers: preview.runtime.config.header,
-      charset: preview.runtime.config.charset ?? undefined,
-      signal: options.signal,
-    });
-    throwIfCancelled(options);
     // 正文里的内联标签标记只服务于阅读页着色，图片占位符也只用于阅读页渲染；
     // 预览显示前统一转成纯文本，避免露出标记与图片地址
+    const bookContext = createLegadoBookContext({}, options.book ?? {});
+    const chapterBase = { bookUrl: bookContext.bookUrl, ...(options.chapter ?? {}) };
+    const chapterContext = createLegadoChapterContext({ url: chapterUrl }, chapterBase);
+    const values = {
+      book: bookContext,
+      chapter: chapterContext,
+      nextChapterUrl: options.nextChapterUrl ?? '',
+    };
+    const contentHeaders = await resolveSourceHeaders(
+      preview.runtime.config.headerText,
+      preview.runtime.config.header,
+      preview.runner,
+      { ...values, baseUrl: chapterUrl },
+    );
+    const response = await requestSourceContent(chapterUrl, {
+      headers: contentHeaders,
+      charset: preview.runtime.config.charset ?? undefined,
+      signal: options.signal,
+      runScript: preview.runner,
+      scriptValues: { ...values, baseUrl: chapterUrl },
+    });
+    throwIfCancelled(options);
     const text = stripReaderImageMarkers(
       stripTagMarks(
-        await parseContent(response.text, preview.runtime.config, response.url, {
-          runner: preview.runner,
-        }),
+        await parseContent(
+          response.text,
+          preview.runtime.config,
+          response.url,
+          {
+            runner: preview.runner,
+            values,
+          },
+          {
+            firstPageUrl: response.url,
+            signal: options.signal,
+          },
+        ),
       ),
     );
 

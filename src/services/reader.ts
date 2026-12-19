@@ -131,7 +131,10 @@ export async function loadChapterContent(input: LoadChapterInput): Promise<strin
       return cached;
     }
 
-    const content = await fetchOnlineChapter(input.book.sourceId, input.chapter.url);
+    const content = await fetchOnlineChapter(input.book.sourceId, input.chapter.url, {
+      book: input.book,
+      chapter: input.chapter,
+    });
 
     await withRepositories((repositories) =>
       repositories.chapters.saveContent(input.chapter.id, content),

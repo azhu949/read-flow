@@ -133,9 +133,15 @@ export async function searchAcrossSources(
           headers: request.headers,
           body: request.body,
           charset: request.charset ?? undefined,
+          encodeCharset: request.encodeCharset,
           webView: request.webView,
           webViewDelayMs: request.webViewDelayMs,
           webViewJs: request.webViewJs,
+          retry: request.retry,
+          responseType: request.responseType,
+          bodyJs: request.bodyJs,
+          runScript: runner,
+          scriptValues: { key: trimmed, page: 1, baseUrl: source.url },
           signal: options.signal,
         });
 
@@ -231,9 +237,15 @@ export async function searchSourcePage(
       headers: request.headers,
       body: request.body,
       charset: request.charset ?? undefined,
+      encodeCharset: request.encodeCharset,
       webView: request.webView,
       webViewDelayMs: request.webViewDelayMs,
       webViewJs: request.webViewJs,
+      retry: request.retry,
+      responseType: request.responseType,
+      bodyJs: request.bodyJs,
+      runScript: runner,
+      scriptValues: { key: trimmed, page: safePage, baseUrl: source.url },
     });
     const books = await parseSearchResults(response.text, config, response.url, runner);
 

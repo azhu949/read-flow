@@ -9,8 +9,12 @@ import { AppError } from '@/utils/errors';
 
 export interface LegadoSourceConfig {
   header: Record<string, string>;
+  /** 书源 header 原文，可能是 JSON 字符串或 @js: / <js> 脚本 */
+  headerText: string;
   charset: string | null;
   searchUrl: string;
+  /** 书籍详情页地址匹配规则 */
+  bookUrlPattern: string;
   ruleSearch: Record<string, string>;
   ruleExplore: Record<string, string>;
   ruleBookInfo: Record<string, string>;
@@ -63,6 +67,33 @@ export function parseSourceHeaders(value: unknown): Record<string, string> {
   return isRecord(value) ? toStringRecord(value) : {};
 }
 
+/** 书籍地址规则是否完整匹配地址：按 ^(?:pattern)$ 锚定；空串与 NONE 视为不匹配 */
+export function matchesBookUrlPattern(pattern: string, url: string): boolean {
+  const trimmed = pattern.trim();
+
+  if (!trimmed || trimmed.toUpperCase() === 'NONE') {
+    return false;
+  }
+
+  try {
+    return new RegExp(`^(?:${trimmed})$`).test(url);
+  } catch {
+    return false;
+  }
+}
+
+function readHeaderText(value: unknown): string {
+  if (typeof value === 'string') {
+    return value.trim();
+  }
+
+  if (isRecord(value)) {
+    return JSON.stringify(value);
+  }
+
+  return '';
+}
+
 function readRuleSet(value: unknown): Record<string, string> {
   if (!isRecord(value)) {
     return {};
@@ -94,11 +125,13 @@ export function readLegadoSourceConfig(rawConfig: string): LegadoSourceConfig {
 
   return {
     header: parseSourceHeaders(parsed.header),
+    headerText: readHeaderText(parsed.header),
     charset:
       typeof parsed.charset === 'string' && parsed.charset.trim().length > 0
         ? parsed.charset.trim()
         : null,
     searchUrl: typeof parsed.searchUrl === 'string' ? parsed.searchUrl : '',
+    bookUrlPattern: typeof parsed.bookUrlPattern === 'string' ? parsed.bookUrlPattern.trim() : '',
     ruleSearch: readRuleSet(parsed.ruleSearch),
     ruleExplore: readRuleSet(parsed.ruleExplore),
     ruleBookInfo: readRuleSet(parsed.ruleBookInfo),

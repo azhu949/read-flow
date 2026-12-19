@@ -5,6 +5,7 @@ import { textOf, parseHtml } from './html';
 import { jsonValueToText, queryJsonPath } from './jsonpath';
 import {
   applyCleanRules,
+  extractAllFromItem,
   extractField,
   parseRuleJson,
   selectItems,
@@ -476,5 +477,99 @@ export async function evaluateContentAsync(
   } catch {
     // 初始化脚本返回的不是可解析内容（例如服务端错误页），保留原文继续
     return text;
+  }
+}
+
+/**
+ * 对整段内容执行规则并返回全部取值，供目录/正文分页规则使用。
+ *
+ * 与 extractFieldAsync 的差异：脚本规则的 result 保持原始响应内容（不剥离 HTML 标签），
+ * 选择器规则返回全部匹配值，避免多页地址只取首个。
+ */
+export async function evaluateContentValuesAsync(
+  content: string,
+  rule: string,
+  context: RuleEvaluationContext,
+): Promise<string[]> {
+  const trimmed = rule.trim();
+
+  if (!trimmed) {
+    return [];
+  }
+
+  const cleaned = splitCleanRule(trimmed);
+  const script = parseScriptRule(cleaned.rule);
+  const baseUrl = context.baseUrl ?? context.values?.baseUrl ?? '';
+
+  if (script) {
+    const result = await context.runner(script.code, {
+      ...(context.values ?? {}),
+      baseUrl,
+      result: content,
+    });
+    const text = scriptValueToText(result);
+    let values: string[] = [];
+
+    if (script.rest) {
+      try {
+        values = extractAllFromItem(toRuleItem(text), script.rest, context.baseUrl);
+      } catch {
+        // 脚本结果不是可解析内容时按无下一页处理
+        values = [];
+      }
+    } else if (text) {
+      values = [text];
+    }
+
+    return cleaned.cleans.length > 0
+      ? values.map((value) => applyCleanRules(value, cleaned.cleans))
+      : values;
+  }
+
+  if (cleaned.rule.includes('{{')) {
+    const text = await evaluateTemplate(cleaned.rule, toRuleItem(content), context);
+    const output = cleaned.cleans.length > 0 ? applyCleanRules(text, cleaned.cleans) : text;
+
+    return output ? [output] : [];
+  }
+
+  return extractAllFromItem(toRuleItem(content), trimmed, context.baseUrl);
+}
+
+/** 带调试记录的整段多值规则执行 */
+export async function tracedEvaluateContentValues(
+  content: string,
+  rule: string,
+  field: string,
+  context: RuleEvaluationContext,
+): Promise<string[]> {
+  const startedAt = Date.now();
+  consumeRunnerErrors(context.runner);
+
+  try {
+    const values = await evaluateContentValuesAsync(content, rule, context);
+    const scriptErrors = consumeRunnerErrors(context.runner);
+    const failed = scriptErrors.length > 0;
+
+    context.trace?.({
+      field,
+      rule,
+      status: failed ? 'error' : values.length > 0 ? 'success' : 'empty',
+      output: values.length > 0 ? values.join('\n') : null,
+      itemCount: values.length,
+      error: failed ? scriptErrors.join('；') : null,
+      elapsedMs: Date.now() - startedAt,
+    });
+    return values;
+  } catch (error) {
+    consumeRunnerErrors(context.runner);
+    context.trace?.({
+      field,
+      rule,
+      status: 'error',
+      error: errorMessageOf(error),
+      elapsedMs: Date.now() - startedAt,
+    });
+    throw error;
   }
 }

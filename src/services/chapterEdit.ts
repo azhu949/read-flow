@@ -85,7 +85,10 @@ export async function restoreChapterContent(input: RestoreChapterInput): Promise
         throw new AppError('VALIDATION_FAILED', '缺少书源或章节地址，无法重新获取原文');
       }
 
-      const content = await fetchOnlineChapter(book.sourceId, chapter.url);
+      const content = await fetchOnlineChapter(book.sourceId, chapter.url, {
+        book,
+        chapter,
+      });
 
       if (content.trim().length === 0) {
         throw new AppError('VALIDATION_FAILED', '书源没有返回本章正文');

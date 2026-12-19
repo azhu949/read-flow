@@ -5,6 +5,7 @@ import {
   readLegadoSearchConfig,
   type SourceSearchBook,
 } from '@/engine/source/legadoSearch';
+import { createLegadoBookContext, createLegadoChapterContext } from '@/engine/source/legadoBook';
 import { loadBookSource, recordSourceError } from '@/services/bookSources';
 import { getNetworkSettings } from '@/services/networkSettings';
 import { loadSourceCatalog, loadSourceContent } from '@/services/sourcePreview';
@@ -76,9 +77,15 @@ export async function testSourceSearch(
       headers: request.headers,
       body: request.body,
       charset: request.charset ?? undefined,
+      encodeCharset: request.encodeCharset,
       webView: request.webView,
       webViewDelayMs: request.webViewDelayMs,
       webViewJs: request.webViewJs,
+      retry: request.retry,
+      responseType: request.responseType,
+      bodyJs: request.bodyJs,
+      runScript: runner,
+      scriptValues: { key: trimmed, page: 1, baseUrl: source.url },
       signal: options.signal,
     });
 
@@ -261,6 +268,7 @@ async function runBatchItem(
 
   const searchStartedAt = Date.now();
   let bookUrl: string | null = null;
+  let matchedBook: SourceSearchBook | null = null;
 
   try {
     const result = await testSourceSearch(sourceId, keyword, {
@@ -271,7 +279,8 @@ async function runBatchItem(
     total = result.total;
 
     if (result.total > 0) {
-      bookUrl = result.books.find((book) => Boolean(book.bookUrl))?.bookUrl?.trim() ?? null;
+      matchedBook = result.books.find((book) => Boolean(book.bookUrl)) ?? null;
+      bookUrl = matchedBook?.bookUrl?.trim() ?? null;
       addStep({
         key: 'search',
         status: 'success',
@@ -355,16 +364,58 @@ async function runBatchItem(
   const catalogStartedAt = Date.now();
   let chapterUrl: string | null = null;
   let chapterName: string | null = null;
+  let bookContext: Record<string, unknown> | undefined;
+  let chapterContext: Record<string, unknown> | undefined;
+  let nextChapterUrl = '';
 
   try {
+    bookContext = createLegadoBookContext({
+      bookUrl,
+      name: matchedBook?.name,
+      author: matchedBook?.author,
+      kind: matchedBook?.kind,
+      coverUrl: matchedBook?.coverUrl,
+      intro: matchedBook?.intro,
+      latestChapterTitle: matchedBook?.latestChapter,
+      wordCount: matchedBook?.wordCount,
+    });
     const catalog = await loadSourceCatalog(sourceId, bookUrl, {
       signal: cancel.signal,
       shouldStop: cancel.shouldStop,
+      book: bookContext,
     });
     const chapters = catalog.chapters.filter((chapter) => !chapter.isVolume);
-    const firstChapter = chapters.find((chapter) => Boolean(chapter.url?.trim()));
+    const readableChapters = chapters.filter((chapter) => Boolean(chapter.url?.trim()));
+    const firstChapter = readableChapters[0];
     chapterUrl = firstChapter?.url.trim() ?? null;
     chapterName = firstChapter?.name ?? null;
+    bookContext = createLegadoBookContext(
+      {
+        bookUrl,
+        tocUrl: catalog.detail.tocUrl,
+        name: catalog.detail.name,
+        author: catalog.detail.author,
+        kind: catalog.detail.kind,
+        coverUrl: catalog.detail.coverUrl,
+        intro: catalog.detail.intro,
+        latestChapterTitle: catalog.detail.lastChapter,
+        wordCount: catalog.detail.wordCount,
+      },
+      bookContext,
+    );
+
+    if (firstChapter) {
+      chapterContext = createLegadoChapterContext({
+        url: firstChapter.url,
+        title: firstChapter.name,
+        baseUrl: bookUrl,
+        bookUrl,
+        index: 0,
+        tag: firstChapter.updateTime,
+      });
+      const nextChapter = readableChapters[1] ?? readableChapters[0];
+      nextChapterUrl = nextChapter?.url?.trim() ?? '';
+    }
 
     if (chapters.length > 0) {
       addStep({
@@ -434,6 +485,9 @@ async function runBatchItem(
     const content = await loadSourceContent(sourceId, chapterUrl, {
       signal: cancel.signal,
       shouldStop: cancel.shouldStop,
+      ...(bookContext ? { book: bookContext } : {}),
+      ...(chapterContext ? { chapter: chapterContext } : {}),
+      nextChapterUrl,
     });
     const length = content.text.trim().length;
 

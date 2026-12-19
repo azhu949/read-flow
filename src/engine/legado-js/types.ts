@@ -15,8 +15,14 @@ export interface LegadoHttpRequest {
   body: string | null;
   /** 脚本传入的超时时间（毫秒），未传时跟随网络设置 */
   timeoutMs?: number;
-  /** 规则 URL 选项（,{...}）里声明的字符集，用于响应解码 */
+  /** 规则 URL 选项（,{...}）里声明的字符集，用于请求参数编码与响应解码（可为 escape） */
   charset?: string;
+  /** 规则 URL 选项 type：非空时响应体按原始字节的十六进制字符串返回 */
+  responseType?: string;
+  /** 规则 URL 选项 retry：网络失败重试次数，总尝试次数 max(0, retry)+1 */
+  retry?: number;
+  /** 规则 URL 选项 bodyJs：拿到响应后执行的脚本，返回值作为响应体 */
+  bodyJs?: string;
   /** 规则 URL 选项声明使用 WebView 加载页面获取渲染后的源码 */
   webView?: boolean;
   /** WebView 页面加载完成后的额外等待（毫秒） */
@@ -89,6 +95,12 @@ export interface LegadoScriptValues {
   book?: Record<string, unknown>;
   /** 章节信息，对应 chapter */
   chapter?: Record<string, unknown>;
+  /** 当前章节标题，对应 title（Legado 与 chapter.title 相同） */
+  title?: string;
+  /** 当前规则内容原文，对应 src */
+  src?: string;
+  /** 当前章节的下一章地址，对应 nextChapterUrl */
+  nextChapterUrl?: string;
   /** 登录界面取值，对应脚本里的 infoMap */
   infoMap?: Record<string, string>;
   /** RSS 文章上下文，对应脚本里的 rssArticle；书源脚本不传 */

@@ -5,11 +5,20 @@ import {
   maskSensitiveUrl,
   requestSourceContent,
   sanitizeRequestHeaders,
+  type SourceContentRequestOptions,
   type SourceContentResponse,
 } from '@/engine/legado-js/transport';
 import { resolveRuleUrl } from '@/engine/network/url';
+import type { LegadoScriptValues } from '@/engine/legado-js/types';
 import type { RuleTraceRecorder } from '@/engine/rule/script';
-import { parseBookDetail, parseCatalog, parseContent } from '@/engine/source/legadoBook';
+import {
+  createLegadoBookContext,
+  createLegadoChapterContext,
+  parseBookDetail,
+  parseCatalog,
+  parseContent,
+} from '@/engine/source/legadoBook';
+import { resolveSourceHeaders } from '@/engine/source/legadoHeader';
 import {
   buildSearchRequest,
   parseSearchResults,
@@ -207,15 +216,7 @@ function buildScriptExchange(
 async function captureExchange(
   stage: SourceDebugStage,
   url: string,
-  options: {
-    method?: 'GET' | 'POST' | 'HEAD';
-    headers?: Record<string, string>;
-    body?: string | null;
-    charset?: string;
-    webView?: boolean;
-    webViewDelayMs?: number;
-    webViewJs?: string;
-  },
+  options: SourceContentRequestOptions,
   exchanges: SourceDebugExchange[],
 ): Promise<SourceContentResponse> {
   const startedAt = Date.now();
@@ -313,6 +314,11 @@ export async function debugSource(
         exchanges.push(buildScriptExchange(currentStage, exchange));
       },
     });
+    const resolveHeaders = (url: string, values: LegadoScriptValues = {}) =>
+      resolveSourceHeaders(fullConfig.headerText, fullConfig.header, runner, {
+        ...values,
+        baseUrl: url,
+      });
 
     try {
       currentStage = 'search';
@@ -327,9 +333,15 @@ export async function debugSource(
           headers: request.headers,
           body: request.body,
           charset: request.charset ?? undefined,
+          encodeCharset: request.encodeCharset,
           webView: request.webView,
           webViewDelayMs: request.webViewDelayMs,
           webViewJs: request.webViewJs,
+          retry: request.retry,
+          responseType: request.responseType,
+          bodyJs: request.bodyJs,
+          runScript: runner,
+          scriptValues: { key: trimmed, page: 1, baseUrl: source.url },
         },
         exchanges,
       );
@@ -352,7 +364,8 @@ export async function debugSource(
     }
 
     if (status === 'success' && depth !== 'search') {
-      const bookUrl = books.find((book) => Boolean(book.bookUrl))?.bookUrl?.trim() ?? null;
+      const matchedBook = books.find((book) => Boolean(book.bookUrl));
+      const bookUrl = matchedBook?.bookUrl?.trim() ?? null;
 
       if (!bookUrl) {
         status = 'empty';
@@ -361,10 +374,25 @@ export async function debugSource(
         try {
           currentStage = 'detail';
           requestUrl = maskSensitiveUrl(bookUrl);
+          const initialBookContext = createLegadoBookContext({
+            bookUrl,
+            name: matchedBook?.name,
+            author: matchedBook?.author,
+            kind: matchedBook?.kind,
+            coverUrl: matchedBook?.coverUrl,
+            intro: matchedBook?.intro,
+            latestChapterTitle: matchedBook?.latestChapter,
+            wordCount: matchedBook?.wordCount,
+          });
           const detailResponse = await captureExchange(
             'detail',
             bookUrl,
-            { headers: fullConfig.header, charset: fullConfig.charset ?? undefined },
+            {
+              headers: await resolveHeaders(bookUrl, { book: initialBookContext }),
+              charset: fullConfig.charset ?? undefined,
+              runScript: runner,
+              scriptValues: { book: initialBookContext, baseUrl: bookUrl },
+            },
             exchanges,
           );
           const detail = await parseBookDetail(
@@ -373,8 +401,23 @@ export async function debugSource(
             detailResponse.url,
             {
               runner,
+              values: { book: initialBookContext },
               trace: createTraceCollector('detail', steps),
             },
+          );
+          const bookContext = createLegadoBookContext(
+            {
+              bookUrl,
+              tocUrl: detail.tocUrl,
+              name: detail.name,
+              author: detail.author,
+              kind: detail.kind,
+              coverUrl: detail.coverUrl,
+              intro: detail.intro,
+              latestChapterTitle: detail.lastChapter,
+              wordCount: detail.wordCount,
+            },
+            initialBookContext,
           );
           const tocUrl = detail.tocUrl
             ? resolveRuleUrl(detailResponse.url, detail.tocUrl)
@@ -382,21 +425,52 @@ export async function debugSource(
           requestUrl = maskSensitiveUrl(tocUrl);
           currentStage = 'toc';
           let tocHtml = detailResponse.text;
+          let tocPageUrl = detailResponse.url;
 
           if (tocUrl !== detailResponse.url) {
             const tocResponse = await captureExchange(
               'toc',
               tocUrl,
-              { headers: fullConfig.header, charset: fullConfig.charset ?? undefined },
+              {
+                headers: await resolveHeaders(tocUrl, { book: bookContext }),
+                charset: fullConfig.charset ?? undefined,
+                runScript: runner,
+                scriptValues: { book: bookContext, baseUrl: tocUrl },
+              },
               exchanges,
             );
             tocHtml = tocResponse.text;
+            tocPageUrl = tocResponse.url;
           }
 
-          const chapters = await parseCatalog(tocHtml, fullConfig, tocUrl, {
-            runner,
-            trace: createTraceCollector('toc', steps),
-          });
+          const chapters = await parseCatalog(
+            tocHtml,
+            fullConfig,
+            tocUrl,
+            {
+              runner,
+              values: { book: bookContext },
+              trace: createTraceCollector('toc', steps),
+            },
+            {
+              firstPageUrl: tocPageUrl,
+              fetchPage: async (url) => {
+                const pageResponse = await captureExchange(
+                  'toc',
+                  url,
+                  {
+                    headers: await resolveHeaders(url, { book: bookContext }),
+                    charset: fullConfig.charset ?? undefined,
+                    runScript: runner,
+                    scriptValues: { book: bookContext, baseUrl: url },
+                  },
+                  exchanges,
+                );
+
+                return { text: pageResponse.text, url: pageResponse.url };
+              },
+            },
+          );
           chapterCount = chapters.filter((chapter) => !chapter.isVolume).length;
 
           if (chapterCount === 0) {
@@ -405,9 +479,10 @@ export async function debugSource(
           }
 
           if (status === 'success' && depth === 'content') {
-            const firstChapter = chapters.find(
+            const readableChapters = chapters.filter(
               (chapter) => !chapter.isVolume && Boolean(chapter.url.trim()),
             );
+            const firstChapter = readableChapters[0];
 
             if (!firstChapter) {
               status = 'empty';
@@ -415,10 +490,28 @@ export async function debugSource(
             } else {
               currentStage = 'content';
               requestUrl = maskSensitiveUrl(firstChapter.url);
+              const nextChapter = readableChapters[1] ?? readableChapters[0];
+              const contentValues = {
+                book: bookContext,
+                chapter: createLegadoChapterContext({
+                  url: firstChapter.url,
+                  title: firstChapter.name,
+                  baseUrl: bookUrl,
+                  bookUrl,
+                  index: 0,
+                  tag: firstChapter.updateTime,
+                }),
+                nextChapterUrl: nextChapter?.url ?? '',
+              };
               const contentResponse = await captureExchange(
                 'content',
                 firstChapter.url,
-                { headers: fullConfig.header, charset: fullConfig.charset ?? undefined },
+                {
+                  headers: await resolveHeaders(firstChapter.url, contentValues),
+                  charset: fullConfig.charset ?? undefined,
+                  runScript: runner,
+                  scriptValues: { ...contentValues, baseUrl: firstChapter.url },
+                },
                 exchanges,
               );
               const content = await parseContent(
@@ -427,7 +520,26 @@ export async function debugSource(
                 contentResponse.url,
                 {
                   runner,
+                  values: contentValues,
                   trace: createTraceCollector('content', steps),
+                },
+                {
+                  firstPageUrl: contentResponse.url,
+                  fetchPage: async (url) => {
+                    const pageResponse = await captureExchange(
+                      'content',
+                      url,
+                      {
+                        headers: await resolveHeaders(url, contentValues),
+                        charset: fullConfig.charset ?? undefined,
+                        runScript: runner,
+                        scriptValues: { ...contentValues, baseUrl: url },
+                      },
+                      exchanges,
+                    );
+
+                    return { text: pageResponse.text, url: pageResponse.url };
+                  },
                 },
               );
               contentLength = content.length;

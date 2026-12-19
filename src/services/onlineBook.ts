@@ -1,7 +1,14 @@
 import { createRepositories, getDatabase } from '@/database';
 import type { Book, Chapter } from '@/domain';
 import { requestSourceContent } from '@/engine/legado-js/transport';
-import { parseContent, type SourceChapter } from '@/engine/source/legadoBook';
+import type { LegadoScriptValues } from '@/engine/legado-js/types';
+import {
+  createLegadoBookContext,
+  createLegadoChapterContext,
+  parseContent,
+  type SourceChapter,
+} from '@/engine/source/legadoBook';
+import { resolveSourceHeaders } from '@/engine/source/legadoHeader';
 import { scriptValueToText } from '@/engine/rule/script';
 import { scheduleChapterCacheLimitCleanup } from '@/services/chapterCacheLimit';
 import { loadSourceCatalog, type SourceCatalogPreview } from '@/services/sourcePreview';
@@ -56,6 +63,37 @@ export function parseWordCount(value: string | null): number | null {
   return Math.round(number);
 }
 
+/** 把书架里的在线书籍转成规则脚本里的 book 对象 */
+export function buildOnlineBookContext(book: Book, chapter?: Chapter): Record<string, unknown> {
+  return createLegadoBookContext({
+    bookUrl: book.originUrl,
+    name: book.title,
+    author: book.author,
+    coverUrl: book.coverUrl,
+    intro: book.intro,
+    latestChapterTitle: book.latestChapterTitle,
+    totalChapterNum: book.totalChapters,
+    wordCount: book.wordCount,
+    durChapterIndex: chapter?.index,
+    durChapterTitle: chapter?.title,
+  });
+}
+
+/** 把书架章节转成规则脚本里的 chapter 对象 */
+export function buildOnlineChapterContext(
+  chapter: Chapter,
+  book?: Book | null,
+): Record<string, unknown> {
+  return createLegadoChapterContext({
+    url: chapter.url,
+    title: chapter.title,
+    baseUrl: book?.originUrl ?? '',
+    bookUrl: book?.originUrl ?? '',
+    index: chapter.index,
+    tag: chapter.chapterUpdatedAt,
+  });
+}
+
 export async function addOnlineBook(input: AddOnlineBookInput): Promise<AddOnlineBookResult> {
   if (!input.sourceId || !input.bookUrl) {
     throw new AppError('VALIDATION_FAILED', '缺少书源或书籍地址');
@@ -74,7 +112,11 @@ export async function addOnlineBook(input: AddOnlineBookInput): Promise<AddOnlin
       };
     }
 
-    const catalog = input.catalog ?? (await loadSourceCatalog(input.sourceId, input.bookUrl));
+    const catalog =
+      input.catalog ??
+      (await loadSourceCatalog(input.sourceId, input.bookUrl, {
+        book: createLegadoBookContext({ bookUrl: input.bookUrl, name: input.title }),
+      }));
     // 分卷标题只用于目录分组，不能写进章节目录，否则阅读器会把它当成正文
     const chapters = catalog.chapters.filter((chapter) => !chapter.isVolume);
     const now = Date.now();
@@ -203,7 +245,9 @@ async function runRefreshOnlineBook(bookId: string): Promise<RefreshOnlineBookRe
       throw new AppError('VALIDATION_FAILED', '只有在线书籍支持检查更新');
     }
 
-    const catalog = await loadSourceCatalog(book.sourceId, book.originUrl);
+    const catalog = await loadSourceCatalog(book.sourceId, book.originUrl, {
+      book: buildOnlineBookContext(book),
+    });
     const chapters = catalog.chapters.filter((chapter) => !chapter.isVolume);
 
     if (chapters.length === 0) {
@@ -356,7 +400,9 @@ async function runRefreshOnlineCatalog(bookId: string): Promise<RefreshOnlineCat
       throw new AppError('VALIDATION_FAILED', '只有在线书籍支持重新抓取目录');
     }
 
-    const catalog = await loadSourceCatalog(book.sourceId, book.originUrl);
+    const catalog = await loadSourceCatalog(book.sourceId, book.originUrl, {
+      book: buildOnlineBookContext(book),
+    });
     const chapters = catalog.chapters.filter((chapter) => !chapter.isVolume);
 
     if (chapters.length === 0) {
@@ -703,7 +749,14 @@ async function runCacheOnlineBookContent(
       }
 
       try {
-        const content = await fetchOnlineChapter(sourceId, chapter.url);
+        const nextChapter =
+          chapters.find((item) => item.index === chapter.index + 1 && Boolean(item.url)) ??
+          chapters.find((item) => item.index === 0 && Boolean(item.url));
+        const content = await fetchOnlineChapter(sourceId, chapter.url, {
+          book,
+          chapter,
+          nextChapterUrl: nextChapter?.url ?? '',
+        });
         const state = await repositories.chapters.getContentState(chapter.id);
 
         // 抓取期间读者可能已手改本章，手改正文优先，跳过保存
@@ -735,17 +788,77 @@ async function runCacheOnlineBookContent(
   }
 }
 
+/** 按本地目录推算下一章地址：后一章，没有则回到第一章 */
+async function resolveNextOnlineChapterUrl(bookId: string, chapter: Chapter): Promise<string> {
+  try {
+    const db = await getDatabase();
+    const repositories = createRepositories(db);
+    const chapters = await repositories.chapters.listByBook(bookId);
+    const next = chapters.find((item) => item.index === chapter.index + 1 && Boolean(item.url));
+
+    if (next?.url) {
+      return next.url;
+    }
+
+    const first = chapters.find((item) => item.index === 0 && Boolean(item.url));
+    return first?.url ?? '';
+  } catch {
+    return '';
+  }
+}
+
+export interface FetchOnlineChapterContext {
+  book?: Book;
+  chapter?: Chapter;
+  /** 下一章地址；未传时按本地目录推算（后一章，没有则回到第一章） */
+  nextChapterUrl?: string;
+}
+
 /** 按书源规则请求单章正文 */
-export async function fetchOnlineChapter(sourceId: string, chapterUrl: string): Promise<string> {
+export async function fetchOnlineChapter(
+  sourceId: string,
+  chapterUrl: string,
+  context: FetchOnlineChapterContext = {},
+): Promise<string> {
   const runtime = await loadSourceRuntime(sourceId);
   const runner = createRuleRunner(runtime);
+  let nextChapterUrl = context.nextChapterUrl;
+
+  if (nextChapterUrl === undefined && context.book && context.chapter) {
+    nextChapterUrl = await resolveNextOnlineChapterUrl(context.book.id, context.chapter);
+  }
+
+  const bookContext = context.book
+    ? buildOnlineBookContext(context.book, context.chapter)
+    : undefined;
+  const chapterContext = createLegadoChapterContext(
+    { url: chapterUrl },
+    context.chapter ? buildOnlineChapterContext(context.chapter, context.book) : {},
+  );
+  const values: LegadoScriptValues = {
+    ...(bookContext ? { book: bookContext } : {}),
+    chapter: chapterContext,
+    nextChapterUrl: nextChapterUrl ?? '',
+  };
+  const headers = await resolveSourceHeaders(
+    runtime.config.headerText,
+    runtime.config.header,
+    runner,
+    {
+      ...values,
+      baseUrl: chapterUrl,
+    },
+  );
   const response = await requestSourceContent(chapterUrl, {
-    headers: runtime.config.header,
+    headers,
     charset: runtime.config.charset ?? undefined,
+    runScript: runner,
+    scriptValues: { ...values, baseUrl: chapterUrl },
   });
 
   // 段评地址是相对路径，存储正文时就要拼成完整地址。书源当前线路由
-  // jsLib 的 BaseUrl() 给出，正文规则本身就是基于它生成请求的。
+  // jsLib 的 BaseUrl() 给出，正文规则本身基于它生成请求；该地址作为全章
+  // 统一的内容 baseUrl，response.url 仅作为首页页地址用于分页解析。
   let baseUrl = response.url;
 
   try {
@@ -759,7 +872,13 @@ export async function fetchOnlineChapter(sourceId: string, chapterUrl: string): 
     // 取不到线路时保留原地址，不影响正文解析
   }
 
-  return parseContent(response.text, runtime.config, baseUrl, { runner });
+  return parseContent(
+    response.text,
+    runtime.config,
+    baseUrl,
+    { runner, values },
+    { firstPageUrl: response.url },
+  );
 }
 
 /** 查询这本书是否已经在书架中，返回书架里的书籍 id */

@@ -79,6 +79,24 @@ import type {
   LegadoScriptValues,
   LegadoSessionState,
 } from './types';
+import {
+  MAX_OPTION_RETRY,
+  encodeEscapeForm,
+  encodeEscapeQuery,
+  isEscapeCharset,
+  isJsonLike,
+  isXmlLike,
+  looksLikeUrl,
+  readOptionBody,
+  readOptionBodyJs,
+  readOptionCharset,
+  readOptionHeaders,
+  readOptionJs,
+  readOptionMethod,
+  readOptionRetry,
+  readOptionType,
+  splitUrlOptions,
+} from './urlOptions';
 
 const DEFAULT_MAX_ROUNDS = 24;
 
@@ -90,6 +108,9 @@ const HOST_GLOBAL_KEYS = [
   'cache',
   'book',
   'chapter',
+  'title',
+  'src',
+  'nextChapterUrl',
   'result',
   'baseUrl',
   'key',
@@ -729,23 +750,6 @@ async function runExclusive<T>(task: () => T): Promise<T> {
   }
 }
 
-/** 拆分 Legado 的「地址 + 选项 JSON」，选项缺失时按 GET 处理 */
-export function splitUrlOptions(raw: string): { url: string; options: Record<string, unknown> } {
-  const trimmed = raw.trim();
-  const index = trimmed.indexOf(',{');
-
-  if (index < 0) {
-    return { url: trimmed, options: {} };
-  }
-
-  try {
-    const parsed: unknown = JSON.parse(trimmed.slice(index + 1));
-    return { url: trimmed.slice(0, index).trim(), options: isRecord(parsed) ? parsed : {} };
-  } catch {
-    return { url: trimmed, options: {} };
-  }
-}
-
 /**
  * data: 伪地址的解码。
  *
@@ -988,26 +992,78 @@ function applyResponseCookies(jar: LegadoSessionState, url: string, setCookie: s
   });
 }
 
+/** 读取书源登录脚本保存的登录 header，解析失败或非 JSON 时返回空对象 */
+function readLoginHeaderMap(state: LegadoSessionState, sourceUrl: string): Record<string, string> {
+  const stored = state.locals[`loginHeader.${sourceUrl}`];
+
+  if (typeof stored !== 'string' || !stored.trim()) {
+    return {};
+  }
+
+  try {
+    return toTextMap(JSON.parse(stored));
+  } catch {
+    return {};
+  }
+}
+
 function buildRequest(
   raw: string,
   state: LegadoSessionState,
   enabledCookieJar: boolean,
   overrides: RequestOverrides = {},
+  resolveUrlScript?: (code: string, currentUrl: string) => string | null,
+  input?: Pick<LegadoScriptInput, 'sourceHeaders' | 'sourceUrl'>,
 ): LegadoHttpRequest {
-  const { url, options } = splitUrlOptions(raw);
-  const optionMethod =
-    typeof options.method === 'string' && options.method.toUpperCase() === 'POST' ? 'POST' : 'GET';
-  const method: LegadoHttpRequest['method'] = overrides.method ?? optionMethod;
-  const rawCharset = typeof options.charset === 'string' ? options.charset.trim() : '';
-  const charset = rawCharset && rawCharset.toLowerCase() !== 'escape' ? rawCharset : undefined;
-  const headers = { ...toTextMap(options.headers), ...(overrides.headers ?? {}) };
+  const { url: optionUrl, options } = splitUrlOptions(raw);
+  const optionMethod = readOptionMethod(options);
+  const method: LegadoHttpRequest['method'] = overrides.method ?? optionMethod ?? 'GET';
+  const optionCharset = readOptionCharset(options);
+  const charset = optionCharset ?? undefined;
+  const optionHeaders = readOptionHeaders(options);
+  // 对齐 Legado AnalyzeUrl：先合并书源 header 与登录 header，
+  // 再由脚本传入的 headers、URL 选项 headers 依次覆盖
+  const headers: Record<string, string> = {
+    ...(input?.sourceHeaders ?? {}),
+    ...readLoginHeaderMap(state, input?.sourceUrl ?? ''),
+    ...(overrides.headers ?? {}),
+    ...optionHeaders,
+  };
 
   let body: string | null = null;
 
   if (overrides.body !== undefined) {
     body = overrides.body;
-  } else if (options.body !== undefined && options.body !== null) {
-    body = typeof options.body === 'string' ? options.body : JSON.stringify(options.body);
+  } else {
+    body = readOptionBody(options);
+  }
+
+  let url = optionUrl;
+  const jsOption = readOptionJs(options);
+
+  if (jsOption && resolveUrlScript) {
+    try {
+      const next = resolveUrlScript(jsOption, url);
+
+      if (next && looksLikeUrl(next)) {
+        url = resolveUrl(url, next.trim());
+      }
+    } catch {
+      // js 选项执行失败时保留原地址，与 Legado 一致
+    }
+  }
+
+  const escapeCharset = isEscapeCharset(charset);
+  const escapeFormBody =
+    method === 'POST' && escapeCharset && body !== null && !isJsonLike(body) && !isXmlLike(body);
+
+  if (escapeCharset && method !== 'POST') {
+    url = encodeEscapeQuery(url);
+  }
+
+  // escape 表单编码只依据 method 与 body 形态，不因书源已声明 Content-Type 而跳过
+  if (escapeFormBody && body !== null) {
+    body = encodeEscapeForm(body);
   }
 
   const cookieKey = Object.keys(headers).find((key) => key.toLowerCase() === 'cookie');
@@ -1033,7 +1089,11 @@ function buildRequest(
   }
 
   if (method === 'POST' && !hasHeader(headers, 'content-type')) {
-    headers['Content-Type'] = 'application/json';
+    if (escapeFormBody) {
+      headers['Content-Type'] = 'application/x-www-form-urlencoded';
+    } else {
+      headers['Content-Type'] = 'application/json';
+    }
   }
 
   // 书源常把 `deviceId=${java.androidId()}` 拼进 Cookie，宿主返回空值后
@@ -1060,6 +1120,9 @@ function buildRequest(
     body,
     timeoutMs: overrides.timeoutMs,
     charset,
+    responseType: readOptionType(options) ?? undefined,
+    retry: readOptionRetry(options),
+    bodyJs: readOptionBodyJs(options) ?? undefined,
     webView: webViewEnabled || undefined,
     webViewDelayMs: webViewEnabled ? parseWebViewDelay(options.webViewDelayTime) : undefined,
     webViewJs: webViewEnabled && rawWebJs ? rawWebJs : undefined,
@@ -1071,7 +1134,19 @@ function signatureOf(request: LegadoHttpRequest): string {
     .sort()
     .map((key) => [key.toLowerCase(), request.headers[key]]);
 
-  return JSON.stringify([request.method, request.url, request.body, headers]);
+  return JSON.stringify([
+    request.method,
+    request.url,
+    request.body,
+    headers,
+    request.charset ?? '',
+    request.responseType ?? '',
+    request.bodyJs ?? '',
+    request.retry ?? 0,
+    request.webView ?? false,
+    request.webViewDelayMs ?? 0,
+    request.webViewJs ?? '',
+  ]);
 }
 
 /** 取缓存响应；失败过的地址在调用点抛错，等价于 java.ajax 抛异常 */
@@ -1334,11 +1409,73 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
     return response;
   };
 
+  const evaluateOptionScript = (code: string, resultValue: unknown): unknown => {
+    const globals = globalThis as unknown as Record<string, unknown>;
+    const hadResult = 'result' in globals;
+    const previousResult = globals.result;
+    globals.result = resultValue;
+
+    try {
+      const source = hoisted(code);
+
+      try {
+        return (0, eval)(source);
+      } catch (error) {
+        if (isTopLevelReturnError(error)) {
+          return (0, eval)(`(function(){\n${source}\n})()`);
+        }
+
+        throw error;
+      }
+    } finally {
+      if (hadResult) {
+        globals.result = previousResult;
+      } else {
+        delete globals.result;
+      }
+    }
+  };
+
+  const resolveUrlScript = (code: string, currentUrl: string): string | null => {
+    const value = evaluateOptionScript(code, currentUrl);
+
+    if (value === null || value === undefined) {
+      return null;
+    }
+
+    const text = String(value).trim();
+
+    return looksLikeUrl(text) ? text : null;
+  };
+
+  const finalizeResponse = (
+    request: LegadoHttpRequest,
+    response: LegadoHttpResponse,
+  ): LegadoHttpResponse => {
+    if (response.error || request.responseType) {
+      return response;
+    }
+
+    let text = response.text ?? '';
+    const contentType = headerValueOf(response.headers ?? {}, 'content-type') ?? '';
+    const isXmlResponse = /^(?:application|text)\/\w*\+?xml/i.test(contentType);
+
+    // 与 Legado AnalyzeUrl 一致：XML 补声明与 bodyJs 二选一
+    if (isXmlResponse && !/^\s*<\?xml/i.test(text)) {
+      text = `<?xml version="1.0"?>${text}`;
+    } else if (request.bodyJs) {
+      const result = evaluateOptionScript(request.bodyJs, text);
+      text = result === null || result === undefined ? '' : String(result);
+    }
+
+    return text === (response.text ?? '') ? response : { ...response, text };
+  };
+
   const runRequest = (request: LegadoHttpRequest): LegadoHttpResponse => {
     const located = locateRequest(request);
 
     if (located.hit) {
-      return resolveHit(located.hit);
+      return finalizeResponse(located.request, resolveHit(located.hit));
     }
 
     const synthetic = synthesize(located);
@@ -1353,7 +1490,14 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
   };
 
   const requestOnce = (raw: string, overrides?: RequestOverrides): LegadoHttpResponse => {
-    const request = buildRequest(raw, state, options.enabledCookieJar !== false, overrides);
+    const request = buildRequest(
+      raw,
+      state,
+      options.enabledCookieJar !== false,
+      overrides,
+      resolveUrlScript,
+      input,
+    );
     return runRequest(request);
   };
 
@@ -1369,12 +1513,25 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
     let firstMiss: PendingHttpError | null = null;
 
     for (const item of list) {
-      const request = buildRequest(String(item), state, options.enabledCookieJar !== false);
+      const request = buildRequest(
+        String(item),
+        state,
+        options.enabledCookieJar !== false,
+        {},
+        resolveUrlScript,
+        input,
+      );
       const located = locateRequest(request);
-      const response = located.hit ?? synthesize(located);
 
-      if (response) {
-        responses.push(resolveHit(response));
+      if (located.hit) {
+        responses.push(finalizeResponse(located.request, resolveHit(located.hit)));
+        continue;
+      }
+
+      const synthetic = synthesize(located);
+
+      if (synthetic) {
+        responses.push(synthetic);
         continue;
       }
 
@@ -2178,16 +2335,29 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
     durChapterTitle: '',
     name: '',
     author: '',
+    kind: '',
     coverUrl: '',
+    intro: '',
+    bookUrl: '',
+    tocUrl: '',
+    latestChapterTitle: '',
+    totalChapterNum: 0,
+    wordCount: '',
     ...(values.book ?? {}),
     getVariable: (key: unknown) => state.locals[`book.${String(key)}`] ?? '',
     setUseReplaceRule: () => undefined,
   };
 
   const chapter = {
-    index: 0,
-    title: '',
     url: '',
+    title: '',
+    isVolume: false,
+    baseUrl: '',
+    bookUrl: '',
+    index: 0,
+    isVip: false,
+    isPay: false,
+    tag: '',
     ...(values.chapter ?? {}),
   };
 
@@ -2222,6 +2392,7 @@ function executeOnce(context: ExecutionContext, includeLib: boolean): unknown {
   const host = createHostObjects(context);
 
   const globals = globalThis as unknown as Record<string, unknown>;
+  const chapterTitle = input.values.chapter?.title;
   const injected: Record<string, unknown> = {
     ...host,
     ...createJavaBridgeGlobals(),
@@ -2230,6 +2401,9 @@ function executeOnce(context: ExecutionContext, includeLib: boolean): unknown {
     key: input.values.key ?? '',
     page: input.values.page ?? 1,
     infoMap: input.values.infoMap ?? {},
+    title: input.values.title ?? (typeof chapterTitle === 'string' ? chapterTitle : ''),
+    src: input.values.src ?? input.values.result ?? '',
+    nextChapterUrl: input.values.nextChapterUrl ?? '',
   };
 
   const backup = new Map<string, { exists: boolean; value: unknown }>();
@@ -2591,11 +2765,35 @@ function pickPending(items: PendingHttpError[]): PendingHttpError[] {
  * jar 是跨轮次保留的 Cookie 状态：响应里的 Set-Cookie 直接写进去，
  * 下一轮重放时 buildRequest 会自动带上，等价于 Legado 的 CookieJar。
  */
+const RETRY_BASE_DELAY_MS = 200;
+
+function waitForRetryDelay(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(new AppError('CANCELLED', '已停止测试'));
+  }
+
+  return new Promise((resolve, reject) => {
+    let timer: ReturnType<typeof setTimeout>;
+
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new AppError('CANCELLED', '已停止测试'));
+    };
+
+    timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 async function sendPending(
   items: PendingHttpError[],
   cache: Map<string, LegadoHttpResponse>,
   send: LegadoHttpSender,
   jar: LegadoSessionState,
+  signal?: AbortSignal,
 ): Promise<void> {
   let cursor = 0;
 
@@ -2604,25 +2802,45 @@ async function sendPending(
       const item = items[cursor];
       cursor += 1;
 
-      try {
-        const response = await send(item.request);
-        cache.set(item.key, response);
+      const retry = Math.min(MAX_OPTION_RETRY, Math.max(0, Math.floor(item.request.retry ?? 0)));
+      // POST 可能带副作用，不自动重试，与 requestSourceContent 保持一致
+      const attempts = item.request.method === 'POST' ? 1 : retry + 1;
+      let lastError: unknown = null;
+      let settled = false;
 
-        if (response.setCookie && response.setCookie.length > 0) {
-          applyResponseCookies(jar, item.request.url, response.setCookie);
-        }
-      } catch (error) {
-        if (error instanceof AppError && error.code === 'CANCELLED') {
-          throw error;
-        }
+      for (let attempt = 0; attempt < attempts; attempt += 1) {
+        try {
+          const response = await send(item.request, { signal });
+          cache.set(item.key, response);
 
+          if (response.setCookie && response.setCookie.length > 0) {
+            applyResponseCookies(jar, item.request.url, response.setCookie);
+          }
+
+          lastError = null;
+          settled = true;
+          break;
+        } catch (error) {
+          if (error instanceof AppError && error.code === 'CANCELLED') {
+            throw error;
+          }
+
+          lastError = error;
+
+          if (attempt < attempts - 1) {
+            await waitForRetryDelay(RETRY_BASE_DELAY_MS * (attempt + 1), signal);
+          }
+        }
+      }
+
+      if (!settled) {
         // 书源常把 java.ajax 包在 try/catch 里换线路，失败不能中断整段脚本：
         // 缓存失败原因，重放时在调用点抛出，让书源自己的容错继续跑。
         cache.set(item.key, {
           url: item.request.url,
           status: 0,
           text: '',
-          error: getErrorMessage(error),
+          error: getErrorMessage(lastError),
         });
       }
     }
@@ -2707,7 +2925,7 @@ async function runWithReplay(options: LegadoScriptOptions): Promise<LegadoScript
       const unresolved = collectUnresolved(pending, cache);
 
       if (unresolved.length > 0) {
-        await sendPending(pickPending(unresolved), cache, options.send, initial);
+        await sendPending(pickPending(unresolved), cache, options.send, initial, options.signal);
         continue;
       }
 
@@ -2774,7 +2992,7 @@ async function runWithReplay(options: LegadoScriptOptions): Promise<LegadoScript
           );
         }
 
-        await sendPending(pickPending(unresolved), cache, options.send, initial);
+        await sendPending(pickPending(unresolved), cache, options.send, initial, options.signal);
         continue;
       }
 
@@ -2830,7 +3048,13 @@ async function runWithReplay(options: LegadoScriptOptions): Promise<LegadoScript
       const unresolvedRequests = collectUnresolved(pending, cache);
 
       if (unresolvedRequests.length > 0) {
-        await sendPending(pickPending(unresolvedRequests), cache, options.send, initial);
+        await sendPending(
+          pickPending(unresolvedRequests),
+          cache,
+          options.send,
+          initial,
+          options.signal,
+        );
         continue;
       }
 

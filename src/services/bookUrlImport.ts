@@ -1,3 +1,4 @@
+import { matchesBookUrlPattern, readLegadoSourceConfig } from '@/engine/source/legadoConfig';
 import { loadSources } from '@/services/bookSources';
 import { addOnlineBook } from '@/services/onlineBook';
 import { loadSourceCatalog } from '@/services/sourcePreview';
@@ -127,31 +128,10 @@ function normalizeSourceBase(url: string): string {
 
 function readBookUrlPattern(rawConfig: string): string {
   try {
-    const parsed: unknown = JSON.parse(rawConfig);
-
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      const pattern = (parsed as Record<string, unknown>).bookUrlPattern;
-
-      return typeof pattern === 'string' ? pattern.trim() : '';
-    }
+    return readLegadoSourceConfig(rawConfig).bookUrlPattern;
   } catch {
     // 原始配置异常时按没有书籍地址规则处理
-  }
-
-  return '';
-}
-
-function matchesBookUrlPattern(pattern: string, url: string): boolean {
-  if (!pattern || pattern.toUpperCase() === 'NONE') {
-    return false;
-  }
-
-  try {
-    const match = new RegExp(pattern).exec(url);
-
-    return Boolean(match && match.index === 0 && match[0] === url);
-  } catch {
-    return false;
+    return '';
   }
 }
 

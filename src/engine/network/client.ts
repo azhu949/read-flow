@@ -49,6 +49,10 @@ export interface SourceBytesResponse {
   status: number;
   bytes: Uint8Array;
   contentType: string | null;
+  /** 响应头（URL 选项 type / bodyJs 处理需要 Content-Type 等） */
+  headers?: Record<string, string>;
+  /** 响应下发的 Set-Cookie */
+  setCookie?: string[];
 }
 
 interface SourceRawResponse extends SourceBytesResponse {
@@ -231,5 +235,7 @@ export async function requestBytes(
     status: response.status,
     bytes: response.bytes,
     contentType: response.contentType,
+    headers: response.headers,
+    setCookie: response.setCookie,
   };
 }

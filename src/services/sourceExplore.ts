@@ -1,7 +1,7 @@
-import { splitUrlOptions } from '@/engine/legado-js/interpreter';
 import { requestSourceContent } from '@/engine/legado-js/transport';
 import type { LegadoBrowserHandler } from '@/engine/legado-js/types';
-import { isWebViewEnabled, parseWebViewDelay } from '@/engine/network/webView';
+import { splitUrlOptions } from '@/engine/legado-js/urlOptions';
+import { resolveSourceHeaders } from '@/engine/source/legadoHeader';
 import {
   readLegadoExploreConfig,
   resolveExploreUrl,
@@ -61,27 +61,16 @@ export async function loadExploreBooks(
   const runner = createRuleRunner(runtime);
 
   try {
-    const { url, options } = splitUrlOptions(entryUrl.replace(/\{\{page\}\}/g, '1'));
-    const method =
-      typeof options.method === 'string' && options.method.toUpperCase() === 'POST'
-        ? 'POST'
-        : 'GET';
-    const optionCharset =
-      typeof options.charset === 'string' && options.charset.trim() ? options.charset.trim() : '';
-    const inlineWebJs = typeof options.webJs === 'string' ? options.webJs.trim() : '';
-    const response = await requestSourceContent(url, {
-      method,
-      headers: {
-        ...config.header,
-        ...(typeof options.headers === 'object' && options.headers
-          ? (options.headers as Record<string, string>)
-          : {}),
-      },
-      body: typeof options.body === 'string' ? options.body : null,
-      charset: optionCharset || config.charset || undefined,
-      webView: isWebViewEnabled(options.webView),
-      webViewDelayMs: parseWebViewDelay(options.webViewDelayTime),
-      webViewJs: inlineWebJs || undefined,
+    const rawEntryUrl = entryUrl.replace(/\{\{page\}\}/g, '1');
+    const { url } = splitUrlOptions(rawEntryUrl);
+    const sourceHeaders = await resolveSourceHeaders(config.headerText, config.header, runner, {
+      baseUrl: runtime.source.url,
+    });
+    const response = await requestSourceContent(rawEntryUrl, {
+      headers: sourceHeaders,
+      charset: config.charset ?? undefined,
+      runScript: runner,
+      scriptValues: { baseUrl: runtime.source.url },
       signal,
     });
     const books = await parseBookList(

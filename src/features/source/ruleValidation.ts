@@ -1,3 +1,4 @@
+import { findUrlOptionsSeparator, parseLooseJson } from '@/engine/legado-js/urlOptions';
 import {
   SOURCE_RULE_GROUPS,
   parseHeaderText,
@@ -397,21 +398,19 @@ function validateUrlField(value: string, allowOptions: boolean): string | null {
   let urlPart = trimmed;
 
   if (allowOptions) {
-    const optionIndex = trimmed.indexOf(',{');
+    const optionIndex = findUrlOptionsSeparator(trimmed);
 
     if (optionIndex >= 0) {
       urlPart = trimmed.slice(0, optionIndex);
-      const optionText = trimmed.slice(optionIndex + 1);
+      const optionText = trimmed.slice(optionIndex + 1).trim();
 
       if (!urlPart.trim()) {
         return '请求地址不能为空';
       }
 
-      let parsed: unknown;
+      const parsed = parseLooseJson(optionText);
 
-      try {
-        parsed = JSON.parse(optionText);
-      } catch {
+      if (parsed === undefined) {
         return ',{...} 请求选项必须是合法 JSON';
       }
 

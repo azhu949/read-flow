@@ -4,6 +4,7 @@ import {
   runLegadoScript,
 } from '@/engine/legado-js/interpreter';
 import { fetchHttpSender } from '@/engine/legado-js/transport';
+import { splitUrlOptions as splitLegadoUrlOptions } from '@/engine/legado-js/urlOptions';
 import type {
   LegadoRssArticleState,
   LegadoScriptValues,
@@ -82,11 +83,6 @@ export interface RssArticlesResult {
 
 /** 转书与章节回查 feed 的最大页数，两处共用 */
 export const RSS_BOOK_MAX_PAGES = 3;
-
-interface RssRequestTemplate {
-  urlTemplate: string;
-  options: Record<string, unknown>;
-}
 
 type RssRunner = RuleScriptRunner & {
   /** 把本次抓取期间改动的源会话写回存储 */
@@ -206,28 +202,6 @@ async function createRssRunner(source: RssSource): Promise<RssRunner> {
     flush,
     getVariables: () => ({ ...state.variables }),
   });
-}
-
-function splitUrlOptions(raw: string): RssRequestTemplate {
-  const index = raw.indexOf(',{');
-
-  if (index < 0) {
-    return { urlTemplate: raw, options: {} };
-  }
-
-  try {
-    const parsed: unknown = JSON.parse(raw.slice(index + 1));
-
-    return {
-      urlTemplate: raw.slice(0, index),
-      options:
-        parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-          ? (parsed as Record<string, unknown>)
-          : {},
-    };
-  } catch {
-    return { urlTemplate: raw, options: {} };
-  }
 }
 
 /**
@@ -739,7 +713,9 @@ export async function fetchRssArticles(
       }
     }
 
-    const { urlTemplate, options: requestOptions } = splitUrlOptions(target);
+    const { url: urlTemplate, options: requestOptions } = splitLegadoUrlOptions(target, {
+      skipTemplates: true,
+    });
     let resolvedPath = applyTemplate(urlTemplate, {
       page,
       key: '',

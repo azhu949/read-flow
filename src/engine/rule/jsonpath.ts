@@ -1,159 +1,1269 @@
 /**
- * JSONPath 子集实现。
+ * JSONPath 子集实现，对齐 Legado（Jayway JsonPath）的常见写法。
  *
- * 支持书源规则中常见的写法：
+ * 支持思路：
  *   $.data.list[*]
  *   $.data.list[0].name
  *   $['data']['list']
- *   $..name
- *   $.data.*
+ *   $['a', 'b'] / [0, 1]
+ *   $.data[1:10:2] / [-1:-5:-1]
+ *   $..name / $..* / $..[?(@.type == 'book')]
+ *   $.data[?(@.type == 'book' && @.price < 10)]
+ *   $.data[?(@.name =~ /^斗罗/)]
+ *   /book/{$.id} / /book/{$.bookId||$.bid}
  *
- * 不支持过滤器表达式 `?()` 与脚本表达式，遇到未识别片段会跳过。
+ * 规则省略 `$` 时按 `$.` 补全；`.xxx` 视为 `$.xxx`；`.[?...]`、`.[*]` 这类
+ * 「点 + 方括号」写法按 Legado 语义视为递归下降 `$..[...]`。
+ * 未识别的片段会跳过，不抛异常。
  */
 
-type Token =
-  | { type: 'key'; key: string }
-  | { type: 'index'; index: number }
-  | { type: 'wildcard' }
-  | { type: 'recursive'; key: string };
+type Selector =
+  { type: 'key'; key: string } | { type: 'index'; index: number } | { type: 'wildcard' };
+
+type Step =
+  | { type: 'selector'; selector: Selector }
+  | { type: 'union'; selectors: Selector[] }
+  | { type: 'slice'; start: number | null; end: number | null; step: number }
+  | { type: 'filter'; predicate: string };
+
+type Segment = { type: 'child'; step: Step } | { type: 'recursive'; step: Step };
+
+const MAX_RECURSIVE_DEPTH = 100;
+
+const COMPARISON_OPERATORS = ['==', '!=', '>=', '<=', '=~', '>', '<'];
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function tokenize(expression: string): Token[] {
-  const tokens: Token[] = [];
-  let index = expression.startsWith('$') ? 1 : 0;
+function isQuoted(value: string): boolean {
+  if (value.length < 2) {
+    return false;
+  }
 
-  while (index < expression.length) {
-    const char = expression[index];
+  const first = value[0];
 
-    if (char === '.') {
-      const rest = expression.slice(index);
+  return (first === '"' || first === "'") && value[value.length - 1] === first;
+}
 
-      if (rest.startsWith('..')) {
-        const match = /^\.\.([A-Za-z_$][\w$-]*)/.exec(rest);
+function unquote(value: string): string {
+  const inner = value.slice(1, -1);
+  let result = '';
 
-        if (match?.[1]) {
-          tokens.push({ type: 'recursive', key: match[1] });
-          index += match[0].length;
-          continue;
-        }
-      }
+  for (let index = 0; index < inner.length; index += 1) {
+    const ch = inner[index] ?? '';
 
-      const wildcard = /^\.\*/.exec(rest);
-
-      if (wildcard) {
-        tokens.push({ type: 'wildcard' });
-        index += wildcard[0].length;
-        continue;
-      }
-
-      const keyMatch = /^\.([A-Za-z_$][\w$-]*)/.exec(rest);
-
-      if (keyMatch?.[1]) {
-        tokens.push({ type: 'key', key: keyMatch[1] });
-        index += keyMatch[0].length;
-        continue;
-      }
-
-      index += 1;
+    if (ch !== '\\') {
+      result += ch;
       continue;
     }
 
-    if (char === '[') {
-      const end = expression.indexOf(']', index);
+    const next = inner[index + 1];
 
-      if (end === -1) {
+    if (next === undefined) {
+      result += '\\';
+      break;
+    }
+
+    index += 1;
+
+    switch (next) {
+      case 'n':
+        result += '\n';
+        break;
+      case 'r':
+        result += '\r';
+        break;
+      case 't':
+        result += '\t';
+        break;
+      case 'b':
+        result += '\b';
+        break;
+      case 'f':
+        result += '\f';
+        break;
+      case 'u': {
+        const hex = inner.slice(index + 1, index + 5);
+
+        if (/^[0-9a-fA-F]{4}$/.test(hex)) {
+          result += String.fromCharCode(Number.parseInt(hex, 16));
+          index += 4;
+        } else {
+          result += 'u';
+        }
         break;
       }
+      default:
+        result += next;
+        break;
+    }
+  }
 
-      const inner = expression.slice(index + 1, end).trim();
+  return result;
+}
 
-      if (inner === '*') {
-        tokens.push({ type: 'wildcard' });
-      } else if (/^-?\d+$/.test(inner)) {
-        tokens.push({ type: 'index', index: Number.parseInt(inner, 10) });
-      } else {
-        const key = inner.replace(/^['"]/, '').replace(/['"]$/, '');
-        tokens.push({ type: 'key', key });
-      }
+function splitTopLevel(source: string, delimiter: string): string[] {
+  const parts: string[] = [];
+  let quote: string | null = null;
+  let escaped = false;
+  let round = 0;
+  let square = 0;
+  let start = 0;
 
-      index = end + 1;
+  for (let index = 0; index < source.length; index += 1) {
+    const ch = source[index] ?? '';
+
+    if (escaped) {
+      escaped = false;
       continue;
     }
 
-    const bare = /^([A-Za-z_$][\w$-]*)/.exec(expression.slice(index));
-
-    if (bare?.[1]) {
-      tokens.push({ type: 'key', key: bare[1] });
-      index += bare[0].length;
+    if (ch === '\\') {
+      escaped = true;
       continue;
+    }
+
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+
+    if (ch === '(') {
+      round += 1;
+      continue;
+    }
+
+    if (ch === ')') {
+      round = Math.max(0, round - 1);
+      continue;
+    }
+
+    if (ch === '[') {
+      square += 1;
+      continue;
+    }
+
+    if (ch === ']') {
+      square = Math.max(0, square - 1);
+      continue;
+    }
+
+    if (round === 0 && square === 0 && ch === delimiter) {
+      parts.push(source.slice(start, index).trim());
+      start = index + 1;
+    }
+  }
+
+  parts.push(source.slice(start).trim());
+
+  return parts;
+}
+
+function parseSelector(source: string): Selector {
+  const value = source.trim();
+
+  if (value === '*') {
+    return { type: 'wildcard' };
+  }
+
+  if (/^-?\d+$/.test(value)) {
+    return { type: 'index', index: Number.parseInt(value, 10) };
+  }
+
+  if (isQuoted(value)) {
+    return { type: 'key', key: unquote(value) };
+  }
+
+  return { type: 'key', key: value };
+}
+
+function tryParseSlice(content: string): Step | null {
+  const parts = splitTopLevel(content, ':');
+
+  if (parts.length < 2 || parts.length > 3) {
+    return null;
+  }
+
+  const parseBound = (value: string): number | null | undefined => {
+    if (value === '') {
+      return null;
+    }
+
+    if (!/^-?\d+$/.test(value)) {
+      return undefined;
+    }
+
+    return Number.parseInt(value, 10);
+  };
+
+  const start = parseBound(parts[0] ?? '');
+  const end = parseBound(parts[1] ?? '');
+  const parsedStep = parts.length === 3 ? parseBound(parts[2] ?? '') : 1;
+
+  if (start === undefined || end === undefined || parsedStep === undefined) {
+    return null;
+  }
+
+  const step = parsedStep === null ? 1 : parsedStep;
+
+  if (step === 0) {
+    return null;
+  }
+
+  return { type: 'slice', start, end, step };
+}
+
+function parseBracketContent(content: string): Step {
+  if (!content) {
+    return { type: 'selector', selector: { type: 'key', key: '' } };
+  }
+
+  if (content.startsWith('?(') && content.endsWith(')')) {
+    return { type: 'filter', predicate: content.slice(2, -1).trim() };
+  }
+
+  if (content === '*') {
+    return { type: 'selector', selector: { type: 'wildcard' } };
+  }
+
+  const unionParts = splitTopLevel(content, ',');
+
+  if (unionParts.length > 1) {
+    return { type: 'union', selectors: unionParts.map((part) => parseSelector(part)) };
+  }
+
+  if (!isQuoted(content)) {
+    const slice = tryParseSlice(content);
+
+    if (slice) {
+      return slice;
+    }
+  }
+
+  return { type: 'selector', selector: parseSelector(content) };
+}
+
+function parseBracket(rule: string, open: number): { step: Step; next: number } | null {
+  let index = open + 1;
+  let quote: string | null = null;
+  let escaped = false;
+  let depth = 1;
+
+  while (index < rule.length) {
+    const ch = rule[index] ?? '';
+
+    if (escaped) {
+      escaped = false;
+    } else if (ch === '\\') {
+      escaped = true;
+    } else if (quote) {
+      if (ch === quote) {
+        quote = null;
+      }
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === '[') {
+      depth += 1;
+    } else if (ch === ']') {
+      depth -= 1;
+
+      if (depth === 0) {
+        const content = rule.slice(open + 1, index).trim();
+
+        return { step: parseBracketContent(content), next: index + 1 };
+      }
     }
 
     index += 1;
   }
 
-  return tokens;
+  return null;
 }
 
-function collectRecursive(value: unknown, key: string, result: unknown[], depth = 0): void {
-  if (depth > 100) {
-    return;
+function normalizeExpression(expression: string): string {
+  const value = expression.trim();
+
+  if (!value) {
+    return '$';
+  }
+
+  if (value.startsWith('$') || value.startsWith('@')) {
+    return value;
+  }
+
+  if (value.startsWith('[') || value.startsWith('..')) {
+    return `$${value}`;
+  }
+
+  if (value.startsWith('.')) {
+    const rest = value.slice(1);
+
+    if (rest.startsWith('[')) {
+      return `$..${rest}`;
+    }
+
+    return `$.${rest}`;
+  }
+
+  return `$.${value}`;
+}
+
+function readDotKey(rule: string, start: number): { key: string; next: number } {
+  let end = start;
+
+  while (end < rule.length && rule[end] !== '.' && rule[end] !== '[') {
+    end += 1;
+  }
+
+  return { key: rule.slice(start, end).trim(), next: end };
+}
+
+function parsePath(expression: string): Segment[] {
+  const rule = normalizeExpression(expression);
+  const segments: Segment[] = [];
+  let index = rule.startsWith('$') || rule.startsWith('@') ? 1 : 0;
+
+  while (index < rule.length) {
+    const ch = rule[index] ?? '';
+
+    if (ch === '.') {
+      const next = rule[index + 1];
+
+      if (next === '.') {
+        index += 2;
+
+        const current = rule[index];
+
+        if (current === '[') {
+          const parsed = parseBracket(rule, index);
+
+          if (!parsed) {
+            break;
+          }
+
+          segments.push({ type: 'recursive', step: parsed.step });
+          index = parsed.next;
+        } else if (current === '*') {
+          segments.push({
+            type: 'recursive',
+            step: { type: 'selector', selector: { type: 'wildcard' } },
+          });
+          index += 1;
+        } else {
+          const parsed = readDotKey(rule, index);
+
+          if (parsed.key) {
+            segments.push({
+              type: 'recursive',
+              step: { type: 'selector', selector: { type: 'key', key: parsed.key } },
+            });
+          }
+
+          index = parsed.next;
+        }
+
+        continue;
+      }
+
+      if (next === '[') {
+        index += 1;
+
+        const parsed = parseBracket(rule, index);
+
+        if (!parsed) {
+          break;
+        }
+
+        segments.push({ type: 'child', step: parsed.step });
+        index = parsed.next;
+        continue;
+      }
+
+      if (next === '*') {
+        segments.push({
+          type: 'child',
+          step: { type: 'selector', selector: { type: 'wildcard' } },
+        });
+        index += 2;
+        continue;
+      }
+
+      if (next === undefined) {
+        break;
+      }
+
+      index += 1;
+
+      const parsed = readDotKey(rule, index);
+
+      if (parsed.key) {
+        segments.push({
+          type: 'child',
+          step: { type: 'selector', selector: { type: 'key', key: parsed.key } },
+        });
+      }
+
+      index = parsed.next;
+      continue;
+    }
+
+    if (ch === '[') {
+      const parsed = parseBracket(rule, index);
+
+      if (!parsed) {
+        break;
+      }
+
+      segments.push({ type: 'child', step: parsed.step });
+      index = parsed.next;
+      continue;
+    }
+
+    if (ch === '*') {
+      segments.push({
+        type: 'child',
+        step: { type: 'selector', selector: { type: 'wildcard' } },
+      });
+      index += 1;
+      continue;
+    }
+
+    const parsed = readDotKey(rule, index);
+
+    if (parsed.key) {
+      segments.push({
+        type: 'child',
+        step: { type: 'selector', selector: { type: 'key', key: parsed.key } },
+      });
+    }
+
+    index = parsed.next > index ? parsed.next : index + 1;
+  }
+
+  return segments;
+}
+
+function operandText(value: unknown): string {
+  if (typeof value === 'string') {
+    return value;
+  }
+
+  if (typeof value === 'number' || typeof value === 'boolean') {
+    return String(value);
+  }
+
+  if (value === null || value === undefined) {
+    return '';
+  }
+
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return '';
+  }
+}
+
+function templateValueText(value: unknown): string {
+  if (Array.isArray(value)) {
+    return value
+      .map((item) => templateValueText(item))
+      .filter((text) => text.length > 0)
+      .join('\n');
+  }
+
+  return operandText(value);
+}
+
+function isRegexLiteral(value: string): boolean {
+  if (!value.startsWith('/') || value.length < 2) {
+    return false;
+  }
+
+  const last = value.lastIndexOf('/');
+
+  if (last === 0) {
+    return false;
+  }
+
+  return /^[a-z]*$/i.test(value.slice(last + 1));
+}
+
+function toRegExp(literal: string): RegExp | null {
+  if (!literal.startsWith('/')) {
+    return null;
+  }
+
+  const last = literal.lastIndexOf('/');
+
+  if (last <= 0) {
+    return null;
+  }
+
+  const pattern = literal.slice(1, last);
+  const flags = literal.slice(last + 1).replace(/[^imsu]/g, '');
+
+  try {
+    return new RegExp(pattern, flags);
+  } catch {
+    return null;
+  }
+}
+
+function isTruthy(value: unknown): boolean {
+  if (value === null || value === undefined) {
+    return false;
+  }
+
+  if (typeof value === 'boolean') {
+    return value;
+  }
+
+  if (typeof value === 'number') {
+    return value !== 0 && !Number.isNaN(value);
+  }
+
+  if (typeof value === 'string') {
+    return value.length > 0;
   }
 
   if (Array.isArray(value)) {
-    value.forEach((item) => collectRecursive(item, key, result, depth + 1));
-    return;
+    return value.length > 0;
   }
 
-  if (!isRecord(value)) {
-    return;
-  }
-
-  if (key in value) {
-    result.push(value[key]);
-  }
-
-  Object.values(value).forEach((item) => collectRecursive(item, key, result, depth + 1));
+  return Object.keys(value as Record<string, unknown>).length > 0;
 }
 
-function applyToken(values: unknown[], token: Token): unknown[] {
+function valuesEqual(left: unknown, right: unknown): boolean {
+  if (typeof left === 'number' && typeof right === 'number') {
+    return left === right;
+  }
+
+  if (typeof left === 'boolean' && typeof right === 'boolean') {
+    return left === right;
+  }
+
+  if (left === null || left === undefined || right === null || right === undefined) {
+    return (left === null || left === undefined) && (right === null || right === undefined);
+  }
+
+  return operandText(left) === operandText(right);
+}
+
+function compareOrder(left: unknown, right: unknown): number | null {
+  if (left === null || left === undefined || right === null || right === undefined) {
+    return null;
+  }
+
+  if (typeof left === 'number' && typeof right === 'number') {
+    if (left === right) {
+      return 0;
+    }
+
+    return left < right ? -1 : 1;
+  }
+
+  const leftText = operandText(left);
+  const rightText = operandText(right);
+
+  if (leftText === rightText) {
+    return 0;
+  }
+
+  const leftNumber = Number(leftText);
+  const rightNumber = Number(rightText);
+
+  if (
+    leftText.trim() !== '' &&
+    rightText.trim() !== '' &&
+    Number.isFinite(leftNumber) &&
+    Number.isFinite(rightNumber)
+  ) {
+    return leftNumber < rightNumber ? -1 : 1;
+  }
+
+  return leftText < rightText ? -1 : 1;
+}
+
+function compareValues(left: unknown, right: unknown, operator: string): boolean {
+  if (Array.isArray(left)) {
+    return left.some((item) => compareValues(item, right, operator));
+  }
+
+  if (Array.isArray(right)) {
+    return right.some((item) => compareValues(left, item, operator));
+  }
+
+  if (operator === '=~') {
+    if (typeof right !== 'string') {
+      return false;
+    }
+
+    const regex = toRegExp(right);
+
+    return regex ? regex.test(operandText(left)) : false;
+  }
+
+  if (operator === '==' || operator === '!=') {
+    const equal = valuesEqual(left, right);
+
+    return operator === '==' ? equal : !equal;
+  }
+
+  const order = compareOrder(left, right);
+
+  if (order === null) {
+    return false;
+  }
+
+  if (operator === '>') {
+    return order > 0;
+  }
+
+  if (operator === '>=') {
+    return order >= 0;
+  }
+
+  if (operator === '<') {
+    return order < 0;
+  }
+
+  if (operator === '<=') {
+    return order <= 0;
+  }
+
+  return false;
+}
+
+function stripOuterParentheses(source: string): string {
+  let value = source.trim();
+
+  while (value.startsWith('(') && value.endsWith(')') && outerParenthesesEncloseAll(value)) {
+    value = value.slice(1, -1).trim();
+  }
+
+  return value;
+}
+
+function outerParenthesesEncloseAll(source: string): boolean {
+  let depth = 0;
+  let quote: string | null = null;
+  let escaped = false;
+
+  for (let index = 0; index < source.length; index += 1) {
+    const ch = source[index] ?? '';
+
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+
+    if (ch === '\\') {
+      escaped = true;
+      continue;
+    }
+
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+
+    if (ch === '(') {
+      depth += 1;
+      continue;
+    }
+
+    if (ch === ')') {
+      depth -= 1;
+
+      if (depth === 0 && index !== source.length - 1) {
+        return false;
+      }
+    }
+  }
+
+  return depth === 0;
+}
+
+function splitLogical(source: string, operator: string): string[] {
+  const parts: string[] = [];
+  let quote: string | null = null;
+  let regex = false;
+  let escaped = false;
+  let round = 0;
+  let square = 0;
+  let start = 0;
+
+  for (let index = 0; index < source.length; index += 1) {
+    const ch = source[index] ?? '';
+
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+
+    if (ch === '\\') {
+      escaped = true;
+      continue;
+    }
+
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+
+    if (ch === '/') {
+      regex = !regex;
+      continue;
+    }
+
+    if (regex) {
+      continue;
+    }
+
+    if (ch === '(') {
+      round += 1;
+      continue;
+    }
+
+    if (ch === ')') {
+      round = Math.max(0, round - 1);
+      continue;
+    }
+
+    if (ch === '[') {
+      square += 1;
+      continue;
+    }
+
+    if (ch === ']') {
+      square = Math.max(0, square - 1);
+      continue;
+    }
+
+    if (round === 0 && square === 0 && source.startsWith(operator, index)) {
+      parts.push(source.slice(start, index).trim());
+      index += operator.length - 1;
+      start = index + 1;
+    }
+  }
+
+  if (parts.length === 0) {
+    return [source.trim()];
+  }
+
+  parts.push(source.slice(start).trim());
+
+  return parts;
+}
+
+function findComparison(source: string): { operator: string; index: number } | null {
+  let quote: string | null = null;
+  let regex = false;
+  let escaped = false;
+  let round = 0;
+  let square = 0;
+
+  for (let index = 0; index < source.length; index += 1) {
+    const ch = source[index] ?? '';
+
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+
+    if (ch === '\\') {
+      escaped = true;
+      continue;
+    }
+
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+
+    if (ch === '/') {
+      regex = !regex;
+      continue;
+    }
+
+    if (regex) {
+      continue;
+    }
+
+    if (ch === '(') {
+      round += 1;
+      continue;
+    }
+
+    if (ch === ')') {
+      round = Math.max(0, round - 1);
+      continue;
+    }
+
+    if (ch === '[') {
+      square += 1;
+      continue;
+    }
+
+    if (ch === ']') {
+      square = Math.max(0, square - 1);
+      continue;
+    }
+
+    if (round === 0 && square === 0) {
+      for (const operator of COMPARISON_OPERATORS) {
+        if (source.startsWith(operator, index)) {
+          return { operator, index };
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
+function resolveRelativePath(path: string, base: unknown): unknown[] {
+  const value = path.trim();
+
+  if (!value || value === '$' || value === '@') {
+    return [base];
+  }
+
+  const prefixed = value.startsWith('$') || value.startsWith('@') ? value : `$${value}`;
+  const segments = parsePath(prefixed);
+  let current: unknown[] = [base];
+
+  segments.forEach((segment) => {
+    current =
+      segment.type === 'child'
+        ? applyStep(current, segment.step, base)
+        : applyRecursive(current, segment.step, base);
+  });
+
+  return current;
+}
+
+function resolveOperand(source: string, candidate: unknown, root: unknown): unknown[] {
+  const value = source.trim();
+
+  if (!value) {
+    return [];
+  }
+
+  if (value.startsWith('@')) {
+    return resolveRelativePath(value.slice(1), candidate);
+  }
+
+  if (value.startsWith('$')) {
+    return resolveRelativePath(value, root);
+  }
+
+  if (value === 'true') {
+    return [true];
+  }
+
+  if (value === 'false') {
+    return [false];
+  }
+
+  if (value === 'null') {
+    return [null];
+  }
+
+  if (/^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(value)) {
+    return [Number(value)];
+  }
+
+  if (isQuoted(value)) {
+    return [unquote(value)];
+  }
+
+  if (isRegexLiteral(value)) {
+    return [value];
+  }
+
+  return [];
+}
+
+function matchesPredicate(source: string, candidate: unknown, root: unknown): boolean {
+  const predicate = stripOuterParentheses(source.trim());
+
+  if (!predicate) {
+    return false;
+  }
+
+  const orParts = splitLogical(predicate, '||');
+
+  if (orParts.length > 1) {
+    return orParts.some((part) => matchesPredicate(part, candidate, root));
+  }
+
+  const andParts = splitLogical(predicate, '&&');
+
+  if (andParts.length > 1) {
+    return andParts.every((part) => matchesPredicate(part, candidate, root));
+  }
+
+  if (predicate.startsWith('!') && !predicate.startsWith('!=')) {
+    return !matchesPredicate(predicate.slice(1), candidate, root);
+  }
+
+  const comparison = findComparison(predicate);
+
+  if (comparison) {
+    const left = resolveOperand(predicate.slice(0, comparison.index), candidate, root);
+    const right = resolveOperand(
+      predicate.slice(comparison.index + comparison.operator.length),
+      candidate,
+      root,
+    );
+
+    if (left.length === 0 || right.length === 0) {
+      return false;
+    }
+
+    return left.some((leftValue) =>
+      right.some((rightValue) => compareValues(leftValue, rightValue, comparison.operator)),
+    );
+  }
+
+  return resolveOperand(predicate, candidate, root).some(isTruthy);
+}
+
+function applySelector(value: unknown, selector: Selector): unknown[] {
+  if (selector.type === 'key') {
+    if (isRecord(value) && selector.key in value) {
+      return [value[selector.key]];
+    }
+
+    return [];
+  }
+
+  if (selector.type === 'index') {
+    if (!Array.isArray(value)) {
+      return [];
+    }
+
+    const position = selector.index < 0 ? value.length + selector.index : selector.index;
+
+    return position >= 0 && position < value.length ? [value[position]] : [];
+  }
+
+  if (Array.isArray(value)) {
+    return value.slice();
+  }
+
+  if (isRecord(value)) {
+    return Object.values(value);
+  }
+
+  return [];
+}
+
+function applySlice(
+  value: unknown,
+  slice: { start: number | null; end: number | null; step: number },
+): unknown[] {
+  if (!Array.isArray(value) || value.length === 0) {
+    return [];
+  }
+
+  const length = value.length;
+  const stride = slice.step;
+  const result: unknown[] = [];
+
+  if (stride > 0) {
+    const start =
+      slice.start === null
+        ? 0
+        : slice.start < 0
+          ? Math.max(length + slice.start, 0)
+          : Math.min(slice.start, length);
+    const end =
+      slice.end === null
+        ? length
+        : slice.end < 0
+          ? Math.max(length + slice.end, 0)
+          : Math.min(slice.end, length);
+
+    for (let index = start; index < end; index += stride) {
+      result.push(value[index]);
+    }
+
+    return result;
+  }
+
+  const start =
+    slice.start === null
+      ? length - 1
+      : slice.start < 0
+        ? Math.max(length + slice.start, -1)
+        : Math.min(slice.start, length - 1);
+  const end =
+    slice.end === null
+      ? -1
+      : slice.end < 0
+        ? Math.max(length + slice.end, -1)
+        : Math.min(slice.end, length - 1);
+
+  for (let index = start; index > end; index += stride) {
+    if (index >= 0 && index < length) {
+      result.push(value[index]);
+    }
+  }
+
+  return result;
+}
+
+function applyFilter(value: unknown, predicate: string, root: unknown): unknown[] {
+  if (Array.isArray(value)) {
+    return value.filter((candidate) => matchesPredicate(predicate, candidate, root));
+  }
+
+  if (isRecord(value)) {
+    return Object.values(value).filter((candidate) => matchesPredicate(predicate, candidate, root));
+  }
+
+  return matchesPredicate(predicate, value, root) ? [value] : [];
+}
+
+function applyStepToValue(value: unknown, step: Step, root: unknown): unknown[] {
+  if (step.type === 'selector') {
+    return applySelector(value, step.selector);
+  }
+
+  if (step.type === 'union') {
+    const result: unknown[] = [];
+
+    step.selectors.forEach((selector) => {
+      result.push(...applySelector(value, selector));
+    });
+
+    return result;
+  }
+
+  if (step.type === 'slice') {
+    return applySlice(value, step);
+  }
+
+  return applyFilter(value, step.predicate, root);
+}
+
+function applyStep(values: unknown[], step: Step, root: unknown): unknown[] {
   const result: unknown[] = [];
 
   values.forEach((value) => {
-    if (token.type === 'key') {
-      if (isRecord(value) && token.key in value) {
-        result.push(value[token.key]);
-      }
-      return;
-    }
-
-    if (token.type === 'index') {
-      if (Array.isArray(value)) {
-        const position = token.index < 0 ? value.length + token.index : token.index;
-        const item = value[position];
-
-        if (item !== undefined) {
-          result.push(item);
-        }
-      }
-      return;
-    }
-
-    if (token.type === 'wildcard') {
-      if (Array.isArray(value)) {
-        result.push(...value);
-      } else if (isRecord(value)) {
-        result.push(...Object.values(value));
-      }
-      return;
-    }
-
-    collectRecursive(value, token.key, result);
+    result.push(...applyStepToValue(value, step, root));
   });
 
   return result;
+}
+
+function collectRecursive(
+  value: unknown,
+  step: Step,
+  root: unknown,
+  result: unknown[],
+  depth: number,
+): void {
+  if (depth > MAX_RECURSIVE_DEPTH) {
+    return;
+  }
+
+  if (step.type === 'filter') {
+    if (matchesPredicate(step.predicate, value, root)) {
+      result.push(value);
+    }
+  } else {
+    result.push(...applyStepToValue(value, step, root));
+  }
+
+  if (Array.isArray(value)) {
+    value.forEach((item) => collectRecursive(item, step, root, result, depth + 1));
+    return;
+  }
+
+  if (isRecord(value)) {
+    Object.values(value).forEach((item) => collectRecursive(item, step, root, result, depth + 1));
+  }
+}
+
+function applyRecursive(values: unknown[], step: Step, root: unknown): unknown[] {
+  const result: unknown[] = [];
+
+  values.forEach((value) => collectRecursive(value, step, root, result, 0));
+
+  return result;
+}
+
+function findNextTemplateStart(expression: string, from: number): number {
+  for (
+    let index = expression.indexOf('{', from);
+    index !== -1;
+    index = expression.indexOf('{', index + 1)
+  ) {
+    let cursor = index + 1;
+
+    while (cursor < expression.length && /\s/.test(expression[cursor] ?? '')) {
+      cursor += 1;
+    }
+
+    if (expression[cursor] === '$') {
+      return index;
+    }
+  }
+
+  return -1;
+}
+
+function findTemplateEnd(expression: string, open: number): number {
+  let depth = 1;
+  let quote: string | null = null;
+  let escaped = false;
+
+  for (let index = open + 1; index < expression.length; index += 1) {
+    const ch = expression[index] ?? '';
+
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+
+    if (ch === '\\') {
+      escaped = true;
+      continue;
+    }
+
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+
+    if (ch === '{') {
+      depth += 1;
+      continue;
+    }
+
+    if (ch === '}') {
+      depth -= 1;
+
+      if (depth === 0) {
+        return index;
+      }
+    }
+  }
+
+  return -1;
+}
+
+function resolveEmbeddedPath(root: unknown, inner: string): string {
+  const path = inner.trim();
+
+  if (!path) {
+    return '';
+  }
+
+  const orParts = splitLogical(path, '||');
+
+  if (orParts.length > 1) {
+    for (const part of orParts) {
+      const text = resolveEmbeddedPath(root, part);
+
+      if (text) {
+        return text;
+      }
+    }
+
+    return '';
+  }
+
+  const andParts = splitLogical(path, '&&');
+
+  if (andParts.length > 1) {
+    return andParts
+      .map((part) => resolveEmbeddedPath(root, part))
+      .filter((text) => text.length > 0)
+      .join('\n');
+  }
+
+  for (const item of queryJsonPath(root, path)) {
+    const text = templateValueText(item);
+
+    if (text) {
+      return text;
+    }
+  }
+
+  return '';
+}
+
+function renderEmbeddedPaths(root: unknown, expression: string): string | null {
+  let output = '';
+  let cursor = 0;
+  let found = false;
+
+  while (cursor < expression.length) {
+    const open = findNextTemplateStart(expression, cursor);
+
+    if (open === -1) {
+      break;
+    }
+
+    const close = findTemplateEnd(expression, open);
+
+    if (close === -1) {
+      return null;
+    }
+
+    found = true;
+    output += expression.slice(cursor, open);
+    output += resolveEmbeddedPath(root, expression.slice(open + 1, close));
+    cursor = close + 1;
+  }
+
+  if (!found) {
+    return null;
+  }
+
+  output += expression.slice(cursor);
+
+  return output;
 }
 
 export function queryJsonPath(value: unknown, path: string): unknown[] {
@@ -163,11 +1273,25 @@ export function queryJsonPath(value: unknown, path: string): unknown[] {
     return [value];
   }
 
-  const tokens = tokenize(expression);
+  const rendered = renderEmbeddedPaths(value, expression);
+
+  if (rendered !== null) {
+    return [rendered];
+  }
+
+  const segments = parsePath(expression);
+
+  if (segments.length === 0) {
+    return [value];
+  }
+
   let current: unknown[] = [value];
 
-  tokens.forEach((token) => {
-    current = applyToken(current, token);
+  segments.forEach((segment) => {
+    current =
+      segment.type === 'child'
+        ? applyStep(current, segment.step, value)
+        : applyRecursive(current, segment.step, value);
   });
 
   return current;

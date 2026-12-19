@@ -1,6 +1,7 @@
 import { AppError } from '@/utils/errors';
 
-import { requestText } from '../network/client';
+import { requestBytes, requestText } from '../network/client';
+import { resolveUrl } from '../network/url';
 import {
   hasSourceWebViewExecutor,
   isWebViewEnabled,
@@ -8,8 +9,27 @@ import {
   runSourceWebView,
 } from '../network/webView';
 
-import { decodeDataUrlPayload, splitUrlOptions } from './interpreter';
-import type { LegadoHttpSender } from './types';
+import { bytesToHex } from './encoding';
+import { decodeDataUrlPayload } from './interpreter';
+import type { LegadoHttpSender, LegadoScriptValues } from './types';
+import {
+  MAX_OPTION_RETRY,
+  encodeEscapeForm,
+  encodeEscapeQuery,
+  isEscapeCharset,
+  isJsonLike,
+  isXmlLike,
+  looksLikeUrl,
+  readOptionBody,
+  readOptionBodyJs,
+  readOptionCharset,
+  readOptionHeaders,
+  readOptionJs,
+  readOptionMethod,
+  readOptionRetry,
+  readOptionType,
+  splitUrlOptions,
+} from './urlOptions';
 
 /**
  * Cookie 脱敏。
@@ -318,22 +338,6 @@ function toSetCookieList(cookie: string | undefined): string[] {
     .filter((part) => part.includes('='));
 }
 
-function readOptionHeaders(value: unknown): Record<string, string> {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) {
-    return {};
-  }
-
-  const headers: Record<string, string> = {};
-
-  Object.entries(value as Record<string, unknown>).forEach(([name, item]) => {
-    if (item !== undefined && item !== null) {
-      headers[name] = String(item);
-    }
-  });
-
-  return headers;
-}
-
 /**
  * 把书源脚本里的网络请求交给应用统一网络层。
  *
@@ -343,6 +347,27 @@ function readOptionHeaders(value: unknown): Record<string, string> {
  * 规则声明 webView 时先走后台 WebView 渲染，取不到执行器再退回普通请求。
  */
 export const fetchHttpSender: LegadoHttpSender = async (request, options) => {
+  // type 选项对齐 Legado 的 getByteArray 分支：跳过 WebView，直接按原始字节转十六进制
+  if (request.responseType) {
+    const response = await requestBytes(request.url, {
+      method: request.method,
+      headers: request.headers,
+      body: request.body,
+      timeoutMs: request.timeoutMs,
+      charset: isEscapeCharset(request.charset) ? undefined : request.charset,
+      throwOnHttpError: false,
+      signal: options?.signal,
+    });
+
+    return {
+      url: response.url,
+      status: response.status,
+      text: bytesToHex(response.bytes),
+      headers: response.headers,
+      setCookie: response.setCookie,
+    };
+  }
+
   if (request.webView && hasSourceWebViewExecutor()) {
     const signal = options?.signal;
 
@@ -384,7 +409,7 @@ export const fetchHttpSender: LegadoHttpSender = async (request, options) => {
     headers: request.headers,
     body: request.body,
     timeoutMs: request.timeoutMs,
-    charset: request.charset,
+    charset: isEscapeCharset(request.charset) ? undefined : request.charset,
     throwOnHttpError: false,
     signal: options?.signal,
   });
@@ -405,6 +430,74 @@ export interface SourceContentResponse {
   setCookie: string[];
 }
 
+export type LegadoOptionScriptRunner = (
+  code: string,
+  values: LegadoScriptValues,
+) => Promise<unknown>;
+
+export interface SourceContentRequestOptions {
+  method?: 'GET' | 'POST' | 'HEAD';
+  headers?: Record<string, string>;
+  body?: string | null;
+  /** 显式解码字符集（URL 选项或书源配置）；escape 仅用于请求参数编码，不作为解码字符集 */
+  charset?: string;
+  /** 请求参数编码方式（如 escape）；仅影响查询串/表单编码，不影响响应解码 */
+  encodeCharset?: string;
+  webView?: boolean;
+  webViewDelayMs?: number;
+  webViewJs?: string;
+  /** URL 选项 retry：失败重试次数，总尝试次数 max(0, retry)+1 */
+  retry?: number;
+  /** URL 选项 type：非空时响应体按原始字节转十六进制 */
+  responseType?: string;
+  /** URL 选项 bodyJs：响应二次处理脚本 */
+  bodyJs?: string;
+  /** 执行 URL 选项 js / bodyJs 的脚本执行器 */
+  runScript?: LegadoOptionScriptRunner;
+  /** 传给 js / bodyJs 的脚本上下文（book/chapter/nextChapterUrl 等） */
+  scriptValues?: LegadoScriptValues;
+  signal?: AbortSignal;
+}
+
+const RETRY_DELAY_MS = 200;
+
+function waitForRetry(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(new AppError('CANCELLED', '已停止测试'));
+  }
+
+  return new Promise((resolve, reject) => {
+    let timer: ReturnType<typeof setTimeout>;
+
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new AppError('CANCELLED', '已停止测试'));
+    };
+
+    timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function hasRequestHeader(headers: Record<string, string>, name: string): boolean {
+  const target = name.toLowerCase();
+  return Object.keys(headers).some((key) => key.toLowerCase() === target);
+}
+
+function readHeaderValue(headers: Record<string, string> | undefined, name: string): string {
+  if (!headers) {
+    return '';
+  }
+
+  const target = name.toLowerCase();
+  const key = Object.keys(headers).find((item) => item.toLowerCase() === target);
+
+  return key === undefined ? '' : (headers[key] ?? '');
+}
+
 /**
  * 请求规则地址。
  *
@@ -412,20 +505,12 @@ export interface SourceContentResponse {
  * 转成十六进制字符串交给后续脚本（脚本里用 hexDecodeToString 还原）。
  *
  * 地址可以带选项 JSON（,{...}），这里统一解析其中的 method / headers / body /
- * charset / webView / webViewDelayTime / webJs；显式传入的 options 优先。
+ * charset / webView / webViewDelayTime / webJs / js / bodyJs / retry / type；
+ * 除 headers 外显式传入的 options 优先；headers 对齐 Legado，URL 选项覆盖传入的 headers。
  */
 export async function requestSourceContent(
   url: string,
-  options: {
-    method?: 'GET' | 'POST' | 'HEAD';
-    headers?: Record<string, string>;
-    body?: string | null;
-    charset?: string;
-    webView?: boolean;
-    webViewDelayMs?: number;
-    webViewJs?: string;
-    signal?: AbortSignal;
-  } = {},
+  options: SourceContentRequestOptions = {},
 ): Promise<SourceContentResponse> {
   const dataPayload = decodeDataUrlPayload(url);
 
@@ -433,27 +518,67 @@ export async function requestSourceContent(
     return { url, status: 200, text: dataPayload, setCookie: [] };
   }
 
-  const { url: targetUrl, options: inline } = splitUrlOptions(url);
-  const inlineMethod = typeof inline.method === 'string' ? inline.method.toUpperCase() : '';
-  const method: 'GET' | 'POST' | 'HEAD' =
-    options.method ?? (inlineMethod === 'POST' ? 'POST' : inlineMethod === 'HEAD' ? 'HEAD' : 'GET');
-  const inlineCharset =
-    typeof inline.charset === 'string' &&
-    inline.charset.trim() &&
-    inline.charset.trim().toLowerCase() !== 'escape'
-      ? inline.charset.trim()
-      : undefined;
-  const headers = { ...readOptionHeaders(inline.headers), ...(options.headers ?? {}) };
-  const body =
-    options.body !== undefined
-      ? options.body
-      : inline.body === undefined || inline.body === null
-        ? null
-        : typeof inline.body === 'string'
-          ? inline.body
-          : JSON.stringify(inline.body);
-  const charset = inlineCharset ?? options.charset;
-  const webView = (options.webView ?? isWebViewEnabled(inline.webView)) && method === 'GET';
+  const { url: parsedUrl, options: inline } = splitUrlOptions(url);
+  const scriptValues = options.scriptValues ?? {};
+  const optionBaseUrl = scriptValues.baseUrl ?? parsedUrl;
+  const optionScriptValues = (resultValue: unknown): LegadoScriptValues => ({
+    ...scriptValues,
+    baseUrl: optionBaseUrl,
+    result: resultValue,
+  });
+  let targetUrl = parsedUrl;
+  const inlineJs = readOptionJs(inline);
+
+  if (inlineJs && options.runScript) {
+    try {
+      const result = await options.runScript(inlineJs, optionScriptValues(targetUrl));
+      const text = result === null || result === undefined ? '' : String(result).trim();
+
+      if (looksLikeUrl(text)) {
+        targetUrl = resolveUrl(parsedUrl, text) || targetUrl;
+      }
+    } catch {
+      // js 选项执行失败时保留原地址
+    }
+  }
+
+  const inlineMethod = readOptionMethod(inline);
+  const method: 'GET' | 'POST' | 'HEAD' = options.method ?? inlineMethod ?? 'GET';
+  const inlineCharset = readOptionCharset(inline);
+  // escape 只用于查询串/表单编码，响应解码沿用显式声明的真实字符集
+  const encodeCharset = inlineCharset ?? options.encodeCharset ?? options.charset;
+  const decodeCharset = isEscapeCharset(inlineCharset)
+    ? options.charset
+    : (inlineCharset ?? options.charset);
+  const charset = isEscapeCharset(decodeCharset) ? undefined : decodeCharset;
+  const optionHeaders = readOptionHeaders(inline);
+  const headers: Record<string, string> = {
+    ...(options.headers ?? {}),
+    ...optionHeaders,
+  };
+  let body = options.body !== undefined ? options.body : readOptionBody(inline);
+  const escapeCharset = isEscapeCharset(encodeCharset);
+
+  if (escapeCharset) {
+    if (method !== 'POST') {
+      targetUrl = encodeEscapeQuery(targetUrl);
+    } else if (body !== null && !isJsonLike(body) && !isXmlLike(body)) {
+      body = encodeEscapeForm(body);
+
+      if (!hasRequestHeader(headers, 'content-type')) {
+        headers['Content-Type'] = 'application/x-www-form-urlencoded';
+      }
+    }
+  }
+
+  const retry = Math.max(
+    0,
+    Math.min(MAX_OPTION_RETRY, Math.floor(options.retry ?? readOptionRetry(inline))),
+  );
+  const responseType = options.responseType ?? readOptionType(inline) ?? undefined;
+  const bodyJs = options.bodyJs ?? readOptionBodyJs(inline) ?? undefined;
+  const webView =
+    (options.webView ?? isWebViewEnabled(inline.webView)) && method === 'GET' && !responseType;
   const webViewDelayMs = options.webViewDelayMs ?? parseWebViewDelay(inline.webViewDelayTime);
   const inlineWebJs = typeof inline.webJs === 'string' ? inline.webJs.trim() : '';
   const webViewJs = options.webViewJs ?? (inlineWebJs || undefined);
@@ -491,18 +616,101 @@ export async function requestSourceContent(
     }
   }
 
-  const response = await requestText(targetUrl, {
-    method,
-    headers,
-    body,
-    charset,
-    signal: options.signal,
-  });
+  // POST 可能带有副作用，不自动重试；HTTP 非 2xx 属于确定性失败，也不重试。
+  const attempts = method === 'POST' ? 1 : retry + 1;
+  let lastError: unknown = null;
+  let settled: {
+    url: string;
+    status: number;
+    text: string;
+    setCookie: string[];
+    contentType: string;
+  } | null = null;
+
+  // 重试只覆盖网络请求本身；XML 补声明与 bodyJs 响应后处理放在循环外，脚本异常不重试。
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    try {
+      if (responseType) {
+        const bytesResponse = await requestBytes(targetUrl, {
+          method,
+          headers,
+          body,
+          charset,
+          throwOnHttpError: false,
+          signal: options.signal,
+        });
+
+        if (bytesResponse.status < 200 || bytesResponse.status >= 300) {
+          lastError = new AppError('NETWORK_ERROR', `请求失败：HTTP ${bytesResponse.status}`);
+          break;
+        }
+
+        return {
+          url: bytesResponse.url,
+          status: bytesResponse.status,
+          text: bytesToHex(bytesResponse.bytes),
+          setCookie: bytesResponse.setCookie ?? [],
+        };
+      }
+
+      const response = await requestText(targetUrl, {
+        method,
+        headers,
+        body,
+        charset,
+        throwOnHttpError: false,
+        signal: options.signal,
+      });
+
+      if (response.status < 200 || response.status >= 300) {
+        lastError = new AppError('NETWORK_ERROR', `请求失败：HTTP ${response.status}`);
+        break;
+      }
+
+      settled = {
+        url: response.url,
+        status: response.status,
+        text: response.text,
+        setCookie: response.setCookie,
+        contentType: readHeaderValue(response.headers, 'content-type'),
+      };
+      break;
+    } catch (error) {
+      if (error instanceof AppError && error.code === 'CANCELLED') {
+        throw error;
+      }
+
+      if (options.signal?.aborted) {
+        throw new AppError('CANCELLED', '已停止测试');
+      }
+
+      lastError = error;
+
+      if (attempt < attempts - 1) {
+        await waitForRetry(RETRY_DELAY_MS * (attempt + 1), options.signal);
+      }
+    }
+  }
+
+  if (!settled) {
+    throw lastError instanceof Error ? lastError : new AppError('NETWORK_ERROR', '请求失败');
+  }
+
+  let text = settled.text;
+  const isXmlResponse = /^(?:application|text)\/\w*\+?xml/i.test(settled.contentType);
+
+  // 与 Legado AnalyzeUrl 一致：XML 补声明与 bodyJs 二选一
+  if (isXmlResponse && !/^\s*<\?xml/i.test(text)) {
+    text = `<?xml version="1.0"?>${text}`;
+  } else if (bodyJs && options.runScript) {
+    const result = await options.runScript(bodyJs, optionScriptValues(text));
+    text = result === null || result === undefined ? '' : String(result);
+  }
 
   return {
-    url: response.url,
-    status: response.status,
-    text: response.text,
-    setCookie: response.setCookie,
+    url: settled.url,
+    status: settled.status,
+    text,
+    setCookie: settled.setCookie,
   };
 }

@@ -21,6 +21,7 @@ import type {
 import { cloneSessionState, runLegadoScript } from '@/engine/legado-js/interpreter';
 import type { RuleScriptRunner } from '@/engine/rule/script';
 import { readLegadoSourceConfig, type LegadoSourceConfig } from '@/engine/source/legadoConfig';
+import { isScriptHeader, resolveSourceHeaders } from '@/engine/source/legadoHeader';
 import type { BookSource } from '@/domain';
 
 import {
@@ -375,12 +376,51 @@ export interface RunSourceScriptOptions {
   signal?: AbortSignal;
   /** 是否在脚本结束后写回会话状态，默认为 true */
   persist?: boolean;
+  /** 内部使用：执行书源 header 脚本时跳过再次求值，避免递归 */
+  skipSourceHeaderScript?: boolean;
 }
 
 export interface SourceScriptRunResult {
   value: unknown;
   state: LegadoSessionState;
   rounds: number;
+}
+
+async function resolveRuntimeSourceHeaders(
+  runtime: SourceRuntime,
+  options: RunSourceScriptOptions,
+): Promise<Record<string, string>> {
+  if (!isScriptHeader(runtime.config.headerText)) {
+    return runtime.config.header;
+  }
+
+  const runner: RuleScriptRunner = async (code, values) => {
+    const result = await runSourceScript(runtime, code, {
+      values,
+      persist: false,
+      skipSourceHeaderScript: true,
+      onLog: options.onLog,
+      onToast: options.onToast,
+      onOpenUrl: options.onOpenUrl,
+      openBrowser: options.openBrowser,
+      requestVerificationCode: options.requestVerificationCode,
+      onHttpExchange: options.onHttpExchange,
+      signal: options.signal,
+    });
+
+    return result.value;
+  };
+
+  try {
+    return await resolveSourceHeaders(
+      runtime.config.headerText,
+      runtime.config.header,
+      runner,
+      options.values ?? {},
+    );
+  } catch {
+    return runtime.config.header;
+  }
 }
 
 export async function runSourceScript(
@@ -394,6 +434,10 @@ export async function runSourceScript(
 
   throwIfCancelled(options.signal);
 
+  const sourceHeaders = options.skipSourceHeaderScript
+    ? runtime.config.header
+    : await resolveRuntimeSourceHeaders(runtime, options);
+
   const scriptOptions: LegadoScriptOptions = {
     input: {
       lib: runtime.config.jsLib,
@@ -402,7 +446,7 @@ export async function runSourceScript(
       sourceName: runtime.source.name,
       sourceUrl: runtime.source.url,
       loginUi: runtime.config.loginUi,
-      sourceHeaders: runtime.config.header,
+      sourceHeaders,
     },
     state: runtime.state,
     send: createLoggedSender(runtime.source.id, options.onHttpExchange, options.signal),

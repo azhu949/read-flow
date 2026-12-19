@@ -747,13 +747,56 @@ function isUnreservedByte(byte: number): boolean {
 }
 
 /**
+ * 对齐 Legado EncoderUtils.escape：仅字母数字直通，其余按 UTF-16 码元输出
+ * `%XX` 或 `%uXXXX`（小写十六进制），用于 URL 选项 charset=escape。
+ */
+export function escapeEncode(text: string): string {
+  let output = '';
+  const existingEscape = /^%(?:[0-9A-Fa-f]{2}|[uU][0-9A-Fa-f]{4})/;
+
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text[index] ?? '';
+
+    // 已编码的 %XX / %uXXXX 原样保留，避免二次转义成 %25XX
+    if (char === '%') {
+      const match = existingEscape.exec(text.slice(index));
+
+      if (match) {
+        output += match[0];
+        index += match[0].length - 1;
+        continue;
+      }
+    }
+
+    const code = text.charCodeAt(index);
+
+    if ((code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122)) {
+      output += char;
+      continue;
+    }
+
+    const prefix = code < 16 ? '%0' : code < 256 ? '%' : '%u';
+    const hex = code < 256 ? code.toString(16) : code.toString(16).padStart(4, '0');
+
+    output += prefix + hex;
+  }
+
+  return output;
+}
+
+/**
  * 按字符集对查询参数值做 URL 编码。
  *
  * 对齐 Legado 使用的 Java URLEncoder：空格编码为 +，字母数字与 . * _ - 保持不变，
- * 其余字符按字符集字节编码为 %XX。字符集为空、不受支持或含无法映射的字符时
- * 退回 encodeURIComponent，保证未声明 charset 的书源行为不变。
+ * 其余字符按字符集字节编码为 %XX。charset=escape 时改用 EncoderUtils.escape
+ * 的 %XX / %uXXXX 语义。字符集为空、不受支持或含无法映射的字符时退回
+ * encodeURIComponent，保证未声明 charset 的书源行为不变。
  */
 export function encodeQueryValue(text: string, charset?: string | null): string {
+  if (typeof charset === 'string' && charset.trim().toLowerCase() === 'escape') {
+    return escapeEncode(text);
+  }
+
   const normalized = normalizeCharset(charset);
 
   if (!normalized) {
