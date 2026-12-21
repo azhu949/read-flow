@@ -1,13 +1,28 @@
 import { decodeHtmlEntities, htmlToTextWithTagMarks } from '@/features/local-books/epub/html';
+import { getNetworkSettings } from '@/services/networkSettings';
 import { AppError } from '@/utils/errors';
 
+import { requestBytes } from '../network/client';
 import { resolveRuleUrl, resolveUrl } from '../network/url';
+import { waitForSourceRateLimit } from '../network/sourceRateLimit';
+import { base64EncodeBytes } from '../legado-js/encoding';
+import { toByteList } from '../legado-js/javaBridge';
 import { requestSourceContent } from '../legado-js/transport';
+import { splitUrlOptions } from '../legado-js/urlOptions';
 import { parseHtml } from '../rule/html';
-import { applyReplaceRegex, parseReplaceRegexRule, parseRuleJson, type RuleItem } from '../rule';
 import {
+  applyReplaceRegex,
+  extractAllFromItem,
+  parseReplaceRegexRule,
+  parseRuleJson,
+  type RuleItem,
+} from '../rule';
+import {
+  ensureRuleVariables,
   evaluateContentAsync,
   extractFieldAsync,
+  parseScriptRule,
+  scriptValueToText,
   selectItemsAsync,
   tracedEvaluateContent,
   tracedEvaluateContentValues,
@@ -16,8 +31,8 @@ import {
   type RuleEvaluationContext,
 } from '../rule/script';
 import { protectSpecialContent } from '../rule/specialContent';
-import type { LegadoSourceConfig } from './legadoConfig';
-import { resolveSourceHeaders } from './legadoHeader';
+import { getLegadoBookKind, type LegadoBookKind, type LegadoSourceConfig } from './legadoConfig';
+import { isScriptHeader, resolveSourceHeaders, withSessionCookies } from './legadoHeader';
 
 /**
  * 详情、目录与正文规则解析。
@@ -28,13 +43,21 @@ import { resolveSourceHeaders } from './legadoHeader';
 
 export interface SourceBookDetail {
   name: string | null;
+  /** 书源详情规则解析出的书名原值，不受 canReName 与本地已有书名影响 */
+  parsedName?: string | null;
   author: string | null;
+  /** 书源详情规则解析出的作者原值，不受 canReName 与本地已有作者影响 */
+  parsedAuthor?: string | null;
   intro: string | null;
   kind: string | null;
   lastChapter: string | null;
+  /** ruleBookInfo.updateTime 原样文本 */
+  updateTime: string | null;
   coverUrl: string | null;
   wordCount: string | null;
   tocUrl: string | null;
+  /** ruleBookInfo.downloadUrls 解析出的文件下载地址（去重、已绝对化） */
+  downloadUrls: string[];
 }
 
 export interface SourceChapter {
@@ -42,6 +65,10 @@ export interface SourceChapter {
   url: string;
   /** 目录里的分卷标题，只用于分组展示，不对应正文 */
   isVolume?: boolean;
+  /** 是否 VIP 章节，来自 ruleToc.isVip */
+  isVip?: boolean;
+  /** 是否已购买，来自 ruleToc.isPay */
+  isPay?: boolean;
   /** 所属分卷，来自 updateTime 规则里的「卷名 | 时间」前缀 */
   volume?: string | null;
   /** 章节更新时间 */
@@ -59,12 +86,16 @@ export interface LegadoBookContext {
   intro?: string | null;
   latestChapterTitle?: string | null;
   latestChapterTime?: number;
+  /** 书籍更新时间（ruleBookInfo.updateTime 原样文本） */
+  updateTime?: string | null;
   lastCheckTime?: number;
   lastCheckCount?: number;
   totalChapterNum?: number;
   durChapterTitle?: string | null;
   durChapterIndex?: number;
   wordCount?: string | number | null;
+  /** 文件书源下载地址（ruleBookInfo.downloadUrls） */
+  downloadUrls?: string[];
   type?: number;
   order?: number;
 }
@@ -110,6 +141,18 @@ function contextBoolean(value: boolean | undefined, fallback: unknown): boolean 
   return typeof fallback === 'boolean' ? fallback : false;
 }
 
+function contextStringList(value: unknown, fallback: unknown): string[] {
+  if (Array.isArray(value)) {
+    return value.filter((item): item is string => typeof item === 'string');
+  }
+
+  if (Array.isArray(fallback)) {
+    return fallback.filter((item): item is string => typeof item === 'string');
+  }
+
+  return [];
+}
+
 /**
  * 构造规则脚本里的 book 对象。
  *
@@ -131,12 +174,14 @@ export function createLegadoBookContext(
     intro: contextText(input.intro, base.intro),
     latestChapterTitle: contextText(input.latestChapterTitle, base.latestChapterTitle),
     latestChapterTime: contextNumber(input.latestChapterTime, base.latestChapterTime),
+    updateTime: contextText(input.updateTime, base.updateTime),
     lastCheckTime: contextNumber(input.lastCheckTime, base.lastCheckTime),
     lastCheckCount: contextNumber(input.lastCheckCount, base.lastCheckCount),
     totalChapterNum: contextNumber(input.totalChapterNum, base.totalChapterNum),
     durChapterTitle: contextText(input.durChapterTitle, base.durChapterTitle),
     durChapterIndex: contextNumber(input.durChapterIndex, base.durChapterIndex),
     wordCount: contextText(input.wordCount, base.wordCount),
+    downloadUrls: contextStringList(input.downloadUrls, base.downloadUrls),
     type: contextNumber(input.type, base.type),
     order: contextNumber(input.order, base.order),
   };
@@ -212,6 +257,21 @@ function splitChapterMeta(
   return { volume: volume ?? null, updateTime: updateTime?.trim() || null };
 }
 
+/** Legado String?.isTrue()：空白、"null"、false/no/not/0/0.0 为假，其余非空文本为真 */
+function isLegadoTrue(value: string | null | undefined): boolean {
+  if (value === null || value === undefined) {
+    return false;
+  }
+
+  const trimmed = value.trim();
+
+  if (!trimmed || trimmed === 'null') {
+    return false;
+  }
+
+  return !/^(?:false|no|not|0|0\.0)$/i.test(trimmed);
+}
+
 /** 目录条目是分卷标题：书源用 is_volume 或 source=卷 标记 */
 function isVolumeItem(item: RuleItem): boolean {
   if (item.kind !== 'json') {
@@ -250,6 +310,71 @@ const TRACE_ITEM_LIMIT = 2;
 /** 规则分页（目录 / 正文）默认最多抓取页数（含首屏） */
 const DEFAULT_SOURCE_MAX_PAGES = 100;
 
+/**
+ * formatJs 逐章执行的总耗时预算。
+ *
+ * 每章都会跑一次完整脚本引擎（会话深拷贝、宿主对象重建、eval 编译），
+ * 数千章目录会长时间无响应；超预算后放弃剩余章节的标题格式化，
+ * 保证目录本身能正常返回。
+ */
+const FORMAT_JS_BUDGET_MS = 10_000;
+
+/**
+ * formatJs 处理过程中每隔多少毫秒让出一次事件循环。
+ *
+ * 单章脚本耗时差异很大（有的书源在脚本里读全文），按固定章数让步会让连续的
+ * 慢章节在累计数十章后才肯让出主线程；按时间让步能把主线程占用切成小片，
+ * 长目录的首屏渲染与停止按钮响应都更及时。
+ */
+const FORMAT_JS_YIELD_INTERVAL_MS = 8;
+
+/** 单张正文图片解密后的字节上限：超过视为异常资源（拼接长图、扫描原图），保留原图地址 */
+const CONTENT_IMAGE_DECODE_MAX_BYTES = 512 * 1024;
+
+/**
+ * 单章累计解密字节上限：超过后剩余图片保留原图地址。
+ *
+ * 解密结果以 base64 再经 encodeURIComponent 写入章节正文，落库文本约为原始字节的 1.4 倍，
+ * 上限过高会让单章正文膨胀到十几 MB，几章图片书就能把正文缓存撑到上百 MB。
+ */
+const CONTENT_IMAGE_DECODE_TOTAL_MAX_BYTES = 2 * 1024 * 1024;
+
+/**
+ * 单张图片的下载字节上限。
+ *
+ * 解密前的加密资源可能比解密后的明文更大（异或、重排等），下载层不能直接沿用
+ * 解密后的单图上限，否则正常图片会在下载阶段被拒绝。
+ */
+const CONTENT_IMAGE_DOWNLOAD_MAX_BYTES = 4 * 1024 * 1024;
+
+/**
+ * 封面图片的下载字节上限。
+ *
+ * 封面解密结果最终会以 data URL 落库、再交给图片组件渲染，超大的封面既没有
+ * 展示价值，也会把 base64 中间串与内存峰值放大数倍；超限时按解密失败处理，
+ * 保留原封面地址。
+ */
+const COVER_DOWNLOAD_MAX_BYTES = 4 * 1024 * 1024;
+
+/**
+ * 封面解密前后的字节上限。
+ *
+ * 封面解密结果最终会落盘为封面文件，超大的封面既没有展示价值，
+ * 也会在 Array.from 转换与 base64 编码阶段放大内存峰值；超限时按解密失败处理，
+ * 保留原封面地址。
+ */
+const COVER_DECODE_MAX_BYTES = 1024 * 1024;
+
+/** 同章图片下载并发上限：再叠加网络设置里的搜索并发，避免一次性占用过多内存 */
+const CONTENT_IMAGE_DECODE_MAX_CONCURRENCY = 8;
+
+/** 体积上限的可读文案，用于调试轨迹 */
+function formatDecodeBytes(bytes: number): string {
+  return bytes >= 1024 * 1024
+    ? `${Math.round(bytes / (1024 * 1024))} MB`
+    : `${Math.round(bytes / 1024)} KB`;
+}
+
 export interface ContentPageResponse {
   text: string;
   url: string;
@@ -268,11 +393,98 @@ export interface ParseCatalogOptions {
   signal?: AbortSignal;
 }
 
+function parseDownloadUrlText(text: string | null): string[] {
+  if (!text) {
+    return [];
+  }
+
+  const trimmed = text.trim();
+
+  if (!trimmed) {
+    return [];
+  }
+
+  if (trimmed.startsWith('[')) {
+    try {
+      const parsed = parseRuleJson(trimmed);
+
+      if (Array.isArray(parsed)) {
+        return parsed
+          .map((item) => (typeof item === 'string' ? item : item === null ? '' : String(item)))
+          .filter((item) => item.trim().length > 0);
+      }
+    } catch {
+      // 不是合法 JSON 数组时按换行拆分
+    }
+  }
+
+  return trimmed
+    .split(/\r?\n/)
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
+
+/**
+ * 解析 ruleBookInfo.downloadUrls。
+ *
+ * 选择器、XPath、JSON 路径与正则规则一次取出全部值；
+ * 脚本或模板规则按文本结果（JSON 数组或换行分隔）拆分。
+ * 结果按 Legado getStringList(..., isUrl = true) 语义绝对化并去重。
+ */
+async function extractBookDownloadUrls(
+  item: RuleItem,
+  rule: string,
+  context: RuleEvaluationContext,
+  baseUrl: string,
+): Promise<string[]> {
+  let values: string[];
+
+  if (parseScriptRule(rule) || rule.includes('{{')) {
+    values = parseDownloadUrlText(await extractFieldAsync(item, rule, context));
+  } else {
+    values = extractAllFromItem(item, rule, baseUrl, {
+      variables: ensureRuleVariables(context),
+    });
+  }
+
+  const seen = new Set<string>();
+  const urls: string[] = [];
+
+  values.forEach((raw) => {
+    const value = raw.trim();
+
+    if (!value) {
+      return;
+    }
+
+    const resolved = resolveRuleUrl(baseUrl, value);
+
+    if (!resolved || seen.has(resolved)) {
+      return;
+    }
+
+    seen.add(resolved);
+    urls.push(resolved);
+  });
+
+  return urls;
+}
+
+export interface ParseBookDetailOptions {
+  /**
+   * 是否允许详情解析覆盖 book 上下文中已有的书名与作者，
+   * 对齐 Legado BookInfo.analyzeBookInfo 的 canReName 参数（默认 true）。
+   * 即使允许，也只有书源配置了 ruleBookInfo.canReName 时才覆盖。
+   */
+  canReName?: boolean;
+}
+
 export async function parseBookDetail(
   content: string,
   config: Pick<LegadoSourceConfig, 'ruleBookInfo'>,
   baseUrl: string,
   context: RuleEvaluationContext,
+  options: ParseBookDetailOptions = {},
 ): Promise<SourceBookDetail> {
   const rules = config.ruleBookInfo;
   const initRule = rules.init;
@@ -295,11 +507,23 @@ export async function parseBookDetail(
       book: createLegadoBookContext(patch, itemContext.values?.book ?? {}),
     };
   };
+  const existingBook = context.values?.book;
+  const existingName = typeof existingBook?.name === 'string' ? existingBook.name.trim() : '';
+  const existingAuthor = typeof existingBook?.author === 'string' ? existingBook.author.trim() : '';
+  // Legado 导出里 canReName 可能是布尔值（经 readRuleSet 转为 "true"/"false"）：仅明确为 true 时允许
+  const canReNameRule = (rules.canReName ?? '').trim().toLowerCase();
+  const allowReName = options.canReName !== false && canReNameRule === 'true';
 
   // 按 Legado BookInfo 的提取顺序逐项写入 book，后续字段的脚本能读到前面的结果
-  const name = await field('name', rules.name ?? '');
+  const parsedName = await field('name', rules.name ?? '');
+  const name =
+    parsedName && (allowReName || !existingName) ? parsedName : existingName || parsedName || null;
   updateBook({ name });
-  const author = await field('author', rules.author ?? '');
+  const parsedAuthor = await field('author', rules.author ?? '');
+  const author =
+    parsedAuthor && (allowReName || !existingAuthor)
+      ? parsedAuthor
+      : existingAuthor || parsedAuthor || null;
   updateBook({ author });
   const kind = await field('kind', rules.kind ?? '');
   updateBook({ kind });
@@ -307,6 +531,8 @@ export async function parseBookDetail(
   updateBook({ wordCount });
   const lastChapter = await field('lastChapter', rules.lastChapter ?? '');
   updateBook({ latestChapterTitle: lastChapter });
+  const updateTime = await field('updateTime', rules.updateTime ?? '');
+  updateBook({ updateTime });
   const intro = await field('intro', rules.intro ?? '');
   updateBook({ intro });
   const coverRaw = await field('coverUrl', rules.coverUrl ?? '');
@@ -314,16 +540,53 @@ export async function parseBookDetail(
   updateBook({ coverUrl });
   const tocRaw = await field('tocUrl', rules.tocUrl ?? '');
   const tocUrl = tocRaw ? resolveRuleUrl(baseUrl, tocRaw) : null;
+  const downloadRule = (rules.downloadUrls ?? '').trim();
+  let downloadUrls: string[] = [];
+
+  if (downloadRule) {
+    const startedAt = Date.now();
+    let downloadError: string | null = null;
+
+    itemContext.runner.takeErrors?.();
+
+    try {
+      downloadUrls = await extractBookDownloadUrls(item, downloadRule, itemContext, baseUrl);
+    } catch (error) {
+      if (error instanceof AppError && error.code === 'CANCELLED') {
+        throw error;
+      }
+
+      downloadError = error instanceof Error ? error.message : String(error);
+    }
+
+    const scriptErrors = itemContext.runner.takeErrors?.() ?? [];
+    const failed = downloadError !== null || scriptErrors.length > 0;
+
+    updateBook({ downloadUrls });
+    itemContext.trace?.({
+      field: 'ruleBookInfo.downloadUrls',
+      rule: downloadRule,
+      status: failed ? 'error' : downloadUrls.length > 0 ? 'success' : 'empty',
+      output: downloadUrls.length > 0 ? downloadUrls.join('\n') : null,
+      error: failed ? [downloadError, ...scriptErrors].filter(Boolean).join('；') : null,
+      elapsedMs: Date.now() - startedAt,
+    });
+  }
 
   return {
     name,
+    // 书源解析原值单独返回：刷新书籍信息时需要在 canReName=false 下比较解析值与本地值
+    parsedName: parsedName?.trim() || null,
     author,
+    parsedAuthor: parsedAuthor?.trim() || null,
     intro,
     kind,
     lastChapter,
+    updateTime,
     coverUrl,
     wordCount,
     tocUrl,
+    downloadUrls,
   };
 }
 
@@ -343,7 +606,16 @@ export async function parseCatalog(
   options: ParseCatalogOptions = {},
 ): Promise<SourceChapter[]> {
   const rules = config.ruleToc;
-  const listRule = rules.chapterList;
+  let listRule = (rules.chapterList ?? '').trim();
+  /** 前导 `-` 表示目录本身是倒序：按原序去重后反转；前导 `+` 仅去掉前缀 */
+  let reverse = false;
+
+  if (listRule.startsWith('-')) {
+    reverse = true;
+    listRule = listRule.slice(1).trim();
+  } else if (listRule.startsWith('+')) {
+    listRule = listRule.slice(1).trim();
+  }
 
   if (!listRule) {
     throw new AppError('RULE_UNSUPPORTED', '书源没有配置目录规则 ruleToc.chapterList');
@@ -362,6 +634,8 @@ export async function parseCatalog(
       return requestSourceContent(url, {
         headers,
         charset: config.charset ?? undefined,
+        sourceUrl: config.sourceUrl || undefined,
+        concurrentRate: config.concurrentRate,
         signal: options.signal,
         runScript: context.runner,
         scriptValues: { ...(context.values ?? {}), baseUrl: url },
@@ -433,7 +707,8 @@ export async function parseCatalog(
       }
 
       updateChapter({ title: name });
-      const isVolume = isVolumeItem(item);
+      const volumeRaw = rules.isVolume ? await extract('isVolume', rules.isVolume) : null;
+      const isVolume = rules.isVolume ? isLegadoTrue(volumeRaw) : isVolumeItem(item);
       const urlRaw = isVolume ? '' : await extract('chapterUrl', rules.chapterUrl ?? '');
 
       if (!isVolume && !urlRaw) {
@@ -444,11 +719,16 @@ export async function parseCatalog(
       const updateRaw = rules.updateTime ? await extract('updateTime', rules.updateTime) : null;
       const meta = splitChapterMeta(updateRaw, item);
       updateChapter({ url, isVolume, tag: meta.updateTime ?? '' });
+      const isVip = rules.isVip ? isLegadoTrue(await extract('isVip', rules.isVip)) : false;
+      const isPay = rules.isPay ? isLegadoTrue(await extract('isPay', rules.isPay)) : false;
+      updateChapter({ isVip, isPay });
 
       chapters.push({
         name,
         url,
         isVolume,
+        isVip,
+        isPay,
         volume: meta.volume,
         updateTime: meta.updateTime,
       });
@@ -533,31 +813,167 @@ export async function parseCatalog(
     }
   }
 
-  // 分页目录可能重叠：从后往前按章节地址去重，后出现的数据覆盖先出现的旧数据
+  // 分页目录可能重叠：默认按原序反向去重（后出现的数据覆盖先出现的旧数据）；
+  // `-` 前缀的倒序目录按原序正向去重（保留首次出现）后整体反转。
   const unique: SourceChapter[] = [];
   const seenUrls = new Set<string>();
 
-  for (let index = chapters.length - 1; index >= 0; index -= 1) {
-    const chapter = chapters[index];
+  if (reverse) {
+    for (const chapter of chapters) {
+      const key = !chapter.isVolume && chapter.url ? chapter.url : '';
 
-    if (!chapter) {
-      continue;
+      if (key) {
+        if (seenUrls.has(key)) {
+          continue;
+        }
+
+        seenUrls.add(key);
+      }
+
+      unique.push(chapter);
     }
 
-    const key = !chapter.isVolume && chapter.url ? chapter.url : '';
+    unique.reverse();
+  } else {
+    for (let index = chapters.length - 1; index >= 0; index -= 1) {
+      const chapter = chapters[index];
 
-    if (key) {
-      if (seenUrls.has(key)) {
+      if (!chapter) {
         continue;
       }
 
-      seenUrls.add(key);
+      const key = !chapter.isVolume && chapter.url ? chapter.url : '';
+
+      if (key) {
+        if (seenUrls.has(key)) {
+          continue;
+        }
+
+        seenUrls.add(key);
+      }
+
+      unique.push(chapter);
     }
 
-    unique.push(chapter);
+    unique.reverse();
   }
 
-  unique.reverse();
+  const formatJs = (rules.formatJs ?? '').trim();
+
+  if (formatJs && unique.length > 0) {
+    const script = parseScriptRule(formatJs);
+    const code = script?.code ?? formatJs;
+    let gInt = 0;
+    const formatStartedAt = Date.now();
+    let lastYieldAt = formatStartedAt;
+
+    /**
+     * 超出耗时预算时记录一次 trace 并返回 true。
+     *
+     * 循环开头与每章脚本执行后都会调用：单章脚本是同步执行、中途无法打断，
+     * 只在开头判断会让超时后再白跑完当前这一章。
+     */
+    const formatBudgetExceeded = (formattedCount: number): boolean => {
+      if (Date.now() - formatStartedAt <= FORMAT_JS_BUDGET_MS) {
+        return false;
+      }
+
+      context.trace?.({
+        field: 'ruleToc.formatJs',
+        rule: formatJs,
+        status: 'error',
+        error: `标题格式化超过 ${FORMAT_JS_BUDGET_MS} ms，已放弃剩余 ${
+          unique.length - formattedCount
+        } 章的标题格式化`,
+        note: `已格式化 ${formattedCount} / ${unique.length} 章`,
+        elapsedMs: Date.now() - formatStartedAt,
+      });
+
+      return true;
+    };
+
+    for (let index = 0; index < unique.length; index += 1) {
+      const chapter = unique[index];
+
+      if (!chapter) {
+        continue;
+      }
+
+      // 每章执行脚本前先看取消信号：目录动辄数千章，点停止后必须立刻退出循环
+      if (options.signal?.aborted) {
+        throw new AppError('CANCELLED', '已停止测试');
+      }
+
+      // 超时后放弃剩余章节：已格式化的标题保留，目录数据本身照常返回
+      if (formatBudgetExceeded(index)) {
+        break;
+      }
+
+      // 长目录按时间片让出事件循环：单章脚本执行时会同步占用主线程，
+      // 固定章数让步会在慢章节上累积成数百毫秒的卡顿，按时间让步更平滑
+      if (Date.now() - lastYieldAt >= FORMAT_JS_YIELD_INTERVAL_MS) {
+        await new Promise<void>((resolve) => {
+          setTimeout(resolve, 0);
+        });
+        lastYieldAt = Date.now();
+      }
+
+      const chapterContext = createLegadoChapterContext(
+        {
+          url: chapter.url,
+          title: chapter.name,
+          isVolume: chapter.isVolume,
+          isVip: chapter.isVip,
+          isPay: chapter.isPay,
+          baseUrl,
+          bookUrl,
+          index,
+          tag: chapter.updateTime ?? '',
+        },
+        context.values?.chapter ?? {},
+      );
+
+      try {
+        const output = scriptValueToText(
+          await context.runner(code, {
+            ...(context.values ?? {}),
+            baseUrl,
+            gInt,
+            index: index + 1,
+            chapter: chapterContext,
+            title: chapter.name,
+          }),
+        );
+        const nextGInt = context.runner.lastGInt?.();
+
+        if (typeof nextGInt === 'number' && Number.isFinite(nextGInt)) {
+          gInt = nextGInt;
+        }
+
+        if (output) {
+          chapter.name = output;
+        }
+      } catch (error) {
+        // 取消要立刻向上抛，否则空 catch 会让整份目录继续跑完
+        if (error instanceof AppError && error.code === 'CANCELLED') {
+          throw error;
+        }
+
+        // 标题格式化失败时保留原标题
+      }
+
+      // 单章脚本是同步执行、无法中途打断：跑完这一章后立刻复核取消信号与预算，
+      // 避免点停止或超时后又继续格式化下一章
+      if (options.signal?.aborted) {
+        throw new AppError('CANCELLED', '已停止测试');
+      }
+
+      if (formatBudgetExceeded(index + 1)) {
+        break;
+      }
+    }
+  }
+
   return unique;
 }
 
@@ -619,7 +1035,11 @@ function resolveContentImageUrl(rawSrc: string, baseUrl: string): string | null 
  * 把正文里的普通 `<img>` 换成图片块占位符，保留相对地址、协议相对地址与 data URL。
  * 地址已在此处拼成绝对地址并编码，避免正文转纯文本时被剥掉。
  */
-function extractContentImages(html: string, baseUrl: string): string {
+function extractContentImages(
+  html: string,
+  baseUrl: string,
+  imageStyle: ContentImageStyle | null = null,
+): string {
   const cleaned = html
     .replace(/<!--[\s\S]*?-->/g, ' ')
     .replace(/<(script|style|head|noscript|template)\b[\s\S]*?<\/\1\s*>/gi, ' ');
@@ -654,12 +1074,17 @@ function extractContentImages(html: string, baseUrl: string): string {
     }
 
     const alt = readImageAttribute(tag, 'alt');
+    const stylePart = imageStyle ? `|${imageStyle}` : '';
 
-    return `\n{{IMG|${encodeURIComponent(resolved)}|${encodeURIComponent(alt)}}}\n`;
+    return `\n{{IMG|${encodeURIComponent(resolved)}|${encodeURIComponent(alt)}${stylePart}}}\n`;
   });
 }
 
-function extractBubbles(html: string, origin: string): string {
+function extractBubbles(
+  html: string,
+  origin: string,
+  imageStyle: ContentImageStyle | null = null,
+): string {
   const base = /^https?:\/\//i.test(origin) ? origin.replace(/\/+$/, '') : '';
 
   const resolve = (path: string): string =>
@@ -692,7 +1117,7 @@ function extractBubbles(html: string, origin: string): string {
       return `{{MS|${resolve(path)}|${image}}}`;
     });
 
-  return extractContentImages(withBubbles, origin);
+  return extractContentImages(withBubbles, origin, imageStyle);
 }
 
 /**
@@ -741,6 +1166,44 @@ async function applySourceReplaceRegex(
   return text;
 }
 
+export type ContentImageStyle = 'FULL' | 'SINGLE' | 'TEXT';
+
+export interface ParsedSourceContent {
+  content: string;
+  /** ruleContent.title 解析出的章节标题；未配置或解析为空时为 null */
+  title: string | null;
+  /** ruleContent.imageStyle 规范化后的图片样式；默认样式时为 null */
+  imageStyle: ContentImageStyle | null;
+}
+
+export interface ContentWebViewRequestOptions {
+  webView?: boolean;
+  webViewJs?: string;
+  sourceRegex?: string;
+}
+
+/**
+ * 读取 ruleContent.webJs / sourceRegex 作为正文请求的 WebView 选项。
+ * 首屏请求同时携带 webJs 与 sourceRegex；分页请求对齐 BookContent 只携带 webJs。
+ */
+export function getContentWebViewOptions(
+  config: Pick<LegadoSourceConfig, 'ruleContent'>,
+  includeSourceRegex = true,
+): ContentWebViewRequestOptions {
+  const webJs = (config.ruleContent.webJs ?? '').trim();
+  const sourceRegex = includeSourceRegex ? (config.ruleContent.sourceRegex ?? '').trim() : '';
+
+  if (!webJs && !sourceRegex) {
+    return {};
+  }
+
+  return {
+    webView: true,
+    ...(webJs ? { webViewJs: webJs } : {}),
+    ...(sourceRegex ? { sourceRegex } : {}),
+  };
+}
+
 export interface ParseContentOptions {
   /** 自定义分页请求，默认用书源 header/charset 请求下一页 */
   fetchPage?: ContentPageFetcher;
@@ -750,6 +1213,18 @@ export interface ParseContentOptions {
   maxPages?: number;
   /** 取消信号，传给默认分页请求 */
   signal?: AbortSignal;
+  /** 是否按 ruleContent.imageDecode 下载并解密正文图片（默认 true；预览与调试可关闭） */
+  decodeImages?: boolean;
+}
+
+function normalizeContentImageStyle(value: string | undefined): ContentImageStyle | null {
+  const upper = (value ?? '').trim().toUpperCase();
+
+  if (upper === 'FULL' || upper === 'SINGLE' || upper === 'TEXT') {
+    return upper;
+  }
+
+  return null;
 }
 
 function parseNextPageUrls(value: string | null): string[] {
@@ -832,12 +1307,76 @@ function isSameStopUrl(candidate: string, stopUrl: string): boolean {
   return normalizeStopUrl(candidate) === stopUrl;
 }
 
-function renderContentPage(raw: string, baseUrl: string): string {
+function renderContentPage(
+  raw: string,
+  baseUrl: string,
+  imageStyle: ContentImageStyle | null = null,
+): string {
   // 先把段评气泡与正文图片替换成占位符，再由 htmlToText 去掉其余标签，
   // 否则图片会随 <img> 一起被剥掉。内联标签转成不可见标记，
   // 阅读页据此按高亮标签规则给指定内容着色。
-  const marked = extractBubbles(raw, baseUrl);
+  const marked = extractBubbles(raw, baseUrl, imageStyle);
   return marked.includes('<') ? htmlToTextWithTagMarks(marked) : marked;
+}
+
+/** 图片书源（bookSourceType=2）的正文常按行给出图片地址 */
+const BARE_IMAGE_URL_LINE = /^(?:https?:)?\/\/\S+$/i;
+
+/** 把图片书源正文里的裸图片地址行转成图片占位符，交给阅读页按图片块渲染 */
+function convertBareImageLines(
+  text: string,
+  baseUrl: string,
+  imageStyle: ContentImageStyle | null,
+): string {
+  if (!text.includes('//')) {
+    return text;
+  }
+
+  return text
+    .split('\n')
+    .map((line) => {
+      const trimmed = line.trim();
+
+      if (!BARE_IMAGE_URL_LINE.test(trimmed)) {
+        return line;
+      }
+
+      // 图片地址可能带 Legado 选项（,{...}），占位符只保留地址部分
+      const { url: bareUrl } = splitUrlOptions(trimmed);
+      const resolved = resolveContentImageUrl(bareUrl, baseUrl);
+
+      if (!resolved) {
+        return line;
+      }
+
+      const stylePart = imageStyle ?? '';
+      return `{{IMG|${encodeURIComponent(resolved)}||${stylePart}}}`;
+    })
+    .join('\n');
+}
+
+/**
+ * 按 bookSourceType 渲染单页正文：
+ * 音频 / 视频书源的正文就是播放地址，不做 HTML 格式化；
+ * 图片书源未配置 imageStyle 时按铺满宽度展示（对齐 Android 漫画默认样式）。
+ */
+function renderSourcePage(
+  raw: string,
+  baseUrl: string,
+  imageStyle: ContentImageStyle | null,
+  bookKind: LegadoBookKind,
+): string {
+  if (bookKind === 'audio' || bookKind === 'video') {
+    return raw.trim();
+  }
+
+  const renderedImageStyle: ContentImageStyle | null =
+    bookKind === 'image' ? (imageStyle ?? 'FULL') : imageStyle;
+  const rendered = renderContentPage(raw, baseUrl, renderedImageStyle);
+
+  return bookKind === 'image'
+    ? convertBareImageLines(rendered, baseUrl, renderedImageStyle)
+    : rendered;
 }
 
 interface ContentPageTask {
@@ -848,13 +1387,732 @@ interface ContentPageTask {
   pageUrl: string;
 }
 
-export async function parseContent(
+/**
+ * ruleContent.title 的「标题 + 尾部图片地址」协议（AppPattern.imgRegex）。
+ *
+ * 与 Android 版 `(.*)((?:data|https?):[\s\S]+)$` 的差别：地址必须紧贴字符串结尾，
+ * 且只接受 URL 允许的 ASCII 字符，不再吞掉地址之后的文字。原写法会把
+ * 「第1章 https://a.com/1.jpg 完」截成「第1章」，并把「完」当成图片地址的一部分。
+ */
+const CONTENT_TITLE_IMAGE_PATTERN =
+  /^([\s\S]*?)(?:data:[\w.+-]+\/[\w.+-]+;base64,[A-Za-z0-9+/=]+|https?:\/\/[A-Za-z0-9\-._~:/?#[\]@!$&'()*+,;=%]+)$/;
+
+/** 正文标题候选的长度上限：超过即视为规则抽到了正文，回退目录原标题 */
+const CONTENT_TITLE_MAX_LENGTH = 120;
+
+/**
+ * 候选标题是否可信。
+ *
+ * 规则写宽时会把整段正文当成标题：换行是最直接的证据，
+ * 长度上限用于兜住「单行但明显是正文」的超长结果。
+ */
+function isAcceptableContentTitle(title: string): boolean {
+  return title.length > 0 && title.length <= CONTENT_TITLE_MAX_LENGTH && !/[\r\n]/.test(title);
+}
+
+function decodeMarkerPart(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+async function resolveContentTitle(
+  content: string,
+  rule: string,
+  context: RuleEvaluationContext,
+  baseUrl: string,
+): Promise<string | null> {
+  const trimmedRule = rule.trim();
+
+  if (!trimmedRule) {
+    return null;
+  }
+
+  try {
+    const extracted = await tracedExtractField(
+      createPageItem(content),
+      trimmedRule,
+      'ruleContent.title',
+      { ...context, baseUrl },
+    );
+    const value = extracted?.trim() ?? '';
+
+    if (!value) {
+      return null;
+    }
+
+    const match = CONTENT_TITLE_IMAGE_PATTERN.exec(value);
+
+    // 标题与图片地址共用一格时只保留标题；无 match 时整体作为候选
+    const candidate = (match ? (match[1] ?? '') : value).trim();
+    const chapterTitle = context.values?.chapter?.title;
+    const existingTitle = typeof chapterTitle === 'string' ? chapterTitle.trim() : '';
+
+    if (isAcceptableContentTitle(candidate)) {
+      return candidate;
+    }
+
+    // 不可信候选直接放弃：返回目录原标题会触发一次无意义的同义更新，
+    // 三处写库调用方都对空标题有守卫，返回 null 即保持目录原标题不变
+    context.trace?.({
+      field: 'ruleContent.title',
+      rule: trimmedRule,
+      status: 'empty',
+      output:
+        candidate.length > CONTENT_TITLE_MAX_LENGTH
+          ? `候选标题 ${candidate.length} 字符，超过上限 ${CONTENT_TITLE_MAX_LENGTH}${existingTitle ? '，已回退目录原标题' : '，已忽略该标题'}`
+          : `候选标题含换行（共 ${candidate.split(/\r\n|\r|\n/).length} 行）${existingTitle ? '，已回退目录原标题' : '，已忽略该标题'}`,
+    });
+
+    return null;
+  } catch (error) {
+    context.trace?.({
+      field: 'ruleContent.title',
+      rule: trimmedRule,
+      status: 'error',
+      error: error instanceof Error ? error.message : '正文标题规则执行失败',
+    });
+    return null;
+  }
+}
+
+/**
+ * 解析 ruleContent.subContent。
+ *
+ * 规则结果为 http(s) 地址时二次请求响应文本，否则直接作为文本，追加到正文。
+ * 音频 / 视频书源的 subContent 是歌词 / 弹幕，阅读侧暂无消费方，由调用方跳过。
+ */
+async function resolveSubContentText(
+  content: string,
+  rule: string,
+  config: LegadoSourceConfig,
+  context: RuleEvaluationContext,
+  baseUrl: string,
+  options: ParseContentOptions,
+): Promise<string | null> {
+  const trimmedRule = rule.trim();
+
+  if (!trimmedRule) {
+    return null;
+  }
+
+  const extracted = await tracedExtractField(
+    createPageItem(content),
+    trimmedRule,
+    'ruleContent.subContent',
+    { ...context, baseUrl },
+  );
+  const value = extracted?.trim() ?? '';
+
+  if (!value) {
+    return null;
+  }
+
+  if (!/^https?:\/\//i.test(value)) {
+    return value;
+  }
+
+  const headers = await resolveSourceHeaders(config.headerText, config.header, context.runner, {
+    ...(context.values ?? {}),
+    baseUrl: value,
+  });
+  const response = await requestSourceContent(value, {
+    headers,
+    charset: config.charset ?? undefined,
+    sourceUrl: config.sourceUrl || undefined,
+    concurrentRate: config.concurrentRate,
+    signal: options.signal,
+    runScript: context.runner,
+    scriptValues: { ...(context.values ?? {}), baseUrl: value },
+  });
+
+  return response.text.trim() || null;
+}
+
+function scriptOutputToImageBytes(value: unknown): Uint8Array | null {
+  if (value === null || value === undefined || typeof value === 'string') {
+    return null;
+  }
+
+  if (!Array.isArray(value) && !(value instanceof Uint8Array) && typeof value !== 'object') {
+    return null;
+  }
+
+  const bytes = toByteList(value);
+  return bytes.length > 0 ? Uint8Array.from(bytes) : null;
+}
+
+function detectImageMimeType(bytes: Uint8Array, contentType?: string | null): string {
+  if (
+    bytes.length >= 4 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47
+  ) {
+    return 'image/png';
+  }
+
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return 'image/jpeg';
+  }
+
+  if (bytes.length >= 3 && bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46) {
+    return 'image/gif';
+  }
+
+  if (
+    bytes.length >= 12 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    return 'image/webp';
+  }
+
+  if (bytes.length >= 2 && bytes[0] === 0x42 && bytes[1] === 0x4d) {
+    return 'image/bmp';
+  }
+
+  if (bytes.length >= 5 && bytes[0] === 0x3c) {
+    let head = '';
+
+    for (const byte of bytes.slice(0, Math.min(bytes.length, 64))) {
+      head += String.fromCharCode(byte);
+    }
+
+    const lower = head.trimStart().toLowerCase();
+
+    if (lower.startsWith('<svg') || (lower.startsWith('<?xml') && lower.includes('<svg'))) {
+      return 'image/svg+xml';
+    }
+  }
+
+  const declared = contentType?.split(';')[0]?.trim().toLowerCase() ?? '';
+  return declared.startsWith('image/') ? declared : 'application/octet-stream';
+}
+
+export interface DecodeSourceCoverOptions {
+  signal?: AbortSignal;
+}
+
+/**
+ * 图片请求返回 401/403 时补充的排查提示。
+ *
+ * 图床常见地要求登录态或 Referer：这类失败在网络层只表现为状态码，
+ * 这里明确指出可能是 Cookie 缺失，避免被误判成图片地址失效。
+ */
+function cookieHint(cookieFor: ((url: string) => string) | undefined, status: number): string {
+  if (status !== 401 && status !== 403) {
+    return '';
+  }
+
+  return cookieFor
+    ? '，可能是 Cookie 缺失或已失效，请先登录该书源后重试'
+    : '，当前请求未携带书源会话 Cookie，可能是 Cookie 缺失';
+}
+
+/**
+ * 应用书源 coverDecodeJs：下载封面图片，交给脚本按字节数组解密。
+ * 解密成功返回 data URL；未配置规则、请求失败或脚本未返回字节数组时回退原封面地址。
+ */
+export async function decodeSourceCover(
+  src: string | null,
+  config: Pick<
+    LegadoSourceConfig,
+    'coverDecodeJs' | 'headerText' | 'header' | 'charset' | 'sourceUrl' | 'concurrentRate'
+  >,
+  context: RuleEvaluationContext,
+  options: DecodeSourceCoverOptions = {},
+): Promise<string | null> {
+  const trimmedRule = (config.coverDecodeJs ?? '').trim();
+
+  if (!src || !trimmedRule) {
+    return src;
+  }
+
+  if (!/^https?:\/\//i.test(src)) {
+    return src;
+  }
+
+  const script = parseScriptRule(trimmedRule);
+  const code = script?.code ?? trimmedRule;
+  const recordTrace = (status: 'success' | 'error', output?: string, error?: string) => {
+    context.trace?.({
+      field: 'coverDecodeJs',
+      rule: trimmedRule,
+      status,
+      ...(output !== undefined ? { output } : {}),
+      ...(error !== undefined ? { error } : {}),
+    });
+  };
+
+  try {
+    await waitForSourceRateLimit(
+      config.sourceUrl || undefined,
+      config.concurrentRate,
+      options.signal,
+    );
+    const headers = withSessionCookies(
+      await resolveSourceHeaders(config.headerText, config.header, context.runner, {
+        ...(context.values ?? {}),
+        baseUrl: src,
+      }),
+      context.cookieFor,
+      src,
+    );
+    const response = await requestBytes(src, {
+      headers,
+      throwOnHttpError: false,
+      maxBytes: COVER_DOWNLOAD_MAX_BYTES,
+      signal: options.signal,
+    });
+
+    if (response.status < 200 || response.status >= 300 || response.bytes.length === 0) {
+      recordTrace(
+        'error',
+        undefined,
+        `封面请求失败：HTTP ${response.status}${cookieHint(context.cookieFor, response.status)}`,
+      );
+      return src;
+    }
+
+    if (response.bytes.length > COVER_DECODE_MAX_BYTES) {
+      recordTrace(
+        'error',
+        undefined,
+        `封面图片超过解密上限 ${formatDecodeBytes(COVER_DECODE_MAX_BYTES)}，已保留原封面地址`,
+      );
+      return src;
+    }
+
+    const output = await context.runner(code, {
+      ...(context.values ?? {}),
+      baseUrl: src,
+      result: Array.from(response.bytes),
+      src,
+    });
+    const bytes = scriptOutputToImageBytes(output);
+
+    if (!bytes) {
+      recordTrace('error', undefined, '封面解密脚本没有返回字节数组');
+      return src;
+    }
+
+    if (bytes.length > COVER_DECODE_MAX_BYTES) {
+      recordTrace(
+        'error',
+        undefined,
+        `封面解密结果过大（${bytes.length} 字节，超过上限 ${formatDecodeBytes(
+          COVER_DECODE_MAX_BYTES,
+        )}），已保留原封面地址`,
+      );
+      return src;
+    }
+
+    const mime = detectImageMimeType(bytes, response.contentType);
+
+    // 无法识别图片类型时不生成 data URL：这种结果会在落盘阶段被丢弃，
+    // 反而把原本可用的原封面地址换成 null，与「失败保留原封面地址」的约定冲突
+    if (mime === 'application/octet-stream') {
+      recordTrace('error', undefined, '封面解密结果不是可识别的图片，已保留原封面地址');
+      return src;
+    }
+
+    recordTrace('success', `已解密封面（${bytes.length} 字节）`);
+    return `data:${mime};base64,${base64EncodeBytes(bytes)}`;
+  } catch (error) {
+    if (error instanceof AppError && error.code === 'CANCELLED') {
+      throw error;
+    }
+
+    if (options.signal?.aborted) {
+      throw new AppError('CANCELLED', '已停止测试');
+    }
+
+    recordTrace('error', undefined, error instanceof Error ? error.message : '封面解密失败');
+    return src;
+  }
+}
+
+/**
+ * 应用 ruleContent.imageDecode：下载正文图片，交给脚本按字节数组解密后
+ * 以 data URL 写回图片占位符。解密失败时保留原图地址。
+ *
+ * 图片下载按网络设置的并发数做受限并发，解密脚本仍逐张串行执行；
+ * 单图与单章累计解密体积都有上限，超限的图片保留原图地址并记入 trace。
+ */
+async function applyContentImageDecode(
+  text: string,
+  rule: string,
+  config: LegadoSourceConfig,
+  context: RuleEvaluationContext,
+  baseUrl: string,
+  options: ParseContentOptions,
+): Promise<string> {
+  const trimmedRule = rule.trim();
+
+  if (!trimmedRule || options.decodeImages === false) {
+    return text;
+  }
+
+  const script = parseScriptRule(trimmedRule);
+  const code = script?.code ?? trimmedRule;
+  const markerPattern = /\{\{IMG\|([^|]*)\|([^|]*)(?:\|([^}]*))?\}\}/g;
+  const sources = new Set<string>();
+  let match: RegExpExecArray | null;
+
+  while ((match = markerPattern.exec(text)) !== null) {
+    const src = decodeMarkerPart(match[1] ?? '');
+
+    if (!/^(?:https?:)?\/\//i.test(src)) {
+      continue;
+    }
+
+    const resolved = resolveContentImageUrl(src, baseUrl);
+
+    if (resolved) {
+      sources.add(resolved);
+    }
+  }
+
+  if (sources.size === 0) {
+    return text;
+  }
+
+  // 请求头解析：静态请求头与图片地址无关，整章只解析一次后复用；
+  // header 脚本按每张图片地址求值（书源用它拼 Referer 或算签名），脚本执行保持串行。
+  const scriptedHeaders = isScriptHeader(config.headerText);
+  let staticHeaders: Record<string, string> | null = null;
+  const scriptedHeaderMap = new Map<string, Record<string, string>>();
+
+  if (scriptedHeaders) {
+    for (const source of sources) {
+      if (options.signal?.aborted) {
+        throw new AppError('CANCELLED', '已停止测试');
+      }
+
+      scriptedHeaderMap.set(
+        source,
+        await resolveSourceHeaders(config.headerText, config.header, context.runner, {
+          ...(context.values ?? {}),
+          baseUrl: source,
+        }),
+      );
+    }
+  } else {
+    staticHeaders = await resolveSourceHeaders(
+      config.headerText,
+      config.header,
+      context.runner,
+      context.values ?? {},
+    );
+  }
+
+  const headersFor = (source: string): Record<string, string> =>
+    withSessionCookies(
+      staticHeaders ?? scriptedHeaderMap.get(source) ?? config.header,
+      context.cookieFor,
+      source,
+    );
+
+  /** 解密后的图片：data URL 与原始字节数，用于单章累计体积核算 */
+  type DecodedImage = { dataUrl: string; bytes: number };
+
+  const decoded = new Map<string, DecodedImage>();
+  /** 已成功解码的原始字节合计：按唯一地址计，与写入阶段的字符核算互补 */
+  let decodedBytes = 0;
+  let failure: string | null = null;
+  /** 单图超限被跳过的数量 */
+  let skippedBySize = 0;
+  /** 单章累计超限被跳过的数量 */
+  let skippedByTotal = 0;
+
+  const sourceList = Array.from(sources);
+  const concurrency = Math.max(
+    1,
+    Math.min(
+      CONTENT_IMAGE_DECODE_MAX_CONCURRENCY,
+      Math.round(getNetworkSettings().searchConcurrency) || 1,
+      sourceList.length,
+    ),
+  );
+  let nextIndex = 0;
+
+  /** 下载一张图片；解密脚本必须在主协程串行执行，因此这里只返回原始字节 */
+  const downloadOne = async (
+    source: string,
+  ): Promise<{ source: string; bytes: Uint8Array; contentType: string | null } | null> => {
+    if (options.signal?.aborted) {
+      throw new AppError('CANCELLED', '已停止测试');
+    }
+
+    try {
+      await waitForSourceRateLimit(
+        config.sourceUrl || undefined,
+        config.concurrentRate,
+        options.signal,
+      );
+      const headers = headersFor(source);
+      const response = await requestBytes(source, {
+        headers,
+        throwOnHttpError: false,
+        maxBytes: CONTENT_IMAGE_DOWNLOAD_MAX_BYTES,
+        signal: options.signal,
+      });
+
+      if (response.status < 200 || response.status >= 300 || response.bytes.length === 0) {
+        failure ??= `图片请求失败：HTTP ${response.status}${cookieHint(
+          context.cookieFor,
+          response.status,
+        )}`;
+        return null;
+      }
+
+      return { source, bytes: response.bytes, contentType: response.contentType };
+    } catch (error) {
+      if (error instanceof AppError && error.code === 'CANCELLED') {
+        throw error;
+      }
+
+      if (options.signal?.aborted) {
+        throw new AppError('CANCELLED', '已停止测试');
+      }
+
+      failure ??= error instanceof Error ? error.message : '图片解密失败';
+      return null;
+    }
+  };
+
+  /** 单图超限时直接跳过，避免为超大图片生成 base64 中间串 */
+  const decodeOne = async (bytes: Uint8Array, contentType: string | null, source: string) => {
+    if (options.signal?.aborted) {
+      throw new AppError('CANCELLED', '已停止测试');
+    }
+
+    if (bytes.length > CONTENT_IMAGE_DECODE_MAX_BYTES) {
+      skippedBySize += 1;
+      return;
+    }
+
+    try {
+      const output = await context.runner(code, {
+        ...(context.values ?? {}),
+        baseUrl,
+        result: Array.from(bytes),
+        src: source,
+      });
+      const result = scriptOutputToImageBytes(output);
+
+      if (!result) {
+        failure ??= '图片解密脚本没有返回字节数组';
+        return;
+      }
+
+      if (result.length > CONTENT_IMAGE_DECODE_MAX_BYTES) {
+        skippedBySize += 1;
+        return;
+      }
+
+      const mime = detectImageMimeType(result, contentType);
+
+      // 与封面解密对齐：无法识别图片类型时不写入 decoded，占位符保留原图地址。
+      // 这种结果在 WebView 里渲染为空白，反而会让原本可显示的图片失效
+      if (mime === 'application/octet-stream') {
+        failure ??= '图片解密结果不是可识别的图片，已保留原图地址';
+        return;
+      }
+
+      // 累计预算必须在生成 base64 之前判断：超限图片若先生成 data URL 再丢弃，
+      // 内存峰值会随图片数量线性增长，图片书一章几十张图就有 OOM 风险
+      if (decodedBytes + result.length > CONTENT_IMAGE_DECODE_TOTAL_MAX_BYTES) {
+        skippedByTotal += 1;
+        return;
+      }
+
+      decodedBytes += result.length;
+
+      decoded.set(source, {
+        dataUrl: `data:${mime};base64,${base64EncodeBytes(result)}`,
+        bytes: result.length,
+      });
+    } catch (error) {
+      if (error instanceof AppError && error.code === 'CANCELLED') {
+        throw error;
+      }
+
+      if (options.signal?.aborted) {
+        throw new AppError('CANCELLED', '已停止测试');
+      }
+
+      failure ??= error instanceof Error ? error.message : '图片解密失败';
+    }
+  };
+
+  // 解密脚本会改写全局宿主对象，必须严格串行：下载可并发，解密按下载完成的顺序排队
+  let decodeQueue: Promise<void> = Promise.resolve();
+  const decodeInOrder = (
+    bytes: Uint8Array,
+    contentType: string | null,
+    source: string,
+  ): Promise<void> => {
+    const next = decodeQueue
+      .catch(() => undefined)
+      .then(() => decodeOne(bytes, contentType, source));
+
+    decodeQueue = next.catch(() => undefined);
+    return next;
+  };
+
+  // 下载完成即解密并释放字节，内存峰值控制在并发数份以内
+  const worker = async (): Promise<void> => {
+    while (nextIndex < sourceList.length && !options.signal?.aborted) {
+      const index = nextIndex;
+      nextIndex += 1;
+      const source = sourceList[index];
+
+      if (!source) {
+        continue;
+      }
+
+      const downloaded = await downloadOne(source);
+
+      if (!downloaded) {
+        continue;
+      }
+
+      await decodeInOrder(downloaded.bytes, downloaded.contentType, downloaded.source);
+    }
+  };
+
+  await Promise.all(
+    Array.from({ length: Math.min(concurrency, sourceList.length) }, () => worker()),
+  );
+
+  if (options.signal?.aborted) {
+    throw new AppError('CANCELLED', '已停止测试');
+  }
+
+  if (decoded.size === 0 && skippedBySize === 0 && skippedByTotal === 0) {
+    context.trace?.({
+      field: 'ruleContent.imageDecode',
+      rule: trimmedRule,
+      status: 'error',
+      error: failure ?? '没有图片解密成功',
+    });
+    return text;
+  }
+
+  markerPattern.lastIndex = 0;
+
+  // 累计体积按唯一图片地址核算：同一张图重复出现时复用同一份 data URL，
+  // 若按占位符出现次数重复扣减，会出现前面内联、后面保留外链，
+  // 离线时同一张图时有时无，且原因不可见
+  let writtenBytes = 0;
+  /** 已扣过本章累计预算的图片地址 */
+  const budgetedSources = new Set<string>();
+  /** 因累计上限被整体拒绝的图片地址：同源后续出现统一保留外链，保证呈现一致 */
+  const refusedSources = new Set<string>();
+  let inlined = 0;
+  /** 已内联的唯一图片地址数量，用于区分「张」与「处」 */
+  const inlinedSources = new Set<string>();
+
+  const replaced = text.replace(
+    markerPattern,
+    (whole: string, srcEncoded: string, altEncoded: string, style?: string) => {
+      const src = decodeMarkerPart(srcEncoded);
+      const resolved = resolveContentImageUrl(src, baseUrl);
+      const hit = resolved ? decoded.get(resolved) : undefined;
+
+      if (!hit || !resolved) {
+        return whole;
+      }
+
+      if (refusedSources.has(resolved)) {
+        return whole;
+      }
+
+      if (!budgetedSources.has(resolved)) {
+        if (writtenBytes + hit.bytes > CONTENT_IMAGE_DECODE_TOTAL_MAX_BYTES) {
+          refusedSources.add(resolved);
+          skippedByTotal += 1;
+          return whole;
+        }
+
+        budgetedSources.add(resolved);
+        writtenBytes += hit.bytes;
+      }
+
+      inlined += 1;
+      inlinedSources.add(resolved);
+
+      const stylePart = style ? `|${style}` : '';
+      return `{{IMG|${encodeURIComponent(hit.dataUrl)}|${altEncoded}${stylePart}}}`;
+    },
+  );
+
+  if (skippedBySize > 0 || skippedByTotal > 0) {
+    const reasons: string[] = [];
+
+    if (skippedBySize > 0) {
+      reasons.push(
+        `${skippedBySize} 张超过单图上限 ${formatDecodeBytes(CONTENT_IMAGE_DECODE_MAX_BYTES)}`,
+      );
+    }
+
+    if (skippedByTotal > 0) {
+      reasons.push(
+        `${skippedByTotal} 张超出本章累计上限 ${formatDecodeBytes(CONTENT_IMAGE_DECODE_TOTAL_MAX_BYTES)}`,
+      );
+    }
+
+    context.trace?.({
+      field: 'ruleContent.imageDecode',
+      rule: trimmedRule,
+      status: 'error',
+      error: `已内联 ${inlinedSources.size} 张图片（${inlined} 处），跳过 ${
+        skippedBySize + skippedByTotal
+      } 张（${reasons.join('；')}），超限图片保留原图地址`,
+    });
+  } else if (failure) {
+    context.trace?.({
+      field: 'ruleContent.imageDecode',
+      rule: trimmedRule,
+      status: 'error',
+      error: `${inlinedSources.size} 张图片解密成功（${inlined} 处），部分失败：${failure}`,
+    });
+  } else {
+    context.trace?.({
+      field: 'ruleContent.imageDecode',
+      rule: trimmedRule,
+      status: 'success',
+      output: `已解密 ${inlinedSources.size} 张图片（${inlined} 处）`,
+    });
+  }
+
+  return replaced;
+}
+
+export async function parseContentResult(
   content: string,
   config: LegadoSourceConfig,
   baseUrl: string,
   context: RuleEvaluationContext,
   options: ParseContentOptions = {},
-): Promise<string> {
+): Promise<ParsedSourceContent> {
+  const bookKind = getLegadoBookKind(config.bookSourceType);
+
+  if (bookKind === 'file') {
+    throw new AppError('RULE_UNSUPPORTED', '文件书源不支持正文解析，请使用详情里的下载链接');
+  }
+
   const rule = config.ruleContent.content;
 
   if (!rule) {
@@ -862,6 +2120,7 @@ export async function parseContent(
   }
 
   const nextRule = config.ruleContent.nextContentUrl ?? '';
+  const imageStyle = normalizeContentImageStyle(config.ruleContent.imageStyle);
   const maxPages = Math.max(1, Math.floor(options.maxPages ?? DEFAULT_SOURCE_MAX_PAGES));
   const fetchPage: ContentPageFetcher =
     options.fetchPage ??
@@ -874,9 +2133,12 @@ export async function parseContent(
       return requestSourceContent(url, {
         headers,
         charset: config.charset ?? undefined,
+        sourceUrl: config.sourceUrl || undefined,
+        concurrentRate: config.concurrentRate,
         signal: options.signal,
         runScript: context.runner,
         scriptValues: { ...(context.values ?? {}), baseUrl: url },
+        ...getContentWebViewOptions(config, false),
       });
     });
   const firstPageUrl = (options.firstPageUrl ?? baseUrl).trim();
@@ -936,7 +2198,7 @@ export async function parseContent(
     }
 
     if (raw) {
-      pageTexts.push(renderContentPage(raw, page.contentBaseUrl));
+      pageTexts.push(renderSourcePage(raw, page.contentBaseUrl, imageStyle, bookKind));
     }
 
     pageIndex += 1;
@@ -1034,6 +2296,47 @@ export async function parseContent(
     }
   }
 
+  const subContentRule = config.ruleContent.subContent ?? '';
+  // 音频/视频书源的 subContent 分别是歌词与弹幕，阅读侧目前没有对应的展示能力，
+  // 解析出来也无处可去，这里不再请求与求值，避免每次抓正文都多打一次无谓的请求。
+  const supportsSubContent = bookKind !== 'audio' && bookKind !== 'video';
+
+  if (supportsSubContent && subContentRule.trim()) {
+    try {
+      const subContent = await resolveSubContentText(
+        content,
+        subContentRule,
+        config,
+        context,
+        baseUrl,
+        options,
+      );
+
+      if (subContent) {
+        pageTexts.push(
+          subContent.includes('<')
+            ? renderSourcePage(subContent, baseUrl, imageStyle, bookKind)
+            : subContent,
+        );
+      }
+    } catch (error) {
+      if (error instanceof AppError && error.code === 'CANCELLED') {
+        throw error;
+      }
+
+      if (options.signal?.aborted) {
+        throw new AppError('CANCELLED', '已停止测试');
+      }
+
+      context.trace?.({
+        field: 'ruleContent.subContent',
+        rule: subContentRule,
+        status: 'error',
+        error: error instanceof Error ? error.message : '副文解析失败',
+      });
+    }
+  }
+
   const text = pageTexts.join('\n');
   const replaceRegexRule = config.ruleContent.replaceRegex ?? '';
   let replacedText = text;
@@ -1064,7 +2367,7 @@ export async function parseContent(
 
   // 纯文本与 HTML 两条路径都做同样的尾部清理：清理零宽字符、统一换行，
   // 逐行 trim 并丢弃空行；替换规则可能删掉整行或留下额外空白，这里一并收敛。
-  const normalized = replacedText
+  let normalized = replacedText
     .replace(/\r\n?/g, '\n')
     .replace(/[\u200b-\u200d\u2060\ufeff]/g, '')
     .replace(/\u00a0/g, ' ')
@@ -1073,9 +2376,36 @@ export async function parseContent(
     .filter((line) => line.length > 0)
     .join('\n');
 
+  normalized = await applyContentImageDecode(
+    normalized,
+    config.ruleContent.imageDecode ?? '',
+    config,
+    context,
+    baseUrl,
+    options,
+  );
+
   if (!normalized) {
     throw new AppError('VALIDATION_FAILED', '正文内容为空');
   }
 
-  return normalized;
+  const title = await resolveContentTitle(
+    content,
+    config.ruleContent.title ?? '',
+    context,
+    baseUrl,
+  );
+
+  return { content: normalized, title, imageStyle };
+}
+
+export async function parseContent(
+  content: string,
+  config: LegadoSourceConfig,
+  baseUrl: string,
+  context: RuleEvaluationContext,
+  options: ParseContentOptions = {},
+): Promise<string> {
+  const result = await parseContentResult(content, config, baseUrl, context, options);
+  return result.content;
 }

@@ -1,14 +1,19 @@
 import { requestSourceContent } from '@/engine/legado-js/transport';
+import { jarCookieFor, hostOfUrl } from '@/engine/legado-js/interpreter';
+import type { LegadoJsAction } from '@/engine/legado-js/types';
 import { resolveRuleUrl } from '@/engine/network/url';
 import {
   createLegadoBookContext,
   createLegadoChapterContext,
+  decodeSourceCover,
+  getContentWebViewOptions,
   parseBookDetail,
   parseCatalog,
   parseContent,
   type SourceBookDetail,
   type SourceChapter,
 } from '@/engine/source/legadoBook';
+import { getLegadoBookKind, type LegadoBookKind } from '@/engine/source/legadoConfig';
 import { resolveSourceHeaders } from '@/engine/source/legadoHeader';
 import { stripReaderImageMarkers } from '@/features/reader/utils/formatChapter';
 import { stripTagMarks } from '@/features/reader/utils/tagMarks';
@@ -16,9 +21,11 @@ import {
   createRuleRunner,
   flushSourceRuntime,
   loadSourceRuntime,
+  runSourceScript,
   type SourceRuntime,
 } from '@/services/sourceScript';
 import { appendSourceDebugLog } from '@/services/sourceDebugLogs';
+import { searchBookUrlForRefresh } from '@/services/sourceRefresh';
 import { AppError, getErrorMessage } from '@/utils/errors';
 
 /**
@@ -53,6 +60,13 @@ export interface SourcePreviewOptions {
   chapter?: Record<string, unknown>;
   /** 正文规则里的下一章地址 */
   nextChapterUrl?: string;
+  /**
+   * 是否允许详情解析覆盖 options.book 中已有的书名与作者（Legado canReName 参数）；
+   * 省略时按 true 处理，刷新书籍信息时传 false。
+   */
+  canReName?: boolean;
+  /** 跳过 coverDecodeJs 封面下载与解密，用于刷新、测源等不需要新封面的场景 */
+  skipCoverDecode?: boolean;
 }
 
 function isCancelled(options: SourcePreviewOptions): boolean {
@@ -69,6 +83,10 @@ export interface SourceCatalogPreview {
   detail: SourceBookDetail;
   chapters: SourceChapter[];
   requestUrl: string;
+  /** 本次解析实际使用的书籍地址：preUpdateJs 的 reGetBook 可能把它换成搜索到的新地址 */
+  finalBookUrl: string;
+  /** 书源类型：文件书源没有章节目录，上层据此禁用「加入书架」 */
+  bookKind: LegadoBookKind;
 }
 
 export async function loadSourceCatalog(
@@ -81,43 +99,218 @@ export async function loadSourceCatalog(
 
   try {
     preview = await loadPreviewRuntime(sourceId, options);
+    const runtime = preview.runtime;
     const { runner } = preview;
-    const config = preview.runtime.config;
+    const config = runtime.config;
+    const bookKind = getLegadoBookKind(config.bookSourceType);
     const initialBook = createLegadoBookContext({ bookUrl }, options.book ?? {});
-    const context = { runner, values: { book: initialBook } };
+    // 封面解密与正文图片走独立下载通道，需要会话 Cookie 才能访问需要登录的图床
+    const cookieFor = (url: string) => jarCookieFor(runtime.state, hostOfUrl(url));
     throwIfCancelled(options);
-    const detailHeaders = await resolveSourceHeaders(config.headerText, config.header, runner, {
-      book: initialBook,
-      baseUrl: bookUrl,
-    });
-    const detailResponse = await requestSourceContent(bookUrl, {
-      headers: detailHeaders,
-      charset: config.charset ?? undefined,
-      signal: options.signal,
-      runScript: runner,
-      scriptValues: { book: initialBook, baseUrl: bookUrl },
-    });
-    throwIfCancelled(options);
-    const detail = await parseBookDetail(detailResponse.text, config, detailResponse.url, context);
-    const bookContext = createLegadoBookContext(
-      {
-        bookUrl,
-        tocUrl: detail.tocUrl,
-        name: detail.name,
-        author: detail.author,
-        kind: detail.kind,
-        coverUrl: detail.coverUrl,
-        intro: detail.intro,
-        latestChapterTitle: detail.lastChapter,
-        wordCount: detail.wordCount,
-      },
-      initialBook,
-    );
-    const tocContext = { runner, values: { book: bookContext } };
+    // 同一次目录加载内 preUpdateJs 可能触发重抓详情：书址与原始封面未变时复用首次封面解密结果
+    let coverDecodeCache: {
+      bookUrl: string;
+      sourceUrl: string;
+      decodedUrl: string;
+    } | null = null;
+    /**
+     * 解析一页详情。
+     *
+     * `bookUrlForContext` 是本次详情解析对应的书籍地址：preUpdateJs 的 reGetBook 换成新书址后，
+     * 详情请求头、URL 选项脚本、详情字段脚本与封面解密都必须基于新地址
+     * （书源常按 bookUrl 生成签名或拼 Referer），因此由调用方显式传入，不能回退到初始地址。
+     */
+    const fetchDetailPage = async (targetUrl: string, bookUrlForContext: string) => {
+      // 只覆盖 bookUrl，其余字段沿用初始上下文：canReName=false 时
+      // parseBookDetail 仍能读到本地书名与作者
+      const detailBook = createLegadoBookContext({ bookUrl: bookUrlForContext }, initialBook);
+      const detailHeaders = await resolveSourceHeaders(config.headerText, config.header, runner, {
+        book: detailBook,
+        baseUrl: targetUrl,
+      });
+      const response = await requestSourceContent(targetUrl, {
+        headers: detailHeaders,
+        charset: config.charset ?? undefined,
+        sourceUrl: runtime.source.url,
+        concurrentRate: config.concurrentRate,
+        signal: options.signal,
+        runScript: runner,
+        scriptValues: { book: detailBook, baseUrl: targetUrl },
+      });
 
-    const tocUrl = detail.tocUrl
+      throwIfCancelled(options);
+
+      const detail = await parseBookDetail(
+        response.text,
+        config,
+        response.url,
+        {
+          runner,
+          values: { book: detailBook },
+        },
+        { canReName: options.canReName },
+      );
+      const coverBook = createLegadoBookContext(
+        {
+          bookUrl: bookUrlForContext,
+          tocUrl: detail.tocUrl,
+          name: detail.name,
+          author: detail.author,
+          kind: detail.kind,
+          coverUrl: detail.coverUrl,
+          intro: detail.intro,
+          latestChapterTitle: detail.lastChapter,
+          updateTime: detail.updateTime,
+          wordCount: detail.wordCount,
+          downloadUrls: detail.downloadUrls,
+        },
+        initialBook,
+      );
+
+      // 配置了 coverDecodeJs 时下载封面字节并解密为 data URL，失败保留原封面地址
+      if (!options.skipCoverDecode) {
+        const sourceCoverUrl = detail.coverUrl;
+        const cachedCover =
+          coverDecodeCache &&
+          coverDecodeCache.bookUrl === bookUrlForContext &&
+          coverDecodeCache.sourceUrl === sourceCoverUrl
+            ? coverDecodeCache
+            : null;
+
+        if (cachedCover) {
+          detail.coverUrl = cachedCover.decodedUrl;
+        } else {
+          detail.coverUrl = await decodeSourceCover(
+            sourceCoverUrl,
+            config,
+            { runner, values: { book: coverBook }, cookieFor },
+            { signal: options.signal },
+          );
+
+          const decodedCoverUrl = detail.coverUrl;
+
+          // 只在真正解出 data URL 时缓存；失败保留原地址时仍允许后续重试
+          if (sourceCoverUrl && decodedCoverUrl && decodedCoverUrl !== sourceCoverUrl) {
+            coverDecodeCache = {
+              bookUrl: bookUrlForContext,
+              sourceUrl: sourceCoverUrl,
+              decodedUrl: decodedCoverUrl,
+            };
+          }
+        }
+      }
+
+      return { detail, response };
+    };
+
+    let currentBookUrl = bookUrl;
+    let detailPage = await fetchDetailPage(currentBookUrl, currentBookUrl);
+    let detail = detailPage.detail;
+    let detailResponse = detailPage.response;
+
+    // 文件书源（bookSourceType=3）没有章节目录：详情阶段取 downloadUrls，缺失时报错
+    if (bookKind === 'file') {
+      if (detail.downloadUrls.length === 0) {
+        throw new AppError('VALIDATION_FAILED', '文件书源没有解析到下载链接');
+      }
+
+      return {
+        detail,
+        chapters: [],
+        requestUrl: currentBookUrl,
+        finalBookUrl: currentBookUrl,
+        bookKind,
+      };
+    }
+
+    const buildBookContext = () =>
+      createLegadoBookContext(
+        {
+          bookUrl: currentBookUrl,
+          tocUrl: detail.tocUrl,
+          name: detail.name,
+          author: detail.author,
+          kind: detail.kind,
+          coverUrl: detail.coverUrl,
+          intro: detail.intro,
+          latestChapterTitle: detail.lastChapter,
+          updateTime: detail.updateTime,
+          wordCount: detail.wordCount,
+          downloadUrls: detail.downloadUrls,
+        },
+        initialBook,
+      );
+    let bookContext = buildBookContext();
+    let tocUrl = detail.tocUrl
       ? resolveRuleUrl(detailResponse.url, detail.tocUrl)
       : detailResponse.url;
+
+    // 目录更新前脚本：可在脚本里调用 java.refreshTocUrl() / java.reGetBook()，
+    // 脚本执行完后按请求重新获取详情并刷新目录地址。
+    const preUpdateJs = (config.ruleToc.preUpdateJs ?? '').trim();
+
+    if (preUpdateJs) {
+      const requested: { action: LegadoJsAction | null } = { action: null };
+
+      try {
+        const result = await runSourceScript(preview.runtime, preUpdateJs, {
+          values: { book: bookContext, baseUrl: tocUrl, preUpdateJs: true },
+          persist: false,
+          signal: options.signal,
+          onSourceAction: (action) => {
+            if (
+              !requested.action &&
+              (action.type === 'refreshTocUrl' || action.type === 'reGetBook')
+            ) {
+              requested.action = action;
+            }
+          },
+        });
+
+        if (!requested.action) {
+          const found = result.actions.find(
+            (action) => action.type === 'refreshTocUrl' || action.type === 'reGetBook',
+          );
+
+          if (found) {
+            requested.action = found;
+          }
+        }
+      } catch (error) {
+        if (error instanceof AppError && error.code === 'CANCELLED') {
+          throw error;
+        }
+        // preUpdateJs 失败不阻断目录解析
+      }
+
+      if (requested.action?.type === 'reGetBook') {
+        const name = typeof bookContext.name === 'string' ? bookContext.name : '';
+        const author = typeof bookContext.author === 'string' ? bookContext.author : '';
+        const nextBookUrl = await searchBookUrlForRefresh(
+          preview.runtime,
+          runner,
+          name,
+          author,
+          options.signal,
+        );
+
+        if (nextBookUrl) {
+          currentBookUrl = nextBookUrl;
+        }
+      }
+
+      if (requested.action) {
+        detailPage = await fetchDetailPage(currentBookUrl, currentBookUrl);
+        detail = detailPage.detail;
+        detailResponse = detailPage.response;
+        bookContext = buildBookContext();
+        tocUrl = detail.tocUrl
+          ? resolveRuleUrl(detailResponse.url, detail.tocUrl)
+          : detailResponse.url;
+      }
+    }
+
+    const tocContext = { runner, values: { book: bookContext } };
     requestUrl = tocUrl;
 
     let tocHtml = detailResponse.text;
@@ -132,6 +325,8 @@ export async function loadSourceCatalog(
       const tocResponse = await requestSourceContent(tocUrl, {
         headers: tocHeaders,
         charset: config.charset ?? undefined,
+        sourceUrl: runtime.source.url,
+        concurrentRate: config.concurrentRate,
         signal: options.signal,
         runScript: runner,
         scriptValues: { book: bookContext, baseUrl: tocUrl },
@@ -157,7 +352,7 @@ export async function loadSourceCatalog(
       detail: tocUrl,
     }).catch(() => undefined);
 
-    return { detail, chapters, requestUrl: tocUrl };
+    return { detail, chapters, requestUrl: tocUrl, finalBookUrl: currentBookUrl, bookKind };
   } catch (error) {
     if (error instanceof AppError && error.code === 'CANCELLED') {
       throw error;
@@ -214,9 +409,12 @@ export async function loadSourceContent(
     const response = await requestSourceContent(chapterUrl, {
       headers: contentHeaders,
       charset: preview.runtime.config.charset ?? undefined,
+      sourceUrl: preview.runtime.source.url,
+      concurrentRate: preview.runtime.config.concurrentRate,
       signal: options.signal,
       runScript: preview.runner,
       scriptValues: { ...values, baseUrl: chapterUrl },
+      ...getContentWebViewOptions(preview.runtime.config),
     });
     throwIfCancelled(options);
     const text = stripReaderImageMarkers(
@@ -232,6 +430,7 @@ export async function loadSourceContent(
           {
             firstPageUrl: response.url,
             signal: options.signal,
+            decodeImages: false,
           },
         ),
       ),

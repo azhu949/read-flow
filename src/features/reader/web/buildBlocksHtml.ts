@@ -196,6 +196,9 @@ export function buildBlocksHtml(title: string, blocks: readonly ChapterBlock[]):
         block.imageAlign && block.imageAlign !== 'center'
           ? ` style="text-align:${block.imageAlign}"`
           : '';
+      const figureClass = block.imageStyle
+        ? `block-image block-image-${block.imageStyle.toLowerCase()}`
+        : 'block-image';
       const imageStyles: string[] = [];
 
       if (block.imageWidth) {
@@ -210,7 +213,7 @@ export function buildBlocksHtml(title: string, blocks: readonly ChapterBlock[]):
         imageStyles.length > 0 ? ` style="${escapeAttribute(imageStyles.join(';'))}"` : '';
 
       parts.push(
-        `<figure class="block-image"${figureStyle} data-block-index="${index}"><img src="${escapeAttribute(
+        `<figure class="${figureClass}"${figureStyle} data-block-index="${index}"><img src="${escapeAttribute(
           block.imageSrc,
         )}" alt="${escapeAttribute(block.imageAlt ?? '')}"${imageStyleAttr} referrerpolicy="no-referrer" draggable="false"></figure>`,
       );

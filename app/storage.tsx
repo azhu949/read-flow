@@ -27,6 +27,7 @@ import { MessageDialog } from '@/components/ui/MessageDialog';
 import { Screen } from '@/components/ui/Screen';
 import {
   CHAPTER_CACHE_LIMIT_OPTIONS,
+  DEFAULT_CHAPTER_CACHE_LIMIT_BYTES,
   enforceChapterCacheLimit,
   loadChapterCacheLimit,
   saveChapterCacheLimit,
@@ -52,6 +53,11 @@ import { formatFileSize } from '@/utils/format';
  */
 
 type BusyKey = 'chapter' | 'tts' | 'backups' | 'web' | 'vacuum' | 'all' | null;
+
+/** 默认上限在档位列表里的显示名，保证说明文字与上方 Chip 文案一致 */
+const DEFAULT_CHAPTER_CACHE_LIMIT_LABEL =
+  CHAPTER_CACHE_LIMIT_OPTIONS.find((option) => option.bytes === DEFAULT_CHAPTER_CACHE_LIMIT_BYTES)
+    ?.label ?? formatFileSize(DEFAULT_CHAPTER_CACHE_LIMIT_BYTES);
 
 interface StorageWebViewHandle {
   clearCache: (includeDiskFiles: boolean) => void;
@@ -90,7 +96,7 @@ export default function StorageScreen() {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [busy, setBusy] = useState<BusyKey>(null);
   const [tablesOpen, setTablesOpen] = useState(false);
-  const [cacheLimitBytes, setCacheLimitBytes] = useState(0);
+  const [cacheLimitBytes, setCacheLimitBytes] = useState(DEFAULT_CHAPTER_CACHE_LIMIT_BYTES);
   const [limitSaving, setLimitSaving] = useState(false);
 
   const webRef = useRef<StorageWebViewHandle | null>(null);
@@ -588,6 +594,10 @@ export default function StorageScreen() {
               />
             ))}
           </View>
+
+          <AppText variant="caption1" color="tertiaryLabel">
+            {`未调整过时默认 ${DEFAULT_CHAPTER_CACHE_LIMIT_LABEL}；改为「不限」不会删除已有缓存。`}
+          </AppText>
 
           <AppText variant="footnote" color="secondaryLabel">
             仅统计可重新下载的在线书正文。超过上限后，在写入章节正文或调整上限时按最久未缓存顺序自动删除；手动编辑过的章节、当前阅读章节、导入书与

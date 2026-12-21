@@ -57,6 +57,8 @@ export interface BookRepository {
   getByOriginUrl(originUrl: string): Promise<Book | null>;
   /** 订阅源地址变更后，把 RSS 转书籍的绑定迁到新地址，返回更新条数 */
   renameRssOriginUrl(oldOriginUrl: string, nextOriginUrl: string): Promise<number>;
+  /** 书源重新搜索到新书址后回写来源地址，不动目录与阅读进度 */
+  updateOriginUrl(bookId: string, originUrl: string, updatedAt: number): Promise<void>;
   save(book: Book): Promise<void>;
   /** 目录同步后更新章节数量与最新章节，不整条读改写 */
   updateCatalogInfo(bookId: string, info: BookCatalogInfo): Promise<void>;
@@ -209,6 +211,11 @@ export interface BookCatalogInfo {
   newChapterCount: number;
   /** 传 null 时保留原有字数 */
   wordCount: number | null;
+  /** 以下为刷新书籍信息时的详情字段，传 null/不传时保留原值 */
+  title?: string | null;
+  author?: string | null;
+  coverUrl?: string | null;
+  intro?: string | null;
 }
 
 /** 替换本地书文件后更新的技术字段，保留书名、作者、封面、分组与状态 */
@@ -238,6 +245,8 @@ export interface ChapterCatalogMeta {
   url: string;
   volume: string | null;
   chapterUpdatedAt: string | null;
+  /** 目录格式化后的标题；null 表示本次不更新标题 */
+  title?: string | null;
 }
 
 export interface ChapterContentState {
@@ -261,8 +270,10 @@ export interface ChapterRepository {
   ): Promise<number>;
   /** 在现有目录末尾追加章节（保留已有正文缓存），返回新增章节数 */
   appendChapters(bookId: string, chapters: readonly ChapterInput[]): Promise<number>;
-  /** 按章节地址回填分卷与更新时间，返回更新的章节数 */
+  /** 按章节地址回填分卷、更新时间与目录标题，返回更新的章节数 */
   updateCatalogMeta(bookId: string, metas: readonly ChapterCatalogMeta[]): Promise<number>;
+  /** 更新单章标题（正文规则 ruleContent.title 解析出标题时使用） */
+  updateTitle(chapterId: string, title: string): Promise<void>;
   /** 清除一本书的正文缓存（保留手动编辑的章节），返回清除的章节数 */
   clearContents(bookId: string): Promise<number>;
   /** 统计一本书中手动编辑过的正文条数 */

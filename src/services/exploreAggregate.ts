@@ -316,6 +316,7 @@ export async function loadAggregatedBooks(
         coverUrl: existing.book.coverUrl || book.coverUrl,
         intro: existing.book.intro || book.intro,
         latestChapter: existing.book.latestChapter || book.latestChapter,
+        updateTime: existing.book.updateTime || book.updateTime,
       };
     });
   });

@@ -29,6 +29,20 @@ export interface LegadoHttpRequest {
   webViewDelayMs?: number;
   /** WebView 页面加载完成后执行的 JS，用于取回页面内容 */
   webViewJs?: string;
+  /**
+   * 响应体字节上限（仅用于二进制下载）。
+   *
+   * java.downloadFile / java.cacheFile / queryTTF 会把响应转成十六进制字符串，
+   * 体积翻倍后常驻内存；在网络层先按上限拒绝，避免误配地址下载整站备份耗尽内存。
+   */
+  maxBytes?: number;
+  /**
+   * 跳过书源限速。
+   *
+   * 同一逻辑请求的后续重试由宿主置为 true，保证一次请求只占一个限速额度；
+   * 书源脚本显式传入 skipRateLimit 时也走这里。
+   */
+  skipRateLimit?: boolean;
 }
 
 export interface LegadoHttpResponse {
@@ -101,6 +115,12 @@ export interface LegadoScriptValues {
   src?: string;
   /** 当前章节的下一章地址，对应 nextChapterUrl */
   nextChapterUrl?: string;
+  /** 当前处于 preUpdateJs 上下文（java.reGetBook / java.refreshTocUrl 只能在此调用） */
+  preUpdateJs?: boolean;
+  /** 目录格式化脚本的章节序号（从 1 开始），对应 formatJs 的 index */
+  index?: number;
+  /** 目录格式化脚本的全局整数变量，对应 formatJs 的 gInt */
+  gInt?: number;
   /** 登录界面取值，对应脚本里的 infoMap */
   infoMap?: Record<string, string>;
   /** RSS 文章上下文，对应脚本里的 rssArticle；书源脚本不传 */
@@ -119,6 +139,8 @@ export interface LegadoScriptInput {
   sourceUrl: string;
   /** 登录界面定义原文，对应 source.loginUi */
   loginUi: string;
+  /** 登录脚本原文（loginUrl），对应 source.login()；RSS 等无登录脚本的调用方不传 */
+  loginUrl?: string;
   /** 书源配置里的固定请求头，后台 WebView 与书源脚本请求头共用 */
   sourceHeaders?: Record<string, string>;
 }
@@ -157,6 +179,14 @@ export type LegadoBrowserHandler = (
   request: LegadoBrowserRequest,
 ) => Promise<string | LegadoBrowserResult>;
 
+/** 书源脚本请求宿主执行的动作，对应 Legado 的 JavascriptInterface 副作用 */
+export type LegadoJsAction =
+  | { type: 'refreshTocUrl' }
+  | { type: 'reGetBook' }
+  | { type: 'refreshExplore' }
+  | { type: 'reLoginView' }
+  | { type: 'searchBook'; key: string; searchScope: string };
+
 export interface LegadoScriptOptions {
   input: LegadoScriptInput;
   state: LegadoSessionState;
@@ -170,6 +200,10 @@ export interface LegadoScriptOptions {
   openBrowser?: LegadoBrowserHandler;
   /** 打开网页浏览（不等待结果），对应 java.startBrowser */
   onOpenUrl?: (url: string, title?: string, html?: string) => void;
+  /** 书源脚本触发宿主动作（java.refreshExplore / searchBook / reLoginView / refreshTocUrl / reGetBook） */
+  onSourceAction?: (action: LegadoJsAction) => void;
+  /** source.putConcurrent(value)：书源脚本运行时修改并发限速 */
+  onPutConcurrent?: (value: string) => void;
   /** 后台 WebView 执行器，未传时使用应用注册的全局执行器 */
   runWebView?: (request: SourceWebViewRequest) => Promise<SourceWebViewResult>;
   /** 图片验证码输入，对应 java.getVerificationCode */
@@ -178,6 +212,11 @@ export interface LegadoScriptOptions {
   signal?: AbortSignal;
   onLog?: (message: string) => void;
   onToast?: (message: string) => void;
+  /**
+   * 引擎侧告警：会话变量超限、写入被丢弃等不该静默的问题。
+   * 与 onLog 区分开，便于宿主统一写入运行日志。
+   */
+  onWarning?: (message: string) => void;
   /**
    * 是否启用书源的 CookieJar。
    *
@@ -197,6 +236,8 @@ export interface LegadoScriptResult {
   state: LegadoSessionState;
   /** 传入 rssArticle 时，脚本结束后（最终重放轮次）的文章上下文 */
   rssArticle?: LegadoRssArticleState;
+  /** 脚本执行结束时全局 gInt 的终值（formatJs 等跨次执行需要） */
+  gInt?: number;
   /** 实际执行的轮数，用于调试 */
   rounds: number;
 }

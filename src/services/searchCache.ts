@@ -24,6 +24,7 @@ const MAX_CACHE_CHARS = 512 * 1024;
 const MAX_CACHED_NAME_LENGTH = 200;
 const MAX_CACHED_AUTHOR_LENGTH = 100;
 const MAX_CACHED_LATEST_CHAPTER_LENGTH = 200;
+const MAX_CACHED_UPDATE_TIME_LENGTH = 100;
 const MAX_CACHED_URL_LENGTH = 2048;
 
 interface CachedSourceGroup {
@@ -81,6 +82,7 @@ function toCachedBook(book: SourceSearchBook): SourceSearchBook {
     intro: null,
     kind: null,
     latestChapter: truncateOptionalString(book.latestChapter, MAX_CACHED_LATEST_CHAPTER_LENGTH),
+    updateTime: truncateOptionalString(book.updateTime, MAX_CACHED_UPDATE_TIME_LENGTH),
     wordCount: null,
   };
 }
@@ -104,6 +106,7 @@ function normalizeBook(value: unknown): SourceSearchBook | null {
     intro: readOptionalString(value.intro),
     kind: readOptionalString(value.kind),
     latestChapter: readOptionalString(value.latestChapter),
+    updateTime: readOptionalString(value.updateTime),
     wordCount: readOptionalString(value.wordCount),
   });
 }

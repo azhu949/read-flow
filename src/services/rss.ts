@@ -1,6 +1,7 @@
 import {
   cloneSessionState,
   createEmptySessionState,
+  createRuleVariableView,
   runLegadoScript,
 } from '@/engine/legado-js/interpreter';
 import { fetchHttpSender } from '@/engine/legado-js/transport';
@@ -201,6 +202,7 @@ async function createRssRunner(source: RssSource): Promise<RssRunner> {
   return Object.assign(run, {
     flush,
     getVariables: () => ({ ...state.variables }),
+    ruleVariables: () => createRuleVariableView(state),
   });
 }
 

@@ -1,6 +1,10 @@
 import { loadBookSource } from '@/services/bookSources';
 import { appendSourceDebugLog } from '@/services/sourceDebugLogs';
-import { loadSourceSession, persistRuntimeSession } from '@/services/sourceSession';
+import {
+  isSameSessionState,
+  loadSourceSession,
+  persistRuntimeSession,
+} from '@/services/sourceSession';
 import { AppError, getErrorMessage, toAppError } from '@/utils/errors';
 
 import {
@@ -14,15 +18,23 @@ import {
 import type {
   LegadoBrowserHandler,
   LegadoHttpSender,
+  LegadoJsAction,
   LegadoScriptOptions,
   LegadoScriptValues,
   LegadoSessionState,
 } from '@/engine/legado-js/types';
-import { cloneSessionState, runLegadoScript } from '@/engine/legado-js/interpreter';
+import {
+  cloneSessionState,
+  createRuleVariableView,
+  readScriptGInt,
+  runLegadoScript,
+} from '@/engine/legado-js/interpreter';
+import { parseConcurrentRate, waitForSourceRateLimit } from '@/engine/network/sourceRateLimit';
 import type { RuleScriptRunner } from '@/engine/rule/script';
 import { readLegadoSourceConfig, type LegadoSourceConfig } from '@/engine/source/legadoConfig';
 import { isScriptHeader, resolveSourceHeaders } from '@/engine/source/legadoHeader';
 import type { BookSource } from '@/domain';
+import { logger } from '@/utils/logger';
 
 import {
   openSourceBrowserAwait,
@@ -54,6 +66,10 @@ export async function loadSourceRuntime(sourceId: string): Promise<SourceRuntime
 /** 用已有的书源对象组装运行时，避免重复查询数据库 */
 export async function createSourceRuntime(source: BookSource): Promise<SourceRuntime> {
   const config = readLegadoSourceConfig(source.rawConfig);
+  // 书源级限速统一按 BookSource.url 共享，避免原始配置与数据库地址的空白差异拆成两个限速桶
+  if (source.url) {
+    config.sourceUrl = source.url;
+  }
   const state = await loadSourceSession(source.id);
 
   return { source, config, state, initialSession: cloneSessionState(state) };
@@ -87,6 +103,8 @@ export interface RuleRunnerHooks {
   onOpenUrl?: (url: string, title?: string, html?: string) => void;
   /** 图片验证码输入，未传时使用全局验证码弹窗 */
   requestVerificationCode?: (imageUrl: string) => Promise<string>;
+  /** 书源脚本触发的宿主动作（refreshExplore / searchBook / reLoginView 等） */
+  onSourceAction?: (action: LegadoJsAction) => void;
 }
 
 function throwIfCancelled(signal?: AbortSignal): void {
@@ -101,6 +119,7 @@ export function createRuleRunner(
   hooks?: RuleRunnerHooks,
 ): RuleScriptRunner {
   const pendingErrors: string[] = [];
+  let lastGInt: number | undefined;
 
   const runner: RuleScriptRunner = async (code, values) => {
     throwIfCancelled(hooks?.signal);
@@ -115,10 +134,12 @@ export function createRuleRunner(
         openBrowser: hooks?.openBrowser,
         onOpenUrl: hooks?.onOpenUrl,
         requestVerificationCode: hooks?.requestVerificationCode,
+        onSourceAction: hooks?.onSourceAction,
       });
 
       throwIfCancelled(hooks?.signal);
 
+      lastGInt = result.gInt;
       return result.value;
     } catch (error) {
       if (error instanceof AppError && error.code === 'CANCELLED') {
@@ -127,6 +148,15 @@ export function createRuleRunner(
 
       if (hooks?.signal?.aborted) {
         throw new AppError('CANCELLED', '已停止测试');
+      }
+
+      // 失败也要续接本次执行留下的 gInt：formatJs 常先累加 gInt 再处理标题，
+      // 抛错前写下的值必须传给下一章，否则后续章节编号会从旧值继续累加而整体偏移。
+      // 读不到时保持原值，等价于「本次执行没有改动 gInt」。
+      const failedGInt = readScriptGInt(error);
+
+      if (typeof failedGInt === 'number' && Number.isFinite(failedGInt)) {
+        lastGInt = failedGInt;
       }
 
       // 单个字段的脚本异常不能中断整本书的解析。书源里常见对空字段直接调用
@@ -146,12 +176,24 @@ export function createRuleRunner(
 
   // 规则按顺序串行求值，这里按调用边界缓存错误，由调试轨迹在 traced* 中消费。
   runner.takeErrors = () => pendingErrors.splice(0, pendingErrors.length);
+  // 规则级 @put/@get 与脚本 java.put/get 共用书源会话的 locals，跨规则保留；
+  // 通过视图写入，保证 @put 同样受会话变量上限与淘汰记录保护
+  runner.ruleVariables = () =>
+    createRuleVariableView(runtime.state, {
+      onWarning: (message) => logger.warn('[legado-session]', message),
+    });
+  runner.lastGInt = () => lastGInt;
 
   return runner;
 }
 
 /** 把运行时状态按基线差异合并回数据库，供规则流程结束后调用 */
 export async function flushSourceRuntime(runtime: SourceRuntime): Promise<void> {
+  // 会话相对基线没有改动时跳过写库，避免无故开启独占事务读写整条会话
+  if (isSameSessionState(runtime.initialSession, runtime.state)) {
+    return;
+  }
+
   await saveRuntimeSession(runtime);
 }
 
@@ -251,8 +293,23 @@ function createLoggedSender(
   sourceId: string,
   onExchange?: (exchange: SourceScriptHttpExchange) => void,
   signal?: AbortSignal,
+  rateLimit?: {
+    sourceUrl?: string;
+    concurrentRate?: string;
+    /** 动态读取当前 concurrentRate：脚本里 source.putConcurrent 修改后立即生效 */
+    getConcurrentRate?: () => string;
+  },
 ): LegadoHttpSender {
   return async (request) => {
+    throwIfCancelled(signal);
+    // 书源 concurrentRate：脚本里的 java.ajax 等请求与规则请求共用同一书源限速。
+    // 同一逻辑请求的重试由宿主带上 skipRateLimit，避免一次请求反复占用额度。
+    if (!request.skipRateLimit) {
+      const concurrentRate = rateLimit?.getConcurrentRate
+        ? rateLimit.getConcurrentRate()
+        : rateLimit?.concurrentRate;
+      await waitForSourceRateLimit(rateLimit?.sourceUrl, concurrentRate, signal);
+    }
     throwIfCancelled(signal);
 
     const startedAt = Date.now();
@@ -370,6 +427,8 @@ export interface RunSourceScriptOptions {
   openBrowser?: LegadoBrowserHandler;
   /** 图片验证码输入，未传时使用全局验证码弹窗 */
   requestVerificationCode?: (imageUrl: string) => Promise<string>;
+  /** 书源脚本触发的宿主动作（refreshExplore / searchBook / reLoginView 等） */
+  onSourceAction?: (action: LegadoJsAction) => void;
   /** 调试用：记录脚本内部发出的每次 HTTP 请求与响应 */
   onHttpExchange?: (exchange: SourceScriptHttpExchange) => void;
   /** 外部取消信号，用于批量测源停止时中止脚本内部请求 */
@@ -384,6 +443,10 @@ export interface SourceScriptRunResult {
   value: unknown;
   state: LegadoSessionState;
   rounds: number;
+  /** 脚本执行结束时全局 gInt 的终值（formatJs 等跨次执行需要） */
+  gInt?: number;
+  /** 脚本执行期间触发的宿主动作（按调用顺序去重） */
+  actions: LegadoJsAction[];
 }
 
 async function resolveRuntimeSourceHeaders(
@@ -404,6 +467,7 @@ async function resolveRuntimeSourceHeaders(
       onOpenUrl: options.onOpenUrl,
       openBrowser: options.openBrowser,
       requestVerificationCode: options.requestVerificationCode,
+      onSourceAction: options.onSourceAction,
       onHttpExchange: options.onHttpExchange,
       signal: options.signal,
     });
@@ -437,6 +501,7 @@ export async function runSourceScript(
   const sourceHeaders = options.skipSourceHeaderScript
     ? runtime.config.header
     : await resolveRuntimeSourceHeaders(runtime, options);
+  const actions: LegadoJsAction[] = [];
 
   const scriptOptions: LegadoScriptOptions = {
     input: {
@@ -446,10 +511,14 @@ export async function runSourceScript(
       sourceName: runtime.source.name,
       sourceUrl: runtime.source.url,
       loginUi: runtime.config.loginUi,
+      loginUrl: runtime.config.loginUrl,
       sourceHeaders,
     },
     state: runtime.state,
-    send: createLoggedSender(runtime.source.id, options.onHttpExchange, options.signal),
+    send: createLoggedSender(runtime.source.id, options.onHttpExchange, options.signal, {
+      sourceUrl: runtime.source.url,
+      getConcurrentRate: () => runtime.config.concurrentRate,
+    }),
     // 书源声明了 enabledCookieJar 时，响应里的 Set-Cookie 要被保存并在后续
     // 请求中自动带上，与 Legado 的 CookieJar 行为一致。
     enabledCookieJar: runtime.config.enabledCookieJar,
@@ -458,7 +527,30 @@ export async function runSourceScript(
     signal: options.signal,
     onLog: options.onLog,
     onToast: options.onToast,
+    onWarning: (message) => logger.warn('[legado-session]', message),
     onOpenUrl: options.onOpenUrl ?? openSourceBrowserPage,
+    onSourceAction: (action) => {
+      const duplicate = actions.some(
+        (item) =>
+          item.type === action.type &&
+          (item.type !== 'searchBook' ||
+            (action.type === 'searchBook' &&
+              item.key === action.key &&
+              item.searchScope === action.searchScope)),
+      );
+
+      if (!duplicate) {
+        actions.push(action);
+      }
+
+      options.onSourceAction?.(action);
+    },
+    // 对齐 Legado ConcurrentRateLimiter：只有格式合法的 N/ms 或 ms 才覆盖，非法值保持原有配置
+    onPutConcurrent: (value) => {
+      if (parseConcurrentRate(value)) {
+        runtime.config.concurrentRate = String(value ?? '').trim();
+      }
+    },
     requestVerificationCode:
       options.requestVerificationCode ??
       ((imageUrl) => requestSourceVerification(imageUrl, options.signal)),
@@ -477,7 +569,7 @@ export async function runSourceScript(
       await saveRuntimeSession(runtime);
     }
 
-    return { ...result, state: runtime.state };
+    return { ...result, state: runtime.state, actions };
   } catch (error) {
     if (error instanceof AppError) {
       throw error;

@@ -292,6 +292,7 @@ export default function SourceExploreScreen() {
                       style={{ marginTop: 2 }}
                     >
                       {[book.author, book.latestChapter]
+                        .concat(book.updateTime ? [`更新 ${book.updateTime}`] : [])
                         .filter((value) => Boolean(value))
                         .join(' · ') || '无附加信息'}
                     </AppText>

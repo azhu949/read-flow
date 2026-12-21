@@ -146,6 +146,14 @@ export function createBookRepository(db: SqlDatabase): BookRepository {
       return result.changes;
     },
 
+    async updateOriginUrl(bookId: string, originUrl: string, updatedAt: number): Promise<void> {
+      await db.runAsync('UPDATE books SET origin_url = ?, updated_at = ? WHERE id = ?', [
+        originUrl,
+        updatedAt,
+        bookId,
+      ]);
+    },
+
     async save(book: Book): Promise<void> {
       await db.runAsync(
         `INSERT INTO books (
@@ -182,6 +190,10 @@ export function createBookRepository(db: SqlDatabase): BookRepository {
              latest_chapter_title = ?,
              new_chapter_count = ?,
              word_count = COALESCE(?, word_count),
+             title = COALESCE(?, title),
+             author = COALESCE(?, author),
+             cover_url = COALESCE(?, cover_url),
+             intro = COALESCE(?, intro),
              updated_at = ?
          WHERE id = ?`,
         [
@@ -189,6 +201,10 @@ export function createBookRepository(db: SqlDatabase): BookRepository {
           info.latestChapterTitle,
           info.newChapterCount,
           info.wordCount,
+          info.title ?? null,
+          info.author ?? null,
+          info.coverUrl ?? null,
+          info.intro ?? null,
           Date.now(),
           bookId,
         ],

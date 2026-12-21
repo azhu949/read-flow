@@ -144,3 +144,65 @@ export async function deleteBookCoverFile(uri: string | null | undefined): Promi
     // 文件可能已被系统清理或占用，忽略即可
   }
 }
+
+/**
+ * 把 data URL 形式的封面（例如 coverDecodeJs 解密结果）落地到 covers/ 目录。
+ *
+ * 非 data URL 的封面地址原样返回，空值返回 null；data URL 但不是可落地的图片
+ * （例如 MIME 探测失败得到的 application/octet-stream）返回 null，
+ * 避免把 base64 内容直接写进数据库。
+ */
+export async function materializeBookCover(
+  bookId: string,
+  coverUrl: string | null | undefined,
+): Promise<string | null> {
+  if (!coverUrl) {
+    return null;
+  }
+
+  // 远程地址与已落地的 covers/ 路径原样返回，只有 data URL 需要落盘
+  if (!/^data:/i.test(coverUrl)) {
+    return coverUrl;
+  }
+
+  // data:<mime>(;参数)*,<数据>：兼容 charset 等参数，避免带参数的图片 data URL 漏判
+  const match = /^data:([^;,]*)((?:;[^,]*)*),([\s\S]*)$/i.exec(coverUrl);
+
+  if (!match) {
+    return null;
+  }
+
+  const mime = (match[1] ?? '').trim().toLowerCase();
+  const params = match[2] ?? '';
+  const base64 = (match[3] ?? '').trim();
+
+  // 非图片类型一律丢弃：application/octet-stream 这类结果无法显示，写库只会让数据库膨胀
+  if (!mime.startsWith('image/')) {
+    return null;
+  }
+
+  // 非 base64 的 data URL 无法按文件写入；内联 SVG 可直接交给图片组件渲染，保持原样返回
+  if (!/;\s*base64\b/i.test(params)) {
+    return mime === 'image/svg+xml' ? coverUrl : null;
+  }
+
+  if (!base64) {
+    return null;
+  }
+
+  const extension = extensionFromMimeType(mime) ?? (mime === 'image/svg+xml' ? 'svg' : 'jpg');
+
+  try {
+    const directory = getCoversDirectory();
+    await FileSystem.makeDirectoryAsync(directory, { intermediates: true }).catch(() => undefined);
+    const targetUri = buildCoverUri(bookId, extension);
+
+    await FileSystem.writeAsStringAsync(targetUri, base64, {
+      encoding: FileSystem.EncodingType.Base64,
+    });
+
+    return targetUri;
+  } catch {
+    return null;
+  }
+}

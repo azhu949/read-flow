@@ -114,6 +114,7 @@ import { buildDictQueryUrl, type DictRule } from '@/services/dictRules';
 import {
   clearOnlineBookContent,
   cacheOnlineBookContent,
+  formatRelocationNotice,
   refreshOnlineCatalog,
 } from '@/services/onlineBook';
 import { consumeBookSourceSwitch } from '@/services/sourceSwitch';
@@ -981,6 +982,35 @@ export default function ReaderScreen() {
 
   const session = sessionState?.bookId === bookId ? sessionState.data : null;
   const sessionErrorMessage = sessionError?.bookId === bookId ? sessionError.message : null;
+
+  /** 正文规则 ruleContent.title 修正章节标题后，同步内存会话与目录展示 */
+  const handleChapterTitle = useCallback(
+    (chapterId: string, title: string) => {
+      const current = sessionRef.current;
+
+      if (!current) {
+        return;
+      }
+
+      const target = current.chapters.find((chapter) => chapter.id === chapterId);
+
+      if (!target || target.title === title) {
+        return;
+      }
+
+      const data: ReaderSession = {
+        ...current,
+        chapters: current.chapters.map((chapter) =>
+          chapter.id === chapterId ? { ...chapter, title } : chapter,
+        ),
+      };
+
+      sessionRef.current = data;
+      setSessionState((prev) => (prev && prev.bookId === bookId ? { bookId, data } : prev));
+    },
+    [bookId],
+  );
+
   // 0 章书（例如旧版本转出来的空订阅源书籍）没有可读章节，
   // 直接给出错误提示，否则正文分支永远停在加载指示器上。
   const sessionChapterEmpty = session !== null && session.chapters.length === 0;
@@ -1085,7 +1115,11 @@ export default function ReaderScreen() {
     const book = session.book;
     let active = true;
 
-    loadChapterContent({ book, chapter: currentChapter })
+    loadChapterContent({
+      book,
+      chapter: currentChapter,
+      onChapterTitle: (title) => handleChapterTitle(currentChapter.id, title),
+    })
       .then((text) => {
         if (!active) {
           return;
@@ -1112,7 +1146,7 @@ export default function ReaderScreen() {
     return () => {
       active = false;
     };
-  }, [chapterContent, currentChapter, contentToken, session]);
+  }, [chapterContent, currentChapter, contentToken, handleChapterTitle, session]);
 
   // 当前章正文就绪后空闲预取前后各一章，翻到边界时直接命中缓存
   useEffect(() => {
@@ -1130,7 +1164,11 @@ export default function ReaderScreen() {
           return;
         }
 
-        void loadChapterContent({ book, chapter })
+        void loadChapterContent({
+          book,
+          chapter,
+          onChapterTitle: (title) => handleChapterTitle(chapter.id, title),
+        })
           .then((text) => {
             chapterCacheRef.current.set(chapter.id, text);
           })
@@ -1139,7 +1177,7 @@ export default function ReaderScreen() {
     }, 900);
 
     return () => clearTimeout(timer);
-  }, [chapterContent, currentChapter, session]);
+  }, [chapterContent, currentChapter, handleChapterTitle, session]);
 
   const contentText = chapterContent?.text ?? null;
   const contentError = chapterContent?.text === null ? (chapterContent?.error ?? null) : null;
@@ -1371,7 +1409,13 @@ export default function ReaderScreen() {
       try {
         const cached = chapterCacheRef.current.get(chapter.id);
         text =
-          cached === undefined ? await loadChapterContent({ book: current.book, chapter }) : cached;
+          cached === undefined
+            ? await loadChapterContent({
+                book: current.book,
+                chapter,
+                onChapterTitle: (title) => handleChapterTitle(chapter.id, title),
+              })
+            : cached;
         chapterCacheRef.current.set(chapter.id, text);
       } catch {
         return null;
@@ -1456,6 +1500,7 @@ export default function ReaderScreen() {
   }, [
     chineseTypography,
     clearPageStarts,
+    handleChapterTitle,
     replaceDisabledIds,
     replaceRules,
     takeReadingSeconds,
@@ -1659,7 +1704,13 @@ export default function ReaderScreen() {
       try {
         const cached = chapterCacheRef.current.get(chapter.id);
         text =
-          cached === undefined ? await loadChapterContent({ book: current.book, chapter }) : cached;
+          cached === undefined
+            ? await loadChapterContent({
+                book: current.book,
+                chapter,
+                onChapterTitle: (title) => handleChapterTitle(chapter.id, title),
+              })
+            : cached;
         chapterCacheRef.current.set(chapter.id, text);
         error = text === null ? '本章正文尚未缓存' : null;
       } catch (loadError) {
@@ -1695,6 +1746,7 @@ export default function ReaderScreen() {
       }).catch(() => undefined);
     },
     [
+      handleChapterTitle,
       stopSpeechRaw,
       clearPageStarts,
       setCatalogOpen,
@@ -2148,7 +2200,12 @@ export default function ReaderScreen() {
     stopSpeech();
 
     try {
-      const text = await loadChapterContent({ book: current.book, chapter, forceRefresh: true });
+      const text = await loadChapterContent({
+        book: current.book,
+        chapter,
+        forceRefresh: true,
+        onChapterTitle: (title) => handleChapterTitle(chapter.id, title),
+      });
 
       if (text === null) {
         Alert.alert('重新加载失败', '书源没有返回本章正文');
@@ -2174,7 +2231,7 @@ export default function ReaderScreen() {
       chapterLoadingRef.current = false;
       setRefreshing(false);
     }
-  }, [isPaged, stopSpeech]);
+  }, [handleChapterTitle, isPaged, stopSpeech]);
 
   /** 保存或恢复正文后重新注入 WebView，并尽量保持当前阅读位置 */
   const applyEditedContent = useCallback(
@@ -2322,7 +2379,7 @@ export default function ReaderScreen() {
     setSessionState({ bookId, data });
   }, [bookId]);
 
-  /** 重新抓取书源目录，回填分卷与更新时间 */
+  /** 重新抓取书源目录，回填分卷、更新时间与标题 */
   const handleRefreshCatalog = useCallback(async () => {
     if (!bookId || catalogBusy || cacheBusy) {
       return;
@@ -2347,9 +2404,12 @@ export default function ReaderScreen() {
         setChapterIndex(nextIndex);
       }
 
+      const relocationNotice = formatRelocationNotice(result.relocation);
+
       Alert.alert(
-        '目录已更新',
-        `回填 ${result.updatedCount} 章的分卷与更新时间，新增 ${result.addedCount} 章。`,
+        relocationNotice ? '目录未更新' : '目录已更新',
+        relocationNotice ??
+          `回填 ${result.updatedCount} 章的分卷、更新时间与标题，新增 ${result.addedCount} 章。`,
       );
     } catch (error) {
       Alert.alert('重新抓取目录失败', getErrorMessage(error));

@@ -12,6 +12,17 @@ import {
   splitCleanRule,
   type RuleItem,
 } from './index';
+import {
+  containsEvalDirective,
+  EVAL_TOKEN_PATTERN,
+  extractPutRules,
+  getRuleVariableKey,
+  isRuleExpression,
+  readRuleVariable,
+  replaceGroupReferences,
+  writeRuleVariable,
+} from './ruleSyntax';
+import { MAX_LIST_ITEMS } from './regex';
 
 /**
  * 异步规则求值。
@@ -24,6 +35,13 @@ export interface RuleScriptRunner {
   (code: string, values: LegadoScriptValues): Promise<unknown>;
   /** 取出并清空自上次读取以来被容错吞掉的脚本错误，供调试轨迹标注失败原因 */
   takeErrors?: () => string[];
+  /**
+   * 规则变量共享存储（@put 写入 / @get 读取），例如书源会话的 state.locals。
+   * 用函数动态读取，跟随运行时会话状态被替换。
+   */
+  ruleVariables?: () => Record<string, unknown>;
+  /** 最近一次脚本执行结束时全局 gInt 的终值（formatJs 循环内跨章节传递） */
+  lastGInt?: () => number | undefined;
 }
 
 export type RuleTraceStatus = 'success' | 'empty' | 'error';
@@ -37,6 +55,8 @@ export interface RuleTraceEvent {
   itemCount?: number;
   itemIndex?: number;
   error?: string | null;
+  /** 无错误但需要提示的附加说明，例如列表条目被上限截断 */
+  note?: string | null;
   elapsedMs?: number;
 }
 
@@ -47,6 +67,15 @@ export interface RuleEvaluationContext {
   values?: LegadoScriptValues;
   baseUrl?: string;
   trace?: RuleTraceRecorder;
+  /** 规则变量表（@put / @get）；未提供时回退执行器的共享存储，再回退到本上下文的临时表 */
+  ruleVariables?: Record<string, unknown>;
+  /**
+   * 按地址读取书源会话 Cookie（CookieJar）。
+   *
+   * 封面与正文图片走的是独立下载通道，不经过书源脚本的 java.ajax，
+   * 需要由持有会话状态的调用方注入，才能给需要登录的图床带上凭证。
+   */
+  cookieFor?: (url: string) => string;
 }
 
 export interface ParsedScriptRule {
@@ -128,6 +157,10 @@ function parseJsBlock(rule: string): ParsedScriptRule | null {
 }
 
 function itemValue(item: RuleItem): unknown {
+  if (item.kind === 'regex') {
+    return item.groups;
+  }
+
   return item.kind === 'json' ? item.value : textOf(item.node);
 }
 
@@ -145,8 +178,72 @@ function toRuleItem(content: string): RuleItem {
   return { kind: 'html', node: parseHtml(content) };
 }
 
-const TEMPLATE_PATTERN = /\{\{([\s\S]*?)\}\}/g;
+/** 取规则变量表：上下文优先，其次执行器共享存储（如会话 locals），最后是本上下文临时表 */
+export function ensureRuleVariables(context: RuleEvaluationContext): Record<string, unknown> {
+  if (context.ruleVariables) {
+    return context.ruleVariables;
+  }
 
+  const shared = context.runner.ruleVariables?.();
+
+  if (shared) {
+    return shared;
+  }
+
+  const store: Record<string, unknown> = {};
+  context.ruleVariables = store;
+  return store;
+}
+
+/** 读取 @get 变量：先按 Legado 顺序处理 bookName / title，再查规则变量表 */
+function readVariableFromContext(context: RuleEvaluationContext, key: string): string {
+  if (key === 'bookName') {
+    const name = context.values?.book?.name;
+
+    if (typeof name === 'string') {
+      return name;
+    }
+  }
+
+  if (key === 'title') {
+    const chapterTitle = context.values?.chapter?.title;
+
+    if (typeof chapterTitle === 'string') {
+      return chapterTitle;
+    }
+
+    if (typeof context.values?.title === 'string') {
+      return context.values.title;
+    }
+  }
+
+  return readRuleVariable(ensureRuleVariables(context), key);
+}
+
+/** 求值并写入一条规则上的 `@put` 变量（异步版，值规则可以含脚本/模板） */
+async function applyPutRulesAsync(
+  putMap: Record<string, string>,
+  item: RuleItem,
+  context: RuleEvaluationContext,
+): Promise<void> {
+  const entries = Object.entries(putMap);
+
+  if (entries.length === 0) {
+    return;
+  }
+
+  for (const [key, valueRule] of entries) {
+    const value = await extractFieldAsync(item, valueRule, context);
+    writeRuleVariable(ensureRuleVariables(context), key, value ?? '');
+  }
+}
+
+/**
+ * 求值规则里的 `@get:{key}` 与 `{{...}}` 模板。
+ *
+ * `{{}}` 内按 Legado 的 isRule 判断：以 `@`、`$.`、`$[`、`//` 开头时当作单条规则求值，
+ * 其余作为 JS 执行（`result` 为当前条目内容）；正则分组条目先对文本段做 `$n` 替换。
+ */
 async function evaluateTemplate(
   template: string,
   item: RuleItem,
@@ -155,37 +252,45 @@ async function evaluateTemplate(
   const source = itemValue(item);
   let output = '';
   let cursor = 0;
-  let match = TEMPLATE_PATTERN.exec(template);
+  const appendText = (text: string) => {
+    output += item.kind === 'regex' ? replaceGroupReferences(text, item.groups) : text;
+  };
 
-  while (match) {
-    output += template.slice(cursor, match.index);
-    const expression = (match[1] ?? '').trim();
+  for (const token of template.matchAll(EVAL_TOKEN_PATTERN)) {
+    const index = token.index ?? 0;
+    const text = token[0];
+    appendText(template.slice(cursor, index));
     let value = '';
+    const variableKey = getRuleVariableKey(text);
 
-    if (expression) {
-      if (expression.startsWith('$.') || expression.startsWith('@json:')) {
-        value = extractField(item, expression, context.baseUrl) ?? '';
-      } else {
-        const result = await context.runner(expression, {
-          ...(context.values ?? {}),
-          baseUrl: context.baseUrl ?? context.values?.baseUrl ?? '',
-          result: source,
-        });
-        value = scriptValueToText(result);
+    if (variableKey !== null) {
+      value = readVariableFromContext(context, variableKey);
+    } else {
+      const expression = text.slice(2, -2).trim();
+
+      if (expression) {
+        if (isRuleExpression(expression) && !expression.includes('{{')) {
+          value = (await extractFieldAsync(item, expression, context)) ?? '';
+        } else {
+          const result = await context.runner(expression, {
+            ...(context.values ?? {}),
+            baseUrl: context.baseUrl ?? context.values?.baseUrl ?? '',
+            result: source,
+          });
+          value = scriptValueToText(result);
+        }
       }
     }
 
     output += value;
-    cursor = match.index + match[0].length;
-    match = TEMPLATE_PATTERN.exec(template);
+    cursor = index + text.length;
   }
 
-  output += template.slice(cursor);
-
+  appendText(template.slice(cursor));
   return output;
 }
 
-/** 在单个条目上执行字段规则，支持脚本与模板 */
+/** 在单个条目上执行字段规则，支持脚本、模板与 @put/@get */
 export async function extractFieldAsync(
   item: RuleItem,
   rule: string,
@@ -197,7 +302,19 @@ export async function extractFieldAsync(
     return null;
   }
 
-  const cleaned = splitCleanRule(trimmed);
+  const put = extractPutRules(trimmed);
+
+  if (Object.keys(put.putMap).length > 0) {
+    await applyPutRulesAsync(put.putMap, item, context);
+  }
+
+  const withoutPut = put.rule.trim();
+
+  if (!withoutPut) {
+    return null;
+  }
+
+  const cleaned = splitCleanRule(withoutPut, item.kind === 'regex');
   const script = parseScriptRule(cleaned.rule);
 
   if (script) {
@@ -211,7 +328,10 @@ export async function extractFieldAsync(
 
     if (script.rest) {
       try {
-        output = extractField(toRuleItem(text), script.rest, context.baseUrl) ?? '';
+        output =
+          extractField(toRuleItem(text), script.rest, context.baseUrl, {
+            variables: ensureRuleVariables(context),
+          }) ?? '';
       } catch {
         // 脚本结果不是合法 JSON 时保留空值：单个可选字段（例如简介）
         // 不应让整本书的详情解析失败。
@@ -225,17 +345,19 @@ export async function extractFieldAsync(
     return cleanedOutput || null;
   }
 
-  if (cleaned.rule.includes('{{')) {
+  if (containsEvalDirective(cleaned.rule)) {
     const text = await evaluateTemplate(cleaned.rule, item, context);
     const cleanedText = cleaned.cleans.length > 0 ? applyCleanRules(text, cleaned.cleans) : text;
 
     return cleanedText || null;
   }
 
-  return extractField(item, trimmed, context.baseUrl);
+  return extractField(item, withoutPut, context.baseUrl, {
+    variables: ensureRuleVariables(context),
+  });
 }
 
-/** 按 bookList / chapterList 规则拆分条目，支持脚本生成列表 */
+/** 按 bookList / chapterList 规则拆分条目，支持脚本生成列表与 @put */
 export async function selectItemsAsync(
   content: string,
   rule: string,
@@ -247,14 +369,26 @@ export async function selectItemsAsync(
     return [];
   }
 
-  const script = parseScriptRule(trimmed);
+  const put = extractPutRules(trimmed);
+
+  if (Object.keys(put.putMap).length > 0) {
+    await applyPutRulesAsync(put.putMap, toRuleItem(content), context);
+  }
+
+  const withoutPut = put.rule.trim();
+
+  if (!withoutPut) {
+    return [];
+  }
+
+  const script = parseScriptRule(withoutPut);
 
   if (!script) {
-    if (trimmed.includes('{{')) {
+    if (withoutPut.includes('{{')) {
       throw new AppError('RULE_UNSUPPORTED', '列表规则暂不支持模板语法');
     }
 
-    return selectItems(content, trimmed);
+    return selectItems(content, withoutPut, { variables: ensureRuleVariables(context) });
   }
 
   const result = await context.runner(script.code, {
@@ -379,6 +513,10 @@ export async function tracedSelectItems(
       status: failed ? 'error' : items.length > 0 ? 'success' : 'empty',
       itemCount: items.length,
       error: failed ? scriptErrors.join('；') : null,
+      note:
+        items.length >= MAX_LIST_ITEMS
+          ? `条目数已达上限 ${MAX_LIST_ITEMS}，后续内容被截断，请收紧列表规则`
+          : null,
       elapsedMs: Date.now() - startedAt,
     });
     return items;
@@ -451,10 +589,22 @@ export async function evaluateContentAsync(
     return content;
   }
 
-  const script = parseScriptRule(trimmed);
+  const put = extractPutRules(trimmed);
+
+  if (Object.keys(put.putMap).length > 0) {
+    await applyPutRulesAsync(put.putMap, toRuleItem(content), context);
+  }
+
+  const withoutPut = put.rule.trim();
+
+  if (!withoutPut) {
+    return content;
+  }
+
+  const script = parseScriptRule(withoutPut);
 
   if (!script) {
-    const value = await extractFieldAsync(toRuleItem(content), trimmed, context);
+    const value = await extractFieldAsync(toRuleItem(content), withoutPut, context);
 
     return value ?? content;
   }
@@ -497,7 +647,19 @@ export async function evaluateContentValuesAsync(
     return [];
   }
 
-  const cleaned = splitCleanRule(trimmed);
+  const put = extractPutRules(trimmed);
+
+  if (Object.keys(put.putMap).length > 0) {
+    await applyPutRulesAsync(put.putMap, toRuleItem(content), context);
+  }
+
+  const withoutPut = put.rule.trim();
+
+  if (!withoutPut) {
+    return [];
+  }
+
+  const cleaned = splitCleanRule(withoutPut);
   const script = parseScriptRule(cleaned.rule);
   const baseUrl = context.baseUrl ?? context.values?.baseUrl ?? '';
 
@@ -512,7 +674,9 @@ export async function evaluateContentValuesAsync(
 
     if (script.rest) {
       try {
-        values = extractAllFromItem(toRuleItem(text), script.rest, context.baseUrl);
+        values = extractAllFromItem(toRuleItem(text), script.rest, context.baseUrl, {
+          variables: ensureRuleVariables(context),
+        });
       } catch {
         // 脚本结果不是可解析内容时按无下一页处理
         values = [];
@@ -526,14 +690,16 @@ export async function evaluateContentValuesAsync(
       : values;
   }
 
-  if (cleaned.rule.includes('{{')) {
+  if (containsEvalDirective(cleaned.rule)) {
     const text = await evaluateTemplate(cleaned.rule, toRuleItem(content), context);
     const output = cleaned.cleans.length > 0 ? applyCleanRules(text, cleaned.cleans) : text;
 
     return output ? [output] : [];
   }
 
-  return extractAllFromItem(toRuleItem(content), trimmed, context.baseUrl);
+  return extractAllFromItem(toRuleItem(content), withoutPut, context.baseUrl, {
+    variables: ensureRuleVariables(context),
+  });
 }
 
 /** 带调试记录的整段多值规则执行 */

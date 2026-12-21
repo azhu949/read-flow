@@ -295,9 +295,9 @@ export function createChapterRepository(db: SqlDatabase): ChapterRepository {
       await db.withTransactionAsync(async () => {
         for (const meta of metas) {
           const result = await db.runAsync(
-            `UPDATE chapters SET volume = ?, chapter_updated_at = ?, updated_at = ?
+            `UPDATE chapters SET volume = ?, chapter_updated_at = ?, title = COALESCE(?, title), updated_at = ?
              WHERE book_id = ? AND url = ?`,
-            [meta.volume, meta.chapterUpdatedAt, now, bookId, meta.url],
+            [meta.volume, meta.chapterUpdatedAt, meta.title ?? null, now, bookId, meta.url],
           );
 
           updated += result.changes;
@@ -305,6 +305,20 @@ export function createChapterRepository(db: SqlDatabase): ChapterRepository {
       });
 
       return updated;
+    },
+
+    async updateTitle(chapterId: string, title: string): Promise<void> {
+      const normalized = normalizeChapterTitle(title);
+
+      if (!normalized) {
+        return;
+      }
+
+      await db.runAsync('UPDATE chapters SET title = ?, updated_at = ? WHERE id = ?', [
+        normalized,
+        Date.now(),
+        chapterId,
+      ]);
     },
 
     async clearContents(bookId: string): Promise<number> {

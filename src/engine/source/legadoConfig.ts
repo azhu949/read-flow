@@ -7,7 +7,21 @@ import { AppError } from '@/utils/errors';
  * 这里只抽取当前引擎支持的规则集合，其余字段保持原样不动。
  */
 
+/** Legado bookSourceType：0 文本 / 1 音频 / 2 图片 / 3 文件 / 4 视频 */
+export type LegadoBookSourceType = 0 | 1 | 2 | 3 | 4;
+
+/** 规范化后的书源类型名 */
+export type LegadoBookKind = 'text' | 'audio' | 'image' | 'file' | 'video';
+
 export interface LegadoSourceConfig {
+  /** 书源类型 bookSourceType：0 文本 / 1 音频 / 2 图片 / 3 文件 / 4 视频 */
+  bookSourceType: LegadoBookSourceType;
+  /** 封面解密脚本 coverDecodeJs（对封面图片字节执行 JS 解密） */
+  coverDecodeJs: string;
+  /** 书源原始配置里的 bookSourceUrl，作为书源级限速的共享键 */
+  sourceUrl: string;
+  /** 书源级并发限速（concurrentRate 原文），空串表示不限制 */
+  concurrentRate: string;
   header: Record<string, string>;
   /** 书源 header 原文，可能是 JSON 字符串或 @js: / <js> 脚本 */
   headerText: string;
@@ -34,6 +48,28 @@ export interface LegadoSourceConfig {
   exploreUrl: string;
   /** 是否启用书源自己的 Cookie 管理 */
   enabledCookieJar: boolean;
+}
+
+export function getLegadoBookKind(type: LegadoBookSourceType): LegadoBookKind {
+  switch (type) {
+    case 1:
+      return 'audio';
+    case 2:
+      return 'image';
+    case 3:
+      return 'file';
+    case 4:
+      return 'video';
+    default:
+      return 'text';
+  }
+}
+
+function readBookSourceType(value: unknown): LegadoBookSourceType {
+  const parsed =
+    typeof value === 'number' ? value : typeof value === 'string' ? Number(value) : NaN;
+
+  return parsed === 1 || parsed === 2 || parsed === 3 || parsed === 4 ? parsed : 0;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -104,6 +140,9 @@ function readRuleSet(value: unknown): Record<string, string> {
   Object.entries(value).forEach(([key, item]) => {
     if (typeof item === 'string' && item.trim().length > 0) {
       rules[key] = item;
+    } else if (typeof item === 'boolean') {
+      // Legado 导出中 ruleBookInfo.canReName 等开关字段可能是布尔值，按文本保留
+      rules[key] = String(item);
     }
   });
 
@@ -124,6 +163,10 @@ export function readLegadoSourceConfig(rawConfig: string): LegadoSourceConfig {
   }
 
   return {
+    bookSourceType: readBookSourceType(parsed.bookSourceType),
+    coverDecodeJs: typeof parsed.coverDecodeJs === 'string' ? parsed.coverDecodeJs : '',
+    sourceUrl: typeof parsed.bookSourceUrl === 'string' ? parsed.bookSourceUrl.trim() : '',
+    concurrentRate: readConcurrentRate(parsed.concurrentRate),
     header: parseSourceHeaders(parsed.header),
     headerText: readHeaderText(parsed.header),
     charset:
@@ -145,6 +188,19 @@ export function readLegadoSourceConfig(rawConfig: string): LegadoSourceConfig {
     exploreUrl: typeof parsed.exploreUrl === 'string' ? parsed.exploreUrl : '',
     enabledCookieJar: parsed.enabledCookieJar !== false,
   };
+}
+
+/** concurrentRate 在导出里可能是字符串或数字，统一保留去空白后的原文字符串 */
+function readConcurrentRate(value: unknown): string {
+  if (typeof value === 'string') {
+    return value.trim();
+  }
+
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return String(value);
+  }
+
+  return '';
 }
 
 /** loginUi 在不同导出里可能是数组、JSON 字符串或空字符串，统一保留原文 */

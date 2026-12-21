@@ -37,6 +37,9 @@ export interface ChapterBubble {
 /** 正文块类型；纯文本章节只有 text，[newpage] 解析为 pagebreak */
 export type ChapterBlockKind = EpubContentKind | 'pagebreak';
 
+/** 在线正文图片样式：来自书源 ruleContent.imageStyle */
+export type ChapterImageStyle = 'FULL' | 'SINGLE' | 'TEXT';
+
 export interface ChapterBlock {
   text: string;
   bubbles: ChapterBubble[];
@@ -48,6 +51,8 @@ export interface ChapterBlock {
   /** 图片地址：EPUB 为 data URL，在线正文为远程地址 */
   imageSrc?: string;
   imageAlt?: string;
+  /** 在线正文图片样式（书源 ruleContent.imageStyle） */
+  imageStyle?: ChapterImageStyle;
   /** 表格表头与数据行 */
   tableHeader?: string[];
   tableRows?: string[][];
@@ -133,8 +138,8 @@ export function splitParagraphIndent(text: string): { indent: string; body: stri
 
 /** 与 legadoBook.parseContent 里的占位符保持一致 */
 const BUBBLE_MARKER = /\{\{(DP|MS)\|([^|}]*)\|([^}]*)\}\}/g;
-/** 正文图片占位符：地址与替代文字已经过 encodeURIComponent，避免分隔符冲突 */
-const IMAGE_MARKER = /\{\{IMG\|([^|}]*)\|([^}]*)\}\}/g;
+/** 正文图片占位符：地址与替代文字已经过 encodeURIComponent，避免分隔符冲突；可带第 4 段图片样式 */
+const IMAGE_MARKER = /\{\{IMG\|([^|]*)\|([^|]*)(?:\|([^}]*))?\}\}/g;
 
 function decodeMarkerPart(value: string): string {
   try {
@@ -601,9 +606,28 @@ export function formatChapterContent(
 
         const imageSrc = decodeMarkerPart(match[1] ?? '');
         const imageAlt = decodeMarkerPart(match[2] ?? '');
+        const imageStyleText = decodeMarkerPart(match[3] ?? '')
+          .trim()
+          .toUpperCase();
+        const imageStyle: ChapterImageStyle | undefined =
+          imageStyleText === 'FULL' || imageStyleText === 'SINGLE' || imageStyleText === 'TEXT'
+            ? imageStyleText
+            : undefined;
 
-        if (imageSrc.length > 0) {
-          blocks.push({ text: '', bubbles: [], kind: 'image', imageSrc, imageAlt });
+        if (imageStyle === 'TEXT') {
+          if (imageSrc.length > 0 || imageAlt.trim().length > 0) {
+            const label = imageAlt.trim() || '图片';
+            blocks.push({ text: `${PARAGRAPH_INDENT}[${label}]`, bubbles: [] });
+          }
+        } else if (imageSrc.length > 0) {
+          blocks.push({
+            text: '',
+            bubbles: [],
+            kind: 'image',
+            imageSrc,
+            imageAlt,
+            ...(imageStyle ? { imageStyle } : {}),
+          });
         }
 
         cursor = match.index + match[0].length;

@@ -61,7 +61,7 @@ type SystemImageName = NonNullable<ComponentProps<typeof Image>['systemName']>;
 /**
  * 批量测源。
  *
- * 一次用一个关键词把所有选中书源跑一遍，测试深度可选仅搜索 / 含目录 / 含正文；
+ * 关键词留空时使用各书源自带的测试关键词（缺省为「我的」），测试深度可选仅搜索 / 含目录 / 含正文；
  * 搜索成功后按需抓取详情、目录与首个非分卷章节正文，按步展示数量、耗时与失败原因。
  * 首个未通过步骤失败或为空的书源可以一键停用。
  *
@@ -327,11 +327,6 @@ export default function SourceBatchTestScreen() {
 
     if (selectedSources.length === 0) {
       Alert.alert('没有选中书源', '先勾选要测试的书源。');
-      return;
-    }
-
-    if (!keyword.trim()) {
-      Alert.alert('请输入关键词', '同一个关键词会用于所有选中的书源。');
       return;
     }
 
@@ -630,13 +625,14 @@ export default function SourceBatchTestScreen() {
         color="tertiaryLabel"
         style={{ marginTop: theme.spacing.sm, marginHorizontal: theme.spacing.xs }}
       >
-        用同一个关键词依次测试选中的书源，并发 {concurrency}（可在「网络设置」调整）。
+        用同一个关键词依次测试选中的书源（关键词留空时使用各书源的测试关键词，缺省为「我的」），并发{' '}
+        {concurrency}（可在「网络设置」调整）。
       </AppText>
 
       <Card style={{ marginTop: theme.spacing.lg, gap: theme.spacing.md }}>
         <BookstoreSearchField
           value={keyword}
-          placeholder="输入用于测试的关键词"
+          placeholder="输入用于测试的关键词（可留空）"
           onChangeText={setKeyword}
           accessibilityLabel="输入用于测试的关键词"
         />

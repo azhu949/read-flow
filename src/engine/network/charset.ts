@@ -785,6 +785,18 @@ export function escapeEncode(text: string): string {
 }
 
 /**
+ * 把文本按指定字符集编码成字节；不支持该字符集或存在无法映射的字符时返回 null。
+ *
+ * 目前仅内置 GB18030 与 Big5 的编码表（解码则用大表 + TextDecoder），
+ * 供 java.utf8ToGbk 这类需要「把字符串换成站点字符集字节」的脚本桥接使用。
+ */
+export function encodeTextWithCharset(text: string, charset: string): Uint8Array | null {
+  const normalized = normalizeCharset(charset);
+
+  return normalized ? encodeTextBytesForCharset(text, normalized) : null;
+}
+
+/**
  * 按字符集对查询参数值做 URL 编码。
  *
  * 对齐 Legado 使用的 Java URLEncoder：空格编码为 +，字母数字与 . * _ - 保持不变，

@@ -142,6 +142,8 @@ export async function searchAcrossSources(
           bodyJs: request.bodyJs,
           runScript: runner,
           scriptValues: { key: trimmed, page: 1, baseUrl: source.url },
+          sourceUrl: source.url,
+          concurrentRate: runtime.config.concurrentRate,
           signal: options.signal,
         });
 
@@ -246,6 +248,8 @@ export async function searchSourcePage(
       bodyJs: request.bodyJs,
       runScript: runner,
       scriptValues: { key: trimmed, page: safePage, baseUrl: source.url },
+      sourceUrl: source.url,
+      concurrentRate: runtime.config.concurrentRate,
     });
     const books = await parseSearchResults(response.text, config, response.url, runner);
 

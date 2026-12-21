@@ -41,6 +41,26 @@ function toStringMap(value: unknown): Record<string, string> {
   return result;
 }
 
+/**
+ * 旧版本把 java.cacheFile 的缓存索引写进会话 locals，也把章节变量逐章写进会话，
+ * 读取时按前缀剔除以缩小会话体积。
+ */
+function dropStaleLocals(value: unknown): Record<string, unknown> {
+  if (!isRecord(value)) {
+    return {};
+  }
+
+  const result: Record<string, unknown> = {};
+
+  Object.keys(value).forEach((key) => {
+    if (!key.startsWith('java.cacheFile.') && !key.startsWith('chapter.')) {
+      result[key] = value[key];
+    }
+  });
+
+  return result;
+}
+
 export function parseSessionState(text: string | null): LegadoSessionState {
   const base = createEmptySessionState();
 
@@ -59,7 +79,8 @@ export function parseSessionState(text: string | null): LegadoSessionState {
       variables: isRecord(parsed.variables) ? parsed.variables : {},
       loginInfo: toStringMap(parsed.loginInfo),
       cookies: toStringMap(parsed.cookies),
-      locals: isRecord(parsed.locals) ? parsed.locals : {},
+      // java.cacheFile 的缓存索引已改为进程内表，旧版本写入的前缀记录在读取时丢弃
+      locals: dropStaleLocals(parsed.locals),
       deviceId:
         typeof parsed.deviceId === 'string' && parsed.deviceId ? parsed.deviceId : base.deviceId,
     };
@@ -163,6 +184,11 @@ function sameSessionValue(a: unknown, b: unknown): boolean {
   }
 }
 
+/** 比较两份会话快照的内容是否一致，口径与 mergeSessionChanges 的条目比较保持一致 */
+export function isSameSessionState(a: LegadoSessionState, b: LegadoSessionState): boolean {
+  return sameSessionValue(a, b);
+}
+
 /** 按条目合并：只有运行时相对基线真正改动的条目才覆盖最新持久化值 */
 function mergeChangedEntries<T>(
   base: Record<string, T>,
@@ -202,7 +228,8 @@ export function mergeSessionChanges(
     variables: mergeChangedEntries(base.variables, current.variables, latest.variables),
     loginInfo: mergeChangedEntries(base.loginInfo, current.loginInfo, latest.loginInfo),
     cookies: mergeChangedEntries(base.cookies, current.cookies, latest.cookies),
-    locals: mergeChangedEntries(base.locals, current.locals, latest.locals),
+    // 章节变量不再落盘：合并结果同样过滤，避免运行时快照把旧键写回会话
+    locals: dropStaleLocals(mergeChangedEntries(base.locals, current.locals, latest.locals)),
     deviceId: current.deviceId !== base.deviceId ? current.deviceId : latest.deviceId,
   };
 }

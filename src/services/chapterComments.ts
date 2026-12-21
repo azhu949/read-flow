@@ -506,6 +506,8 @@ async function loadCommentPage(
     bodyJs: request.bodyJs,
     runScript: runner,
     scriptValues: buildScriptValues(input),
+    sourceUrl: runtime.source.url,
+    concurrentRate: runtime.config.concurrentRate,
   });
 
   if (response.status === 202) {

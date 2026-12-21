@@ -1,6 +1,7 @@
 import { createRepositories, getDatabase, insertChapter } from '@/database';
 import type { Book } from '@/domain';
 import { base64Decode } from '@/engine/legado-js/encoding';
+import { deleteBookCoverFile, materializeBookCover } from '@/services/bookCover';
 import { parseWordCount } from '@/services/onlineBook';
 import { loadSourceCatalog } from '@/services/sourcePreview';
 import { searchAcrossSources, type MultiSourceSearchResult } from '@/services/sourceSearch';
@@ -320,6 +321,14 @@ export async function switchBookSource(
     }
 
     const catalog = await loadSourceCatalog(target.sourceId, target.bookUrl);
+    const finalBookUrl = catalog.finalBookUrl?.trim() ?? '';
+    const originUrl = finalBookUrl || target.bookUrl;
+
+    // reGetBook 可能把目标地址换成当前书源下正在使用的地址，需在写库前拦截
+    if (book.sourceId === target.sourceId && book.originUrl === originUrl) {
+      throw new AppError('VALIDATION_FAILED', '这已经是当前使用的书籍地址');
+    }
+
     const chapters = catalog.chapters.filter((chapter) => !chapter.isVolume);
 
     if (chapters.length === 0) {
@@ -335,14 +344,16 @@ export async function switchBookSource(
     const chapterCount = chapters.length;
     const latestChapterTitle =
       catalog.detail.lastChapter ?? chapters[chapters.length - 1]?.name ?? null;
+    const requestedCover = catalog.detail.coverUrl?.trim() || book.coverUrl;
+    const coverUrl = (await materializeBookCover(bookId, requestedCover)) ?? book.coverUrl;
     const nextBook: Book = {
       ...book,
       title: catalog.detail.name?.trim() || book.title,
       author: catalog.detail.author ?? book.author,
-      coverUrl: catalog.detail.coverUrl ?? book.coverUrl,
+      coverUrl,
       intro: catalog.detail.intro ?? book.intro,
       sourceId: target.sourceId,
-      originUrl: target.bookUrl,
+      originUrl,
       totalChapters: chapterCount,
       latestChapterTitle,
       newChapterCount: 0,
@@ -415,6 +426,11 @@ export async function switchBookSource(
         migratedBookmarks += 1;
       }
     });
+
+    // 事务已提交，新封面地址确实生效后才回收旧封面文件，避免回滚后封面指向已删除文件
+    if (coverUrl && coverUrl !== book.coverUrl) {
+      await deleteBookCoverFile(book.coverUrl);
+    }
 
     return {
       book: nextBook,

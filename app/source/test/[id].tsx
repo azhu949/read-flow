@@ -105,7 +105,7 @@ export default function SourceTestScreen() {
   const run = useCallback(async () => {
     const value = keyword.trim();
 
-    if (!value || running || !sourceId) {
+    if (running || !sourceId) {
       return;
     }
 
@@ -137,7 +137,7 @@ export default function SourceTestScreen() {
       <Card style={{ marginTop: theme.spacing.lg }}>
         <BookstoreSearchField
           value={keyword}
-          placeholder="输入书名或作者"
+          placeholder="输入书名或作者（留空用书源测试关键词）"
           onChangeText={setKeyword}
           onSubmit={() => {
             void run();
@@ -169,7 +169,7 @@ export default function SourceTestScreen() {
             onPress={() => {
               void run();
             }}
-            disabled={running || keyword.trim().length === 0}
+            disabled={running || !sourceId}
           />
         </View>
       </Card>
@@ -332,8 +332,9 @@ function TestResultRow({
 }) {
   const theme = useAppTheme();
   const meta =
-    [book.author, book.kind, book.latestChapter].filter((value) => Boolean(value)).join(' · ') ||
-    '无附加信息';
+    [book.author, book.kind, book.latestChapter, book.updateTime ? `更新 ${book.updateTime}` : null]
+      .filter((value) => Boolean(value))
+      .join(' · ') || '无附加信息';
 
   return (
     <Pressable

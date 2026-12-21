@@ -3,6 +3,7 @@ import {
   buildSearchRequest,
   parseSearchResults,
   readLegadoSearchConfig,
+  resolveCheckKeyWord,
   type SourceSearchBook,
 } from '@/engine/source/legadoSearch';
 import { createLegadoBookContext, createLegadoChapterContext } from '@/engine/source/legadoBook';
@@ -47,17 +48,12 @@ export async function testSourceSearch(
   keyword: string,
   options: SourceSearchTestOptions = {},
 ): Promise<SourceSearchTestResult> {
-  const trimmed = keyword.trim();
-
-  if (!trimmed) {
-    throw new AppError('VALIDATION_FAILED', '请输入搜索关键词');
-  }
-
   if (options.signal?.aborted) {
     throw new AppError('CANCELLED', '已停止测试');
   }
 
   const startedAt = Date.now();
+  let trimmed = keyword.trim();
   let sourceName = '';
   let requestUrl = '';
   let runtime: SourceRuntime | null = null;
@@ -65,10 +61,12 @@ export async function testSourceSearch(
   try {
     const { source } = await loadBookSource(sourceId);
     sourceName = source.name;
+    const config = readLegadoSearchConfig(source.rawConfig);
+    // 调用方关键词非空时优先，留空才回退到书源的测试关键词（缺省为「我的」）
+    trimmed = trimmed || resolveCheckKeyWord(config.checkKeyWord);
 
     runtime = await loadSourceRuntime(sourceId);
     const runner = createRuleRunner(runtime, { signal: options.signal });
-    const config = readLegadoSearchConfig(source.rawConfig);
     const request = await buildSearchRequest(source.url, config, trimmed, runner);
     requestUrl = request.url;
 
@@ -86,6 +84,8 @@ export async function testSourceSearch(
       bodyJs: request.bodyJs,
       runScript: runner,
       scriptValues: { key: trimmed, page: 1, baseUrl: source.url },
+      sourceUrl: source.url,
+      concurrentRate: runtime.config.concurrentRate,
       signal: options.signal,
     });
 
@@ -377,12 +377,15 @@ async function runBatchItem(
       coverUrl: matchedBook?.coverUrl,
       intro: matchedBook?.intro,
       latestChapterTitle: matchedBook?.latestChapter,
+      updateTime: matchedBook?.updateTime,
       wordCount: matchedBook?.wordCount,
     });
     const catalog = await loadSourceCatalog(sourceId, bookUrl, {
       signal: cancel.signal,
       shouldStop: cancel.shouldStop,
       book: bookContext,
+      // 测源只校验目录与正文，不需要下载解密封面
+      skipCoverDecode: true,
     });
     const chapters = catalog.chapters.filter((chapter) => !chapter.isVolume);
     const readableChapters = chapters.filter((chapter) => Boolean(chapter.url?.trim()));
@@ -399,7 +402,9 @@ async function runBatchItem(
         coverUrl: catalog.detail.coverUrl,
         intro: catalog.detail.intro,
         latestChapterTitle: catalog.detail.lastChapter,
+        updateTime: catalog.detail.updateTime,
         wordCount: catalog.detail.wordCount,
+        downloadUrls: catalog.detail.downloadUrls,
       },
       bookContext,
     );
@@ -531,6 +536,8 @@ async function runBatchItem(
  *
  * 逐个复用单源测试（同样的请求、解析与日志），用固定数量的 worker 控制并发，
  * 避免一次对几十上百个书源同时发起请求。结果按传入顺序返回。
+ * 传入非空关键词时所有书源统一使用该关键词；
+ * 关键词留空时使用各书源自己的 ruleSearch.checkKeyWord（缺省为「我的」）。
  *
  * 测试深度为 catalog / content 时，搜索成功后继续用第一个可用的搜索结果
  * 抓详情与目录，再取首个非分卷章节抓正文，每一步单独记录耗时与结果。
@@ -540,11 +547,7 @@ export async function testSourcesBatch(
   keyword: string,
   options: SourceBatchTestOptions = {},
 ): Promise<SourceBatchTestItem[]> {
-  const trimmed = keyword.trim();
-
-  if (!trimmed) {
-    throw new AppError('VALIDATION_FAILED', '请输入搜索关键词');
-  }
+  const keywordText = keyword.trim();
 
   if (sourceIds.length === 0) {
     return [];
@@ -586,7 +589,7 @@ export async function testSourcesBatch(
         continue;
       }
 
-      const item = await runBatchItem(sourceId, trimmed, depth, {
+      const item = await runBatchItem(sourceId, keywordText, depth, {
         shouldStop: options.shouldStop,
         signal: controller.signal,
       });

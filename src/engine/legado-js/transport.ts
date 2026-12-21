@@ -1,6 +1,7 @@
 import { AppError } from '@/utils/errors';
 
 import { requestBytes, requestText } from '../network/client';
+import { waitForSourceRateLimit } from '../network/sourceRateLimit';
 import { resolveUrl } from '../network/url';
 import {
   hasSourceWebViewExecutor,
@@ -356,6 +357,7 @@ export const fetchHttpSender: LegadoHttpSender = async (request, options) => {
       timeoutMs: request.timeoutMs,
       charset: isEscapeCharset(request.charset) ? undefined : request.charset,
       throwOnHttpError: false,
+      maxBytes: request.maxBytes,
       signal: options?.signal,
     });
 
@@ -446,16 +448,24 @@ export interface SourceContentRequestOptions {
   webView?: boolean;
   webViewDelayMs?: number;
   webViewJs?: string;
+  /** 书源 ruleContent.sourceRegex：后台 WebView 嗅探资源地址的正则 */
+  sourceRegex?: string;
   /** URL 选项 retry：失败重试次数，总尝试次数 max(0, retry)+1 */
   retry?: number;
   /** URL 选项 type：非空时响应体按原始字节转十六进制 */
   responseType?: string;
+  /** 响应体字节上限（仅二进制请求生效），超限在网络层直接失败 */
+  maxBytes?: number;
   /** URL 选项 bodyJs：响应二次处理脚本 */
   bodyJs?: string;
   /** 执行 URL 选项 js / bodyJs 的脚本执行器 */
   runScript?: LegadoOptionScriptRunner;
   /** 传给 js / bodyJs 的脚本上下文（book/chapter/nextChapterUrl 等） */
   scriptValues?: LegadoScriptValues;
+  /** 书源级并发限速的共享键（书源地址） */
+  sourceUrl?: string;
+  /** 书源级并发限速（concurrentRate 原文）；为空时不限速 */
+  concurrentRate?: string;
   signal?: AbortSignal;
 }
 
@@ -519,6 +529,8 @@ export async function requestSourceContent(
   }
 
   const { url: parsedUrl, options: inline } = splitUrlOptions(url);
+  const waitSourceAccess = () =>
+    waitForSourceRateLimit(options.sourceUrl, options.concurrentRate, options.signal);
   const scriptValues = options.scriptValues ?? {};
   const optionBaseUrl = scriptValues.baseUrl ?? parsedUrl;
   const optionScriptValues = (resultValue: unknown): LegadoScriptValues => ({
@@ -581,7 +593,14 @@ export async function requestSourceContent(
     (options.webView ?? isWebViewEnabled(inline.webView)) && method === 'GET' && !responseType;
   const webViewDelayMs = options.webViewDelayMs ?? parseWebViewDelay(inline.webViewDelayTime);
   const inlineWebJs = typeof inline.webJs === 'string' ? inline.webJs.trim() : '';
-  const webViewJs = options.webViewJs ?? (inlineWebJs || undefined);
+  const optionWebViewJs = options.webViewJs?.trim() ?? '';
+  // 对齐 Android AnalyzeUrl：URL 选项 webJs 优先于调用方传入的规则脚本（ruleContent.webJs）
+  const webViewJs = inlineWebJs || optionWebViewJs || undefined;
+  const sourceRegex = options.sourceRegex?.trim() || undefined;
+
+  // 对齐 Legado AnalyzeUrl.getStrResponse：限速在重试循环之外只占一次额度，
+  // 之后的 WebView 尝试与网络重试都不再重复扣减，避免一次逻辑请求消耗多个额度。
+  await waitSourceAccess();
 
   if (webView && hasSourceWebViewExecutor()) {
     try {
@@ -589,6 +608,7 @@ export async function requestSourceContent(
         url: targetUrl,
         headers,
         js: webViewJs,
+        sourceRegex,
         delayMs: webViewDelayMs,
         signal: options.signal,
       });
@@ -637,6 +657,7 @@ export async function requestSourceContent(
           body,
           charset,
           throwOnHttpError: false,
+          maxBytes: options.maxBytes,
           signal: options.signal,
         });
 

@@ -42,6 +42,8 @@ import { resolveSourceHeaders } from './legadoHeader';
 
 export interface LegadoSearchConfig {
   searchUrl: string;
+  /** 检测/调试书源时使用的搜索关键词（ruleSearch.checkKeyWord） */
+  checkKeyWord: string;
   /** 书籍详情页地址匹配规则，搜索响应地址命中时按详情页解析 */
   bookUrlPattern: string;
   header: Record<string, string>;
@@ -84,6 +86,7 @@ export interface SourceSearchBook {
   intro: string | null;
   kind: string | null;
   latestChapter: string | null;
+  updateTime: string | null;
   wordCount: string | null;
 }
 
@@ -108,6 +111,7 @@ export function readLegadoSearchConfig(rawConfig: string): LegadoSearchConfig {
 
   return {
     searchUrl: config.searchUrl,
+    checkKeyWord: config.ruleSearch.checkKeyWord ?? '',
     bookUrlPattern: config.bookUrlPattern,
     header: config.header,
     headerText: config.headerText,
@@ -115,6 +119,33 @@ export function readLegadoSearchConfig(rawConfig: string): LegadoSearchConfig {
     rules: config.ruleSearch,
     ruleBookInfo: config.ruleBookInfo,
   };
+}
+
+/** Legado 检测书源时未配置有效 checkKeyWord 的回退关键词 */
+export const DEFAULT_CHECK_KEYWORD = '我的';
+
+/** checkKeyWord 里出现这些片段说明填的是地址或规则语法，不能当搜索词 */
+const INVALID_CHECK_KEYWORD_TOKENS = ['http', '::', '++', '--'];
+
+/**
+ * 对齐 Legado BookSource.getCheckKeyword(default)：
+ * 关键词 trim 后非空且不含 http / :: / ++ / -- 才采用，否则回退 fallback（缺省为「我的」）。
+ */
+export function resolveCheckKeyWord(
+  checkKeyWord: string | null | undefined,
+  fallback: string = DEFAULT_CHECK_KEYWORD,
+): string {
+  const trimmed = String(checkKeyWord ?? '').trim();
+
+  if (
+    trimmed.length > 0 &&
+    !INVALID_CHECK_KEYWORD_TOKENS.some((token) => trimmed.includes(token))
+  ) {
+    return trimmed;
+  }
+
+  const fallbackText = fallback.trim();
+  return fallbackText || DEFAULT_CHECK_KEYWORD;
 }
 
 /** 匹配模板表达式中引用 key 变量的写法，忽略字符串字面量里的 key */
@@ -435,6 +466,7 @@ async function parseSearchBookFromDetail(
     intro: detail.intro,
     kind: detail.kind,
     latestChapter: detail.lastChapter,
+    updateTime: detail.updateTime,
     wordCount: detail.wordCount,
   };
 }
@@ -523,7 +555,16 @@ export async function parseBookList(
   scope = 'ruleSearch',
   trace?: RuleTraceRecorder,
 ): Promise<SourceSearchBook[]> {
-  const listRule = rules.bookList;
+  let listRule = (rules.bookList ?? '').trim();
+  /** 前导 `-` 表示结果倒序：解析后反转；前导 `+` 仅去掉前缀 */
+  let reverse = false;
+
+  if (listRule.startsWith('-')) {
+    reverse = true;
+    listRule = listRule.slice(1).trim();
+  } else if (listRule.startsWith('+')) {
+    listRule = listRule.slice(1).trim();
+  }
 
   if (!listRule) {
     throw new AppError('RULE_UNSUPPORTED', `书源没有配置书籍列表规则 ${scope}.bookList`);
@@ -564,8 +605,13 @@ export async function parseBookList(
       intro: await extract('intro', rules.intro ?? ''),
       kind: await extract('kind', rules.kind ?? ''),
       latestChapter: await extract('lastChapter', rules.lastChapter ?? ''),
+      updateTime: await extract('updateTime', rules.updateTime ?? ''),
       wordCount: await extract('wordCount', rules.wordCount ?? ''),
     });
+  }
+
+  if (reverse) {
+    books.reverse();
   }
 
   return books;

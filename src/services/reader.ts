@@ -84,6 +84,8 @@ export interface LoadChapterInput {
   chapter: Chapter;
   /** 跳过本地缓存重新向书源请求，仅对在线书籍有效 */
   forceRefresh?: boolean;
+  /** 正文规则 ruleContent.title 修正章节标题后回调（数据库已同步） */
+  onChapterTitle?: (title: string) => void;
 }
 
 export async function loadChapterContent(input: LoadChapterInput): Promise<string | null> {
@@ -131,18 +133,27 @@ export async function loadChapterContent(input: LoadChapterInput): Promise<strin
       return cached;
     }
 
-    const content = await fetchOnlineChapter(input.book.sourceId, input.chapter.url, {
+    const fetched = await fetchOnlineChapter(input.book.sourceId, input.chapter.url, {
       book: input.book,
       chapter: input.chapter,
     });
 
+    // 先写正文缓存再修正标题：标题回调会更新会话并可能触发布局重算，
+    // 提前落缓存保证重入时直接命中，不再重复请求书源
     await withRepositories((repositories) =>
-      repositories.chapters.saveContent(input.chapter.id, content),
+      repositories.chapters.saveContent(input.chapter.id, fetched.content),
     );
 
     scheduleChapterCacheLimitCleanup({ protectChapterIds: [input.chapter.id] });
 
-    return content;
+    if (fetched.title && fetched.title !== input.chapter.title) {
+      await withRepositories((repositories) =>
+        repositories.chapters.updateTitle(input.chapter.id, fetched.title ?? ''),
+      );
+      input.onChapterTitle?.(fetched.title);
+    }
+
+    return fetched.content;
   } catch (error) {
     throw toAppError(error, 'UNKNOWN', `读取章节内容失败：${getErrorMessage(error)}`);
   }

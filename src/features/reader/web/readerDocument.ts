@@ -166,6 +166,7 @@ body {
   page-break-inside: avoid;
 }
 .block-image img {
+  width: auto;
   max-width: 100%;
   max-height: 62vh;
   height: auto;
@@ -175,6 +176,35 @@ body {
   -webkit-user-select: none;
   user-select: none;
   -webkit-user-drag: none;
+}
+/* 书源 ruleContent.imageStyle：FULL 铺满正文宽度，SINGLE 单图独占一页。
+   只调整高度上限、宽度仍按原始比例自适应：写死 width:100% 会把纵向长图压扁。 */
+.block-image-full,
+.block-image-single {
+  margin-left: 0;
+  margin-right: 0;
+}
+.block-image-full img {
+  width: auto;
+  max-width: 100%;
+  max-height: 80vh;
+}
+.block-image-single img {
+  width: auto;
+  max-width: 100%;
+  max-height: 82vh;
+}
+.block-image-single {
+  break-before: column;
+  break-after: column;
+  page-break-before: always;
+  page-break-after: always;
+}
+#stage.scroll-mode .block-image-single {
+  break-before: auto;
+  break-after: auto;
+  page-break-before: auto;
+  page-break-after: auto;
 }
 .block-table {
   margin: 0 var(--pad-x) var(--para-gap);

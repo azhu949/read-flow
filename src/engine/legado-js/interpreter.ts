@@ -16,6 +16,7 @@
 import * as Application from 'expo-application';
 
 import { getNetworkSettings, resolveUserAgent } from '@/services/networkSettings';
+import { encodeTextWithCharset } from '@/engine/network/charset';
 import { AppError, getErrorMessage } from '@/utils/errors';
 
 import {
@@ -44,6 +45,16 @@ import {
 } from '@/engine/network/webView';
 
 import { digestBytes, hmacBytes, md5Hex, md5Hex16 } from './crypto';
+import { simplifiedToTraditional, traditionalToSimplified } from './chineseTransfer';
+import {
+  createFileBridge,
+  deleteCacheFile,
+  FILE_BRIDGE_MAX_BYTES,
+  readCacheRecordPath,
+} from './fileBridge';
+import { formatKeepImg } from './htmlFormat';
+import { queryTTF as queryTtf, replaceFont as replaceFontGlyphs, type QueryTTF } from './queryTTF';
+import { getReadBookConfig as buildReadBookConfig } from './readBookConfig';
 import {
   base64DecodeList,
   base64EncodeList,
@@ -100,6 +111,26 @@ import {
 
 const DEFAULT_MAX_ROUNDS = 24;
 
+/**
+ * java.cacheFile 的下载缓存索引（md5 键 → 缓存记录 JSON）。
+ *
+ * 记录只用于命中进程内已下载的文件，放会话 locals 会让书源会话 JSON 无界增长，
+ * 并在每次脚本执行时随 cloneSessionState 全量深拷贝；这里改为进程内表，
+ * 冷启动后索引为空时按未命中重新下载，与缓存文件被系统清理时的现有行为一致。
+ */
+const fileCacheRecords = new Map<string, string>();
+
+/** 缓存索引条数上限，超出后按插入顺序淘汰最旧记录，避免长期运行无界增长 */
+const FILE_CACHE_RECORD_LIMIT = 512;
+
+/**
+ * queryTTF 下载字体文件的字节上限。
+ *
+ * 中文全字库通常 5~20MB，与阅读器自定义字体上限（12MB）保持一致；
+ * 超出说明地址多半不是字体文件（整站备份、视频等），必须在读取阶段拒绝。
+ */
+const QUERY_TTF_MAX_BYTES = 12 * 1024 * 1024;
+
 /** 执行期间临时挂到全局的宿主对象，脚本里的 this.java 依赖它们 */
 const HOST_GLOBAL_KEYS = [
   'java',
@@ -115,6 +146,8 @@ const HOST_GLOBAL_KEYS = [
   'baseUrl',
   'key',
   'page',
+  'index',
+  'gInt',
   'infoMap',
   'rssArticle',
   'Packages',
@@ -173,6 +206,17 @@ class PendingVerificationError extends Error {
   }
 }
 
+/** 引擎控制流错误（挂起请求、取消）必须继续上抛，不能按普通失败兜底 */
+function isScriptControlFlowError(error: unknown): boolean {
+  return (
+    error instanceof PendingHttpError ||
+    error instanceof PendingBrowserError ||
+    error instanceof PendingWebViewError ||
+    error instanceof PendingVerificationError ||
+    (error instanceof AppError && error.code === 'CANCELLED')
+  );
+}
+
 type CachedWebView = SourceWebViewResult & { error?: string };
 type CachedVerification = { value: string; error?: string };
 
@@ -186,6 +230,309 @@ function hashString(source: string): string {
   }
 
   return (hash >>> 0).toString(36);
+}
+
+/**
+ * 把文本按 GBK 编码成百分号形式，供 java.utf8ToGbk 拼进请求地址或表单。
+ *
+ * 对齐 Java URLEncoder 的保留字符集（字母数字与 `-._*` 原样输出），其余字节统一
+ * 写成 `%XX`；查询串里 `%20` 与服务端的 `+` 等价，因此不额外输出 `+`，
+ * 避免结果再被 URL 模板编码一次时 `+` 变成 `%2B`。
+ */
+function gbkPercentEncode(text: string): string {
+  const bytes = encodeTextWithCharset(text, 'GBK');
+
+  if (!bytes) {
+    // 存在无法映射到 GBK 的字符（例如 emoji）时退回 UTF-8 编码，至少不输出乱码替换符
+    return encodeURIComponent(text);
+  }
+
+  let output = '';
+
+  for (const byte of bytes) {
+    const unreserved =
+      (byte >= 0x30 && byte <= 0x39) ||
+      (byte >= 0x41 && byte <= 0x5a) ||
+      (byte >= 0x61 && byte <= 0x7a) ||
+      byte === 0x2d ||
+      byte === 0x2e ||
+      byte === 0x5f ||
+      byte === 0x2a;
+
+    output += unreserved
+      ? String.fromCharCode(byte)
+      : `%${byte.toString(16).toUpperCase().padStart(2, '0')}`;
+  }
+
+  return output;
+}
+
+/**
+ * 会话 locals 的容量上限。
+ *
+ * locals 会整份写入 app_settings 并在每次脚本执行时深拷贝，
+ * 无界增长会让书源会话越用越大、单次脚本越跑越慢。这里给出三个维度的防护值：
+ * 键数、单条值的字符数、以及所有键的字符总量。
+ */
+const LOCALS_MAX_KEYS = 512;
+const LOCALS_VALUE_MAX_CHARS = 8192;
+const LOCALS_MAX_CHARS = 262144;
+
+/** 不允许被淘汰的键前缀：登录态相关与书源级共享变量 */
+const LOCALS_PROTECTED_PREFIXES = ['loginHeader.'];
+
+/**
+ * 优先淘汰的临时键前缀。
+ *
+ * cache.putMemory 这类缓存可按段写入，一本书就能产生数百个键；它们可随时重建，
+ * 必须先于业务键淘汰，否则会把 java.put 写入的 token 一起挤掉。
+ */
+const LOCALS_TEMP_PREFIXES = ['cache.'];
+
+/**
+ * 淘汰级别：0 最先淘汰（可再生临时数据），1 为普通业务键（含 java.put 的裸键），
+ * 2 为书籍分桶变量 book.<bucket>.<key>（登录态常写在这里，最后才动）。
+ * 分级只决定淘汰顺序，不改变键数与字符总量的上限。
+ */
+function localsEvictTier(name: string): number {
+  if (LOCALS_PROTECTED_PREFIXES.some((prefix) => name.startsWith(prefix))) {
+    return -1;
+  }
+
+  if (LOCALS_TEMP_PREFIXES.some((prefix) => name.startsWith(prefix))) {
+    return 0;
+  }
+
+  return name.startsWith('book.') ? 2 : 1;
+}
+
+/** 先写入的键在键数超限时被淘汰，记录插入顺序 */
+const localsInsertOrder = new WeakMap<Record<string, unknown>, string[]>();
+
+/**
+ * locals 所有值的字符总量缓存。
+ *
+ * 每次写入都重算一次全量字符数会随 java.put 次数放大（目录/正文脚本高频写变量），
+ * 这里按 locals 对象缓存累加值：写入加减差值，淘汰时扣减，对象被替换后由 WeakMap 自动失效。
+ */
+const localsTotalChars = new WeakMap<Record<string, unknown>, number>();
+
+/** 会话变量值的计量文本；返回 null 表示无法安全序列化，调用方应拒绝写入 */
+function localValueText(value: unknown): string | null {
+  if (typeof value === 'string') {
+    return value;
+  }
+
+  if (value === null || value === undefined) {
+    return '';
+  }
+
+  if (typeof value === 'object') {
+    try {
+      const text = JSON.stringify(value);
+      return typeof text === 'string' ? text : null;
+    } catch {
+      return null;
+    }
+  }
+
+  return String(value);
+}
+
+/** 单个值的长度口径：字符串取长度，对象/数组按 JSON 序列化文本折算，与容量上限的语义保持一致 */
+function localValueLength(value: unknown): number {
+  return localValueText(value)?.length ?? 0;
+}
+
+/** 全量统计一次字符总数，仅用于 locals 对象首次写入时的初始化 */
+function countLocalsChars(locals: Record<string, unknown>): number {
+  let total = 0;
+
+  Object.keys(locals).forEach((name) => {
+    total += localValueLength(locals[name]);
+  });
+
+  return total;
+}
+
+/** 旧版本 source.put 使用 source.put.<key> 前缀保存，读取时兼容一次 */
+const LEGACY_SOURCE_PUT_PREFIX = 'source.put.';
+
+function readLegacySourcePut(state: LegadoSessionState, key: string): unknown {
+  const legacyKey = `${LEGACY_SOURCE_PUT_PREFIX}${key}`;
+  return key.startsWith(LEGACY_SOURCE_PUT_PREFIX) ? undefined : state.locals[legacyKey];
+}
+
+/** 从会话 locals 删除一个键，并同步扣减字符总量缓存、清理插入顺序表 */
+function deleteLocal(state: LegadoSessionState, key: string): void {
+  const locals = state.locals;
+
+  if (!Object.prototype.hasOwnProperty.call(locals, key)) {
+    return;
+  }
+
+  const cached = localsTotalChars.get(locals);
+
+  if (cached !== undefined) {
+    localsTotalChars.set(locals, Math.max(0, cached - localValueLength(locals[key])));
+  }
+
+  delete locals[key];
+
+  // 插入顺序表必须同步删除：否则「删除后再写入同名键」会在表里留下重复项，
+  // order.length 虚高会让淘汰逻辑提前清掉登录态等有效变量
+  const order = localsInsertOrder.get(locals);
+
+  if (order) {
+    const index = order.indexOf(key);
+
+    if (index >= 0) {
+      order.splice(index, 1);
+    }
+  }
+}
+
+/**
+ * 统一的会话 locals 写入入口：按上限保护，超限时淘汰最早写入的键并告警。
+ *
+ * 值按原类型保存（java.put 可能写对象），只有长度核算按文本折算；
+ * 值为 null / undefined 时按删除处理，超长值直接丢弃。
+ */
+function writeLocal(
+  state: LegadoSessionState,
+  options: Pick<LegadoScriptOptions, 'onWarning'>,
+  key: string,
+  value: unknown,
+): void {
+  const locals = state.locals;
+
+  if (value === null || value === undefined) {
+    deleteLocal(state, key);
+    return;
+  }
+
+  const text = localValueText(value);
+
+  if (text === null) {
+    options.onWarning?.(`会话变量 ${key} 无法序列化，已丢弃本次写入`);
+    return;
+  }
+
+  if (text.length > LOCALS_VALUE_MAX_CHARS) {
+    options.onWarning?.(
+      `会话变量 ${key} 长度 ${text.length} 超过上限 ${LOCALS_VALUE_MAX_CHARS}，已丢弃本次写入`,
+    );
+    return;
+  }
+
+  // 从数据库读出的 locals 没有插入顺序记录，首次写入时按既有键序补齐，
+  // 否则历史遗留的超大会话永远凑不满淘汰条件
+  let order = localsInsertOrder.get(locals);
+
+  if (!order) {
+    order = Object.keys(locals);
+    localsInsertOrder.set(locals, order);
+  }
+
+  const existingIndex = order.indexOf(key);
+
+  if (existingIndex >= 0) {
+    // 重写视为「最近使用」：移到队尾，避免长期使用的登录态被后面的临时键挤掉
+    order.splice(existingIndex, 1);
+  }
+
+  order.push(key);
+
+  // 字符总量按增量维护：全量重算会随 java.put 次数放大（长目录每章写一次变量时尤其明显）；
+  // 覆盖已有键时先扣掉旧值长度，再累加新值长度
+  const previousChars = localsTotalChars.get(locals) ?? countLocalsChars(locals);
+  const previousValueLength = Object.prototype.hasOwnProperty.call(locals, key)
+    ? localValueLength(locals[key])
+    : 0;
+  let totalChars = Math.max(0, previousChars - previousValueLength + text.length);
+
+  locals[key] = value;
+  localsTotalChars.set(locals, totalChars);
+
+  if (order.length <= LOCALS_MAX_KEYS && totalChars <= LOCALS_MAX_CHARS) {
+    return;
+  }
+
+  // 淘汰前统一对账：历史数据或旧逻辑遗留可能让 order 含重复项或已删除的键，
+  // 此时 order.length 虚高会提前淘汰有效变量。按实际键序重建只在超限时才发生
+  if (order.length !== Object.keys(locals).length) {
+    order = Object.keys(locals);
+    localsInsertOrder.set(locals, order);
+  }
+
+  const evicted: string[] = [];
+
+  while ((order.length > LOCALS_MAX_KEYS || totalChars > LOCALS_MAX_CHARS) && order.length > 1) {
+    let oldest: string | undefined;
+
+    // 按级别取最早的键：cache.* 先淘汰，其次是业务键，书籍分桶变量最后
+    for (let tier = 0; tier <= 2 && oldest === undefined; tier += 1) {
+      oldest = order.find((name) => name !== key && localsEvictTier(name) === tier);
+    }
+
+    if (oldest === undefined) {
+      break;
+    }
+
+    // order 与 locals 可能不同步（cache.deleteMemory 等直接删 locals），先清掉残留键
+    if (!Object.prototype.hasOwnProperty.call(locals, oldest)) {
+      order.splice(order.indexOf(oldest), 1);
+      continue;
+    }
+
+    const removed = locals[oldest];
+    totalChars -= localValueLength(removed);
+    // 这里直接删键：字符总量在本轮结束时统一写回缓存，避免与 deleteLocal 重复扣减
+    delete locals[oldest];
+    order.splice(order.indexOf(oldest), 1);
+    evicted.push(oldest);
+  }
+
+  localsTotalChars.set(locals, Math.max(0, totalChars));
+
+  if (evicted.length > 0) {
+    options.onWarning?.(
+      `会话变量超过上限（键数 ${order.length}、字符 ${totalChars}），已淘汰 ${evicted.length} 个最早写入的键：${evicted.join(
+        '、',
+      )}`,
+    );
+  }
+}
+
+/**
+ * 规则变量表视图：规则引擎的 @put 等写入统一转调 writeLocal，
+ * 与 java.put 共用键数/单值/总量上限与淘汰记录；state.locals 本身仍是原始对象。
+ */
+export function createRuleVariableView(
+  state: LegadoSessionState,
+  options: Pick<LegadoScriptOptions, 'onWarning'> = {},
+): Record<string, unknown> {
+  return new Proxy(state.locals, {
+    set(target, property, value) {
+      if (typeof property === 'string') {
+        if (property !== '__proto__') {
+          writeLocal(state, options, property, value);
+        }
+
+        return true;
+      }
+
+      return Reflect.set(target, property, value);
+    },
+    deleteProperty(target, property) {
+      if (typeof property === 'string') {
+        deleteLocal(state, property);
+        return true;
+      }
+
+      return Reflect.deleteProperty(target, property);
+    },
+  });
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -220,6 +567,8 @@ interface RequestOverrides {
   headers?: Record<string, string>;
   body?: string | null;
   timeoutMs?: number;
+  responseType?: string;
+  maxBytes?: number;
 }
 
 function headersArgument(value: unknown): Record<string, string> {
@@ -1120,12 +1469,13 @@ function buildRequest(
     body,
     timeoutMs: overrides.timeoutMs,
     charset,
-    responseType: readOptionType(options) ?? undefined,
+    responseType: overrides.responseType ?? readOptionType(options) ?? undefined,
     retry: readOptionRetry(options),
     bodyJs: readOptionBodyJs(options) ?? undefined,
     webView: webViewEnabled || undefined,
     webViewDelayMs: webViewEnabled ? parseWebViewDelay(options.webViewDelayTime) : undefined,
     webViewJs: webViewEnabled && rawWebJs ? rawWebJs : undefined,
+    maxBytes: overrides.maxBytes,
   };
 }
 
@@ -1146,6 +1496,9 @@ function signatureOf(request: LegadoHttpRequest): string {
     request.webView ?? false,
     request.webViewDelayMs ?? 0,
     request.webViewJs ?? '',
+    // 上限不同会得到不同的响应结果，必须参与缓存签名，否则受限请求会复用
+    // 未受限请求的结果、反之亦然
+    request.maxBytes ?? 0,
   ]);
 }
 
@@ -1749,15 +2102,18 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
     }
 
     const node = contentNodeOf(content);
+    const ruleVariables = createRuleVariableView(state, options);
 
     if (node) {
       let values: string[];
 
       if (allValues) {
-        values = extractAllFromItem({ kind: 'html', node }, trimmed, ruleBase());
+        values = extractAllFromItem({ kind: 'html', node }, trimmed, ruleBase(), {
+          variables: ruleVariables,
+        });
       } else {
         const item: RuleItem = { kind: 'html', node };
-        const value = extractField(item, trimmed, ruleBase());
+        const value = extractField(item, trimmed, ruleBase(), { variables: ruleVariables });
         values = value === null || value === '' ? [] : [value];
       }
 
@@ -1766,7 +2122,7 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
 
     const text = contentTextOf(content);
     const normalized = normalizeRuleForContent(trimmed, text);
-    const values = extractAll(text, normalized, ruleBase());
+    const values = extractAll(text, normalized, ruleBase(), { variables: ruleVariables });
 
     if (!isUrl) {
       return values;
@@ -1799,7 +2155,9 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
 
     const text = contentTextOf(content);
     const normalized = normalizeRuleForContent(trimmed, text);
-    const items = selectItems(text, normalized);
+    const items = selectItems(text, normalized, {
+      variables: createRuleVariableView(state, options),
+    });
 
     return items
       .filter((item): item is { kind: 'html'; node: HtmlNode } => item.kind === 'html')
@@ -1913,6 +2271,78 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
     return value === undefined || value === null ? '' : value;
   };
 
+  const assertPreUpdateJs = (): void => {
+    if (input.values.preUpdateJs !== true) {
+      throw new Error('只能在 preUpdateJs 中调用');
+    }
+  };
+
+  // 文件桥接：Paths.cache 作为书源缓存根，缓存记录存在进程内表（java.cacheFile.<md5>），不进会话状态
+  const fileBridge = createFileBridge({
+    // 上限在网络层生效：先拒绝超大响应，避免完整读成十六进制字符串后才发现超限
+    requestBinary: (url) =>
+      requestOnce(url, { responseType: 'bin', maxBytes: FILE_BRIDGE_MAX_BYTES }).text,
+    log: (message) => options.onLog?.(message),
+    getCacheRecord: (key) => fileCacheRecords.get(key),
+    setCacheRecord: (key, value) => {
+      // 重写已有记录只刷新插入顺序，不触发淘汰，避免把刚写入的缓存文件删掉
+      if (fileCacheRecords.has(key)) {
+        fileCacheRecords.delete(key);
+        fileCacheRecords.set(key, value);
+        return;
+      }
+
+      if (fileCacheRecords.size >= FILE_CACHE_RECORD_LIMIT) {
+        const oldest = fileCacheRecords.keys().next();
+
+        if (!oldest.done && oldest.value !== key) {
+          // 淘汰记录时同步删掉磁盘文件，否则缓存索引只清 Map、缓存目录会一直膨胀
+          const evictedPath = readCacheRecordPath(fileCacheRecords.get(oldest.value));
+
+          fileCacheRecords.delete(oldest.value);
+
+          if (evictedPath) {
+            deleteCacheFile(evictedPath);
+          }
+        }
+      }
+
+      fileCacheRecords.set(key, value);
+    },
+  });
+
+  const queryTtfValue = (data: unknown, useCache?: unknown): unknown => {
+    const enabled = !(
+      useCache === false ||
+      useCache === 'false' ||
+      useCache === 0 ||
+      useCache === '0'
+    );
+
+    return queryTtf(data, enabled, {
+      fetchBinaryHex: (url) =>
+        requestOnce(url, { responseType: 'bin', maxBytes: QUERY_TTF_MAX_BYTES }).text,
+      log: (message) => options.onLog?.(message),
+      shouldRethrow: isScriptControlFlowError,
+    });
+  };
+
+  /** 在已挂载宿主对象的全局作用域执行内联脚本（source.login 等） */
+  const evaluateInlineScript = (code: string): void => {
+    const source = hoisted(code);
+
+    try {
+      (0, eval)(source);
+    } catch (error) {
+      if (isTopLevelReturnError(error)) {
+        (0, eval)(`(function(){\n${source}\n})()`);
+        return;
+      }
+
+      throw error;
+    }
+  };
+
   const java: Record<string, unknown> = {
     ajax: (raw: unknown, timeout?: unknown) =>
       requestOnce(
@@ -1985,8 +2415,14 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
       createSymmetricCryptoApi(transformation, key, iv),
     randomUUID: () => createUuidString(),
     encodeURI: (value: unknown) => formUrlEncode(String(value ?? '')),
-    htmlFormat: (value: unknown) => String(value ?? '').replace(/<[^>]*>/g, ''),
-    utf8ToGbk: (value: unknown) => String(value ?? ''),
+    htmlFormat: (value: unknown, redirectUrl?: unknown) => {
+      const base =
+        redirectUrl === undefined || redirectUrl === null ? undefined : String(redirectUrl);
+      return formatKeepImg(value === null || value === undefined ? '' : String(value), base);
+    },
+    // Legado 的 utf8ToGbk 用于把 UTF-8 文本换成站点要求的 GBK 编码，供书源拼进请求参数；
+    // 这里输出 GBK 字节的百分号形式，避免中文关键词被按 UTF-8 发出后服务端解码成乱码
+    utf8ToGbk: (value: unknown) => gbkPercentEncode(String(value ?? '')),
     timeFormat: (value: unknown) => formatTime(value),
     timeFormatUTC: (time: unknown, format: unknown, sh: unknown) => {
       const milliseconds = Number(time);
@@ -2063,8 +2499,37 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
       return result.body;
     },
     getVerificationCode: (imageUrl: unknown) => requestVerificationCode(String(imageUrl ?? '')),
+    importScript: (path: unknown) => fileBridge.importScript(path),
+    cacheFile: (urlStr: unknown, saveTime?: unknown) => fileBridge.cacheFile(urlStr, saveTime),
+    downloadFile: (...args: unknown[]) => {
+      if (args.length >= 2 && args[1] !== undefined && args[1] !== null) {
+        return fileBridge.downloadFromContent(args[0], args[1]);
+      }
+
+      return fileBridge.downloadFile(args[0]);
+    },
+    t2s: (value: unknown) => traditionalToSimplified(String(value ?? '')),
+    s2t: (value: unknown) => simplifiedToTraditional(String(value ?? '')),
+    queryTTF: (data: unknown, useCache?: unknown) => queryTtfValue(data, useCache),
+    queryBase64TTF: (data: unknown) => {
+      options.onLog?.('queryBase64TTF(String)方法已过时，请使用 queryTTF 替代');
+      return queryTtfValue(data);
+    },
+    replaceFont: (
+      text: unknown,
+      errorQueryTTF: unknown,
+      correctQueryTTF: unknown,
+      filter?: unknown,
+    ) =>
+      replaceFontGlyphs(
+        text,
+        errorQueryTTF as QueryTTF | null | undefined,
+        correctQueryTTF as QueryTTF | null | undefined,
+        filter === true || filter === 'true',
+      ),
+    getReadBookConfig: () => buildReadBookConfig(),
     put: (key: unknown, value: unknown) => {
-      state.locals[String(key)] = value;
+      writeLocal(state, options, String(key), value);
       return value;
     },
     getTag: () => input.sourceUrl,
@@ -2178,9 +2643,31 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
 
       return createResponseObject({ url: request.url, status: 200, text: hit });
     },
-    reLoginView: () => undefined,
-    refreshExplore: () => undefined,
-    searchBook: () => undefined,
+    reLoginView: () => {
+      options.onSourceAction?.({ type: 'reLoginView' });
+      return '';
+    },
+    refreshExplore: () => {
+      options.onSourceAction?.({ type: 'refreshExplore' });
+      return '';
+    },
+    searchBook: (key: unknown, searchScope?: unknown) => {
+      const keyword = String(key ?? '').trim();
+      const scope = searchScope === undefined || searchScope === null ? '' : String(searchScope);
+
+      options.onSourceAction?.({ type: 'searchBook', key: keyword, searchScope: scope });
+      return '';
+    },
+    refreshTocUrl: () => {
+      assertPreUpdateJs();
+      options.onSourceAction?.({ type: 'refreshTocUrl' });
+      return '';
+    },
+    reGetBook: () => {
+      assertPreUpdateJs();
+      options.onSourceAction?.({ type: 'reGetBook' });
+      return '';
+    },
     open: (url: unknown) => options.onOpenUrl?.(String(url ?? '')),
   };
 
@@ -2216,6 +2703,46 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
     },
     setVariable: assignSourceVariables,
     putVariable: assignSourceVariables,
+    // 对齐 BaseSource.put/get：与 java.put / @put 共用同一个变量表，无值时 get 返回空串
+    put: (key: unknown, value: unknown) => {
+      const text = String(value ?? '');
+      writeLocal(state, options, String(key ?? ''), text);
+      return text;
+    },
+    get: (key: unknown) => {
+      const name = String(key ?? '');
+      const stored = state.locals[name];
+      const value =
+        stored === undefined || stored === null ? readLegacySourcePut(state, name) : stored;
+      return value === undefined || value === null ? '' : String(value);
+    },
+    // 对齐 BaseSource.login()：loginUrl 为空时什么都不做，否则定义 login 后立即调用
+    login: () => {
+      const loginSource = (input.loginUrl ?? '').trim();
+
+      if (!loginSource) {
+        return;
+      }
+
+      const inlineMatch = /^<js>([\s\S]*?)<\/js>$|^@js:([\s\S]*)$/i.exec(loginSource);
+      const loginJs = (inlineMatch ? (inlineMatch[1] ?? inlineMatch[2] ?? '') : loginSource).trim();
+
+      if (!loginJs) {
+        return;
+      }
+
+      evaluateInlineScript(
+        `${loginJs}\nif(typeof login=='function'){ login.apply(this); } else { throw new Error('Function login not implements!!!'); }`,
+      );
+    },
+    // 对齐 BaseSource.putConcurrent：运行期修改书源限速，非法值在宿主侧忽略
+    putConcurrent: (value: unknown) => {
+      options.onPutConcurrent?.(String(value ?? ''));
+    },
+    // 对齐 BaseSource.refreshJSLib：失效 jsLib 缓存，下一轮/下一次脚本重新加载
+    refreshJSLib: () => {
+      loadedLib = null;
+    },
     getLoginInfo: () => JSON.stringify(state.loginInfo),
     getLoginInfoMap: () => ({ ...state.loginInfo }),
     putLoginInfo: (value: unknown) => {
@@ -2232,7 +2759,7 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
     },
     putLoginHeader: (value: unknown) => {
       const text = String(value ?? '');
-      state.locals[`loginHeader.${input.sourceUrl}`] = text;
+      writeLocal(state, options, `loginHeader.${input.sourceUrl}`, text);
 
       try {
         const parsed: unknown = JSON.parse(text);
@@ -2253,7 +2780,7 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
       return text;
     },
     removeLoginHeader: () => {
-      delete state.locals[`loginHeader.${input.sourceUrl}`];
+      deleteLocal(state, `loginHeader.${input.sourceUrl}`);
       removeCookie(state, input.sourceUrl);
     },
     getHeaderMap: (includeLoginHeader?: unknown) => {
@@ -2309,7 +2836,18 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
       cache.set(String(key), value as LegadoHttpResponse);
     },
     delete: (key: unknown) => {
-      cache.delete(String(key));
+      const name = String(key);
+      // 先取路径再删记录：记录删掉后就找不到对应缓存文件了
+      const cachedPath = readCacheRecordPath(fileCacheRecords.get(name));
+
+      cache.delete(name);
+      // cache.delete(java.md5Encode16(url)) 同时让 java.cacheFile 的缓存记录失效
+      fileCacheRecords.delete(name);
+      deleteLocal(state, `java.cacheFile.${name}`);
+
+      if (cachedPath) {
+        deleteCacheFile(cachedPath);
+      }
     },
     /**
      * Legado 的 CacheManager 内存缓存。
@@ -2319,15 +2857,121 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
      * 整段正文脚本失败。
      */
     putMemory: (key: unknown, value: unknown) => {
-      state.locals[`cache.${String(key)}`] = value;
+      writeLocal(state, options, `cache.${String(key)}`, value);
     },
     getFromMemory: (key: unknown) => state.locals[`cache.${String(key)}`],
     deleteMemory: (key: unknown) => {
-      delete state.locals[`cache.${String(key)}`];
+      deleteLocal(state, `cache.${String(key)}`);
     },
   };
 
   const values = input.values;
+
+  /**
+   * book 变量的分桶键。
+   *
+   * book 变量原本只按 `book.<key>` 存在书源级会话里，同一书源下的多本书会互相读到对方写的值
+   * （例如 A 书写的 token 被 B 书读到）。这里用 bookUrl 的哈希分桶隔离；
+   * 搜索、发现等没有 bookUrl 的场景回落到共享桶，行为与升级前一致。
+   *
+   * 早期实现用 32 位 FNV-1a 取桶名，桶空间只有 2^32：同一书源下几百本书时已有可观的碰撞概率，
+   * 一旦碰撞就是 A 书的登录态被 B 书读到。这里改用 MD5 前 16 位十六进制（64 位）取桶名。
+   */
+  const bucketOf = (bookUrl: string): string =>
+    bookUrl ? `b${md5Hex(bookUrl).slice(0, 16)}` : 'shared';
+
+  const bookBucket = (): string => {
+    const bookUrl = typeof values.book?.bookUrl === 'string' ? values.book.bookUrl.trim() : '';
+    return bucketOf(bookUrl);
+  };
+
+  /** 升级前的 32 位桶名，仅用于读取旧会话里的迁移数据 */
+  const legacyBookBucket = (): string => {
+    const bookUrl = typeof values.book?.bookUrl === 'string' ? values.book.bookUrl.trim() : '';
+    return bookUrl ? `b${hashString(bookUrl)}` : 'shared';
+  };
+
+  const legacyBookKey = (key: string): string => `book.${key}`;
+
+  const bookVariable = (key: unknown): string => {
+    const name = String(key);
+    const bucket = bookBucket();
+    const storageKey = `book.${bucket}.${name}`;
+    const stored = state.locals[storageKey];
+
+    if (stored !== undefined && stored !== null) {
+      return String(stored);
+    }
+
+    // 兼容 32 位桶名时期写入的 book 变量：读到后迁到新桶再删旧键，
+    // 否则升级后书源登录态会整体失效。旧桶只在本桶未命中时读取，避免读串到别的书。
+    const legacyBucket = legacyBookBucket();
+
+    if (bucket !== 'shared' && legacyBucket !== bucket) {
+      const legacyStorageKey = `book.${legacyBucket}.${name}`;
+      const legacyStored = state.locals[legacyStorageKey];
+
+      if (legacyStored !== undefined && legacyStored !== null) {
+        writeLocal(state, options, storageKey, legacyStored);
+
+        // 新键确实写入成功才删旧键：写失败（超长丢弃等）时保留旧数据，下次还能读到
+        if (state.locals[storageKey] !== undefined) {
+          deleteLocal(state, legacyStorageKey);
+        }
+
+        return String(legacyStored);
+      }
+    }
+
+    // 搜索、发现、段评等没有书籍地址的场景写入共享桶，详情/目录/正文要能读到。
+    // 这里只读不迁移：把共享值复制进每本书的书桶会直接挤占会话变量配额。
+    if (bucket !== 'shared') {
+      const shared = state.locals[`book.shared.${name}`];
+
+      if (shared !== undefined && shared !== null) {
+        return String(shared);
+      }
+    }
+
+    // 兼容升级前写入的无分桶键：读到即迁到分桶键，避免书源登录态在升级后失效。
+    // 旧键在升级前是全源共享值，迁移时同时写一份共享兜底，
+    // 否则第一本读到的书会把值独占走，同源其它书再读不到登录态。
+    const legacy = state.locals[legacyBookKey(name)];
+
+    if (legacy === undefined || legacy === null) {
+      return '';
+    }
+
+    writeLocal(state, options, storageKey, legacy);
+
+    const sharedStorageKey = `book.shared.${name}`;
+
+    if (bucket !== 'shared') {
+      writeLocal(state, options, sharedStorageKey, legacy);
+    }
+
+    // 两处都确实写入成功才删旧键：写失败（超长丢弃等）时保留旧数据，下次仍能读到
+    const bucketWritten = state.locals[storageKey] !== undefined;
+    const sharedWritten = bucket === 'shared' || state.locals[sharedStorageKey] !== undefined;
+
+    if (bucketWritten && sharedWritten) {
+      deleteLocal(state, legacyBookKey(name));
+    }
+
+    return String(legacy);
+  };
+
+  const writeBookVariable = (key: unknown, value: unknown): void => {
+    const storageKey = `book.${bookBucket()}.${String(key)}`;
+
+    if (value === null || value === undefined) {
+      deleteLocal(state, storageKey);
+      return;
+    }
+
+    writeLocal(state, options, storageKey, value);
+  };
+
   const book = {
     type: 0,
     order: 0,
@@ -2343,9 +2987,33 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
     latestChapterTitle: '',
     totalChapterNum: 0,
     wordCount: '',
+    updateTime: '',
+    downloadUrls: [],
     ...(values.book ?? {}),
-    getVariable: (key: unknown) => state.locals[`book.${String(key)}`] ?? '',
+    getVariable: (key: unknown) => bookVariable(key),
+    putVariable: (key: unknown, value: unknown) => {
+      writeBookVariable(key, value);
+      return true;
+    },
+    // 兼容早期脚本对 book.put 的调用，读写同一变量表
+    put: (key: unknown, value: unknown) => {
+      writeBookVariable(key, value);
+      return value;
+    },
     setUseReplaceRule: () => undefined,
+  };
+
+  /**
+   * chapter 变量的执行期存储。
+   *
+   * 章节变量按章使用，写进书源会话会让每读一章就多一批键（长书会把会话撑到无界），
+   * 因此只在本次脚本执行期间有效；重放轮次之间数据不保留，符合单章语义。
+   */
+  const chapterLocals: Record<string, unknown> = {};
+
+  const chapterVariable = (key: unknown): string => {
+    const stored = chapterLocals[`chapter.${String(key)}`];
+    return stored === undefined || stored === null ? '' : String(stored);
   };
 
   const chapter = {
@@ -2359,6 +3027,18 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
     isPay: false,
     tag: '',
     ...(values.chapter ?? {}),
+    getVariable: (key: unknown) => chapterVariable(key),
+    putVariable: (key: unknown, value: unknown) => {
+      const storageKey = `chapter.${String(key)}`;
+
+      if (value === null || value === undefined) {
+        delete chapterLocals[storageKey];
+        return true;
+      }
+
+      chapterLocals[storageKey] = String(value);
+      return true;
+    },
   };
 
   const rssArticle = values.rssArticle ? createRssArticleHost(values.rssArticle) : undefined;
@@ -2387,7 +3067,10 @@ function ensureLibLoaded(lib: string): void {
   loadedLib = lib;
 }
 
-function executeOnce(context: ExecutionContext, includeLib: boolean): unknown {
+function executeOnce(
+  context: ExecutionContext,
+  includeLib: boolean,
+): { value: unknown; gInt: unknown } {
   const { input } = context;
   const host = createHostObjects(context);
 
@@ -2400,6 +3083,8 @@ function executeOnce(context: ExecutionContext, includeLib: boolean): unknown {
     baseUrl: input.values.baseUrl ?? '',
     key: input.values.key ?? '',
     page: input.values.page ?? 1,
+    index: input.values.index ?? 0,
+    gInt: input.values.gInt ?? 0,
     infoMap: input.values.infoMap ?? {},
     title: input.values.title ?? (typeof chapterTitle === 'string' ? chapterTitle : ''),
     src: input.values.src ?? input.values.result ?? '',
@@ -2451,15 +3136,28 @@ function executeOnce(context: ExecutionContext, includeLib: boolean): unknown {
     // 间接 eval 让脚本运行在全局作用域：
     // 1. 能拿到与 Rhino 一致的「最后一条语句完成值」；
     // 2. jsLib 里的 this.java、this.getToken() 能命中全局宿主对象。
-    return (0, eval)(hoisted(input.code)) as unknown;
-  } catch (error) {
-    // 少数书源会在规则顶层写 return，全局脚本不允许，
-    // 这种情况下退化为函数体执行，返回值由 return 提供。
-    if (isTopLevelReturnError(error)) {
-      return (0, eval)(`(function(){\n${hoisted(input.code)}\n})()`) as unknown;
+    let value: unknown;
+
+    try {
+      value = (0, eval)(hoisted(input.code)) as unknown;
+    } catch (error) {
+      // 少数书源会在规则顶层写 return，全局脚本不允许，
+      // 这种情况下退化为函数体执行，返回值由 return 提供。
+      if (!isTopLevelReturnError(error)) {
+        throw error;
+      }
+
+      value = (0, eval)(`(function(){\n${hoisted(input.code)}\n})()`) as unknown;
     }
 
-    throw error;
+    // 脚本可能在执行期间修改 gInt（formatJs 依赖它跨章节累加），
+    // 必须在 finally 恢复宿主全局前读取终值。
+    return { value, gInt: globals.gInt };
+  } catch (error) {
+    // catch 早于 finally：此刻 globals.gInt 仍是脚本抛错瞬间写下的值。
+    // formatJs 的脚本常先累加 gInt 再处理标题，失败章留下的终值必须能续接到下一章，
+    // 否则后续章节编号会从上一章成功时的旧值继续累加而整体偏移。
+    throw attachScriptGInt(error, globals.gInt);
   } finally {
     HOST_GLOBAL_KEYS.forEach((key) => {
       const saved = backup.get(key);
@@ -2505,6 +3203,71 @@ function isTopLevelReturnError(error: unknown): boolean {
   }
 
   return /return/i.test(error.message);
+}
+
+/** 脚本失败时携带的 gInt 终值属性名，仅供 readScriptGInt 读取，不进入日志与文案 */
+const SCRIPT_GINT_KEY = 'legadoGInt';
+
+/**
+ * 把脚本抛错瞬间的 gInt 终值附加到错误对象上。
+ *
+ * 属性设为不可枚举，避免出现在日志与序列化输出里；原始值抛出或对象不可写时原样返回。
+ */
+function attachScriptGInt(error: unknown, gInt: unknown): unknown {
+  if (typeof gInt !== 'number' || !Number.isFinite(gInt)) {
+    return error;
+  }
+
+  if (typeof error !== 'object' || error === null) {
+    return error;
+  }
+
+  try {
+    Object.defineProperty(error, SCRIPT_GINT_KEY, {
+      value: gInt,
+      configurable: true,
+      enumerable: false,
+      writable: true,
+    });
+  } catch {
+    // 冻结对象等无法附加时忽略，退化为「本次执行没有留下 gInt」
+  }
+
+  return error;
+}
+
+/**
+ * 读取脚本失败时留下的 gInt 终值。
+ *
+ * 沿原始错误链查找（AppError 会把底层错误放进 originalError，标准错误用 cause），
+ * 找不到时返回 undefined，表示本次执行未改写 gInt。
+ */
+export function readScriptGInt(error: unknown): number | undefined {
+  let current: unknown = error;
+
+  for (let depth = 0; depth < 4; depth += 1) {
+    if (typeof current !== 'object' || current === null) {
+      return undefined;
+    }
+
+    const value = (current as Record<string, unknown>)[SCRIPT_GINT_KEY];
+
+    if (typeof value === 'number' && Number.isFinite(value)) {
+      return value;
+    }
+
+    const next =
+      (current as { originalError?: unknown }).originalError ??
+      (current as { cause?: unknown }).cause;
+
+    if (!next || next === current) {
+      return undefined;
+    }
+
+    current = next;
+  }
+
+  return undefined;
 }
 
 function normalizeValue(value: unknown): unknown {
@@ -2810,7 +3573,11 @@ async function sendPending(
 
       for (let attempt = 0; attempt < attempts; attempt += 1) {
         try {
-          const response = await send(item.request, { signal });
+          // 同一次逻辑请求的重试不再重复占用书源限速额度
+          const response = await send(
+            attempt === 0 ? item.request : { ...item.request, skipRateLimit: true },
+            { signal },
+          );
           cache.set(item.key, response);
 
           if (response.setCookie && response.setCookie.length > 0) {
@@ -2895,7 +3662,7 @@ async function runWithReplay(options: LegadoScriptOptions): Promise<LegadoScript
     };
 
     try {
-      const value = await runExclusive(() =>
+      const outcome = await runExclusive(() =>
         executeOnce(
           {
             input: roundInput,
@@ -2919,6 +3686,11 @@ async function runWithReplay(options: LegadoScriptOptions): Promise<LegadoScript
           true,
         ),
       );
+      const value = outcome.value;
+      const roundGInt =
+        typeof outcome.gInt === 'number' && Number.isFinite(outcome.gInt)
+          ? outcome.gInt
+          : undefined;
 
       // 异常可能被书源脚本自己的 try/catch 吞掉，导致执行"正常"结束，
       // 但请求其实还没发出去。这里补发本轮登记的请求并重放。
@@ -2976,6 +3748,7 @@ async function runWithReplay(options: LegadoScriptOptions): Promise<LegadoScript
         state,
         rssArticle: roundArticle,
         rounds: round,
+        ...(roundGInt !== undefined ? { gInt: roundGInt } : {}),
       };
     } catch (error) {
       if (error instanceof AppError && error.code === 'CANCELLED') {

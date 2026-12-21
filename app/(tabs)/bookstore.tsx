@@ -134,7 +134,14 @@ type ResultSection = BestSection | SourceSection;
 
 /** 书籍行的副标题：作者、最新章节，必要时追加来源书源。 */
 function buildBookMeta(book: SourceSearchBook, extra?: string): string {
-  return [book.author, book.latestChapter, extra].filter((value) => Boolean(value)).join(' · ');
+  return [
+    book.author,
+    book.latestChapter,
+    book.updateTime ? `更新 ${book.updateTime}` : null,
+    extra,
+  ]
+    .filter((value) => Boolean(value))
+    .join(' · ');
 }
 
 export default function BookstoreScreen() {

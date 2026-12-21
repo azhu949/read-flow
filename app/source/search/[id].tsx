@@ -283,7 +283,11 @@ export default function SourceSearchScreen() {
                       <SearchResultRow
                         book={item}
                         meta={
-                          [item.author, item.latestChapter]
+                          [
+                            item.author,
+                            item.latestChapter,
+                            item.updateTime ? `更新 ${item.updateTime}` : null,
+                          ]
                             .filter((value) => Boolean(value))
                             .join(' · ') || '无附加信息'
                         }

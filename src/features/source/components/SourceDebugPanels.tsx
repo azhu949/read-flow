@@ -175,11 +175,15 @@ function stepStatusColor(status: SourceDebugStep['status']): 'success' | 'warnin
 
 function describeStepOutput(step: SourceDebugStep): string {
   if (step.status === 'error') {
-    return step.error ?? '规则执行失败';
+    const message = step.error ?? '规则执行失败';
+
+    return step.note ? `${message}（${step.note}）` : message;
   }
 
   if (step.itemCount !== null) {
-    return step.itemCount > 0 ? `命中 ${step.itemCount} 个条目` : '没有命中条目';
+    const count = step.itemCount > 0 ? `命中 ${step.itemCount} 个条目` : '没有命中条目';
+
+    return step.note ? `${count}（${step.note}）` : count;
   }
 
   if (step.output) {

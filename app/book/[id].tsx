@@ -44,7 +44,7 @@ import {
   loadOnlineBookOfflineStats,
   type OnlineBookOfflineStats,
 } from '@/services/offlineBooks';
-import { refreshOnlineBook } from '@/services/onlineBook';
+import { formatRelocationNotice, refreshOnlineBook } from '@/services/onlineBook';
 import { exportBookFile } from '@/services/bookExport';
 import { convertRssSourceToBook } from '@/services/rssToBook';
 import { findRssSourceByUrl } from '@/services/rssSources';
@@ -354,7 +354,11 @@ export default function BookDetailScreen() {
       const result = await refreshOnlineBook(bookId);
       await reload();
 
-      if (result.addedCount > 0) {
+      const relocationNotice = formatRelocationNotice(result.relocation);
+
+      if (relocationNotice) {
+        Alert.alert('目录未更新', relocationNotice);
+      } else if (result.addedCount > 0) {
         Alert.alert(
           '更新完成',
           `新增 ${result.addedCount} 章，当前共 ${result.totalChapters} 章。`,

@@ -33,9 +33,23 @@ export async function loadExploreEntries(sourceId: string): Promise<ExploreEntry
     return [];
   }
 
-  const runner = createRuleRunner(runtime);
+  const refreshRequest: { requested: boolean } = { requested: false };
+  const runner = createRuleRunner(runtime, {
+    onSourceAction: (action) => {
+      if (action.type === 'refreshExplore') {
+        refreshRequest.requested = true;
+      }
+    },
+  });
 
   try {
+    const entries = await resolveExploreUrl(config.exploreUrl, runtime.source.url, runner);
+
+    if (!refreshRequest.requested) {
+      return entries;
+    }
+
+    // 脚本调用 java.refreshExplore()：忽略首次结果，重新拉取一次分类
     return await resolveExploreUrl(config.exploreUrl, runtime.source.url, runner);
   } catch (error) {
     await appendSourceDebugLog({
@@ -71,6 +85,8 @@ export async function loadExploreBooks(
       charset: config.charset ?? undefined,
       runScript: runner,
       scriptValues: { baseUrl: runtime.source.url },
+      sourceUrl: runtime.source.url,
+      concurrentRate: runtime.config.concurrentRate,
       signal,
     });
     const books = await parseBookList(

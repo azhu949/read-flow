@@ -85,24 +85,30 @@ export async function restoreChapterContent(input: RestoreChapterInput): Promise
         throw new AppError('VALIDATION_FAILED', '缺少书源或章节地址，无法重新获取原文');
       }
 
-      const content = await fetchOnlineChapter(book.sourceId, chapter.url, {
+      const fetched = await fetchOnlineChapter(book.sourceId, chapter.url, {
         book,
         chapter,
       });
 
-      if (content.trim().length === 0) {
+      if (fetched.title && fetched.title !== chapter.title) {
+        await withRepositories((repositories) =>
+          repositories.chapters.updateTitle(chapter.id, fetched.title ?? ''),
+        );
+      }
+
+      if (fetched.content.trim().length === 0) {
         throw new AppError('VALIDATION_FAILED', '书源没有返回本章正文');
       }
 
       await withRepositories((repositories) =>
-        repositories.chapters.saveContent(chapter.id, content, {
+        repositories.chapters.saveContent(chapter.id, fetched.content, {
           editedByUser: false,
           overwriteEdited: true,
         }),
       );
       scheduleChapterCacheLimitCleanup({ protectChapterIds: [chapter.id] });
 
-      return content;
+      return fetched.content;
     }
 
     if (book.format === 'txt') {

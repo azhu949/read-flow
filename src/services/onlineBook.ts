@@ -1,18 +1,29 @@
 import { createRepositories, getDatabase } from '@/database';
 import type { Book, Chapter } from '@/domain';
 import { requestSourceContent } from '@/engine/legado-js/transport';
+import { hostOfUrl, jarCookieFor } from '@/engine/legado-js/interpreter';
 import type { LegadoScriptValues } from '@/engine/legado-js/types';
 import {
   createLegadoBookContext,
   createLegadoChapterContext,
-  parseContent,
+  getContentWebViewOptions,
+  parseContentResult,
+  type SourceBookDetail,
   type SourceChapter,
 } from '@/engine/source/legadoBook';
 import { resolveSourceHeaders } from '@/engine/source/legadoHeader';
+import { getOrigin } from '@/engine/network/url';
 import { scriptValueToText } from '@/engine/rule/script';
+import { deleteBookCoverFile, materializeBookCover } from '@/services/bookCover';
 import { scheduleChapterCacheLimitCleanup } from '@/services/chapterCacheLimit';
+import { appendSourceDebugLog } from '@/services/sourceDebugLogs';
 import { loadSourceCatalog, type SourceCatalogPreview } from '@/services/sourcePreview';
-import { createRuleRunner, loadSourceRuntime, runSourceScript } from '@/services/sourceScript';
+import {
+  createRuleRunner,
+  flushSourceRuntime,
+  loadSourceRuntime,
+  runSourceScript,
+} from '@/services/sourceScript';
 import { AppError, getErrorMessage, toAppError } from '@/utils/errors';
 import { createId } from '@/utils/id';
 
@@ -36,6 +47,11 @@ export interface AddOnlineBookResult {
   bookId: string;
   chapterCount: number;
   existed: boolean;
+}
+
+/** 与章节仓储写入时一致的标题规范化，用于判断目录标题是否真的变了 */
+function normalizeCatalogTitle(title: string): string {
+  return title.replace(/\s+/g, ' ').trim();
 }
 
 export function parseWordCount(value: string | null): number | null {
@@ -94,9 +110,205 @@ export function buildOnlineChapterContext(
   });
 }
 
+interface RefreshedBookInfo {
+  title: string;
+  author: string | null;
+  coverUrl: string | null;
+  intro: string | null;
+  changed: boolean;
+}
+
+/**
+ * 刷新书籍信息时按详情解析结果补齐书名、作者、封面与简介。
+ *
+ * 刷新以 canReName = false 解析详情：字段上下文里的 name/author 已被本地值替换，
+ * 因此比较与采用都必须用 parsedName/parsedAuthor 这两个书源解析原值。
+ * 采用策略：本地为空时用书源值补齐，本地已有值保持不动（不覆盖用户编辑过的书名/作者）。
+ */
+function resolveRefreshedBookInfo(book: Book, detail: SourceBookDetail): RefreshedBookInfo {
+  const parsedTitle = detail.parsedName?.trim() ?? '';
+  const parsedAuthor = detail.parsedAuthor?.trim() ?? '';
+  const title = parsedTitle && !book.title.trim() ? parsedTitle : book.title;
+  const author = parsedAuthor && !book.author?.trim() ? parsedAuthor : book.author;
+  const coverUrl = book.coverUrl?.trim() ? book.coverUrl : detail.coverUrl?.trim() || null;
+  const intro = book.intro?.trim() ? book.intro : detail.intro?.trim() || null;
+
+  return {
+    title,
+    author,
+    coverUrl,
+    intro,
+    changed:
+      title !== book.title ||
+      author !== book.author ||
+      coverUrl !== book.coverUrl ||
+      intro !== book.intro,
+  };
+}
+
+type RelocationDecision = 'unchanged' | 'overlapping' | 'relocated';
+
+/** 换址判定的具体原因：只用于日志与提示措辞，不参与「是否追加」的决策 */
+type RelocationReason =
+  'overlap' | 'catalogEmpty' | 'catalogShrunk' | 'hostChanged' | 'urlSchemeChanged';
+
+/** 换址判定结果：decision 决定是否追加，reason 用于日志与用户提示 */
+export interface RelocationReport {
+  decision: RelocationDecision;
+  /** 本地已有章节里带地址的条数，作为目录规模的比较基准 */
+  localCount: number;
+  /** 新目录里带地址的章节数 */
+  nextCount: number;
+  /** 新书址与旧址的域名是否变化 */
+  hostChanged: boolean;
+  /** unchanged 时为 null */
+  reason: RelocationReason | null;
+}
+
+/** 新目录章节数低于本地这个比例时，视为目录残缺而不是整站换址 */
+const RELOCATION_MIN_RATIO = 0.5;
+
+/**
+ * 判定 reGetBook 结果是否属于整站换址。
+ *
+ * 新书址生效但新目录与本地已有章节没有任何地址交集时，说明整站换了域名或路径：
+ * 此时既不能回写来源地址，也不能把新目录追加进来。
+ *
+ * 追加决策保持保守（零交集一律不追加），章节数比例与域名变化只用于给出可读的判定原因：
+ * 目录规则临时失效、错误页或 isVolume 规则失效都会让新目录骤减，需要让用户看到
+ * 「疑似目录残缺」而不是笼统的「已是最新」。
+ */
+function classifyRelocation(
+  bookUrl: string | null,
+  finalBookUrl: string | undefined,
+  chapters: readonly SourceChapter[],
+  existingUrls: ReadonlySet<string>,
+): RelocationReport {
+  const nextBookUrl = finalBookUrl?.trim() ?? '';
+  const localCount = existingUrls.size;
+  const nextCount = chapters.filter((chapter) => Boolean(chapter.url)).length;
+  const origin = getOrigin(bookUrl ?? '');
+  const nextOrigin = getOrigin(nextBookUrl);
+  const hostChanged = Boolean(origin && nextOrigin && origin !== nextOrigin);
+
+  if (!nextBookUrl || !bookUrl) {
+    return { decision: 'unchanged', localCount, nextCount, hostChanged, reason: null };
+  }
+
+  const bookUrlChanged = nextBookUrl !== bookUrl;
+
+  // 本地没有带地址的章节时无从比较交集：书址未变按正常更新处理
+  if (localCount === 0 && !bookUrlChanged) {
+    return { decision: 'unchanged', localCount, nextCount, hostChanged, reason: null };
+  }
+
+  // 书址不变也要判交集：章节地址规则变化时本地 URL 全部失效，
+  // 整份新目录不能当作新章追加
+  const overlapping = chapters.some((chapter) =>
+    chapter.url ? existingUrls.has(chapter.url) : false,
+  );
+
+  if (overlapping) {
+    if (!bookUrlChanged) {
+      return { decision: 'unchanged', localCount, nextCount, hostChanged, reason: null };
+    }
+
+    return { decision: 'overlapping', localCount, nextCount, hostChanged, reason: 'overlap' };
+  }
+
+  return {
+    decision: 'relocated',
+    localCount,
+    nextCount,
+    hostChanged,
+    reason:
+      nextCount === 0
+        ? 'catalogEmpty'
+        : nextCount < localCount * RELOCATION_MIN_RATIO
+          ? 'catalogShrunk'
+          : hostChanged
+            ? 'hostChanged'
+            : 'urlSchemeChanged',
+  };
+}
+
+/** 换址判定原因对应的日志说明，供书源调试日志直接展示 */
+function describeRelocation(report: RelocationReport): string {
+  return (
+    formatRelocationNotice(report) ?? '书源重新搜索到新书址，章节地址整体迁移，未自动回写来源地址'
+  );
+}
+
+/**
+ * 换址判定原因对应的用户可读说明。
+ *
+ * 只在「本次因目录不可信而未追加」时返回文案，让用户知道不是「已是最新」，
+ * 而是需要检查书源目录规则或换源；其余判定返回 null，由调用方沿用原有提示。
+ */
+export function formatRelocationNotice(report: RelocationReport | undefined): string | null {
+  if (!report || report.decision !== 'relocated') {
+    return null;
+  }
+
+  switch (report.reason) {
+    case 'catalogEmpty':
+      return '书源目录本次解析结果为空，可能是错误页或目录规则失效，目录未更新。';
+    case 'catalogShrunk':
+      return `书源目录本次仅解析到 ${report.nextCount} 章，明显少于本地 ${report.localCount} 章，疑似目录残缺，目录未更新。`;
+    case 'hostChanged':
+      return `书源搜索到的新书址域名已变化（新目录 ${report.nextCount} 章 / 本地 ${report.localCount} 章），章节地址整体迁移，目录未更新。`;
+    case 'urlSchemeChanged':
+      return `章节地址生成规则变化导致目录无交集（新目录 ${report.nextCount} 章 / 本地 ${report.localCount} 章），目录未更新。`;
+    default:
+      return null;
+  }
+}
+
+/**
+ * reGetBook 搜索到新书址后按判定结果计算应回写的 books.origin_url。
+ *
+ * 只有与本地章节仍有地址交集时才回写，避免把书源修复能力变成数据损坏；
+ * 整站换址（relocated）不回写，只记一条带判定原因的告警日志。
+ * 实际回写延后到章节与书籍信息写入成功之后，避免中途失败导致地址与目录错位。
+ */
+async function resolveRelocatedBookUrl(
+  book: Book,
+  finalBookUrl: string | undefined,
+  report: RelocationReport,
+): Promise<string | null> {
+  if (report.decision === 'unchanged') {
+    return book.originUrl;
+  }
+
+  if (report.decision === 'relocated') {
+    await appendSourceDebugLog({
+      sourceId: book.sourceId ?? null,
+      level: 'warn',
+      message: describeRelocation(report),
+      detail: `${finalBookUrl?.trim() ?? ''}\n本地章节：${report.localCount}\n新目录章节：${report.nextCount}`,
+    }).catch(() => undefined);
+
+    return book.originUrl;
+  }
+
+  const nextBookUrl = finalBookUrl?.trim() ?? '';
+  const currentOriginUrl = book.originUrl?.trim() ?? '';
+
+  if (!nextBookUrl || nextBookUrl === currentOriginUrl) {
+    return book.originUrl;
+  }
+
+  return nextBookUrl;
+}
+
 export async function addOnlineBook(input: AddOnlineBookInput): Promise<AddOnlineBookResult> {
   if (!input.sourceId || !input.bookUrl) {
     throw new AppError('VALIDATION_FAILED', '缺少书源或书籍地址');
+  }
+
+  // 调用方已经解析过目录时先拦截文件书源，省掉一次数据库查询
+  if (input.catalog?.bookKind === 'file') {
+    throw new AppError('RULE_UNSUPPORTED', '文件书源不支持加入书架，只能使用详情里的下载链接');
   }
 
   try {
@@ -115,24 +327,55 @@ export async function addOnlineBook(input: AddOnlineBookInput): Promise<AddOnlin
     const catalog =
       input.catalog ??
       (await loadSourceCatalog(input.sourceId, input.bookUrl, {
-        book: createLegadoBookContext({ bookUrl: input.bookUrl, name: input.title }),
+        // 不预置临时标题：详情页书名更准确，预置会让详情解析把它当成已有书名而不再覆盖
+        book: createLegadoBookContext({ bookUrl: input.bookUrl }),
       }));
+    // 文件书源（bookSourceType=3）只提供下载链接，没有章节目录；加入书架必然失败，
+    // 这里提前拦截并给出语义明确的错误，避免落到“检查目录规则”的误导提示
+    if (catalog.bookKind === 'file') {
+      throw new AppError('RULE_UNSUPPORTED', '文件书源不支持加入书架，只能使用详情里的下载链接');
+    }
     // 分卷标题只用于目录分组，不能写进章节目录，否则阅读器会把它当成正文
     const chapters = catalog.chapters.filter((chapter) => !chapter.isVolume);
+
+    if (chapters.length === 0) {
+      throw new AppError('VALIDATION_FAILED', '没有解析到章节目录，请检查书源的目录规则');
+    }
+
+    // reGetBook 可能把书址换成搜索到的新地址，入库时以最终地址为准；
+    // 这本书若曾以新地址入库，入参地址查不到，必须再按最终地址查重一次，
+    // 否则同一本书会在书架里出现两条
+    const finalBookUrl = catalog.finalBookUrl?.trim() ?? '';
+
+    if (finalBookUrl && finalBookUrl !== input.bookUrl) {
+      const relocated = await repositories.books.getByOrigin(input.sourceId, finalBookUrl);
+
+      if (relocated) {
+        return {
+          bookId: relocated.id,
+          chapterCount: relocated.totalChapters,
+          existed: true,
+        };
+      }
+    }
+
     const now = Date.now();
     const bookId = createId('book');
+    const originUrl = finalBookUrl || input.bookUrl;
+    const coverUrl = await materializeBookCover(bookId, catalog.detail.coverUrl);
     const lastChapter = catalog.detail.lastChapter ?? chapters[chapters.length - 1]?.name ?? null;
 
     const book: Book = {
       id: bookId,
-      title: catalog.detail.name ?? input.title,
-      author: catalog.detail.author,
-      coverUrl: catalog.detail.coverUrl,
+      // 详情页书名优先，解析不到时才退回调用方给的临时标题（搜索/书单结果常带网站后缀）
+      title: catalog.detail.name?.trim() || input.title,
+      author: catalog.detail.author?.trim() || null,
+      coverUrl,
       intro: catalog.detail.intro,
       sourceId: input.sourceId,
       groupId: null,
       localPath: null,
-      originUrl: input.bookUrl,
+      originUrl,
       format: 'online',
       status: 'unread',
       totalChapters: chapters.length,
@@ -175,6 +418,8 @@ export interface RefreshOnlineBookResult {
   totalChapters: number;
   latestChapterTitle: string | null;
   book: Book;
+  /** 换址判定结果；仅在 reGetBook 换址时给出，供调用方区分「确实没有新章」与「疑似目录异常未追加」 */
+  relocation?: RelocationReport;
 }
 
 const bookCatalogQueues = new Map<string, Promise<void>>();
@@ -247,6 +492,9 @@ async function runRefreshOnlineBook(bookId: string): Promise<RefreshOnlineBookRe
 
     const catalog = await loadSourceCatalog(book.sourceId, book.originUrl, {
       book: buildOnlineBookContext(book),
+      canReName: false,
+      // 已有本地封面时刷新不会采用详情封面，跳过下载解密
+      skipCoverDecode: Boolean(book.coverUrl?.trim()),
     });
     const chapters = catalog.chapters.filter((chapter) => !chapter.isVolume);
 
@@ -259,6 +507,25 @@ async function runRefreshOnlineBook(bookId: string): Promise<RefreshOnlineBookRe
     const knownUrls = new Set(
       existing.map((chapter) => chapter.url).filter((url): url is string => Boolean(url)),
     );
+
+    // 先判定是否整站换址：整站换址时新目录的章节地址与本地完全没有交集，
+    // 若照常计算 pending 会把整份新目录当成新章追加，书架里出现「旧目录+新目录」两份
+    const report = classifyRelocation(book.originUrl, catalog.finalBookUrl, chapters, knownUrls);
+    const effectiveBookUrl = await resolveRelocatedBookUrl(book, catalog.finalBookUrl, report);
+
+    if (report.decision === 'relocated') {
+      // 目录来自另一个站点或本次目录明显异常：本次不追加、不改目录元信息，
+      // 保留原目录与阅读进度，由用户决定是否换源
+      return {
+        addedCount: 0,
+        addedChapterIds: [],
+        totalChapters: existing.length,
+        latestChapterTitle: book.latestChapterTitle,
+        book,
+        relocation: report,
+      };
+    }
+
     const pending: SourceChapter[] = [];
 
     for (const chapter of chapters) {
@@ -304,12 +571,16 @@ async function runRefreshOnlineBook(bookId: string): Promise<RefreshOnlineBookRe
     const latestChapterTitle =
       catalog.detail.lastChapter ?? chapters[chapters.length - 1]?.name ?? book.latestChapterTitle;
     const wordCount = parseWordCount(catalog.detail.wordCount);
+    const refreshedInfo = resolveRefreshedBookInfo(book, catalog.detail);
+    const coverUrl = await materializeBookCover(bookId, refreshedInfo.coverUrl);
 
     if (
       addedCount > 0 ||
       totalChapters !== book.totalChapters ||
       latestChapterTitle !== book.latestChapterTitle ||
-      (wordCount !== null && wordCount !== book.wordCount)
+      (wordCount !== null && wordCount !== book.wordCount) ||
+      refreshedInfo.changed ||
+      coverUrl !== book.coverUrl
     ) {
       await repositories.books.updateCatalogInfo(bookId, {
         totalChapters,
@@ -317,7 +588,21 @@ async function runRefreshOnlineBook(bookId: string): Promise<RefreshOnlineBookRe
         // 没有新章时保留原有提示，直到用户读到最后一章
         newChapterCount: addedCount > 0 ? addedCount : book.newChapterCount,
         wordCount,
+        title: refreshedInfo.title,
+        author: refreshedInfo.author,
+        coverUrl,
+        intro: refreshedInfo.intro,
       });
+
+      // 新封面确实写库后才回收旧文件，避免写入失败时封面指向已删除文件
+      if (coverUrl && coverUrl !== book.coverUrl) {
+        await deleteBookCoverFile(book.coverUrl);
+      }
+    }
+
+    // 章节与书籍信息都更新成功后再回写来源地址，失败时保持旧址与旧目录一致
+    if (effectiveBookUrl && effectiveBookUrl !== book.originUrl) {
+      await repositories.books.updateOriginUrl(book.id, effectiveBookUrl, Date.now());
     }
 
     return {
@@ -327,6 +612,11 @@ async function runRefreshOnlineBook(bookId: string): Promise<RefreshOnlineBookRe
       latestChapterTitle,
       book: {
         ...book,
+        originUrl: effectiveBookUrl,
+        title: refreshedInfo.title,
+        author: refreshedInfo.author,
+        coverUrl,
+        intro: refreshedInfo.intro,
         totalChapters,
         latestChapterTitle,
         newChapterCount: addedCount > 0 ? addedCount : book.newChapterCount,
@@ -348,6 +638,8 @@ export interface RefreshOnlineCatalogResult {
   /** 新追加的章节数 */
   addedCount: number;
   totalChapters: number;
+  /** 换址判定结果；仅在 reGetBook 换址时给出，供 UI 区分「已是最新」与「疑似目录异常未追加」 */
+  relocation?: RelocationReport;
 }
 
 const refreshingCatalogs = new Map<string, Promise<RefreshOnlineCatalogResult>>();
@@ -402,6 +694,9 @@ async function runRefreshOnlineCatalog(bookId: string): Promise<RefreshOnlineCat
 
     const catalog = await loadSourceCatalog(book.sourceId, book.originUrl, {
       book: buildOnlineBookContext(book),
+      canReName: false,
+      // 已有本地封面时刷新不会采用详情封面，跳过下载解密
+      skipCoverDecode: Boolean(book.coverUrl?.trim()),
     });
     const chapters = catalog.chapters.filter((chapter) => !chapter.isVolume);
 
@@ -413,15 +708,56 @@ async function runRefreshOnlineCatalog(bookId: string): Promise<RefreshOnlineCat
     const knownUrls = new Set(
       existing.map((chapter) => chapter.url).filter((url): url is string => Boolean(url)),
     );
+    const existingByUrl = new Map(
+      existing
+        .filter((chapter) => Boolean(chapter.url))
+        .map((chapter) => [chapter.url as string, chapter]),
+    );
 
-    const metas = chapters
-      .filter((chapter) => chapter.url && knownUrls.has(chapter.url))
-      .filter((chapter) => Boolean(chapter.volume) || Boolean(chapter.updateTime))
-      .map((chapter) => ({
-        url: chapter.url,
-        volume: chapter.volume ?? null,
-        chapterUpdatedAt: chapter.updateTime ?? null,
-      }));
+    // 与检查更新一致：reGetBook 搜到新书址且章节地址仍有交集时回写来源地址
+    const report = classifyRelocation(book.originUrl, catalog.finalBookUrl, chapters, knownUrls);
+    const effectiveBookUrl = await resolveRelocatedBookUrl(book, catalog.finalBookUrl, report);
+
+    if (report.decision === 'relocated') {
+      // 与检查更新一致：整站换址时新站详情不可信，本次不追加、不回填元信息，也不下载新封面
+      return {
+        updatedCount: 0,
+        addedCount: 0,
+        totalChapters: existing.length,
+        relocation: report,
+      };
+    }
+
+    // 目录标题可能被 formatJs 改写：标题、分卷、更新时间任一变化都要回填，只推真正变化的行
+    const metas = chapters.flatMap((chapter) => {
+      const current = chapter.url ? existingByUrl.get(chapter.url) : undefined;
+
+      if (!chapter.url || !current) {
+        return [];
+      }
+
+      const title = normalizeCatalogTitle(chapter.name);
+      const titleChanged = title.length > 0 && title !== normalizeCatalogTitle(current.title);
+      const volume = chapter.volume ?? null;
+      const chapterUpdatedAt = chapter.updateTime ?? null;
+
+      if (
+        !titleChanged &&
+        volume === current.volume &&
+        chapterUpdatedAt === current.chapterUpdatedAt
+      ) {
+        return [];
+      }
+
+      return [
+        {
+          url: chapter.url,
+          volume,
+          chapterUpdatedAt,
+          title: titleChanged ? title : null,
+        },
+      ];
+    });
 
     const updatedCount = await repositories.chapters.updateCatalogMeta(bookId, metas);
 
@@ -441,22 +777,40 @@ async function runRefreshOnlineCatalog(bookId: string): Promise<RefreshOnlineCat
     const latestChapterTitle =
       catalog.detail.lastChapter ?? chapters[chapters.length - 1]?.name ?? book.latestChapterTitle;
     const wordCount = parseWordCount(catalog.detail.wordCount);
+    const refreshedInfo = resolveRefreshedBookInfo(book, catalog.detail);
+    const coverUrl = await materializeBookCover(bookId, refreshedInfo.coverUrl);
 
     if (
       addedCount > 0 ||
       totalChapters !== book.totalChapters ||
       latestChapterTitle !== book.latestChapterTitle ||
-      (wordCount !== null && wordCount !== book.wordCount)
+      (wordCount !== null && wordCount !== book.wordCount) ||
+      refreshedInfo.changed ||
+      coverUrl !== book.coverUrl
     ) {
       await repositories.books.updateCatalogInfo(bookId, {
         totalChapters,
         latestChapterTitle,
         newChapterCount: addedCount > 0 ? addedCount : book.newChapterCount,
         wordCount,
+        title: refreshedInfo.title,
+        author: refreshedInfo.author,
+        coverUrl,
+        intro: refreshedInfo.intro,
       });
+
+      // 新封面确实写库后才回收旧文件，避免写入失败时封面指向已删除文件
+      if (coverUrl && coverUrl !== book.coverUrl) {
+        await deleteBookCoverFile(book.coverUrl);
+      }
     }
 
-    return { updatedCount, addedCount, totalChapters };
+    // 目录与书籍信息都更新成功后再回写来源地址，失败时保持旧址与旧目录一致
+    if (effectiveBookUrl && effectiveBookUrl !== book.originUrl) {
+      await repositories.books.updateOriginUrl(book.id, effectiveBookUrl, Date.now());
+    }
+
+    return { updatedCount, addedCount, totalChapters, relocation: report };
   } catch (error) {
     if (error instanceof AppError) {
       throw error;
@@ -752,11 +1106,12 @@ async function runCacheOnlineBookContent(
         const nextChapter =
           chapters.find((item) => item.index === chapter.index + 1 && Boolean(item.url)) ??
           chapters.find((item) => item.index === 0 && Boolean(item.url));
-        const content = await fetchOnlineChapter(sourceId, chapter.url, {
+        const fetched = await fetchOnlineChapter(sourceId, chapter.url, {
           book,
           chapter,
           nextChapterUrl: nextChapter?.url ?? '',
         });
+
         const state = await repositories.chapters.getContentState(chapter.id);
 
         // 抓取期间读者可能已手改本章，手改正文优先，跳过保存
@@ -764,7 +1119,14 @@ async function runCacheOnlineBookContent(
           continue;
         }
 
-        await repositories.chapters.saveContent(chapter.id, content);
+        // 标题按仓储写入时的规范化规则比较，避免仅空白差异触发多余的 UPDATE
+        const nextTitle = fetched.title ? normalizeCatalogTitle(fetched.title) : '';
+
+        if (nextTitle && nextTitle !== normalizeCatalogTitle(chapter.title)) {
+          await repositories.chapters.updateTitle(chapter.id, nextTitle);
+        }
+
+        await repositories.chapters.saveContent(chapter.id, fetched.content);
         cached += 1;
       } catch {
         failed += 1;
@@ -807,6 +1169,18 @@ async function resolveNextOnlineChapterUrl(bookId: string, chapter: Chapter): Pr
   }
 }
 
+/**
+ * 书源正文抓取结果。
+ *
+ * 图片样式不在这里返回：ruleContent.imageStyle 由书源引擎直接写进正文的
+ * {{IMG|...|STYLE}} 占位符，阅读侧从占位符解析，同一份样式不走两条通道。
+ */
+export interface OnlineChapterResult {
+  content: string;
+  /** ruleContent.title 解析出的章节标题；未配置或解析为空时为 null */
+  title: string | null;
+}
+
 export interface FetchOnlineChapterContext {
   book?: Book;
   chapter?: Chapter;
@@ -819,66 +1193,84 @@ export async function fetchOnlineChapter(
   sourceId: string,
   chapterUrl: string,
   context: FetchOnlineChapterContext = {},
-): Promise<string> {
+): Promise<OnlineChapterResult> {
   const runtime = await loadSourceRuntime(sourceId);
-  const runner = createRuleRunner(runtime);
-  let nextChapterUrl = context.nextChapterUrl;
-
-  if (nextChapterUrl === undefined && context.book && context.chapter) {
-    nextChapterUrl = await resolveNextOnlineChapterUrl(context.book.id, context.chapter);
-  }
-
-  const bookContext = context.book
-    ? buildOnlineBookContext(context.book, context.chapter)
-    : undefined;
-  const chapterContext = createLegadoChapterContext(
-    { url: chapterUrl },
-    context.chapter ? buildOnlineChapterContext(context.chapter, context.book) : {},
-  );
-  const values: LegadoScriptValues = {
-    ...(bookContext ? { book: bookContext } : {}),
-    chapter: chapterContext,
-    nextChapterUrl: nextChapterUrl ?? '',
-  };
-  const headers = await resolveSourceHeaders(
-    runtime.config.headerText,
-    runtime.config.header,
-    runner,
-    {
-      ...values,
-      baseUrl: chapterUrl,
-    },
-  );
-  const response = await requestSourceContent(chapterUrl, {
-    headers,
-    charset: runtime.config.charset ?? undefined,
-    runScript: runner,
-    scriptValues: { ...values, baseUrl: chapterUrl },
-  });
-
-  // 段评地址是相对路径，存储正文时就要拼成完整地址。书源当前线路由
-  // jsLib 的 BaseUrl() 给出，正文规则本身基于它生成请求；该地址作为全章
-  // 统一的内容 baseUrl，response.url 仅作为首页页地址用于分页解析。
-  let baseUrl = response.url;
 
   try {
-    const base = await runSourceScript(runtime, 'BaseUrl()', { persist: false });
-    const origin = scriptValueToText(base.value).trim();
+    const runner = createRuleRunner(runtime);
+    let nextChapterUrl = context.nextChapterUrl;
 
-    if (/^https?:\/\//i.test(origin)) {
-      baseUrl = origin;
+    if (nextChapterUrl === undefined && context.book && context.chapter) {
+      nextChapterUrl = await resolveNextOnlineChapterUrl(context.book.id, context.chapter);
     }
-  } catch {
-    // 取不到线路时保留原地址，不影响正文解析
-  }
 
-  return parseContent(
-    response.text,
-    runtime.config,
-    baseUrl,
-    { runner, values },
-    { firstPageUrl: response.url },
-  );
+    const bookContext = context.book
+      ? buildOnlineBookContext(context.book, context.chapter)
+      : undefined;
+    const chapterContext = createLegadoChapterContext(
+      { url: chapterUrl },
+      context.chapter ? buildOnlineChapterContext(context.chapter, context.book) : {},
+    );
+    const values: LegadoScriptValues = {
+      ...(bookContext ? { book: bookContext } : {}),
+      chapter: chapterContext,
+      nextChapterUrl: nextChapterUrl ?? '',
+    };
+    const headers = await resolveSourceHeaders(
+      runtime.config.headerText,
+      runtime.config.header,
+      runner,
+      {
+        ...values,
+        baseUrl: chapterUrl,
+      },
+    );
+    const response = await requestSourceContent(chapterUrl, {
+      headers,
+      charset: runtime.config.charset ?? undefined,
+      sourceUrl: runtime.source.url,
+      concurrentRate: runtime.config.concurrentRate,
+      runScript: runner,
+      scriptValues: { ...values, baseUrl: chapterUrl },
+      ...getContentWebViewOptions(runtime.config),
+    });
+
+    // 段评地址是相对路径，存储正文时就要拼成完整地址。书源当前线路由
+    // jsLib 的 BaseUrl() 给出，正文规则本身基于它生成请求；该地址作为全章
+    // 统一的内容 baseUrl，response.url 仅作为首页页地址用于分页解析。
+    let baseUrl = response.url;
+
+    try {
+      const base = await runSourceScript(runtime, 'BaseUrl()', { persist: false });
+      const origin = scriptValueToText(base.value).trim();
+
+      if (/^https?:\/\//i.test(origin)) {
+        baseUrl = origin;
+      }
+    } catch {
+      // 取不到线路时保留原地址，不影响正文解析
+    }
+
+    const parsed = await parseContentResult(
+      response.text,
+      runtime.config,
+      baseUrl,
+      {
+        runner,
+        values,
+        // 正文图片走独立下载通道，需要会话 Cookie 才能访问需要登录的图床
+        cookieFor: (url: string) => jarCookieFor(runtime.state, hostOfUrl(url)),
+      },
+      { firstPageUrl: response.url },
+    );
+
+    return {
+      content: parsed.content,
+      title: parsed.title,
+    };
+  } finally {
+    await flushSourceRuntime(runtime).catch(() => undefined);
+  }
 }
 
 /** 查询这本书是否已经在书架中，返回书架里的书籍 id */

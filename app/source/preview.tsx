@@ -9,6 +9,7 @@ import {
   shapes,
 } from '@expo/ui/swift-ui/modifiers';
 import { Image } from 'expo-image';
+import * as Clipboard from 'expo-clipboard';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { SymbolView } from 'expo-symbols';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -119,6 +120,8 @@ export default function SourcePreviewScreen() {
   /** 拖动滚动条起点的列表偏移与手指位置 */
   const tocDragStartRef = useRef({ offset: 0, pageY: 0 });
   const [failedCoverUrl, setFailedCoverUrl] = useState<string | null>(null);
+  /** 已复制的下载地址，用于给出一行轻量反馈 */
+  const [copiedDownloadUrl, setCopiedDownloadUrl] = useState<string | null>(null);
 
   useEffect(() => {
     if (missingParams) {
@@ -297,10 +300,25 @@ export default function SourcePreviewScreen() {
     [closeToc, openChapter],
   );
 
+  /** 文件书源没有章节目录，复制下载地址是 App 内唯一可用的操作 */
+  const handleCopyDownloadUrl = useCallback((url: string) => {
+    void Clipboard.setStringAsync(url)
+      .then(() => {
+        setCopiedDownloadUrl(url);
+        // 只做短暂反馈：多条地址常驻对勾会让用户分不清哪条刚复制过
+        setTimeout(() => {
+          setCopiedDownloadUrl((current) => (current === url ? null : current));
+        }, 1600);
+      })
+      .catch(() => undefined);
+  }, []);
+
   const data = preview?.bookUrl === bookUrl ? preview.data : null;
   const detail = data?.detail ?? null;
   const chapters = useMemo(() => data?.chapters ?? [], [data]);
   const chapterCount = chapters.filter((chapter) => !chapter.isVolume).length;
+  /** 文件书源只有下载链接、没有章节目录，加入书架必然失败，入口要禁用并说明原因 */
+  const isFileSource = data?.bookKind === 'file';
   const boundShelfBook =
     shelfBook && shelfBook.sourceId === sourceId && shelfBook.originUrl === bookUrl
       ? shelfBook
@@ -309,6 +327,8 @@ export default function SourcePreviewScreen() {
   const displayAuthor = boundShelfBook ? boundShelfBook.author : (detail?.author ?? null);
   const coverUrl = boundShelfBook ? boundShelfBook.coverUrl : (detail?.coverUrl ?? null);
   const displayIntro = boundShelfBook ? boundShelfBook.intro : (detail?.intro ?? null);
+  /** 文件书源的下载地址：解析阶段已去重并绝对化，直接原样展示 */
+  const downloadUrls = isFileSource ? (detail?.downloadUrls ?? []) : [];
 
   const refreshShelfBook = useCallback(async (bookId: string) => {
     try {
@@ -331,6 +351,8 @@ export default function SourcePreviewScreen() {
         sourceId,
         bookUrl,
         title: detail.name ?? initialTitle,
+        // 复用预览已解析的详情、目录与封面解密结果，避免加入书架时再全量抓取一次
+        catalog: data ?? undefined,
       });
 
       setShelfBookId(result.bookId);
@@ -356,7 +378,7 @@ export default function SourcePreviewScreen() {
     } finally {
       setAdding(false);
     }
-  }, [adding, bookUrl, detail, initialTitle, refreshShelfBook, router, sourceId]);
+  }, [adding, bookUrl, data, detail, initialTitle, refreshShelfBook, router, sourceId]);
 
   const handleSwitchSource = () => {
     if (shelfBookId) {
@@ -569,19 +591,42 @@ export default function SourcePreviewScreen() {
                   最新：{detail.lastChapter}
                 </AppText>
               ) : null}
+
+              {detail?.updateTime ? (
+                <AppText
+                  variant="footnote"
+                  color="tertiaryLabel"
+                  numberOfLines={1}
+                  style={{ marginTop: theme.spacing.xs }}
+                >
+                  更新：{detail.updateTime}
+                </AppText>
+              ) : null}
             </View>
           </View>
 
           <View style={[styles.actionRow, { marginTop: theme.spacing.xl, gap: theme.spacing.md }]}>
             <SourceActionButton
-              label={shelfBookId ? '继续阅读' : adding ? '正在加入书架' : '加入书架'}
+              label={
+                shelfBookId
+                  ? '继续阅读'
+                  : isFileSource
+                    ? '暂不支持加入书架'
+                    : adding
+                      ? '正在加入书架'
+                      : '加入书架'
+              }
               symbol={shelfBookId ? 'book.fill' : 'plus'}
               busy={adding && !shelfBookId}
-              disabled={adding && !shelfBookId}
+              disabled={(adding && !shelfBookId) || (!shelfBookId && isFileSource)}
               flex
               onPress={() => {
                 if (shelfBookId) {
                   router.push({ pathname: '/reader/[id]', params: { id: shelfBookId } });
+                  return;
+                }
+
+                if (isFileSource) {
                   return;
                 }
 
@@ -601,6 +646,72 @@ export default function SourcePreviewScreen() {
               }}
             />
           </View>
+
+          {isFileSource && !shelfBookId ? (
+            <View style={{ marginTop: theme.spacing.sm }}>
+              <AppText
+                variant="footnote"
+                color="secondaryLabel"
+                style={{ marginLeft: theme.spacing.xs }}
+              >
+                文件书源只提供下载链接，当前版本尚未支持下载到书架
+              </AppText>
+
+              {downloadUrls.length > 0 ? (
+                <Card padded={false} style={{ marginTop: theme.spacing.md }}>
+                  <View
+                    style={[
+                      styles.downloadHeader,
+                      {
+                        paddingHorizontal: theme.layout.cardPadding,
+                        paddingTop: theme.spacing.md,
+                      },
+                    ]}
+                  >
+                    <AppText variant="headline">下载地址</AppText>
+                    <AppText variant="footnote" color="tertiaryLabel">
+                      长按地址可复制
+                    </AppText>
+                  </View>
+
+                  {downloadUrls.map((url, index) => (
+                    <View
+                      key={`${index}-${url}`}
+                      style={[
+                        styles.downloadRow,
+                        {
+                          paddingHorizontal: theme.layout.cardPadding,
+                          borderTopColor: theme.colors.separator,
+                          borderTopWidth: index === 0 ? 0 : StyleSheet.hairlineWidth,
+                        },
+                      ]}
+                    >
+                      <AppText
+                        variant="footnote"
+                        color="secondaryLabel"
+                        numberOfLines={1}
+                        ellipsizeMode="middle"
+                        style={styles.downloadUrl}
+                        selectable
+                        onLongPress={() => handleCopyDownloadUrl(url)}
+                      >
+                        {url}
+                      </AppText>
+
+                      <SourceIconButton
+                        symbol={copiedDownloadUrl === url ? 'checkmark' : 'doc.on.doc'}
+                        label={copiedDownloadUrl === url ? '已复制下载地址' : '复制下载地址'}
+                        size={15}
+                        tintColor={theme.colors.accent}
+                        boxSize={36}
+                        onPress={() => handleCopyDownloadUrl(url)}
+                      />
+                    </View>
+                  ))}
+                </Card>
+              ) : null}
+            </View>
+          ) : null}
 
           <Card padded={false} style={{ marginTop: theme.spacing.md }}>
             <SourceEntryRow
@@ -686,13 +797,25 @@ export default function SourcePreviewScreen() {
                       }}
                     />
                     <Button
-                      label={shelfBookId ? '开始阅读' : adding ? '正在加入书架' : '加入书架'}
+                      label={
+                        shelfBookId
+                          ? '开始阅读'
+                          : isFileSource
+                            ? '文件书源暂不可加入书架'
+                            : adding
+                              ? '正在加入书架'
+                              : '加入书架'
+                      }
                       systemImage={shelfBookId ? 'book' : 'plus'}
-                      modifiers={[disabledModifier(!shelfBookId && adding)]}
+                      modifiers={[disabledModifier(!shelfBookId && (adding || isFileSource))]}
                       onPress={() => {
                         if (shelfBookId) {
                           closeToc();
                           router.push({ pathname: '/reader/[id]', params: { id: shelfBookId } });
+                          return;
+                        }
+
+                        if (isFileSource) {
                           return;
                         }
 
@@ -1108,6 +1231,22 @@ const styles = StyleSheet.create({
     height: 148,
   },
   heroInfo: {
+    flex: 1,
+  },
+  downloadHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingBottom: 8,
+    gap: 12,
+  },
+  downloadRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingVertical: 6,
+    gap: 8,
+  },
+  downloadUrl: {
     flex: 1,
   },
   actionRow: {

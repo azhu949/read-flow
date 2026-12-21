@@ -28,32 +28,42 @@ export const CHAPTER_CACHE_LIMIT_OPTIONS: readonly ChapterCacheLimitOption[] = [
   { label: '4 GB', bytes: 4096 * MB },
 ];
 
+/**
+ * 从未保存过设置时的默认上限。
+ *
+ * 默认「不限」等于没有兜底：图片书每章正文内联解密图后可达数 MB，
+ * 不设上限时库体积只增不减。这里给一个对文字书足够宽裕、
+ * 对漫画又能及时回收的容量；用户显式选「不限」时仍然尊重该选择。
+ */
+export const DEFAULT_CHAPTER_CACHE_LIMIT_BYTES = 512 * MB;
+
 const STORAGE_SETTINGS_KEY = 'preferences.storage';
 const ALLOWED_LIMIT_BYTES = new Set(CHAPTER_CACHE_LIMIT_OPTIONS.map((option) => option.bytes));
 
 function normalizeChapterCacheLimit(bytes: number): number {
-  return ALLOWED_LIMIT_BYTES.has(bytes) ? bytes : 0;
+  return ALLOWED_LIMIT_BYTES.has(bytes) ? bytes : DEFAULT_CHAPTER_CACHE_LIMIT_BYTES;
 }
 
+/** 读取保存的上限；没有保存过或内容非法时回落到默认值，显式保存的「不限」原样保留 */
 function parseChapterCacheLimit(raw: string | null): number {
   if (!raw) {
-    return 0;
+    return DEFAULT_CHAPTER_CACHE_LIMIT_BYTES;
   }
 
   try {
     const value: unknown = JSON.parse(raw);
 
     if (!value || typeof value !== 'object' || Array.isArray(value)) {
-      return 0;
+      return DEFAULT_CHAPTER_CACHE_LIMIT_BYTES;
     }
 
     const record = value as Record<string, unknown>;
 
     return typeof record.chapterCacheLimitBytes === 'number'
       ? normalizeChapterCacheLimit(record.chapterCacheLimitBytes)
-      : 0;
+      : DEFAULT_CHAPTER_CACHE_LIMIT_BYTES;
   } catch {
-    return 0;
+    return DEFAULT_CHAPTER_CACHE_LIMIT_BYTES;
   }
 }
 
@@ -76,7 +86,8 @@ export async function loadChapterCacheLimit(): Promise<number> {
 
         return limit;
       } catch {
-        return 0;
+        // 读不到设置时按默认上限处理，与从未保存过保持一致
+        return DEFAULT_CHAPTER_CACHE_LIMIT_BYTES;
       } finally {
         loadPromise = null;
       }
