@@ -16,8 +16,91 @@ import {
   utf8Encode,
 } from './encoding';
 import { digestBytes, hmacBytes, md5Hex, md5Hex16, symmetricTransform } from './crypto';
+import {
+  decodeBytesWithCharset,
+  encodeBytesWithCharset,
+  javaUrlDecode,
+  javaUrlEncode,
+  normalizeCharset,
+} from '../network/charset';
+import { tryCompileJavaRegex } from '../rule/javaRegex';
+import {
+  attributeOf,
+  innerHtmlOf,
+  outerHtmlOf,
+  ownTextOf,
+  parseHtml,
+  selectNodes,
+  textOf,
+  type HtmlNode,
+} from '../rule/html';
 
 export type ByteList = number[];
+
+/** 脚本可构造的单个字节缓冲上限，与文件桥接的缓存上限保持同量级 */
+const BYTE_LIST_MAX_BYTES = 8 * 1024 * 1024;
+
+function charsetLabelOf(value: unknown): string {
+  if (value === undefined || value === null || value === '') {
+    return 'UTF-8';
+  }
+
+  if (typeof value === 'object') {
+    const record = value as { name?: unknown; __name?: unknown };
+
+    if (typeof record.name === 'function') {
+      const label = (record.name as () => unknown)();
+
+      if (typeof label === 'string' && label) {
+        return label;
+      }
+    }
+
+    if (typeof record.__name === 'string' && record.__name) {
+      return record.__name;
+    }
+  }
+
+  return String(value);
+}
+
+export function stringBytesWithCharset(text: string, charset?: unknown): ByteList {
+  const label = charsetLabelOf(charset);
+  const normalized = normalizeCharset(label);
+
+  if (!normalized) {
+    throw new Error(`不支持的字符集：${label}`);
+  }
+
+  const bytes = encodeBytesWithCharset(text, normalized);
+
+  if (!bytes) {
+    throw new Error(`无法按字符集编码：${label}`);
+  }
+
+  return Array.from(bytes);
+}
+
+export function bytesToTextWithCharset(bytes: ByteList, charset?: unknown): string {
+  const label = charsetLabelOf(charset);
+  const normalized = normalizeCharset(label);
+
+  if (!normalized) {
+    throw new Error(`不支持的字符集：${label}`);
+  }
+
+  if (bytes.length === 0) {
+    return '';
+  }
+
+  const text = decodeBytesWithCharset(Uint8Array.from(bytes), normalized);
+
+  if (text === null) {
+    throw new Error(`无法按字符集解码：${label}`);
+  }
+
+  return text;
+}
 
 export function toByteList(value: unknown): ByteList {
   if (typeof value === 'string') {
@@ -45,6 +128,33 @@ export function toByteList(value: unknown): ByteList {
       return (record.bytes as unknown[]).map((item) => Number(item) & 0xff);
     }
 
+    if (typeof record.toByteArray === 'function') {
+      const bytes = (record.toByteArray as () => unknown)();
+
+      if (Array.isArray(bytes)) {
+        return bytes.map((item) => Number(item) & 0xff);
+      }
+    }
+
+    if (typeof record.read === 'function') {
+      const read = record.read as () => unknown;
+      const list: ByteList = [];
+
+      for (let count = 0; count < BYTE_LIST_MAX_BYTES; count += 1) {
+        const next = read.call(record);
+
+        if (typeof next !== 'number' || !Number.isFinite(next) || next < 0) {
+          return list;
+        }
+
+        list.push(next & 0xff);
+      }
+
+      throw new Error(
+        `字节流超过上限 ${Math.round(BYTE_LIST_MAX_BYTES / (1024 * 1024))}MB，已放弃读取`,
+      );
+    }
+
     if (typeof record.length === 'number') {
       const list: ByteList = [];
 
@@ -59,8 +169,8 @@ export function toByteList(value: unknown): ByteList {
   return [];
 }
 
-export function bytesToText(value: unknown): string {
-  return utf8Decode(Uint8Array.from(toByteList(value)));
+export function bytesToText(value: unknown, charset?: unknown): string {
+  return bytesToTextWithCharset(toByteList(value), charset);
 }
 
 export function base64EncodeList(value: unknown): string {
@@ -79,24 +189,9 @@ export function hexDecodeList(value: unknown): ByteList {
   return Array.from(hexToBytes(String(value ?? '')));
 }
 
-/** 兼容 URLEncoder.encode：空格编码为 +，其余按 UTF-8 字节做百分号编码 */
+/** 兼容 URLEncoder.encode：空格编码为 +，其余按字符集做百分号编码 */
 export function formUrlEncode(value: string): string {
-  const bytes = utf8Encode(value);
-  let output = '';
-
-  for (const byte of bytes) {
-    const char = String.fromCharCode(byte);
-
-    if (/[A-Za-z0-9_\-.*]/.test(char)) {
-      output += char;
-    } else if (char === ' ') {
-      output += '+';
-    } else {
-      output += `%${byte.toString(16).toUpperCase().padStart(2, '0')}`;
-    }
-  }
-
-  return output;
+  return javaUrlEncode(value);
 }
 
 export function formUrlDecode(value: string): string {
@@ -477,16 +572,172 @@ export function convertChapterNumber(value: unknown): string {
 // ---------------------------------------------------------------- Java 类定义
 
 function markJavaClass<T>(value: T, name: string): T {
-  Object.defineProperty(value, '__javaSimpleName', { value: name });
+  try {
+    Object.defineProperty(value, '__javaSimpleName', { value: name, configurable: true });
+  } catch {
+    // 不可扩展的对象无法打标，保留原对象继续可用
+  }
+
   return value;
 }
+
+/** Rhino 里 Java 类可以不带 new 直接调用，ES class 需要包一层可调用函数 */
+function jclass<T>(Cls: T): T {
+  const source = Cls as unknown as {
+    new (...args: unknown[]): unknown;
+    [key: string]: unknown;
+  };
+  const callable = function (this: unknown, ...args: unknown[]): unknown {
+    return new source(...args);
+  };
+  const target = callable as unknown as Record<string, unknown>;
+  target.prototype = source.prototype;
+  Object.defineProperty(callable, 'name', {
+    value: (Cls as unknown as { name?: string }).name ?? '',
+    configurable: true,
+  });
+  Object.getOwnPropertyNames(source).forEach((key) => {
+    if (key === 'length' || key === 'name' || key === 'prototype') {
+      return;
+    }
+
+    try {
+      target[key] = source[key];
+    } catch {
+      // 只读静态字段保持原样
+    }
+  });
+  return callable as unknown as T;
+}
+
+function markJavaPackage<T extends Record<string, unknown>>(value: T, path: string): T {
+  Object.defineProperty(value, '__javaPackage', { value: path, configurable: true });
+  return value;
+}
+
+function markJavaClassName<T>(value: T, name: string): T {
+  Object.defineProperty(value, '__javaSimpleName', { value: name, configurable: true });
+  return value;
+}
+
+type CallableScalar = (() => unknown) & Record<string, unknown>;
+type CallableString = (() => string) & Record<string, unknown>;
+
+function createCallableScalar(value: unknown): CallableScalar {
+  const callable = (() => value) as unknown as CallableScalar;
+  callable.toString = () => String(value ?? '');
+  (callable as unknown as { valueOf: () => unknown }).valueOf = () => value;
+  (callable as unknown as Record<symbol, unknown>)[Symbol.toPrimitive] = () => value;
+  return callable;
+}
+
+/**
+ * 同时支持调用与字符串操作的函数：`res.body()` / `res.body.slice(0, 10)` / `res.body == 'x'`。
+ * 对齐 JS 参考 makeStrResponse 的 callable 实现。
+ */
+function createCallableString(value: string): CallableString {
+  const text = value ?? '';
+  const callable = (() => text) as unknown as CallableString;
+
+  try {
+    Object.setPrototypeOf(callable, String.prototype);
+  } catch {
+    // 运行时不允许改原型时仍保留调用能力
+  }
+
+  try {
+    Object.defineProperty(callable, 'length', {
+      value: text.length,
+      configurable: true,
+      writable: true,
+    });
+  } catch {
+    // 函数自身 length 不可覆盖时忽略
+  }
+
+  callable.toString = () => text;
+  callable.valueOf = () => text;
+  (callable as unknown as Record<symbol, unknown>)[Symbol.toPrimitive] = () => text;
+  return callable;
+}
+
+export interface LegadoStrResponseSeed {
+  url?: string | null;
+  body?: string | null;
+  code?: number;
+  message?: string | null;
+  headers?: Record<string, string>;
+  callTime?: number;
+}
+
+/** 复刻 Legado StrResponse 的 JS 可见形态：可调用、可当字符串、属性也可调用 */
+export function createLegadoStrResponse(seed: LegadoStrResponseSeed = {}): CallableString {
+  const url = seed.url === undefined || seed.url === null ? '' : String(seed.url);
+  const body = seed.body === undefined || seed.body === null ? '' : String(seed.body);
+  const code = typeof seed.code === 'number' ? seed.code : 200;
+  const message = seed.message === undefined || seed.message === null ? 'OK' : String(seed.message);
+  const headers = seed.headers ?? {};
+  const callTime = typeof seed.callTime === 'number' ? seed.callTime : 0;
+  const self = (() => body) as unknown as CallableString;
+
+  self.toString = () => body;
+  self.valueOf = () => body;
+  (self as unknown as Record<symbol, unknown>)[Symbol.toPrimitive] = () => body;
+
+  const define = (name: string, value: unknown, enumerable = true) => {
+    Object.defineProperty(self, name, {
+      value,
+      enumerable,
+      configurable: true,
+      writable: true,
+    });
+  };
+
+  define('url', createCallableString(url));
+  define('body', createCallableString(body));
+  define('code', createCallableScalar(code));
+  define('statusCode', createCallableScalar(code));
+  define('message', createCallableString(message));
+  define('msg', createCallableString(message));
+  define('headers', createCallableScalar(headers));
+  define('callTime', createCallableScalar(callTime));
+  define('isSuccessful', createCallableScalar(code >= 200 && code < 300));
+  define('errorBody', createCallableScalar(null));
+  define('urlWithDefault', () => url, false);
+  define(
+    'raw',
+    createCallableScalar({ url, body, code, message, headers, callTime, priorResponse: null }),
+    false,
+  );
+  define('toJSON', () => ({ url, body, code, message, headers, callTime }), false);
+  define('__isStrResponse', true, false);
+  return self;
+}
+
+/** 判断值是否为 createLegadoStrResponse / StrResponse 构造器产生的响应对象 */
+export function isLegadoStrResponse(value: unknown): boolean {
+  if (typeof value !== 'function' && (typeof value !== 'object' || value === null)) {
+    return false;
+  }
+
+  return (value as Record<string, unknown>).__isStrResponse === true;
+}
+
+export class StrResponseClass {
+  constructor(first?: unknown, second?: unknown) {
+    const url = first === undefined || first === null ? '' : String(first);
+    const body = second === undefined || second === null ? '' : String(second);
+    return createLegadoStrResponse({ url, body, code: 200, message: 'OK' });
+  }
+}
+markJavaClassName(StrResponseClass, 'StrResponse');
 
 class JavaString {
   private readonly text: string;
 
-  constructor(value: unknown) {
+  constructor(value: unknown, charset?: unknown) {
     if (Array.isArray(value) || value instanceof Uint8Array) {
-      this.text = bytesToText(value);
+      this.text = bytesToTextWithCharset(toByteList(value), charset);
     } else {
       this.text = value === null || value === undefined ? '' : String(value);
     }
@@ -565,19 +816,21 @@ class JavaString {
   }
 
   replaceAll(pattern: string, replacement: string): string {
-    try {
-      return this.text.replace(new RegExp(pattern, 'g'), replacement);
-    } catch {
-      return this.text;
-    }
+    const regex = tryCompileJavaRegex(pattern, 'g');
+
+    return regex ? this.text.replace(regex, replacement) : this.text;
   }
 
   concat(value: unknown): string {
     return this.text + String(value);
   }
 
-  getBytes(): ByteList {
-    return Array.from(utf8Encode(this.text));
+  getBytes(charset?: unknown): ByteList {
+    return stringBytesWithCharset(this.text, charset);
+  }
+
+  toCharArray(): string[] {
+    return this.text.split('');
   }
 
   static valueOf(value: unknown): string {
@@ -906,21 +1159,18 @@ class UuidClass {
 
 class UrlEncoderClass {
   static encode(value: unknown, charset?: unknown): string {
-    if (charset && !/^utf-?8$/i.test(String(charset))) {
-      // 仅支持 UTF-8；非 UTF-8 字符集按 UTF-8 处理
-    }
+    const label =
+      charset === undefined || charset === null || String(charset).trim() === ''
+        ? undefined
+        : String(charset);
 
-    return formUrlEncode(String(value ?? ''));
+    return javaUrlEncode(String(value ?? ''), label);
   }
 }
 
 class UrlDecoderClass {
   static decode(value: unknown, charset?: unknown): string {
-    if (charset && !/^utf-?8$/i.test(String(charset))) {
-      // 仅支持 UTF-8
-    }
-
-    return formUrlDecode(String(value ?? ''));
+    return javaUrlDecode(String(value ?? ''), charsetLabelOf(charset));
   }
 }
 
@@ -1175,86 +1425,1966 @@ class TextUtilsClass {
   }
 }
 
+class CollectionsClass {
+  static reverse(list: unknown): void {
+    if (!Array.isArray(list)) {
+      throw new TypeError('Collections.reverse: list is null');
+    }
+
+    for (let left = 0, right = list.length - 1; left < right; left += 1, right -= 1) {
+      const temp = list[left];
+      list[left] = list[right];
+      list[right] = temp;
+    }
+  }
+
+  static sort(list: unknown, comparator?: unknown): void {
+    if (!Array.isArray(list)) {
+      throw new TypeError('Collections.sort: list is null');
+    }
+
+    if (typeof comparator === 'function') {
+      list.sort(comparator as (left: unknown, right: unknown) => number);
+      return;
+    }
+
+    list.sort((left: unknown, right: unknown) => {
+      if (typeof left === 'number' && typeof right === 'number') {
+        return left - right;
+      }
+
+      const a = String(left ?? '');
+      const b = String(right ?? '');
+      return a < b ? -1 : a > b ? 1 : 0;
+    });
+  }
+
+  static shuffle(list: unknown): void {
+    if (!Array.isArray(list)) {
+      throw new TypeError('Collections.shuffle: list is null');
+    }
+
+    for (let index = list.length - 1; index > 0; index -= 1) {
+      const target = Math.floor(Math.random() * (index + 1));
+      const temp = list[index];
+      list[index] = list[target];
+      list[target] = temp;
+    }
+  }
+
+  static emptyList(): unknown[] {
+    return [];
+  }
+
+  static singletonList(value: unknown): unknown[] {
+    return [value];
+  }
+
+  static unmodifiableList<T>(list: T): T {
+    return list;
+  }
+
+  static unmodifiableMap<T>(map: T): T {
+    return map;
+  }
+}
+
+/** 把 Date 比较参数归一为毫秒数：原生 Date 与 DateClass 都提供 getTime */
+function dateComparisonMillis(value: unknown): number {
+  if (value instanceof Date) {
+    return value.getTime();
+  }
+
+  if (typeof value === 'object' && value !== null) {
+    const getTime = (value as { getTime?: unknown }).getTime;
+
+    if (typeof getTime === 'function') {
+      return Number((getTime as () => number).call(value));
+    }
+  }
+
+  return Number(value);
+}
+
+class DateClass {
+  private readonly time: number;
+
+  constructor(millis?: unknown) {
+    const value = millis === undefined || millis === null ? Date.now() : Number(millis);
+    this.time = Number.isFinite(value) ? value : Date.now();
+  }
+
+  getTime(): number {
+    return this.time;
+  }
+
+  toMillis(): number {
+    return this.time;
+  }
+
+  before(other: unknown): boolean {
+    return this.time < dateComparisonMillis(other);
+  }
+
+  after(other: unknown): boolean {
+    return this.time > dateComparisonMillis(other);
+  }
+
+  equals(other: unknown): boolean {
+    return this.time === dateComparisonMillis(other);
+  }
+
+  toString(): string {
+    return new Date(this.time).toISOString();
+  }
+}
+
+class RandomClass {
+  nextInt(bound?: unknown): number {
+    const limit = Number(bound);
+    return Number.isFinite(limit) && limit > 0
+      ? Math.floor(Math.random() * limit)
+      : Math.floor(Math.random() * 4294967296);
+  }
+
+  nextDouble(): number {
+    return Math.random();
+  }
+
+  nextBoolean(): boolean {
+    return Math.random() >= 0.5;
+  }
+}
+
+class HashMapClass {
+  private readonly map = new Map<string, unknown>();
+
+  put(key: unknown, value: unknown): unknown {
+    const name = String(key ?? '');
+    const previous = this.map.has(name) ? this.map.get(name) : null;
+    this.map.set(name, value);
+    return previous;
+  }
+
+  get(key: unknown): unknown {
+    const name = String(key ?? '');
+    return this.map.has(name) ? this.map.get(name) : null;
+  }
+
+  getOrDefault(key: unknown, fallback: unknown): unknown {
+    const name = String(key ?? '');
+    return this.map.has(name) ? this.map.get(name) : fallback;
+  }
+
+  containsKey(key: unknown): boolean {
+    return this.map.has(String(key ?? ''));
+  }
+
+  remove(key: unknown): unknown {
+    const name = String(key ?? '');
+    const previous = this.map.has(name) ? this.map.get(name) : null;
+    this.map.delete(name);
+    return previous;
+  }
+
+  size(): number {
+    return this.map.size;
+  }
+
+  isEmpty(): boolean {
+    return this.map.size === 0;
+  }
+
+  keySet(): string[] {
+    return Array.from(this.map.keys());
+  }
+
+  values(): unknown[] {
+    return Array.from(this.map.values());
+  }
+
+  clear(): void {
+    this.map.clear();
+  }
+
+  toJSON(): Record<string, unknown> {
+    return Object.fromEntries(this.map);
+  }
+
+  toString(): string {
+    return JSON.stringify(this.toJSON());
+  }
+}
+
+class ArrayListClass {
+  private readonly items: unknown[];
+
+  constructor(value?: unknown) {
+    this.items = Array.isArray(value) ? value.slice() : [];
+  }
+
+  add(value: unknown): boolean {
+    this.items.push(value);
+    return true;
+  }
+
+  addAll(value: unknown): boolean {
+    if (Array.isArray(value)) {
+      this.items.push(...value);
+    }
+    return true;
+  }
+
+  get(index: unknown): unknown {
+    return this.items[Number(index)];
+  }
+
+  size(): number {
+    return this.items.length;
+  }
+
+  isEmpty(): boolean {
+    return this.items.length === 0;
+  }
+
+  toArray(): unknown[] {
+    return this.items.slice();
+  }
+
+  toJSON(): unknown[] {
+    return this.items.slice();
+  }
+
+  toString(): string {
+    return JSON.stringify(this.items);
+  }
+}
+
+function toBigIntValue(value: unknown, radix?: unknown): bigint {
+  if (value instanceof BigIntegerClass) {
+    return value.value;
+  }
+
+  if (Array.isArray(value) || value instanceof Uint8Array) {
+    const bytes = toByteList(value);
+    let number = 0n;
+
+    for (const byte of bytes) {
+      number = (number << 8n) | BigInt(byte & 0xff);
+    }
+
+    return bytes.length > 0 && (bytes[0] ?? 0) >= 0x80
+      ? number - (1n << BigInt(bytes.length * 8))
+      : number;
+  }
+
+  if (typeof value === 'number') {
+    return BigInt(Math.trunc(value));
+  }
+
+  const text = String(value ?? '0').trim();
+  const base = radix === undefined || radix === null ? 10 : Number(radix);
+
+  if (base === 10) {
+    return BigInt(text || '0');
+  }
+
+  const sign = text.startsWith('-') ? -1n : 1n;
+  const digits = text.replace(/^[+-]/, '').toLowerCase();
+  let number = 0n;
+
+  for (const char of digits) {
+    const digit = '0123456789abcdefghijklmnopqrstuvwxyz'.indexOf(char);
+
+    if (digit < 0 || digit >= base) {
+      throw new Error(`Invalid BigInteger: ${text}`);
+    }
+
+    number = number * BigInt(base) + BigInt(digit);
+  }
+
+  return sign * number;
+}
+
+class BigIntegerClass {
+  readonly value: bigint;
+
+  static readonly ZERO = new BigIntegerClass(0);
+  static readonly ONE = new BigIntegerClass(1);
+  static readonly TEN = new BigIntegerClass(10);
+
+  constructor(value?: unknown, radix?: unknown) {
+    this.value = toBigIntValue(value ?? 0, radix);
+  }
+
+  static valueOf(value: unknown): BigIntegerClass {
+    return new BigIntegerClass(value);
+  }
+
+  toString(radix?: unknown): string {
+    return this.value.toString(radix === undefined ? 10 : Number(radix));
+  }
+
+  toJSON(): string {
+    return this.toString();
+  }
+
+  intValue(): number {
+    return Number(BigInt.asIntN(32, this.value));
+  }
+
+  longValue(): number {
+    return Number(BigInt.asIntN(64, this.value));
+  }
+
+  signum(): number {
+    return this.value < 0n ? -1 : this.value > 0n ? 1 : 0;
+  }
+
+  compareTo(other: unknown): number {
+    const target = toBigIntValue(other);
+    return this.value < target ? -1 : this.value > target ? 1 : 0;
+  }
+
+  equals(other: unknown): boolean {
+    return other instanceof BigIntegerClass && this.value === other.value;
+  }
+
+  add(other: unknown): BigIntegerClass {
+    return new BigIntegerClass(this.value + toBigIntValue(other));
+  }
+
+  subtract(other: unknown): BigIntegerClass {
+    return new BigIntegerClass(this.value - toBigIntValue(other));
+  }
+
+  multiply(other: unknown): BigIntegerClass {
+    return new BigIntegerClass(this.value * toBigIntValue(other));
+  }
+
+  divide(other: unknown): BigIntegerClass {
+    return new BigIntegerClass(this.value / toBigIntValue(other));
+  }
+
+  remainder(other: unknown): BigIntegerClass {
+    return new BigIntegerClass(this.value % toBigIntValue(other));
+  }
+
+  mod(other: unknown): BigIntegerClass {
+    const modulus = toBigIntValue(other);
+    return new BigIntegerClass(((this.value % modulus) + modulus) % modulus);
+  }
+
+  modPow(exponent: unknown, modulus: unknown): BigIntegerClass {
+    const exp = toBigIntValue(exponent);
+    const m = toBigIntValue(modulus);
+
+    if (m <= 0n || exp < 0n) {
+      throw new Error('modPow 参数不合法');
+    }
+
+    let result = 1n;
+    let base = ((this.value % m) + m) % m;
+    let power = exp;
+
+    while (power > 0n) {
+      if (power & 1n) {
+        result = (result * base) % m;
+      }
+
+      base = (base * base) % m;
+      power >>= 1n;
+    }
+
+    return new BigIntegerClass(result);
+  }
+
+  and(other: unknown): BigIntegerClass {
+    return new BigIntegerClass(this.value & toBigIntValue(other));
+  }
+
+  or(other: unknown): BigIntegerClass {
+    return new BigIntegerClass(this.value | toBigIntValue(other));
+  }
+
+  xor(other: unknown): BigIntegerClass {
+    return new BigIntegerClass(this.value ^ toBigIntValue(other));
+  }
+
+  not(): BigIntegerClass {
+    return new BigIntegerClass(~this.value);
+  }
+
+  shiftLeft(count: unknown): BigIntegerClass {
+    return new BigIntegerClass(this.value << BigInt(Number(count) || 0));
+  }
+
+  shiftRight(count: unknown): BigIntegerClass {
+    return new BigIntegerClass(this.value >> BigInt(Number(count) || 0));
+  }
+
+  negate(): BigIntegerClass {
+    return new BigIntegerClass(-this.value);
+  }
+
+  abs(): BigIntegerClass {
+    return new BigIntegerClass(this.value < 0n ? -this.value : this.value);
+  }
+
+  pow(exp: unknown): BigIntegerClass {
+    return new BigIntegerClass(this.value ** BigInt(Number(exp) || 0));
+  }
+
+  bitLength(): number {
+    const value = this.value < 0n ? ~this.value : this.value;
+    return value === 0n ? 0 : value.toString(2).length;
+  }
+
+  testBit(bit: unknown): boolean {
+    return (this.value & (1n << BigInt(Number(bit) || 0))) !== 0n;
+  }
+
+  toByteArray(): ByteList {
+    if (this.value === 0n) {
+      return [0];
+    }
+
+    const bytes: ByteList = [];
+    let current = this.value < 0n ? -this.value : this.value;
+
+    while (current > 0n) {
+      bytes.unshift(Number(current & 0xffn));
+      current >>= 8n;
+    }
+
+    if (this.value < 0n) {
+      const out = bytes.map((byte) => (~byte + 256) & 0xff);
+      let carry = 1;
+
+      for (let index = out.length - 1; index >= 0; index -= 1) {
+        const sum = (out[index] ?? 0) + carry;
+        out[index] = sum & 0xff;
+        carry = sum >> 8;
+      }
+
+      if (((out[0] ?? 0) & 0x80) === 0) {
+        out.unshift(0xff);
+      }
+
+      return out;
+    }
+
+    if (((bytes[0] ?? 0) & 0x80) !== 0) {
+      bytes.unshift(0);
+    }
+
+    return bytes;
+  }
+}
+
+const DECIMAL_PATTERN = /^([+-]?)(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/;
+
+interface DecimalParts {
+  unscaled: bigint;
+  scale: number;
+}
+
+const ROUNDING_MODE_NAMES = [
+  'UP',
+  'DOWN',
+  'CEILING',
+  'FLOOR',
+  'HALF_UP',
+  'HALF_DOWN',
+  'HALF_EVEN',
+  'UNNECESSARY',
+] as const;
+
+function pow10BigInt(exponent: number): bigint {
+  if (!Number.isInteger(exponent) || exponent < 0) {
+    throw new Error('BigDecimal 10 的幂参数无效');
+  }
+
+  return 10n ** BigInt(exponent);
+}
+
+function normalizeDecimalScale(value: unknown, label: string): number {
+  const scale = Number(value);
+
+  if (!Number.isInteger(scale)) {
+    throw new Error(`BigDecimal ${label} 必须是整数`);
+  }
+
+  if (Math.abs(scale) > 100000) {
+    throw new Error(`BigDecimal ${label} 超出支持范围：${scale}`);
+  }
+
+  return scale;
+}
+
+function parseDecimalText(text: string): DecimalParts {
+  const trimmed = text.trim();
+  const match = DECIMAL_PATTERN.exec(trimmed);
+
+  if (!match) {
+    throw new Error(`无法解析 BigDecimal：${text}`);
+  }
+
+  const sign = match[1] === '-' ? -1n : 1n;
+  const integerPart = match[2] ?? '0';
+  const fractionPart = match[3] ?? match[4] ?? '';
+  const exponent = match[5] ? Number.parseInt(match[5], 10) : 0;
+  const digits = `${integerPart}${fractionPart}`.replace(/^0+(?=\d)/, '');
+
+  return {
+    unscaled: BigInt(digits || '0') * sign,
+    scale: fractionPart.length - exponent,
+  };
+}
+
+function parseDecimalInput(value: unknown): DecimalParts {
+  if (value === null || value === undefined) {
+    return { unscaled: 0n, scale: 0 };
+  }
+
+  if (typeof value === 'bigint') {
+    return { unscaled: value, scale: 0 };
+  }
+
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) {
+      throw new Error(`无法解析 BigDecimal：${String(value)}`);
+    }
+
+    return parseDecimalText(String(value));
+  }
+
+  if (typeof value === 'string') {
+    return parseDecimalText(value);
+  }
+
+  if (typeof value === 'object') {
+    return parseDecimalText(String(value));
+  }
+
+  throw new Error(`无法解析 BigDecimal：${String(value)}`);
+}
+
+function gcdBigInt(left: bigint, right: bigint): bigint {
+  let a = left < 0n ? -left : left;
+  let b = right < 0n ? -right : right;
+
+  while (b !== 0n) {
+    const remainder = a % b;
+    a = b;
+    b = remainder;
+  }
+
+  return a;
+}
+
+function compareDecimalParts(left: DecimalParts, right: DecimalParts): number {
+  const maxScale = Math.max(left.scale, right.scale);
+  const leftValue =
+    left.scale === maxScale ? left.unscaled : left.unscaled * pow10BigInt(maxScale - left.scale);
+  const rightValue =
+    right.scale === maxScale
+      ? right.unscaled
+      : right.unscaled * pow10BigInt(maxScale - right.scale);
+
+  return leftValue < rightValue ? -1 : leftValue > rightValue ? 1 : 0;
+}
+
+function roundQuotient(numerator: bigint, denominator: bigint, mode: number): bigint {
+  if (denominator === 0n) {
+    throw new Error('BigDecimal 除数不能为 0');
+  }
+
+  const negative = numerator < 0n !== denominator < 0n;
+  const absNumerator = numerator < 0n ? -numerator : numerator;
+  const absDenominator = denominator < 0n ? -denominator : denominator;
+  const quotient = absNumerator / absDenominator;
+  const remainder = absNumerator % absDenominator;
+  let result = quotient;
+
+  if (remainder !== 0n) {
+    let increment = false;
+
+    switch (mode) {
+      case 0:
+        increment = true;
+        break;
+      case 1:
+        increment = false;
+        break;
+      case 2:
+        increment = !negative;
+        break;
+      case 3:
+        increment = negative;
+        break;
+      case 4:
+        increment = remainder * 2n >= absDenominator;
+        break;
+      case 5:
+        increment = remainder * 2n > absDenominator;
+        break;
+      case 6: {
+        const twice = remainder * 2n;
+        increment = twice > absDenominator || (twice === absDenominator && (quotient & 1n) === 1n);
+        break;
+      }
+      case 7:
+        throw new Error('BigDecimal 舍入模式 UNNECESSARY 不允许丢弃非零尾数');
+      default:
+        throw new Error(`不支持的舍入模式：${mode}`);
+    }
+
+    if (increment) {
+      result += 1n;
+    }
+  }
+
+  return negative ? -result : result;
+}
+
+function exactDivideDecimalParts(dividend: DecimalParts, divisor: DecimalParts): DecimalParts {
+  if (divisor.unscaled === 0n) {
+    throw new Error('BigDecimal 除数不能为 0');
+  }
+
+  const shift = divisor.scale - dividend.scale;
+  let numerator = dividend.unscaled;
+  let denominator = divisor.unscaled;
+
+  if (shift >= 0) {
+    numerator *= pow10BigInt(shift);
+  } else {
+    denominator *= pow10BigInt(-shift);
+  }
+
+  if (denominator < 0n) {
+    denominator = -denominator;
+    numerator = -numerator;
+  }
+
+  const divisorGcd = gcdBigInt(numerator, denominator);
+  numerator /= divisorGcd;
+  denominator /= divisorGcd;
+
+  let remaining = denominator;
+  let twos = 0;
+  let fives = 0;
+
+  while (remaining % 2n === 0n) {
+    remaining /= 2n;
+    twos += 1;
+  }
+
+  while (remaining % 5n === 0n) {
+    remaining /= 5n;
+    fives += 1;
+  }
+
+  if (remaining !== 1n) {
+    throw new Error('BigDecimal 除法结果不是有限小数，请指定 scale 与 roundingMode');
+  }
+
+  const scale = Math.max(twos, fives);
+  const unscaled = numerator * 2n ** BigInt(scale - twos) * 5n ** BigInt(scale - fives);
+
+  return { unscaled, scale };
+}
+
+class RoundingModeValue {
+  constructor(
+    private readonly modeName: string,
+    private readonly modeOrdinal: number,
+  ) {}
+
+  name(): string {
+    return this.modeName;
+  }
+
+  ordinal(): number {
+    return this.modeOrdinal;
+  }
+
+  toString(): string {
+    return this.modeName;
+  }
+
+  valueOf(): number {
+    return this.modeOrdinal;
+  }
+}
+
+class RoundingModeClass {
+  static readonly UP = new RoundingModeValue('UP', 0);
+  static readonly DOWN = new RoundingModeValue('DOWN', 1);
+  static readonly CEILING = new RoundingModeValue('CEILING', 2);
+  static readonly FLOOR = new RoundingModeValue('FLOOR', 3);
+  static readonly HALF_UP = new RoundingModeValue('HALF_UP', 4);
+  static readonly HALF_DOWN = new RoundingModeValue('HALF_DOWN', 5);
+  static readonly HALF_EVEN = new RoundingModeValue('HALF_EVEN', 6);
+  static readonly UNNECESSARY = new RoundingModeValue('UNNECESSARY', 7);
+}
+
+function roundingModeFromName(value: string): number {
+  const normalized = value
+    .trim()
+    .toUpperCase()
+    .replace(/^ROUND_/, '');
+  const index = ROUNDING_MODE_NAMES.indexOf(normalized as (typeof ROUNDING_MODE_NAMES)[number]);
+
+  if (index < 0) {
+    throw new Error(`不支持的舍入模式：${value}`);
+  }
+
+  return index;
+}
+
+function resolveRoundingModeValue(value: unknown, fallback = 4): number {
+  if (value === undefined || value === null) {
+    return fallback;
+  }
+
+  if (typeof value === 'number') {
+    if (Number.isInteger(value) && value >= 0 && value <= 7) {
+      return value;
+    }
+
+    throw new Error(`不支持的舍入模式：${String(value)}`);
+  }
+
+  if (typeof value === 'string') {
+    return roundingModeFromName(value);
+  }
+
+  if (typeof value === 'object') {
+    const record = value as {
+      ordinal?: () => unknown;
+      name?: (() => unknown) | string;
+      __name?: unknown;
+      value?: unknown;
+      toString?: () => string;
+    };
+
+    if (typeof record.ordinal === 'function') {
+      const ordinal = Number(record.ordinal());
+
+      if (Number.isInteger(ordinal) && ordinal >= 0 && ordinal <= 7) {
+        return ordinal;
+      }
+    }
+
+    if (typeof record.name === 'function') {
+      const name = record.name();
+
+      if (typeof name === 'string') {
+        return roundingModeFromName(name);
+      }
+    }
+
+    if (typeof record.name === 'string') {
+      return roundingModeFromName(record.name);
+    }
+
+    if (typeof record.__name === 'string') {
+      return roundingModeFromName(record.__name);
+    }
+
+    if (typeof record.value === 'number') {
+      return resolveRoundingModeValue(record.value, fallback);
+    }
+
+    const text = String(value);
+
+    if (text && text !== '[object Object]') {
+      return roundingModeFromName(text);
+    }
+  }
+
+  throw new Error(`不支持的舍入模式：${String(value)}`);
+}
+
+class BigDecimalClass {
+  private readonly unscaled: bigint;
+  private readonly scaleValue: number;
+
+  static readonly ZERO = new BigDecimalClass(0);
+  static readonly ONE = new BigDecimalClass(1);
+  static readonly TEN = new BigDecimalClass(10);
+  static readonly ROUND_UP = 0;
+  static readonly ROUND_DOWN = 1;
+  static readonly ROUND_CEILING = 2;
+  static readonly ROUND_FLOOR = 3;
+  static readonly ROUND_HALF_UP = 4;
+  static readonly ROUND_HALF_DOWN = 5;
+  static readonly ROUND_HALF_EVEN = 6;
+  static readonly ROUND_UNNECESSARY = 7;
+
+  constructor(value?: unknown, parts?: DecimalParts) {
+    if (parts) {
+      this.unscaled = parts.unscaled;
+      this.scaleValue = parts.scale;
+      return;
+    }
+
+    if (value instanceof BigDecimalClass) {
+      this.unscaled = value.unscaled;
+      this.scaleValue = value.scaleValue;
+      return;
+    }
+
+    const parsed = parseDecimalInput(value);
+    this.unscaled = parsed.unscaled;
+    this.scaleValue = parsed.scale;
+  }
+
+  private static fromParts(parts: DecimalParts): BigDecimalClass {
+    return new BigDecimalClass(undefined, parts);
+  }
+
+  private static partsOf(value: unknown): DecimalParts {
+    if (value instanceof BigDecimalClass) {
+      return { unscaled: value.unscaled, scale: value.scaleValue };
+    }
+
+    return parseDecimalInput(value);
+  }
+
+  static valueOf(value: unknown): BigDecimalClass {
+    return new BigDecimalClass(value);
+  }
+
+  add(other: unknown): BigDecimalClass {
+    const left = BigDecimalClass.partsOf(this);
+    const right = BigDecimalClass.partsOf(other);
+    const maxScale = Math.max(left.scale, right.scale);
+    const leftValue =
+      left.scale === maxScale ? left.unscaled : left.unscaled * pow10BigInt(maxScale - left.scale);
+    const rightValue =
+      right.scale === maxScale
+        ? right.unscaled
+        : right.unscaled * pow10BigInt(maxScale - right.scale);
+
+    return BigDecimalClass.fromParts({
+      unscaled: leftValue + rightValue,
+      scale: maxScale,
+    });
+  }
+
+  subtract(other: unknown): BigDecimalClass {
+    const left = BigDecimalClass.partsOf(this);
+    const right = BigDecimalClass.partsOf(other);
+    const maxScale = Math.max(left.scale, right.scale);
+    const leftValue =
+      left.scale === maxScale ? left.unscaled : left.unscaled * pow10BigInt(maxScale - left.scale);
+    const rightValue =
+      right.scale === maxScale
+        ? right.unscaled
+        : right.unscaled * pow10BigInt(maxScale - right.scale);
+
+    return BigDecimalClass.fromParts({
+      unscaled: leftValue - rightValue,
+      scale: maxScale,
+    });
+  }
+
+  multiply(other: unknown): BigDecimalClass {
+    const left = BigDecimalClass.partsOf(this);
+    const right = BigDecimalClass.partsOf(other);
+
+    return BigDecimalClass.fromParts({
+      unscaled: left.unscaled * right.unscaled,
+      scale: left.scale + right.scale,
+    });
+  }
+
+  divide(other: unknown, scaleOrRounding?: unknown, roundingMode?: unknown): BigDecimalClass {
+    const dividend = BigDecimalClass.partsOf(this);
+    const divisor = BigDecimalClass.partsOf(other);
+
+    if (divisor.unscaled === 0n) {
+      throw new Error('BigDecimal 除数不能为 0');
+    }
+
+    if (arguments.length <= 1 || (scaleOrRounding === undefined && roundingMode === undefined)) {
+      return BigDecimalClass.fromParts(exactDivideDecimalParts(dividend, divisor));
+    }
+
+    let targetScale: number;
+    let modeInput: unknown;
+
+    if (arguments.length === 2) {
+      targetScale = dividend.scale;
+      modeInput = scaleOrRounding;
+    } else {
+      targetScale = normalizeDecimalScale(scaleOrRounding, 'scale');
+      modeInput = roundingMode;
+    }
+
+    const mode = resolveRoundingModeValue(modeInput);
+    const shift = divisor.scale - dividend.scale + targetScale;
+    let numerator = dividend.unscaled;
+    let denominator = divisor.unscaled;
+
+    if (shift >= 0) {
+      numerator *= pow10BigInt(shift);
+    } else {
+      denominator *= pow10BigInt(-shift);
+    }
+
+    return BigDecimalClass.fromParts({
+      unscaled: roundQuotient(numerator, denominator, mode),
+      scale: targetScale,
+    });
+  }
+
+  compareTo(other: unknown): number {
+    return compareDecimalParts(BigDecimalClass.partsOf(this), BigDecimalClass.partsOf(other));
+  }
+
+  setScale(scale: unknown, roundingMode?: unknown): BigDecimalClass {
+    const targetScale = normalizeDecimalScale(scale, 'scale');
+    const mode = resolveRoundingModeValue(roundingMode);
+
+    if (targetScale === this.scaleValue) {
+      return new BigDecimalClass(this);
+    }
+
+    if (targetScale > this.scaleValue) {
+      return BigDecimalClass.fromParts({
+        unscaled: this.unscaled * pow10BigInt(targetScale - this.scaleValue),
+        scale: targetScale,
+      });
+    }
+
+    return BigDecimalClass.fromParts({
+      unscaled: roundQuotient(this.unscaled, pow10BigInt(this.scaleValue - targetScale), mode),
+      scale: targetScale,
+    });
+  }
+
+  scale(): number {
+    return this.scaleValue;
+  }
+
+  precision(): number {
+    if (this.unscaled === 0n) {
+      return 1;
+    }
+
+    const digits = (this.unscaled < 0n ? -this.unscaled : this.unscaled).toString();
+    return digits.length;
+  }
+
+  signum(): number {
+    return this.unscaled === 0n ? 0 : this.unscaled > 0n ? 1 : -1;
+  }
+
+  negate(): BigDecimalClass {
+    return BigDecimalClass.fromParts({ unscaled: -this.unscaled, scale: this.scaleValue });
+  }
+
+  abs(): BigDecimalClass {
+    return BigDecimalClass.fromParts({
+      unscaled: this.unscaled < 0n ? -this.unscaled : this.unscaled,
+      scale: this.scaleValue,
+    });
+  }
+
+  max(other: unknown): BigDecimalClass {
+    return this.compareTo(other) >= 0 ? new BigDecimalClass(this) : new BigDecimalClass(other);
+  }
+
+  min(other: unknown): BigDecimalClass {
+    return this.compareTo(other) <= 0 ? new BigDecimalClass(this) : new BigDecimalClass(other);
+  }
+
+  pow(exponent: unknown): BigDecimalClass {
+    const count = Number(exponent);
+
+    if (!Number.isInteger(count) || count < 0 || count > 10000) {
+      throw new Error(`BigDecimal pow 参数无效：${String(exponent)}`);
+    }
+
+    return BigDecimalClass.fromParts({
+      unscaled: this.unscaled ** BigInt(count),
+      scale: this.scaleValue * count,
+    });
+  }
+
+  doubleValue(): number {
+    return Number(this.toPlainString());
+  }
+
+  floatValue(): number {
+    return Number(this.toPlainString());
+  }
+
+  private truncatedInteger(): bigint {
+    if (this.scaleValue > 0) {
+      return this.unscaled / pow10BigInt(this.scaleValue);
+    }
+
+    if (this.scaleValue < 0) {
+      return this.unscaled * pow10BigInt(-this.scaleValue);
+    }
+
+    return this.unscaled;
+  }
+
+  intValue(): number {
+    return Number(this.truncatedInteger());
+  }
+
+  longValue(): number {
+    return Number(this.truncatedInteger());
+  }
+
+  stripTrailingZeros(): BigDecimalClass {
+    if (this.unscaled === 0n) {
+      return new BigDecimalClass(0);
+    }
+
+    let unscaled = this.unscaled;
+    let scale = this.scaleValue;
+
+    while (unscaled % 10n === 0n) {
+      unscaled /= 10n;
+      scale -= 1;
+    }
+
+    return BigDecimalClass.fromParts({ unscaled, scale });
+  }
+
+  toPlainString(): string {
+    const negative = this.unscaled < 0n;
+    const digits = (negative ? -this.unscaled : this.unscaled).toString();
+    const sign = negative ? '-' : '';
+
+    if (this.scaleValue <= 0) {
+      if (digits === '0') {
+        return '0';
+      }
+
+      return `${sign}${digits}${'0'.repeat(-this.scaleValue)}`;
+    }
+
+    if (digits.length <= this.scaleValue) {
+      return `${sign}0.${'0'.repeat(this.scaleValue - digits.length)}${digits}`;
+    }
+
+    const split = digits.length - this.scaleValue;
+    return `${sign}${digits.slice(0, split)}.${digits.slice(split)}`;
+  }
+
+  toString(): string {
+    return this.toPlainString();
+  }
+
+  private unsupported(method: string): never {
+    throw new Error(`BigDecimal 暂不支持 ${method}`);
+  }
+
+  divideToIntegralValue(): never {
+    return this.unsupported('divideToIntegralValue');
+  }
+
+  remainder(): never {
+    return this.unsupported('remainder');
+  }
+
+  sqrt(): never {
+    return this.unsupported('sqrt');
+  }
+
+  round(): never {
+    return this.unsupported('round');
+  }
+
+  toBigInteger(): never {
+    return this.unsupported('toBigInteger');
+  }
+
+  toBigIntegerExact(): never {
+    return this.unsupported('toBigIntegerExact');
+  }
+
+  byteValueExact(): never {
+    return this.unsupported('byteValueExact');
+  }
+
+  shortValueExact(): never {
+    return this.unsupported('shortValueExact');
+  }
+
+  intValueExact(): never {
+    return this.unsupported('intValueExact');
+  }
+
+  longValueExact(): never {
+    return this.unsupported('longValueExact');
+  }
+
+  ulp(): never {
+    return this.unsupported('ulp');
+  }
+}
+
+class SecureRandomClass {
+  nextBytes(target: unknown): void {
+    if (Array.isArray(target)) {
+      for (let index = 0; index < target.length; index += 1) {
+        target[index] = Math.floor(Math.random() * 256);
+      }
+    }
+  }
+
+  nextInt(bound?: unknown): number {
+    const limit = Number(bound);
+    return Number.isFinite(limit) && limit > 0
+      ? Math.floor(Math.random() * limit)
+      : Math.floor(Math.random() * 4294967296);
+  }
+
+  generateSeed(length: unknown): ByteList {
+    const count = Math.max(0, Math.floor(Number(length) || 0));
+    const bytes: ByteList = [];
+
+    for (let index = 0; index < count; index += 1) {
+      bytes.push(Math.floor(Math.random() * 256));
+    }
+
+    return bytes;
+  }
+}
+
+class ByteArrayInputStreamClass {
+  private readonly bytes: ByteList;
+  private position = 0;
+
+  constructor(data?: unknown) {
+    this.bytes = toByteList(data);
+  }
+
+  read(target?: unknown, offset?: unknown, length?: unknown): number {
+    if (this.position >= this.bytes.length) {
+      return -1;
+    }
+
+    if (!Array.isArray(target)) {
+      return this.bytes[this.position++] ?? -1;
+    }
+
+    const start = Math.max(0, Math.floor(Number(offset) || 0));
+    const max =
+      length === undefined ? target.length - start : Math.max(0, Math.floor(Number(length) || 0));
+    const count = Math.min(max, this.bytes.length - this.position);
+
+    for (let index = 0; index < count; index += 1) {
+      target[start + index] = this.bytes[this.position + index] ?? 0;
+    }
+
+    this.position += count;
+    return count;
+  }
+
+  available(): number {
+    return this.bytes.length - this.position;
+  }
+
+  close(): void {
+    // 内存流无需关闭
+  }
+}
+
+class ByteArrayOutputStreamClass {
+  bytes: ByteList = [];
+
+  write(data: unknown, offset?: unknown, length?: unknown): void {
+    if (typeof data === 'number') {
+      this.bytes.push(data & 0xff);
+      return;
+    }
+
+    const source = toByteList(data);
+    const start = Math.max(0, Math.floor(Number(offset) || 0));
+    const end =
+      length === undefined ? source.length : start + Math.max(0, Math.floor(Number(length) || 0));
+
+    for (let index = start; index < end && index < source.length; index += 1) {
+      this.bytes.push(source[index] ?? 0);
+    }
+  }
+
+  toByteArray(): ByteList {
+    return this.bytes.slice();
+  }
+
+  size(): number {
+    return this.bytes.length;
+  }
+
+  toString(charset?: unknown): string {
+    return bytesToTextWithCharset(this.bytes, charset);
+  }
+
+  close(): void {
+    // 内存流无需关闭
+  }
+}
+
+class InputStreamReaderClass {
+  private readonly stream: unknown;
+  private readonly charset: unknown;
+  private text: string | null = null;
+  private lines: string[] | null = null;
+  private lineIndex = 0;
+  private charIndex = 0;
+
+  constructor(stream: unknown, charset?: unknown) {
+    this.stream = stream;
+    this.charset = charset;
+  }
+
+  private readText(): string {
+    if (this.text !== null) {
+      return this.text;
+    }
+
+    if (this.stream && typeof this.stream === 'object') {
+      const record = this.stream as {
+        bytes?: unknown;
+        read?: unknown;
+        available?: unknown;
+      };
+      const bytes: ByteList = [];
+
+      if (Array.isArray(record.bytes)) {
+        bytes.push(...toByteList(record.bytes));
+      } else if (typeof record.read === 'function') {
+        const read = record.read as (
+          this: unknown,
+          target?: number[],
+          offset?: number,
+          length?: number,
+        ) => number;
+        const one: number[] = [0];
+        let ended = false;
+
+        for (let count = 0; count < BYTE_LIST_MAX_BYTES; count += 1) {
+          const next = read.call(record, one, 0, 1);
+
+          if (typeof next !== 'number' || !Number.isFinite(next) || next <= 0) {
+            ended = true;
+            break;
+          }
+
+          bytes.push(one[0] ?? 0);
+        }
+
+        if (!ended) {
+          throw new Error(
+            `字节流超过上限 ${Math.round(BYTE_LIST_MAX_BYTES / (1024 * 1024))}MB，已放弃读取`,
+          );
+        }
+      } else {
+        bytes.push(...toByteList(this.stream));
+      }
+
+      this.text = bytesToTextWithCharset(bytes, this.charset);
+    } else {
+      this.text = String(this.stream ?? '');
+    }
+
+    return this.text;
+  }
+
+  readLine(): string | null {
+    if (this.lines === null) {
+      this.lines = this.readText().split(/\r\n|\r|\n/);
+    }
+
+    if (this.lineIndex >= this.lines.length) {
+      return null;
+    }
+
+    const line = this.lines[this.lineIndex] ?? '';
+    this.lineIndex += 1;
+    return line;
+  }
+
+  read(): number {
+    const text = this.readText();
+
+    if (this.charIndex >= text.length) {
+      return -1;
+    }
+
+    const code = text.charCodeAt(this.charIndex);
+    this.charIndex += 1;
+    return code;
+  }
+
+  close(): void {
+    const stream = this.stream as { close?: () => void } | null;
+
+    if (stream && typeof stream.close === 'function') {
+      stream.close();
+    }
+  }
+}
+
+class BufferedReaderClass {
+  private readonly reader: InputStreamReaderClass;
+
+  constructor(reader: unknown) {
+    this.reader =
+      reader instanceof InputStreamReaderClass
+        ? reader
+        : new InputStreamReaderClass(reader, 'UTF-8');
+  }
+
+  readLine(): string | null {
+    return this.reader.readLine();
+  }
+
+  read(): number {
+    return this.reader.read();
+  }
+
+  close(): void {
+    this.reader.close();
+  }
+}
+
+class ByteBufferClass {
+  private readonly buffer: number[];
+  private position = 0;
+  private limit: number;
+
+  constructor(capacity: number) {
+    this.buffer = new Array(capacity).fill(0);
+    this.limit = capacity;
+  }
+
+  static allocate(capacity: unknown): ByteBufferClass {
+    return new ByteBufferClass(Math.max(0, Math.floor(Number(capacity) || 0)));
+  }
+
+  private ensure(need: number): void {
+    while (this.buffer.length < this.position + need) {
+      this.buffer.push(0);
+    }
+  }
+
+  put(value: unknown): ByteBufferClass {
+    if (typeof value === 'number') {
+      this.ensure(1);
+      this.buffer[this.position] = value & 0xff;
+      this.position += 1;
+      return this;
+    }
+
+    const bytes = toByteList(value);
+    this.ensure(bytes.length);
+
+    for (const byte of bytes) {
+      this.buffer[this.position] = byte & 0xff;
+      this.position += 1;
+    }
+
+    return this;
+  }
+
+  putInt(value: unknown): ByteBufferClass {
+    const number = Number(value) >>> 0;
+    this.ensure(4);
+    this.buffer[this.position] = (number >>> 24) & 0xff;
+    this.buffer[this.position + 1] = (number >>> 16) & 0xff;
+    this.buffer[this.position + 2] = (number >>> 8) & 0xff;
+    this.buffer[this.position + 3] = number & 0xff;
+    this.position += 4;
+    return this;
+  }
+
+  putShort(value: unknown): ByteBufferClass {
+    const number = Number(value) & 0xffff;
+    this.ensure(2);
+    this.buffer[this.position] = (number >>> 8) & 0xff;
+    this.buffer[this.position + 1] = number & 0xff;
+    this.position += 2;
+    return this;
+  }
+
+  flip(): ByteBufferClass {
+    this.limit = this.position;
+    this.position = 0;
+    return this;
+  }
+
+  rewind(): ByteBufferClass {
+    this.position = 0;
+    return this;
+  }
+
+  remaining(): number {
+    return this.limit - this.position;
+  }
+
+  array(): number[] {
+    return this.buffer.slice(0, this.limit);
+  }
+
+  get(index?: unknown): number {
+    if (index === undefined) {
+      const value = this.buffer[this.position] ?? 0;
+      this.position += 1;
+      return value & 0xff;
+    }
+
+    return (this.buffer[Number(index)] ?? 0) & 0xff;
+  }
+}
+
+const charsetInstances = new Map<string, CharsetClass>();
+
+class CharsetClass {
+  private readonly label: string;
+
+  constructor(name?: unknown) {
+    this.label = name === undefined || name === null || name === '' ? 'UTF-8' : String(name);
+  }
+
+  static forName(name: unknown): CharsetClass {
+    const key = String(name ?? 'UTF-8').toUpperCase();
+    const cached = charsetInstances.get(key);
+
+    if (cached) {
+      return cached;
+    }
+
+    const created = new CharsetClass(key);
+    charsetInstances.set(key, created);
+    return created;
+  }
+
+  static isSupported(): boolean {
+    return true;
+  }
+
+  static defaultCharset(): CharsetClass {
+    return CharsetClass.forName('UTF-8');
+  }
+
+  name(): string {
+    return this.label;
+  }
+
+  toString(): string {
+    return this.label;
+  }
+}
+
+const StandardCharsetsClass = {
+  ISO_8859_1: CharsetClass.forName('ISO-8859-1'),
+  US_ASCII: CharsetClass.forName('US-ASCII'),
+  UTF_8: CharsetClass.forName('UTF-8'),
+  UTF_16: CharsetClass.forName('UTF-16'),
+  UTF_16BE: CharsetClass.forName('UTF-16BE'),
+  UTF_16LE: CharsetClass.forName('UTF-16LE'),
+};
+
+class UrlClass {
+  private readonly raw: string;
+
+  constructor(value?: unknown) {
+    this.raw = String(value ?? '');
+  }
+
+  getProtocol(): string {
+    const match = /^([a-z][a-z0-9+.-]*):/i.exec(this.raw);
+    return match ? (match[1] ?? '').toLowerCase() : '';
+  }
+
+  getHost(): string {
+    const match = /^[a-z][a-z0-9+.-]*:\/\/([^/:?#]+)/i.exec(this.raw);
+    return match ? (match[1] ?? '') : '';
+  }
+
+  getPath(): string {
+    const match = /^[a-z][a-z0-9+.-]*:\/\/[^/]*(\/[^?#]*)?/i.exec(this.raw);
+    return match && match[1] ? match[1] : '';
+  }
+
+  toString(): string {
+    return this.raw;
+  }
+}
+
+const GsonBridge = {
+  toJson: (value: unknown): string => {
+    try {
+      return JSON.stringify(value);
+    } catch {
+      return '';
+    }
+  },
+  fromJson: (value: unknown): unknown => {
+    try {
+      return JSON.parse(String(value ?? ''));
+    } catch {
+      return null;
+    }
+  },
+  fromJsonObject: (value: unknown): unknown => {
+    try {
+      return JSON.parse(String(value ?? ''));
+    } catch {
+      return null;
+    }
+  },
+};
+
+const HutoolBase64 = {
+  encode: (value: unknown): string => base64EncodeList(value),
+  decodeStr: (value: unknown, charset?: unknown): string =>
+    bytesToTextWithCharset(base64DecodeList(value), charset),
+  decode: (value: unknown): ByteList => base64DecodeList(value),
+};
+
+const HutoolHexUtil = {
+  encodeHexStr: (value: unknown): string => hexEncodeList(value),
+  decodeHexStr: (value: unknown): string => bytesToText(hexDecodeList(value)),
+};
+
+const HutoolDigestUtil = {
+  md5Hex: (value: unknown): string => md5Hex(String(value ?? '')),
+  md5: (value: unknown): string => md5Hex(String(value ?? '')),
+  sha1Hex: (value: unknown): string => {
+    const output = digestBytes('SHA-1', utf8Encode(String(value ?? '')));
+    return output ? hexEncodeList(Array.from(output)) : '';
+  },
+  sha256Hex: (value: unknown): string => {
+    const output = digestBytes('SHA-256', utf8Encode(String(value ?? '')));
+    return output ? hexEncodeList(Array.from(output)) : '';
+  },
+};
+
+const HutoolSecureUtil = {
+  md5Hex: (value: unknown): string => md5Hex(String(value ?? '')),
+  sha1Hex: (value: unknown): string => HutoolDigestUtil.sha1Hex(value),
+  sha256Hex: (value: unknown): string => HutoolDigestUtil.sha256Hex(value),
+};
+
 // ---------------------------------------------------------------- Packages 与导入
 
-const JavaLang = markJavaClass(
+function createJsoupBridge(): Record<string, unknown> {
+  const wrapNode = (node: HtmlNode): Record<string, unknown> => ({
+    __legadoNode: node,
+    text: () => textOf(node),
+    ownText: () => ownTextOf(node),
+    attr: (name: unknown) => attributeOf(node, String(name ?? '')) ?? '',
+    hasAttr: (name: unknown) => attributeOf(node, String(name ?? '')) !== undefined,
+    select: (selector: unknown) => wrapNodes(selectNodes(node, String(selector ?? ''))),
+    outerHtml: () => outerHtmlOf(node),
+    html: () => innerHtmlOf(node),
+    tagName: () => (node.rawTagName ?? '').toLowerCase(),
+    children: () => wrapNodes((node.children ?? []) as unknown as HtmlNode[]),
+    toString: () => textOf(node),
+  });
+
+  const wrapNodes = (nodes: HtmlNode[]): Record<string, unknown>[] => {
+    const list = nodes.map((node) => wrapNode(node));
+    const define = (name: string, value: unknown) => {
+      Object.defineProperty(list, name, { value, enumerable: false, configurable: true });
+    };
+
+    define('size', () => list.length);
+    define('isEmpty', () => list.length === 0);
+    define('first', () => list[0] ?? null);
+    define('last', () => list[list.length - 1] ?? null);
+    define('get', (index: unknown) => list[Number(index)] ?? null);
+    define('text', () =>
+      nodes
+        .map((node) => textOf(node))
+        .filter((item) => item.length > 0)
+        .join(' ')
+        .trim(),
+    );
+    define('eachText', () => nodes.map((node) => textOf(node)));
+    define('attr', (name: unknown) =>
+      nodes[0] ? (attributeOf(nodes[0], String(name ?? '')) ?? '') : '',
+    );
+    define('html', () => (nodes[0] ? innerHtmlOf(nodes[0]) : ''));
+    define('outerHtml', () => (nodes[0] ? outerHtmlOf(nodes[0]) : ''));
+    define('select', (selector: unknown) =>
+      wrapNodes(nodes.flatMap((node) => selectNodes(node, String(selector ?? '')))),
+    );
+    define('toArray', () => list.slice());
+    define('toString', () => nodes.map((node) => outerHtmlOf(node)).join(''));
+    return list;
+  };
+
+  class JsoupElementClass {
+    private readonly tagNameValue: string;
+    private readonly baseUriValue: string;
+    private attrs: Record<string, string> = {};
+    private textValue = '';
+    private htmlValue = '';
+
+    constructor(tag?: unknown, baseUri?: unknown) {
+      this.tagNameValue = String(tag ?? 'div') || 'div';
+      this.baseUriValue = baseUri === undefined || baseUri === null ? '' : String(baseUri);
+    }
+
+    attr(name: unknown, value?: unknown): unknown {
+      const key = String(name ?? '');
+
+      if (value !== undefined) {
+        this.attrs[key] = String(value);
+        return this;
+      }
+
+      return this.attrs[key] ?? '';
+    }
+
+    hasAttr(name: unknown): boolean {
+      return Object.prototype.hasOwnProperty.call(this.attrs, String(name ?? ''));
+    }
+
+    text(value?: unknown): unknown {
+      if (value !== undefined) {
+        this.textValue = String(value);
+        return this;
+      }
+
+      return this.textValue;
+    }
+
+    ownText(): string {
+      return this.textValue;
+    }
+
+    html(value?: unknown): unknown {
+      if (value !== undefined) {
+        this.htmlValue = String(value);
+        return this;
+      }
+
+      return this.htmlValue;
+    }
+
+    outerHtml(): string {
+      const attrs = Object.keys(this.attrs)
+        .map((key) => ` ${key}="${this.attrs[key] ?? ''}"`)
+        .join('');
+      return `<${this.tagNameValue}${attrs}>${this.htmlValue}</${this.tagNameValue}>`;
+    }
+
+    appendChild(child: unknown): this {
+      const childHtml =
+        child &&
+        typeof child === 'object' &&
+        typeof (child as { outerHtml?: unknown }).outerHtml === 'function'
+          ? String((child as { outerHtml: () => string }).outerHtml())
+          : String(child ?? '');
+      this.htmlValue += childHtml;
+      return this;
+    }
+
+    appendElement(tag: unknown): JsoupElementClass {
+      const child = new JsoupElementClass(tag);
+      this.appendChild(child);
+      return child;
+    }
+
+    prependElement(tag: unknown): JsoupElementClass {
+      const child = new JsoupElementClass(tag);
+      this.htmlValue = child.outerHtml() + this.htmlValue;
+      return child;
+    }
+
+    prependChild(child: unknown): this {
+      const childHtml =
+        child &&
+        typeof child === 'object' &&
+        typeof (child as { outerHtml?: unknown }).outerHtml === 'function'
+          ? String((child as { outerHtml: () => string }).outerHtml())
+          : String(child ?? '');
+      this.htmlValue = childHtml + this.htmlValue;
+      return this;
+    }
+
+    select(selector: unknown): Record<string, unknown>[] {
+      return wrapNodes(selectNodes(parseHtml(this.outerHtml()), String(selector ?? '')));
+    }
+
+    baseUri(): string {
+      return this.baseUriValue;
+    }
+
+    tagName(): string {
+      return this.tagNameValue;
+    }
+
+    toString(): string {
+      return this.outerHtml();
+    }
+  }
+
+  function JsoupElementsClass(...items: unknown[]): Record<string, unknown>[] {
+    const list = wrapNodes([]);
+    const define = (name: string, value: unknown) => {
+      Object.defineProperty(list, name, { value, enumerable: false, configurable: true });
+    };
+
+    define('add', (item: unknown) => {
+      if (item !== undefined && item !== null) {
+        list.push(item as Record<string, unknown>);
+      }
+
+      return true;
+    });
+    define('addAll', (values: unknown) => {
+      if (Array.isArray(values)) {
+        values.forEach((item) => list.push(item as Record<string, unknown>));
+      }
+
+      return list;
+    });
+
+    items.forEach((item) => {
+      if (Array.isArray(item)) {
+        item.forEach((entry) => list.push(entry as Record<string, unknown>));
+      } else if (item !== undefined && item !== null) {
+        list.push(item as Record<string, unknown>);
+      }
+    });
+    return list;
+  }
+
+  const parseDocument = (html: unknown): Record<string, unknown> => {
+    const source = String(html ?? '');
+    const root = parseHtml(source);
+    const doc = wrapNode(root);
+
+    doc.select = (selector: unknown) => wrapNodes(selectNodes(root, String(selector ?? '')));
+    doc.text = () => textOf(root);
+    doc.html = () => innerHtmlOf(root) || source;
+    doc.outerHtml = () => outerHtmlOf(root);
+    doc.title = () => {
+      const title = selectNodes(root, 'title')[0];
+      return title ? textOf(title) : '';
+    };
+    doc.body = () => {
+      const body = selectNodes(root, 'body')[0];
+      return body ? wrapNode(body) : null;
+    };
+    doc.head = () => {
+      const head = selectNodes(root, 'head')[0];
+      return head ? wrapNode(head) : null;
+    };
+    doc.location = () => '';
+    doc.baseUri = () => '';
+    doc.charset = (charset?: unknown) => (charset === undefined ? 'UTF-8' : doc);
+    doc.toString = () => outerHtmlOf(root);
+    return doc;
+  };
+
+  const JsoupBridge = markJavaClassName(
+    {
+      parse: parseDocument,
+      parseBodyFragment: parseDocument,
+      clean: (html: unknown) => String(html ?? ''),
+    },
+    'Jsoup',
+  );
+  const JsoupConnection = markJavaClassName(
+    {
+      Method: {
+        GET: 'GET',
+        POST: 'POST',
+        HEAD: 'HEAD',
+        PUT: 'PUT',
+        PATCH: 'PATCH',
+        DELETE: 'DELETE',
+        OPTIONS: 'OPTIONS',
+        TRACE: 'TRACE',
+      },
+    },
+    'Connection',
+  );
+  const DocumentClass = markJavaClassName(function Document(html?: unknown) {
+    return parseDocument(html);
+  }, 'Document');
+  const TextNodeClass = markJavaClassName(function TextNode(text?: unknown) {
+    let value = String(text ?? '');
+    return {
+      text: (next?: unknown) => {
+        if (next !== undefined) {
+          value = String(next);
+        }
+
+        return value;
+      },
+      toString: () => value,
+      outerHtml: () => value,
+    };
+  }, 'TextNode');
+  const ElementClass = markJavaClass(jclass(JsoupElementClass), 'Element');
+  const ElementsClass = markJavaClassName(JsoupElementsClass, 'Elements');
+  const JsoupNodes = markJavaPackage(
+    { Element: ElementClass, Document: DocumentClass, TextNode: TextNodeClass },
+    'org.jsoup.nodes',
+  );
+  const JsoupSelect = markJavaPackage({ Elements: ElementsClass }, 'org.jsoup.select');
+  const JsoupPackage = markJavaPackage(
+    {
+      Jsoup: JsoupBridge,
+      Connection: JsoupConnection,
+      Element: ElementClass,
+      Elements: ElementsClass,
+      Document: DocumentClass,
+      nodes: JsoupNodes,
+      select: JsoupSelect,
+    },
+    'org.jsoup',
+  );
+  return markJavaPackage({ jsoup: JsoupPackage }, 'org');
+}
+
+const JavaLang = markJavaPackage(
   {
-    String: markJavaClass(JavaString, 'String'),
-    StringBuilder: markJavaClass(StringBuilder, 'StringBuilder'),
+    String: markJavaClass(jclass(JavaString), 'String'),
+    StringBuilder: markJavaClass(jclass(StringBuilder), 'StringBuilder'),
+    StringBuffer: markJavaClass(jclass(StringBuilder), 'StringBuffer'),
     Integer: markJavaClass(IntegerClass, 'Integer'),
     Long: markJavaClass(LongClass, 'Long'),
     Double: markJavaClass(DoubleClass, 'Double'),
     Boolean: markJavaClass(BooleanClass, 'Boolean'),
     System: markJavaClass(SystemClass, 'System'),
     Thread: markJavaClass(ThreadClass, 'Thread'),
+    Byte: markJavaClass({ TYPE: 'byte' }, 'Byte'),
     Math,
   },
   'java.lang',
 );
 
-const JavaUtil = markJavaClass(
+const JavaUtil = markJavaPackage(
   {
-    Base64: markJavaClass(Base64Class, 'Base64'),
+    Base64: markJavaClass(jclass(Base64Class), 'Base64'),
     Arrays: markJavaClass(ArraysClass, 'Arrays'),
+    Collections: markJavaClass(jclass(CollectionsClass), 'Collections'),
     UUID: markJavaClass(UuidClass, 'UUID'),
+    Date: markJavaClass(jclass(DateClass), 'Date'),
+    Random: markJavaClass(jclass(RandomClass), 'Random'),
+    HashMap: markJavaClass(jclass(HashMapClass), 'HashMap'),
+    LinkedHashMap: markJavaClass(jclass(HashMapClass), 'LinkedHashMap'),
+    ArrayList: markJavaClass(jclass(ArrayListClass), 'ArrayList'),
+    List: markJavaClass({}, 'List'),
+    Map: markJavaClass({}, 'Map'),
   },
   'java.util',
 );
 
-const JavaNet = markJavaClass(
+const JavaIo = markJavaPackage(
+  {
+    ByteArrayInputStream: markJavaClass(jclass(ByteArrayInputStreamClass), 'ByteArrayInputStream'),
+    ByteArrayOutputStream: markJavaClass(
+      jclass(ByteArrayOutputStreamClass),
+      'ByteArrayOutputStream',
+    ),
+    InputStreamReader: markJavaClass(jclass(InputStreamReaderClass), 'InputStreamReader'),
+    BufferedReader: markJavaClass(jclass(BufferedReaderClass), 'BufferedReader'),
+  },
+  'java.io',
+);
+
+const JavaNioCharset = markJavaPackage(
+  {
+    Charset: markJavaClass(jclass(CharsetClass), 'Charset'),
+    StandardCharsets: markJavaClass(StandardCharsetsClass, 'StandardCharsets'),
+  },
+  'java.nio.charset',
+);
+
+const JavaNio = markJavaPackage(
+  {
+    charset: JavaNioCharset,
+    ByteBuffer: markJavaClass(jclass(ByteBufferClass), 'ByteBuffer'),
+  },
+  'java.nio',
+);
+
+const JavaMath = markJavaPackage(
+  {
+    BigInteger: markJavaClass(jclass(BigIntegerClass), 'BigInteger'),
+    BigDecimal: markJavaClass(jclass(BigDecimalClass), 'BigDecimal'),
+    RoundingMode: markJavaClass(RoundingModeClass, 'RoundingMode'),
+  },
+  'java.math',
+);
+
+const JavaNet = markJavaPackage(
   {
     URLEncoder: markJavaClass(UrlEncoderClass, 'URLEncoder'),
     URLDecoder: markJavaClass(UrlDecoderClass, 'URLDecoder'),
+    URL: markJavaClass(jclass(UrlClass), 'URL'),
   },
   'java.net',
 );
 
-const JavaSecurity = markJavaClass(
+const JavaSecurity = markJavaPackage(
   {
     MessageDigest: markJavaClass(MessageDigestClass, 'MessageDigest'),
+    SecureRandom: markJavaClass(jclass(SecureRandomClass), 'SecureRandom'),
   },
   'java.security',
 );
 
-const JavaText = markJavaClass(
+const JavaText = markJavaPackage(
   {
-    SimpleDateFormat: markJavaClass(SimpleDateFormat, 'SimpleDateFormat'),
+    SimpleDateFormat: markJavaClass(jclass(SimpleDateFormat), 'SimpleDateFormat'),
   },
   'java.text',
 );
 
-const CryptoSpec = markJavaClass(
+const CryptoSpec = markJavaPackage(
   {
-    SecretKeySpec: markJavaClass(SecretKeySpec, 'SecretKeySpec'),
-    IvParameterSpec: markJavaClass(IvParameterSpec, 'IvParameterSpec'),
+    SecretKeySpec: markJavaClass(jclass(SecretKeySpec), 'SecretKeySpec'),
+    IvParameterSpec: markJavaClass(jclass(IvParameterSpec), 'IvParameterSpec'),
   },
   'javax.crypto.spec',
 );
 
-const JavaxCrypto = markJavaClass(
+const JavaxCrypto = markJavaPackage(
   {
-    Cipher: markJavaClass(CipherClass, 'Cipher'),
-    Mac: markJavaClass(MacClass, 'Mac'),
+    Cipher: markJavaClass(jclass(CipherClass), 'Cipher'),
+    Mac: markJavaClass(jclass(MacClass), 'Mac'),
     spec: CryptoSpec,
   },
   'javax.crypto',
 );
 
-const JavaxXmlBind = markJavaClass(
+const JavaxXmlBind = markJavaPackage(
   {
     DatatypeConverter: markJavaClass(DatatypeConverterClass, 'DatatypeConverter'),
   },
   'javax.xml.bind',
 );
 
-const JavaxXml = markJavaClass(
+const JavaxXml = markJavaPackage(
   {
     bind: JavaxXmlBind,
   },
   'javax.xml',
 );
 
-const Javax = markJavaClass(
+const Javax = markJavaPackage(
   {
     crypto: JavaxCrypto,
     xml: JavaxXml,
@@ -1262,21 +3392,21 @@ const Javax = markJavaClass(
   'javax',
 );
 
-const AndroidUtil = markJavaClass(
+const AndroidUtil = markJavaPackage(
   {
     Base64: markJavaClass(Base64Class, 'Base64'),
   },
   'android.util',
 );
 
-const AndroidText = markJavaClass(
+const AndroidText = markJavaPackage(
   {
     TextUtils: markJavaClass(TextUtilsClass, 'TextUtils'),
   },
   'android.text',
 );
 
-const Android = markJavaClass(
+const Android = markJavaPackage(
   {
     util: AndroidUtil,
     text: AndroidText,
@@ -1284,64 +3414,118 @@ const Android = markJavaClass(
   'android',
 );
 
-const JavaPackage = markJavaClass(
+const JavaPackage = markJavaPackage(
   {
     lang: JavaLang,
     util: JavaUtil,
+    io: JavaIo,
     net: JavaNet,
+    nio: JavaNio,
     security: JavaSecurity,
     text: JavaText,
+    math: JavaMath,
   },
   'java',
 );
 
-const Packages = Object.freeze({
+const HutoolCodecPackage = markJavaPackage(
+  { Base64: markJavaClass(HutoolBase64, 'Base64') },
+  'cn.hutool.core.codec',
+);
+const HutoolUtilPackage = markJavaPackage(
+  { HexUtil: markJavaClass(HutoolHexUtil, 'HexUtil') },
+  'cn.hutool.core.util',
+);
+const HutoolCorePackage = markJavaPackage(
+  { codec: HutoolCodecPackage, util: HutoolUtilPackage },
+  'cn.hutool.core',
+);
+const HutoolDigestPackage = markJavaPackage(
+  { DigestUtil: markJavaClass(HutoolDigestUtil, 'DigestUtil') },
+  'cn.hutool.crypto.digest',
+);
+const HutoolCryptoPackage = markJavaPackage(
+  {
+    SecureUtil: markJavaClass(HutoolSecureUtil, 'SecureUtil'),
+    digest: HutoolDigestPackage,
+  },
+  'cn.hutool.crypto',
+);
+const HutoolPackage = markJavaPackage(
+  { core: HutoolCorePackage, crypto: HutoolCryptoPackage },
+  'cn.hutool',
+);
+const CnPackage = markJavaPackage({ hutool: HutoolPackage }, 'cn');
+
+const GsonClass = markJavaClass(GsonBridge, 'GSON');
+const StrResponseCallable = markJavaClass(jclass(StrResponseClass), 'StrResponse');
+const IoLegadoHttpPackage = markJavaPackage(
+  { StrResponse: StrResponseCallable },
+  'io.legado.app.help.http',
+);
+const IoLegadoHelpPackage = markJavaPackage({ http: IoLegadoHttpPackage }, 'io.legado.app.help');
+const IoLegadoUtilsPackage = markJavaPackage({ GSON: GsonClass }, 'io.legado.app.utils');
+const IoLegadoAppPackage = markJavaPackage(
+  { help: IoLegadoHelpPackage, utils: IoLegadoUtilsPackage },
+  'io.legado.app',
+);
+const IoLegadoPackage = markJavaPackage({ app: IoLegadoAppPackage }, 'io.legado');
+const IoPackage = markJavaPackage({ legado: IoLegadoPackage }, 'io');
+
+const OrgPackage = createJsoupBridge();
+
+export const Packages = Object.freeze({
   java: JavaPackage,
   javax: Javax,
   android: Android,
+  cn: CnPackage,
+  io: IoPackage,
+  org: OrgPackage,
 });
 
-const ALLOWED_PACKAGES: readonly unknown[] = [
-  JavaLang,
-  JavaUtil,
-  JavaNet,
-  JavaSecurity,
-  JavaText,
-  JavaxCrypto,
-  CryptoSpec,
-  JavaxXmlBind,
-  AndroidUtil,
-  AndroidText,
-];
-
-function simpleNameOf(value: unknown): string | null {
-  if (typeof value === 'function') {
-    const name = (value as unknown as { __javaSimpleName?: unknown }).__javaSimpleName;
-
-    if (typeof name === 'string') {
-      return name;
-    }
+function classSimpleName(value: unknown): string | null {
+  if (typeof value !== 'function' && (typeof value !== 'object' || value === null)) {
+    return null;
   }
 
-  return null;
+  const name = (value as { __javaSimpleName?: unknown }).__javaSimpleName;
+  return typeof name === 'string' && name ? name : null;
 }
 
-function collectPackageClasses(pkg: unknown): unknown[] {
-  if (!pkg || typeof pkg !== 'object') {
-    return [];
+function isJavaPackage(value: unknown): value is Record<string, unknown> {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    typeof (value as { __javaPackage?: unknown }).__javaPackage === 'string'
+  );
+}
+
+function resolveJavaPackagePath(path: string): unknown {
+  let current: unknown = Packages;
+
+  for (const part of path.split('.')) {
+    if (!current || typeof current !== 'object') {
+      return null;
+    }
+
+    current = (current as Record<string, unknown>)[part];
   }
 
+  return current;
+}
+
+function collectPackageClasses(pkg: Record<string, unknown>): unknown[] {
   const classes: unknown[] = [];
 
-  Object.keys(pkg as Record<string, unknown>).forEach((key) => {
-    const value = (pkg as Record<string, unknown>)[key];
+  Object.keys(pkg).forEach((key) => {
+    if (key.startsWith('__')) {
+      return;
+    }
 
-    if (value && (typeof value === 'function' || typeof value === 'object')) {
-      const name = (value as { __javaSimpleName?: unknown }).__javaSimpleName;
+    const value = pkg[key];
 
-      if (typeof name === 'string' && typeof value === 'function') {
-        classes.push(value);
-      }
+    if (!isJavaPackage(value) && classSimpleName(value)) {
+      classes.push(value);
     }
   });
 
@@ -1349,7 +3533,8 @@ function collectPackageClasses(pkg: unknown): unknown[] {
 }
 
 function importClassInto(target: Record<string, unknown>, value: unknown): void {
-  const name = simpleNameOf(value);
+  const resolved = typeof value === 'string' ? resolveJavaPackagePath(value) : value;
+  const name = classSimpleName(resolved);
 
   if (!name) {
     throw new TypeError('Unsupported Java class import');
@@ -1357,41 +3542,94 @@ function importClassInto(target: Record<string, unknown>, value: unknown): void 
 
   if (!(name in target)) {
     try {
-      target[name] = value;
+      target[name] = resolved;
     } catch {
       // 忽略只读目标
     }
   }
 }
 
+function importClassArgument(target: Record<string, unknown>, value: unknown): void {
+  if (Array.isArray(value)) {
+    value.forEach((item) => importClassArgument(target, item));
+    return;
+  }
+
+  importClassInto(target, value);
+}
+
+function importPackageArgument(target: Record<string, unknown>, value: unknown): void {
+  if (Array.isArray(value)) {
+    value.forEach((item) => importPackageArgument(target, item));
+    return;
+  }
+
+  importPackageInto(target, value);
+}
+
 function importPackageInto(target: Record<string, unknown>, value: unknown): void {
-  if (ALLOWED_PACKAGES.indexOf(value) < 0) {
+  const pkg = typeof value === 'string' ? resolveJavaPackagePath(value) : value;
+
+  if (!isJavaPackage(pkg)) {
     throw new TypeError('Unsupported Java package import');
   }
 
-  collectPackageClasses(value).forEach((item) => importClassInto(target, item));
+  collectPackageClasses(pkg).forEach((item) => importClassInto(target, item));
+}
+
+function importArgument(
+  target: Record<string, unknown>,
+  value: unknown,
+  packageOnly = false,
+): void {
+  if (Array.isArray(value)) {
+    value.forEach((item) => importArgument(target, item, packageOnly));
+    return;
+  }
+
+  if (typeof value === 'string') {
+    const resolved = resolveJavaPackagePath(value);
+
+    if (isJavaPackage(resolved)) {
+      importPackageInto(target, resolved);
+      return;
+    }
+
+    if (!packageOnly && classSimpleName(resolved)) {
+      importClassInto(target, resolved);
+      return;
+    }
+
+    throw new TypeError('Unsupported Java import');
+  }
+
+  if (isJavaPackage(value)) {
+    importPackageInto(target, value);
+    return;
+  }
+
+  if (!packageOnly) {
+    importClassInto(target, value);
+  }
 }
 
 function createJavaImporter(...args: unknown[]): Record<string, unknown> {
   const scope: Record<string, unknown> = {};
 
-  const addClass = (value: unknown) => importClassInto(scope, value);
-  const addPackage = (value: unknown) => importPackageInto(scope, value);
-
-  args.forEach((arg) => {
-    if (ALLOWED_PACKAGES.indexOf(arg) >= 0) {
-      addPackage(arg);
-    } else {
-      addClass(arg);
-    }
-  });
+  args.forEach((arg) => importArgument(scope, arg));
 
   Object.defineProperty(scope, 'importClass', {
-    value: (...values: unknown[]) => values.forEach(addClass),
+    value: (...values: unknown[]) => {
+      values.forEach((value) => importClassArgument(scope, value));
+      return scope;
+    },
     enumerable: false,
   });
   Object.defineProperty(scope, 'importPackage', {
-    value: (...values: unknown[]) => values.forEach(addPackage),
+    value: (...values: unknown[]) => {
+      values.forEach((value) => importPackageArgument(scope, value));
+      return scope;
+    },
     enumerable: false,
   });
 
@@ -1400,12 +3638,12 @@ function createJavaImporter(...args: unknown[]): Record<string, unknown> {
 
 function globalImportClass(...values: unknown[]): void {
   const target = globalThis as unknown as Record<string, unknown>;
-  values.forEach((value) => importClassInto(target, value));
+  values.forEach((value) => importClassArgument(target, value));
 }
 
 function globalImportPackage(...values: unknown[]): void {
   const target = globalThis as unknown as Record<string, unknown>;
-  values.forEach((value) => importPackageInto(target, value));
+  values.forEach((value) => importPackageArgument(target, value));
 }
 
 export interface JavaBridgeGlobals {
@@ -1413,6 +3651,8 @@ export interface JavaBridgeGlobals {
   JavaImporter: typeof createJavaImporter;
   importClass: typeof globalImportClass;
   importPackage: typeof globalImportPackage;
+  GSON: typeof GsonClass;
+  org: typeof OrgPackage;
 }
 
 export function createJavaBridgeGlobals(): JavaBridgeGlobals {
@@ -1421,6 +3661,70 @@ export function createJavaBridgeGlobals(): JavaBridgeGlobals {
     JavaImporter: createJavaImporter,
     importClass: globalImportClass,
     importPackage: globalImportPackage,
+    GSON: GsonClass,
+    org: OrgPackage,
+  };
+}
+
+interface JavaStringMethodSnapshot {
+  key: string;
+  before: PropertyDescriptor | undefined;
+}
+
+/**
+ * 在书源脚本执行窗口内给字符串补上 Java 风格方法。
+ *
+ * 不在这里永久改写 String.prototype：返回的恢复函数按执行前的属性描述符
+ * 还原，脚本结束后宿主字符串不再带这两个方法，也不会把污染带到下一次请求。
+ */
+export function installJavaStringMethods(): () => void {
+  const proto = String.prototype as unknown as Record<string, unknown>;
+  const snapshots: JavaStringMethodSnapshot[] = [];
+
+  const install = (key: string, value: (...args: unknown[]) => unknown): void => {
+    if (typeof proto[key] === 'function') {
+      return;
+    }
+
+    try {
+      snapshots.push({ key, before: Object.getOwnPropertyDescriptor(proto, key) });
+      Object.defineProperty(proto, key, {
+        value,
+        enumerable: false,
+        writable: true,
+        configurable: true,
+      });
+    } catch {
+      // 宿主禁止扩展内置原型时保持原生 String 行为
+      snapshots.pop();
+    }
+  };
+
+  install('getBytes', function getBytes(this: unknown, charset?: unknown): ByteList {
+    return stringBytesWithCharset(String(this), charset);
+  });
+  install('toCharArray', function toCharArray(this: unknown): string[] {
+    return String(this).split('');
+  });
+
+  return () => {
+    snapshots.forEach(({ key, before }) => {
+      try {
+        const current = Object.getOwnPropertyDescriptor(proto, key);
+
+        if (!current || !current.configurable) {
+          return;
+        }
+
+        if (before) {
+          Object.defineProperty(proto, key, before);
+        } else {
+          Reflect.deleteProperty(proto, key);
+        }
+      } catch {
+        // 恢复失败不影响脚本结果
+      }
+    });
   };
 }
 

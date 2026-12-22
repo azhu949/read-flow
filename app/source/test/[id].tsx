@@ -6,7 +6,7 @@ import { AppText } from '@/components/ui/AppText';
 import { Card } from '@/components/ui/Card';
 import { Screen } from '@/components/ui/Screen';
 import { SegmentedControl, type SegmentOption } from '@/components/ui/SegmentedControl';
-import type { SourceSearchBook } from '@/engine/source/legadoSearch';
+import { hasRuleBookUrl, type SourceSearchBook } from '@/engine/source/legadoSearch';
 import { BookstoreSearchField } from '@/features/bookstore/components/BookstoreSearchField';
 import {
   SourceDebugExchangeCard,
@@ -90,7 +90,7 @@ export default function SourceTestScreen() {
 
   const openPreview = useCallback(
     (book: SourceSearchBook) => {
-      if (!book.bookUrl) {
+      if (!hasRuleBookUrl(book)) {
         return;
       }
 
@@ -299,7 +299,7 @@ export default function SourceTestScreen() {
                     key={`${book.name}-${index}`}
                     book={book}
                     showDivider={index < visibleBooks.length - 1}
-                    onPress={book.bookUrl ? () => openPreview(book) : undefined}
+                    onPress={hasRuleBookUrl(book) ? () => openPreview(book) : undefined}
                   />
                 ))}
               </Card>

@@ -4,9 +4,11 @@ import {
   jarCookieFor,
   mergeCookieStrings,
 } from '@/engine/legado-js/interpreter';
-import { requestSourceContent, type SourceContentResponse } from '@/engine/legado-js/transport';
+import type { SourceContentResponse } from '@/engine/legado-js/transport';
 import type { LegadoScriptValues, LegadoSessionState } from '@/engine/legado-js/types';
 import {
+  DEFAULT_OPTION_RETRY,
+  hasOptionRetry,
   isEscapeCharset,
   looksLikeUrl,
   readOptionBody,
@@ -25,8 +27,8 @@ import { resolveRuleUrl, resolveUrl } from '@/engine/network/url';
 import type { RuleItem } from '@/engine/rule';
 import { queryJsonPath } from '@/engine/rule/jsonpath';
 import {
+  evaluateUrlScriptSegments,
   extractFieldAsync,
-  parseScriptRule,
   scriptValueToText,
   selectItemsAsync,
   type RuleEvaluationContext,
@@ -35,7 +37,12 @@ import {
 import { createPageItem } from '@/engine/source/legadoBook';
 import { resolveSourceHeaders } from '@/engine/source/legadoHeader';
 import type { BookSource } from '@/domain';
-import { createRuleRunner, loadSourceRuntime, type SourceRuntime } from '@/services/sourceScript';
+import {
+  createRuleRunner,
+  loadSourceRuntime,
+  requestRuntimeSourceContent,
+  type SourceRuntime,
+} from '@/services/sourceScript';
 import { AppError } from '@/utils/errors';
 
 /**
@@ -118,6 +125,8 @@ interface ReviewRequest {
   /** 请求参数编码方式（如 escape）；仅用于查询串/表单编码 */
   encodeCharset?: string;
   retry: number;
+  /** retry 是否为书源显式配置（分页请求据此决定是否沿用缺省值） */
+  retryExplicit: boolean;
   responseType?: string;
   bodyJs?: string;
   /** URL 选项 timeout：请求超时（毫秒），未配置时跟随网络设置 */
@@ -324,23 +333,14 @@ async function renderUrlTemplate(
   context: RuleEvaluationContext,
 ): Promise<string> {
   const trimmed = template.trim();
-  const script = parseScriptRule(trimmed);
-
-  if (!script) {
-    return replaceUrlVariables(trimmed, variables);
-  }
-
-  const result = await runner(script.code, {
-    ...(context.values ?? {}),
-    baseUrl: context.baseUrl ?? '',
-    result: '',
-  });
-  let text = scriptValueToText(result).trim();
-
-  if (script.rest) {
-    const rest = await extractFieldAsync(createPageItem(text), script.rest, context);
-    text = rest?.trim() ?? '';
-  }
+  const resolved = await evaluateUrlScriptSegments(trimmed, async (code, current) =>
+    runner(code, {
+      ...(context.values ?? {}),
+      baseUrl: context.baseUrl ?? '',
+      result: current,
+    }),
+  );
+  const text = resolved.text.trim();
 
   return replaceUrlVariables(text, variables);
 }
@@ -446,7 +446,8 @@ async function buildReviewRequest(
     body,
     charset,
     encodeCharset: isEscapeCharset(encodeCharset) ? (encodeCharset ?? undefined) : undefined,
-    retry: readOptionRetry(options),
+    retry: readOptionRetry(options, method),
+    retryExplicit: hasOptionRetry(options),
     responseType: readOptionType(options) ?? undefined,
     bodyJs: readOptionBodyJs(options) ?? undefined,
     timeoutMs: readOptionTimeout(options) ?? undefined,
@@ -497,7 +498,8 @@ async function loadCommentPage(
       body: null,
       charset: firstRequest.charset,
       encodeCharset: firstRequest.encodeCharset,
-      retry: firstRequest.retry,
+      retry: firstRequest.retryExplicit ? firstRequest.retry : DEFAULT_OPTION_RETRY,
+      retryExplicit: firstRequest.retryExplicit,
       responseType: firstRequest.responseType,
       bodyJs: firstRequest.bodyJs,
       timeoutMs: firstRequest.timeoutMs,
@@ -505,7 +507,7 @@ async function loadCommentPage(
     };
   }
 
-  const response = await requestSourceContent(request.url, {
+  const response = await requestRuntimeSourceContent(runtime, request.url, {
     method: request.method,
     headers: request.headers,
     body: request.body,

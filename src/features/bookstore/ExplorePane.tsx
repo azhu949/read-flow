@@ -4,7 +4,7 @@ import { FlatList, Pressable, StyleSheet, View, useWindowDimensions } from 'reac
 
 import { AppText } from '@/components/ui/AppText';
 import { Spinner } from '@/components/ui/Spinner';
-import type { SourceSearchBook } from '@/engine/source/legadoSearch';
+import { hasRuleBookUrl, type SourceSearchBook } from '@/engine/source/legadoSearch';
 import { BookCover } from '@/features/bookshelf/components/BookCover';
 import { SourceEmptyState } from '@/features/source/components/SourceEmptyState';
 import { SourceGlassIconButton } from '@/features/source/components/SourceGlassIconButton';
@@ -96,7 +96,7 @@ export function ExplorePane({ active }: ExplorePaneProps) {
   };
 
   const openPreview = (book: SourceSearchBook) => {
-    if (!feed.activeSourceId || !book.bookUrl) {
+    if (!feed.activeSourceId || !hasRuleBookUrl(book)) {
       return;
     }
 
@@ -107,7 +107,7 @@ export function ExplorePane({ active }: ExplorePaneProps) {
   };
 
   const openAggregatedSource = (source: ExploreAggregatedBookSource, title: string) => {
-    if (!source.book.bookUrl) {
+    if (!hasRuleBookUrl(source.book)) {
       return;
     }
 
@@ -118,7 +118,7 @@ export function ExplorePane({ active }: ExplorePaneProps) {
   };
 
   const openAggregatedBook = (item: ExploreAggregatedBook) => {
-    const available = item.sources.filter((source) => Boolean(source.book.bookUrl));
+    const available = item.sources.filter((source) => hasRuleBookUrl(source.book));
 
     if (available.length === 0) {
       return;
@@ -297,7 +297,7 @@ export function ExplorePane({ active }: ExplorePaneProps) {
           renderItem={({ item, index }) => (
             <Pressable
               onPress={() => openPreview(item)}
-              disabled={!item.bookUrl}
+              disabled={!hasRuleBookUrl(item)}
               accessibilityRole="button"
               accessibilityLabel={`查看 ${item.name}`}
               style={({ pressed }) => [
@@ -305,7 +305,7 @@ export function ExplorePane({ active }: ExplorePaneProps) {
                 {
                   width: itemWidth,
                   marginBottom: theme.spacing.xl,
-                  opacity: pressed ? 0.7 : item.bookUrl ? 1 : 0.6,
+                  opacity: pressed ? 0.7 : hasRuleBookUrl(item) ? 1 : 0.6,
                 },
               ]}
             >
@@ -429,7 +429,7 @@ export function ExplorePane({ active }: ExplorePaneProps) {
           columnWrapperStyle={{ gap: columnGap }}
           contentContainerStyle={{ paddingBottom: theme.spacing.huge }}
           renderItem={({ item, index }) => {
-            const hasBookUrl = item.sources.some((source) => Boolean(source.book.bookUrl));
+            const hasBookUrl = item.sources.some((source) => hasRuleBookUrl(source.book));
 
             return (
               <Pressable
@@ -607,7 +607,7 @@ export function ExplorePane({ active }: ExplorePaneProps) {
         [source.book.author, source.book.latestChapter]
           .filter((value) => Boolean(value))
           .join(' · ') || '无附加信息',
-      disabled: !source.book.bookUrl,
+      disabled: !hasRuleBookUrl(source.book),
       accessibilityLabel: `使用 ${source.sourceName} 查看 ${sourcePicker.book.name}`,
       onPress: () => chooseAggregatedSource(source),
     })) ?? [];

@@ -1,5 +1,7 @@
 import { AppError } from '@/utils/errors';
 
+import { compileJavaRegex } from './javaRegex';
+
 /**
  * 正则规则。
  *
@@ -68,25 +70,9 @@ export function extractByRegex(content: string, rule: string): string[] {
   return results;
 }
 
-/** 解析 Java 风格的内联标志前缀 `(?m) (?s) (?i)` 并映射到 JS 正则标志 */
+/** 按 Java Pattern 语义编译正则（含内联标志、Unicode `\w`/`\b`、`\h`/`\R` 等） */
 export function compileJavaPattern(pattern: string, flags: string): RegExp {
-  let source = pattern;
-  let finalFlags = flags;
-  const leading = /^(?:\(\?[ims]+\))+/.exec(source);
-
-  if (leading) {
-    for (const match of leading[0].matchAll(/\(\?([ims]+)\)/g)) {
-      for (const flag of match[1] ?? '') {
-        if (!finalFlags.includes(flag)) {
-          finalFlags += flag;
-        }
-      }
-    }
-
-    source = source.slice(leading[0].length);
-  }
-
-  return new RegExp(source, finalFlags);
+  return compileJavaRegex(pattern, flags);
 }
 
 /**

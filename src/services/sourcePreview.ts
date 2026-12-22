@@ -1,7 +1,7 @@
-import { requestSourceContent } from '@/engine/legado-js/transport';
 import { jarCookieFor, hostOfUrl } from '@/engine/legado-js/interpreter';
 import type { LegadoJsAction } from '@/engine/legado-js/types';
 import { resolveRuleUrl } from '@/engine/network/url';
+import { parseScriptRule, scriptValueToText } from '@/engine/rule/script';
 import {
   createLegadoBookContext,
   createLegadoChapterContext,
@@ -21,6 +21,7 @@ import {
   createRuleRunner,
   flushSourceRuntime,
   loadSourceRuntime,
+  requestRuntimeSourceContent,
   runSourceScript,
   type SourceRuntime,
 } from '@/services/sourceScript';
@@ -128,7 +129,7 @@ export async function loadSourceCatalog(
         book: detailBook,
         baseUrl: targetUrl,
       });
-      const response = await requestSourceContent(targetUrl, {
+      const response = await requestRuntimeSourceContent(runtime, targetUrl, {
         headers: detailHeaders,
         charset: config.charset ?? undefined,
         sourceUrl: runtime.source.url,
@@ -245,16 +246,26 @@ export async function loadSourceCatalog(
       ? resolveRuleUrl(detailResponse.url, detail.tocUrl)
       : detailResponse.url;
 
-    // 目录更新前脚本：可在脚本里调用 java.refreshTocUrl() / java.reGetBook()，
-    // 脚本执行完后按请求重新获取详情并刷新目录地址。
+    // 目录更新前脚本：先执行一次以捕获 java.refreshTocUrl() / java.reGetBook() 动作，
+    // 并记录这次执行的输入与返回值；目录内容与地址都没变时交给 parseCatalog 复用，
+    // 只有重新抓取导致内容变化时才在真实目录页上再执行一次。
     const preUpdateJs = (config.ruleToc.preUpdateJs ?? '').trim();
+    let preUpdateRun: { baseUrl: string; input: string; output: string } | null = null;
 
     if (preUpdateJs) {
       const requested: { action: LegadoJsAction | null } = { action: null };
+      const preUpdateCode = parseScriptRule(preUpdateJs)?.code ?? preUpdateJs;
+      const tocInput = detail.tocHtml ?? detailResponse.text;
 
       try {
-        const result = await runSourceScript(preview.runtime, preUpdateJs, {
-          values: { book: bookContext, baseUrl: tocUrl, preUpdateJs: true },
+        const result = await runSourceScript(preview.runtime, preUpdateCode, {
+          values: {
+            book: bookContext,
+            baseUrl: tocUrl,
+            preUpdateJs: true,
+            src: tocInput,
+            result: tocInput,
+          },
           persist: false,
           signal: options.signal,
           onSourceAction: (action) => {
@@ -266,6 +277,12 @@ export async function loadSourceCatalog(
             }
           },
         });
+
+        preUpdateRun = {
+          baseUrl: tocUrl,
+          input: tocInput,
+          output: scriptValueToText(result.value),
+        };
 
         if (!requested.action) {
           const found = result.actions.find(
@@ -313,7 +330,7 @@ export async function loadSourceCatalog(
     const tocContext = { runner, values: { book: bookContext } };
     requestUrl = tocUrl;
 
-    let tocHtml = detailResponse.text;
+    let tocHtml = detail.tocHtml ?? detailResponse.text;
     let tocPageUrl = detailResponse.url;
 
     if (tocUrl !== detailResponse.url) {
@@ -322,7 +339,7 @@ export async function loadSourceCatalog(
         book: bookContext,
         baseUrl: tocUrl,
       });
-      const tocResponse = await requestSourceContent(tocUrl, {
+      const tocResponse = await requestRuntimeSourceContent(runtime, tocUrl, {
         headers: tocHeaders,
         charset: config.charset ?? undefined,
         sourceUrl: runtime.source.url,
@@ -336,9 +353,19 @@ export async function loadSourceCatalog(
     }
 
     throwIfCancelled(options);
+    // 目录内容与地址都没变时复用首次执行结果（含非空返回值替换目录页的语义）；
+    // 独立目录页或 reGetBook / refreshTocUrl 重抓后内容已变，交给 parseCatalog
+    // 在真实目录页上再执行一次。
+    const preUpdateJsResult =
+      preUpdateRun !== null && preUpdateRun.baseUrl === tocUrl && preUpdateRun.input === tocHtml
+        ? { body: preUpdateRun.output }
+        : null;
     const chapters = await parseCatalog(tocHtml, config, tocUrl, tocContext, {
       firstPageUrl: tocPageUrl,
       signal: options.signal,
+      ...(preUpdateJsResult ? { preUpdateJsResult } : {}),
+      requestContent: (url, requestOptions) =>
+        requestRuntimeSourceContent(runtime, url, requestOptions),
     });
     const chapterCount = chapters.filter((chapter) => !chapter.isVolume).length;
 
@@ -378,6 +405,8 @@ export async function loadSourceCatalog(
 export interface SourceContentPreview {
   text: string;
   requestUrl: string;
+  /** 文本书源未配置正文规则，返回的是回落的章节地址 */
+  contentFallback?: boolean;
 }
 
 export async function loadSourceContent(
@@ -390,6 +419,36 @@ export async function loadSourceContent(
   try {
     preview = await loadPreviewRuntime(sourceId, options);
     throwIfCancelled(options);
+    const contentRule = (preview.runtime.config.ruleContent.content ?? '').trim();
+
+    if (!contentRule) {
+      // Legado：正文规则为空时直接把章节地址作为正文，不再请求章节页
+      const emptyRuleText = getLegadoBookKind(preview.runtime.config.bookSourceType) === 'text';
+
+      if (emptyRuleText) {
+        await appendSourceDebugLog({
+          sourceId,
+          level: 'warn',
+          message: '书源未配置正文规则，已按 Legado 语义把章节地址作为正文',
+          detail: chapterUrl,
+        }).catch(() => undefined);
+      }
+
+      return {
+        text: chapterUrl,
+        requestUrl: chapterUrl,
+        ...(emptyRuleText ? { contentFallback: true } : {}),
+      };
+    }
+
+    const chapterOption = options.chapter ?? {};
+    const optionTitle = typeof chapterOption.title === 'string' ? chapterOption.title : '';
+
+    if (chapterOption.isVolume === true && optionTitle && chapterUrl.startsWith(optionTitle)) {
+      const tag = typeof chapterOption.tag === 'string' ? chapterOption.tag : '';
+      return { text: tag, requestUrl: chapterUrl };
+    }
+
     // 正文里的内联标签标记只服务于阅读页着色，图片占位符也只用于阅读页渲染；
     // 预览显示前统一转成纯文本，避免露出标记与图片地址
     const bookContext = createLegadoBookContext({}, options.book ?? {});
@@ -406,7 +465,7 @@ export async function loadSourceContent(
       preview.runner,
       { ...values, baseUrl: chapterUrl },
     );
-    const response = await requestSourceContent(chapterUrl, {
+    const response = await requestRuntimeSourceContent(preview.runtime, chapterUrl, {
       headers: contentHeaders,
       charset: preview.runtime.config.charset ?? undefined,
       sourceUrl: preview.runtime.source.url,
@@ -417,6 +476,7 @@ export async function loadSourceContent(
       ...getContentWebViewOptions(preview.runtime.config),
     });
     throwIfCancelled(options);
+    const previewRuntime = preview.runtime;
     const text = stripReaderImageMarkers(
       stripTagMarks(
         await parseContent(
@@ -431,6 +491,8 @@ export async function loadSourceContent(
             firstPageUrl: response.url,
             signal: options.signal,
             decodeImages: false,
+            requestContent: (url, requestOptions) =>
+              requestRuntimeSourceContent(previewRuntime, url, requestOptions),
           },
         ),
       ),

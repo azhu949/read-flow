@@ -2,25 +2,27 @@ import { AppError } from '@/utils/errors';
 
 import type { LegadoScriptValues } from '@/engine/legado-js/types';
 import { outerHtmlOf, parseHtml, textOf } from './html';
-import { jsonValueToText, queryJsonPath } from './jsonpath';
 import {
   applyCleanRules,
   extractAllFromItem,
   extractField,
-  parseRuleJson,
   selectItems,
   splitCleanRule,
   type RuleItem,
 } from './index';
+import { jsonValueToText } from './jsonpath';
 import {
   containsEvalDirective,
   EVAL_TOKEN_PATTERN,
   extractPutRules,
   getRuleVariableKey,
   isRuleExpression,
+  normalizeTemplateRuleExpression,
   readRuleVariable,
   replaceGroupReferences,
+  templateTriggersRegexMode,
   writeRuleVariable,
+  type RuleEvalOptions,
 } from './ruleSyntax';
 import { MAX_LIST_ITEMS } from './regex';
 
@@ -94,16 +96,21 @@ export interface RuleEvaluationContext {
    * 需要由持有会话状态的调用方注入，才能给需要登录的图床带上凭证。
    */
   cookieFor?: (url: string) => string;
+  /** 正文规则：`@text`/默认 text 按块级标签保留段落换行 */
+  paragraphText?: boolean;
 }
 
 export interface ParsedScriptRule {
+  /** 脚本段之前的前缀规则（`<js>` 或 `@js:` 前还有文本时） */
+  prefix: string;
   code: string;
-  /** 脚本结果之后继续应用的规则，例如 </js>$.data */
+  /** 脚本结果之后继续应用的规则，例如 `</js>$.data` */
   rest: string;
 }
 
 const JS_OPEN = '<js>';
 const JS_CLOSE = '</js>';
+const JS_AT = '@js:';
 
 export function scriptValueToText(value: unknown): string {
   if (typeof value === 'string') {
@@ -125,11 +132,110 @@ export function scriptValueToText(value: unknown): string {
   }
 }
 
+export type RuleScriptSegment =
+  { kind: 'block'; index: number; end: number } | { kind: 'at'; index: number };
+
+/**
+ * 找到规则里最先出现的顶层脚本段：`<js>...</js>` 需要配对闭合，`@js:` 一直吃到结尾。
+ *
+ * 只在引号外、括号深度为 0 且位于顶层 `##` 净化段之前时识别，避免把属性选择器
+ * 里的字面 `@js:` 或净化正则里的 `<js>` 误判为脚本。
+ */
+export function findTopLevelScriptSegment(rule: string): RuleScriptSegment | null {
+  const lower = rule.toLowerCase();
+  let quote: string | null = null;
+  let escaped = false;
+  let square = 0;
+  let round = 0;
+  let brace = 0;
+
+  for (let index = 0; index < rule.length; index += 1) {
+    const ch = rule[index] ?? '';
+
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+
+    if (ch === '\\') {
+      escaped = true;
+      continue;
+    }
+
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+      }
+
+      continue;
+    }
+
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+
+    if (ch === '[') {
+      square += 1;
+      continue;
+    }
+
+    if (ch === ']') {
+      square = Math.max(0, square - 1);
+      continue;
+    }
+
+    if (ch === '(') {
+      round += 1;
+      continue;
+    }
+
+    if (ch === ')') {
+      round = Math.max(0, round - 1);
+      continue;
+    }
+
+    if (ch === '{') {
+      brace += 1;
+      continue;
+    }
+
+    if (ch === '}') {
+      brace = Math.max(0, brace - 1);
+      continue;
+    }
+
+    if (square !== 0 || round !== 0 || brace !== 0) {
+      continue;
+    }
+
+    if (lower.startsWith(JS_OPEN, index)) {
+      const close = lower.indexOf(JS_CLOSE, index + JS_OPEN.length);
+
+      if (close >= 0) {
+        return { kind: 'block', index, end: close };
+      }
+
+      index += JS_OPEN.length - 1;
+      continue;
+    }
+
+    if (lower.startsWith(JS_AT, index)) {
+      return { kind: 'at', index };
+    }
+
+    if (rule.startsWith('##', index)) {
+      return null;
+    }
+  }
+
+  return null;
+}
+
 export function isScriptRule(rule: string): boolean {
   const trimmed = rule.trim();
   return (
-    trimmed.includes(JS_OPEN) ||
-    trimmed.startsWith('@js:') ||
+    findTopLevelScriptSegment(trimmed) !== null ||
     trimmed.includes('{{') ||
     WEB_JS_PATTERN.test(trimmed)
   );
@@ -142,40 +248,24 @@ export function parseScriptRule(rule: string): ParsedScriptRule | null {
     return null;
   }
 
-  if (trimmed.startsWith('@js:')) {
-    const body = trimmed.slice(4);
-    const start = body.indexOf(JS_OPEN);
+  const segment = findTopLevelScriptSegment(trimmed);
 
-    if (start >= 0) {
-      return parseJsBlock(body.slice(start));
-    }
-
-    return { code: body, rest: '' };
-  }
-
-  const start = trimmed.indexOf(JS_OPEN);
-
-  if (start >= 0) {
-    return parseJsBlock(trimmed.slice(start));
-  }
-
-  return null;
-}
-
-function parseJsBlock(rule: string): ParsedScriptRule | null {
-  if (!rule.startsWith(JS_OPEN)) {
+  if (!segment) {
     return null;
   }
 
-  const end = rule.indexOf(JS_CLOSE);
-
-  if (end < 0) {
-    return null;
+  if (segment.kind === 'at') {
+    return {
+      prefix: trimmed.slice(0, segment.index).trim(),
+      code: trimmed.slice(segment.index + JS_AT.length),
+      rest: '',
+    };
   }
 
   return {
-    code: rule.slice(JS_OPEN.length, end),
-    rest: rule.slice(end + JS_CLOSE.length).trim(),
+    prefix: trimmed.slice(0, segment.index).trim(),
+    code: trimmed.slice(segment.index + JS_OPEN.length, segment.end),
+    rest: trimmed.slice(segment.end + JS_CLOSE.length).trim(),
   };
 }
 
@@ -355,6 +445,14 @@ export function ensureRuleVariables(context: RuleEvaluationContext): Record<stri
   return store;
 }
 
+/** 把规则求值上下文中的选项转成同步引擎的 RuleEvalOptions */
+function ruleEvalOptions(context: RuleEvaluationContext): RuleEvalOptions {
+  return {
+    variables: ensureRuleVariables(context),
+    paragraphText: context.paragraphText,
+  };
+}
+
 /** 读取 @get 变量：先按 Legado 顺序处理 bookName / title，再查规则变量表 */
 function readVariableFromContext(context: RuleEvaluationContext, key: string): string {
   if (key === 'bookName') {
@@ -430,7 +528,8 @@ async function evaluateTemplate(
 
       if (expression) {
         if (isRuleExpression(expression) && !expression.includes('{{')) {
-          value = (await extractFieldAsync(item, expression, context)) ?? '';
+          const normalized = normalizeTemplateRuleExpression(expression);
+          value = normalized ? ((await extractFieldAsync(item, normalized, context)) ?? '') : '';
         } else {
           const result = await context.runner(expression, {
             ...(context.values ?? {}),
@@ -476,64 +575,273 @@ export async function extractFieldAsync(
     return null;
   }
 
-  const cleaned = splitCleanRule(withoutPut, item.kind === 'regex');
-  const webJs = parseWebJsRule(cleaned.rule);
+  const webJsCleaned = splitCleanRule(withoutPut, item.kind === 'regex');
+  const webJs = parseWebJsRule(webJsCleaned.rule);
 
   if (webJs) {
     const html = htmlOfItem(item);
     const prefixResult = webJs.prefix
-      ? (extractField(item, webJs.prefix, context.baseUrl, {
-          variables: ensureRuleVariables(context),
-        }) ?? '')
+      ? (extractField(item, webJs.prefix, context.baseUrl, ruleEvalOptions(context)) ?? '')
       : html;
     const body = await runWebJsRule(webJs, html, prefixResult, context);
-    const output = cleaned.cleans.length > 0 ? applyCleanRules(body, cleaned.cleans) : body;
+    const output =
+      webJsCleaned.cleans.length > 0 ? applyCleanRules(body, webJsCleaned.cleans) : body;
 
     return output || null;
   }
 
-  const script = parseScriptRule(cleaned.rule);
+  // 脚本在净化拆分之前识别：`@js:` 吞掉后续整段（包括其中的 `##`），
+  // `<js>...</js>` 前面的文本作为前缀规则、后面的文本作为后续规则串联。
+  const script = parseScriptRule(withoutPut);
 
   if (script) {
+    const input = script.prefix
+      ? ((await extractFieldAsync(item, script.prefix, context)) ?? '')
+      : itemValue(item);
     const result = await context.runner(script.code, {
       ...(context.values ?? {}),
       baseUrl: context.baseUrl ?? context.values?.baseUrl ?? '',
-      result: itemValue(item),
+      result: input,
       src: sourceOfItem(item),
       nextChapterUrl: context.values?.nextChapterUrl ?? '',
     });
-    const text = scriptValueToText(result);
-    let output = text;
+    let output = scriptValueToText(result);
+    const rest = script.rest.trim();
 
-    if (script.rest) {
-      try {
-        output =
-          extractField(toRuleItem(text), script.rest, context.baseUrl, {
-            variables: ensureRuleVariables(context),
-          }) ?? '';
-      } catch {
-        // 脚本结果不是合法 JSON 时保留空值：单个可选字段（例如简介）
-        // 不应让整本书的详情解析失败。
-        output = '';
+    if (rest) {
+      const restClean = rest.startsWith('##') ? splitCleanRule(rest, item.kind === 'regex') : null;
+
+      if (restClean) {
+        output = restClean.cleans.length > 0 ? applyCleanRules(output, restClean.cleans) : output;
+      } else {
+        try {
+          output = (await extractFieldAsync(toRuleItem(output), rest, context)) ?? '';
+        } catch (error) {
+          if (error instanceof AppError && error.code === 'CANCELLED') {
+            throw error;
+          }
+
+          // 脚本结果不是合法 JSON 时保留空值：单个可选字段（例如简介）
+          // 不应让整本书的详情解析失败。
+          output = '';
+        }
       }
     }
 
-    const cleanedOutput =
-      cleaned.cleans.length > 0 ? applyCleanRules(output, cleaned.cleans) : output;
-
-    return cleanedOutput || null;
+    return output || null;
   }
 
-  if (containsEvalDirective(cleaned.rule)) {
-    const text = await evaluateTemplate(cleaned.rule, item, context);
-    const cleanedText = cleaned.cleans.length > 0 ? applyCleanRules(text, cleaned.cleans) : text;
+  if (containsEvalDirective(withoutPut)) {
+    const composed = await evaluateTemplate(withoutPut, item, context);
 
-    return cleanedText || null;
+    if (templateTriggersRegexMode(withoutPut)) {
+      const templateCleaned = splitCleanRule(composed, item.kind === 'regex');
+      const output =
+        templateCleaned.cleans.length > 0
+          ? applyCleanRules(templateCleaned.rule, templateCleaned.cleans)
+          : templateCleaned.rule;
+
+      return output || null;
+    }
+
+    const composedCleaned = splitCleanRule(composed, item.kind === 'regex');
+    const value = extractField(
+      item,
+      composedCleaned.rule,
+      context.baseUrl,
+      ruleEvalOptions(context),
+    );
+
+    if (value === null) {
+      return null;
+    }
+
+    const output =
+      composedCleaned.cleans.length > 0 ? applyCleanRules(value, composedCleaned.cleans) : value;
+
+    return output || null;
   }
 
-  return extractField(item, withoutPut, context.baseUrl, {
-    variables: ensureRuleVariables(context),
-  });
+  return extractField(item, withoutPut, context.baseUrl, ruleEvalOptions(context));
+}
+
+/**
+ * 在单个条目上执行多值字段规则，对齐 Legado AnalyzeRule.getStringList。
+ *
+ * 选择器规则取全部匹配；脚本结果数组逐项展开、字符串按换行拆分；
+ * 模板规则求值后走普通多值提取。
+ */
+export async function extractFieldValuesAsync(
+  item: RuleItem,
+  rule: string,
+  context: RuleEvaluationContext,
+): Promise<string[]> {
+  const trimmed = rule.trim();
+
+  if (!trimmed) {
+    return [];
+  }
+
+  const put = extractPutRules(trimmed);
+
+  if (Object.keys(put.putMap).length > 0) {
+    await applyPutRulesAsync(put.putMap, item, context);
+  }
+
+  const withoutPut = put.rule.trim();
+
+  if (!withoutPut) {
+    return [];
+  }
+
+  const webJsCleaned = splitCleanRule(withoutPut, item.kind === 'regex');
+  const webJs = parseWebJsRule(webJsCleaned.rule);
+
+  if (webJs) {
+    const html = htmlOfItem(item);
+    const prefixResult = webJs.prefix
+      ? (extractField(item, webJs.prefix, context.baseUrl, ruleEvalOptions(context)) ?? '')
+      : html;
+    const body = await runWebJsRule(webJs, html, prefixResult, context);
+    const values = parseWebJsStringList(body);
+
+    return webJsCleaned.cleans.length > 0
+      ? values.map((value) => applyCleanRules(value, webJsCleaned.cleans))
+      : values;
+  }
+
+  const script = parseScriptRule(withoutPut);
+
+  if (script) {
+    const input = script.prefix
+      ? ((await extractFieldAsync(item, script.prefix, context)) ?? '')
+      : itemValue(item);
+    const result = await context.runner(script.code, {
+      ...(context.values ?? {}),
+      baseUrl: context.baseUrl ?? context.values?.baseUrl ?? '',
+      result: input,
+      src: sourceOfItem(item),
+      nextChapterUrl: context.values?.nextChapterUrl ?? '',
+    });
+    let values: string[];
+
+    if (Array.isArray(result)) {
+      values = result.map((value) =>
+        value === null || value === undefined
+          ? ''
+          : typeof value === 'string'
+            ? value
+            : scriptValueToText(value),
+      );
+    } else {
+      const text = scriptValueToText(result);
+      values = text ? text.split('\n') : [];
+    }
+
+    const rest = script.rest.trim();
+
+    if (rest) {
+      const restClean = rest.startsWith('##') ? splitCleanRule(rest, item.kind === 'regex') : null;
+
+      if (restClean) {
+        const joined = values.join('\n');
+        const cleaned =
+          restClean.cleans.length > 0 ? applyCleanRules(joined, restClean.cleans) : joined;
+
+        values = cleaned ? [cleaned] : [];
+      } else {
+        try {
+          values = extractAllFromItem(
+            toRuleItem(values.join('\n')),
+            rest,
+            context.baseUrl,
+            ruleEvalOptions(context),
+          );
+        } catch {
+          values = [];
+        }
+      }
+    }
+
+    return values;
+  }
+
+  if (containsEvalDirective(withoutPut)) {
+    const composed = await evaluateTemplate(withoutPut, item, context);
+
+    if (templateTriggersRegexMode(withoutPut)) {
+      const templateCleaned = splitCleanRule(composed, item.kind === 'regex');
+      const output =
+        templateCleaned.cleans.length > 0
+          ? applyCleanRules(templateCleaned.rule, templateCleaned.cleans)
+          : templateCleaned.rule;
+
+      return output ? [output] : [];
+    }
+
+    const composedCleaned = splitCleanRule(composed, item.kind === 'regex');
+    const values = extractAllFromItem(
+      item,
+      composedCleaned.rule,
+      context.baseUrl,
+      ruleEvalOptions(context),
+    );
+
+    return composedCleaned.cleans.length > 0
+      ? values.map((value) => applyCleanRules(value, composedCleaned.cleans))
+      : values;
+  }
+
+  return extractAllFromItem(item, withoutPut, context.baseUrl, ruleEvalOptions(context));
+}
+
+/** 带调试记录的多值字段提取，未传 trace 时与 extractFieldValuesAsync 一致 */
+export async function tracedExtractFieldValues(
+  item: RuleItem,
+  rule: string,
+  field: string,
+  context: RuleEvaluationContext,
+  itemIndex?: number,
+): Promise<string[]> {
+  if (!rule.trim()) {
+    return extractFieldValuesAsync(item, rule, context);
+  }
+
+  const startedAt = Date.now();
+  consumeRunnerErrors(context.runner);
+
+  try {
+    const values = await extractFieldValuesAsync(item, rule, context);
+    const scriptErrors = consumeRunnerErrors(context.runner);
+    const failed = scriptErrors.length > 0;
+
+    context.trace?.({
+      field,
+      rule,
+      status: failed ? 'error' : values.length > 0 ? 'success' : 'empty',
+      output: values.length > 0 ? values.join('\n') : null,
+      itemCount: values.length,
+      itemIndex,
+      error: failed ? scriptErrors.join('；') : null,
+      elapsedMs: Date.now() - startedAt,
+    });
+    return values;
+  } catch (error) {
+    consumeRunnerErrors(context.runner);
+    context.trace?.({
+      field,
+      rule,
+      status: 'error',
+      error: errorMessageOf(error),
+      itemIndex,
+      elapsedMs: Date.now() - startedAt,
+    });
+    // 单个字段的规则语法错误（如括号不平衡）按空值降级，错误已写入 trace
+    if (error instanceof AppError && error.code === 'VALIDATION_FAILED') {
+      return [];
+    }
+    throw error;
+  }
 }
 
 /** 按 bookList / chapterList 规则拆分条目，支持脚本生成列表与 @put */
@@ -566,9 +874,7 @@ export async function selectItemsAsync(
     let prefixResult: unknown = content;
 
     if (webJs.prefix) {
-      const prefixItems = selectItems(content, webJs.prefix, {
-        variables: ensureRuleVariables(context),
-      });
+      const prefixItems = selectItems(content, webJs.prefix, ruleEvalOptions(context));
       prefixResult = prefixItems.map((item) => itemValue(item));
     }
 
@@ -584,34 +890,39 @@ export async function selectItemsAsync(
       throw new AppError('RULE_UNSUPPORTED', '列表规则暂不支持模板语法');
     }
 
-    return selectItems(content, withoutPut, { variables: ensureRuleVariables(context) });
+    return selectItems(content, withoutPut, ruleEvalOptions(context));
+  }
+
+  let input: unknown = content;
+
+  if (script.prefix) {
+    const prefixItems = await selectItemsAsync(content, script.prefix, context);
+    input = prefixItems.map((item) =>
+      item.kind === 'html' ? outerHtmlOf(item.node) : itemValue(item),
+    );
   }
 
   const result = await context.runner(script.code, {
     ...(context.values ?? {}),
     baseUrl: context.baseUrl ?? context.values?.baseUrl ?? '',
-    result: content,
+    result: input,
     src: content,
     nextChapterUrl: context.values?.nextChapterUrl ?? '',
   });
   const text = scriptValueToText(result).trim();
 
   if (script.rest) {
-    let data: unknown;
-
     try {
-      data = parseRuleJson(text);
-    } catch {
-      // 列表脚本返回的内容不是 JSON（常见于服务端返回错误页），按空列表处理，
+      return await selectItemsAsync(text, script.rest, context);
+    } catch (error) {
+      if (error instanceof AppError && error.code === 'CANCELLED') {
+        throw error;
+      }
+
+      // 列表脚本返回的内容不是可解析内容（常见于服务端返回错误页），按空列表处理，
       // 避免整个目录解析失败。
       return [];
     }
-
-    const path = script.rest.replace(/^@json:/, '');
-    const values = queryJsonPath(data, path);
-    const items = values.length === 1 && Array.isArray(values[0]) ? values[0] : values;
-
-    return items.map((value) => ({ kind: 'json' as const, value }));
   }
 
   if (!text) {
@@ -686,6 +997,10 @@ export async function tracedExtractField(
       itemIndex,
       elapsedMs: Date.now() - startedAt,
     });
+    // 单个字段的规则语法错误（如括号不平衡）按空值降级，错误已写入 trace
+    if (error instanceof AppError && error.code === 'VALIDATION_FAILED') {
+      return null;
+    }
     throw error;
   }
 }
@@ -770,6 +1085,61 @@ export async function tracedEvaluateContent(
 
 export { jsonValueToText };
 
+/** URL 规则里的 JS 片段匹配：`<js>...</js>` 与 `@js:`（大小写不敏感，`@js:` 吞掉后续整段） */
+const URL_JS_SEGMENT_PATTERN = /<js>([\w\W]*?)<\/js>|@js:([\w\W]*)/gi;
+
+export interface UrlScriptSegmentsResult {
+  text: string;
+  /** 规则里是否包含脚本片段 */
+  matched: boolean;
+}
+
+/**
+ * 执行 Legado URL 规则（searchUrl / reviewUrl 等）里的脚本片段。
+ *
+ * 普通片段不是与脚本结果拼接，而是用片段替换其中的 `@result` 后覆盖当前结果；
+ * `@js:` 吞掉后续整段，`<js>...</js>` 可和前后普通片段组合。
+ */
+export async function evaluateUrlScriptSegments(
+  rule: string,
+  evaluate: (code: string, current: string) => Promise<unknown>,
+): Promise<UrlScriptSegmentsResult> {
+  const pattern = new RegExp(URL_JS_SEGMENT_PATTERN.source, 'gi');
+  let match = pattern.exec(rule);
+
+  if (!match) {
+    return { text: rule, matched: false };
+  }
+
+  let result = rule;
+  let start = 0;
+
+  while (match) {
+    if (match.index > start) {
+      const segment = rule.slice(start, match.index).trim();
+
+      if (segment) {
+        result = segment.split('@result').join(result);
+      }
+    }
+
+    const code = match[2] ?? match[1] ?? '';
+    result = scriptValueToText(await evaluate(code, result));
+    start = match.index + match[0].length;
+    match = pattern.exec(rule);
+  }
+
+  if (rule.length > start) {
+    const segment = rule.slice(start).trim();
+
+    if (segment) {
+      result = segment.split('@result').join(result);
+    }
+  }
+
+  return { text: result, matched: true };
+}
+
 /**
  * 对整段响应执行规则。
  *
@@ -803,9 +1173,12 @@ export async function evaluateContentAsync(
 
   if (webJs) {
     const prefixResult = webJs.prefix
-      ? (extractField(toRuleItem(content), webJs.prefix, context.baseUrl, {
-          variables: ensureRuleVariables(context),
-        }) ?? '')
+      ? (extractField(
+          toRuleItem(content),
+          webJs.prefix,
+          context.baseUrl,
+          ruleEvalOptions(context),
+        ) ?? '')
       : content;
 
     return runWebJsRule(webJs, content, prefixResult, context);
@@ -822,7 +1195,9 @@ export async function evaluateContentAsync(
   const result = await context.runner(script.code, {
     ...(context.values ?? {}),
     baseUrl: context.baseUrl ?? context.values?.baseUrl ?? '',
-    result: content,
+    result: script.prefix
+      ? ((await extractFieldAsync(toRuleItem(content), script.prefix, context)) ?? '')
+      : content,
     src: content,
     nextChapterUrl: context.values?.nextChapterUrl ?? '',
   });
@@ -836,7 +1211,11 @@ export async function evaluateContentAsync(
     const extracted = await extractFieldAsync(toRuleItem(text), script.rest, context);
 
     return extracted ?? text;
-  } catch {
+  } catch (error) {
+    if (error instanceof AppError && error.code === 'CANCELLED') {
+      throw error;
+    }
+
     // 初始化脚本返回的不是可解析内容（例如服务端错误页），保留原文继续
     return text;
   }
@@ -871,65 +1250,116 @@ export async function evaluateContentValuesAsync(
     return [];
   }
 
-  const cleaned = splitCleanRule(withoutPut);
+  const webJsCleaned = splitCleanRule(withoutPut);
   const baseUrl = context.baseUrl ?? context.values?.baseUrl ?? '';
-  const webJs = parseWebJsRule(cleaned.rule);
+  const webJs = parseWebJsRule(webJsCleaned.rule);
 
   if (webJs) {
     const prefixResult = webJs.prefix
-      ? extractAllFromItem(toRuleItem(content), webJs.prefix, context.baseUrl, {
-          variables: ensureRuleVariables(context),
-        })
+      ? extractAllFromItem(
+          toRuleItem(content),
+          webJs.prefix,
+          context.baseUrl,
+          ruleEvalOptions(context),
+        )
       : content;
     const body = await runWebJsRule(webJs, content, prefixResult, context);
     const values = parseWebJsStringList(body);
 
-    return cleaned.cleans.length > 0
-      ? values.map((value) => applyCleanRules(value, cleaned.cleans))
+    return webJsCleaned.cleans.length > 0
+      ? values.map((value) => applyCleanRules(value, webJsCleaned.cleans))
       : values;
   }
 
-  const script = parseScriptRule(cleaned.rule);
+  const script = parseScriptRule(withoutPut);
 
   if (script) {
+    let input: unknown = content;
+
+    if (script.prefix) {
+      const prefixValues = extractAllFromItem(
+        toRuleItem(content),
+        script.prefix,
+        context.baseUrl,
+        ruleEvalOptions(context),
+      );
+
+      if (prefixValues.length > 0) {
+        input = prefixValues.join('\n');
+      }
+    }
+
     const result = await context.runner(script.code, {
       ...(context.values ?? {}),
       baseUrl,
-      result: content,
+      result: input,
       src: content,
       nextChapterUrl: context.values?.nextChapterUrl ?? '',
     });
     const text = scriptValueToText(result);
     let values: string[] = [];
+    const rest = script.rest.trim();
 
-    if (script.rest) {
-      try {
-        values = extractAllFromItem(toRuleItem(text), script.rest, context.baseUrl, {
-          variables: ensureRuleVariables(context),
-        });
-      } catch {
-        // 脚本结果不是可解析内容时按无下一页处理
-        values = [];
+    if (rest) {
+      const restClean = rest.startsWith('##') ? splitCleanRule(rest) : null;
+
+      if (restClean) {
+        const cleanedText =
+          restClean.cleans.length > 0 ? applyCleanRules(text, restClean.cleans) : text;
+
+        values = cleanedText ? [cleanedText] : [];
+      } else {
+        try {
+          values = extractAllFromItem(
+            toRuleItem(text),
+            rest,
+            context.baseUrl,
+            ruleEvalOptions(context),
+          );
+        } catch {
+          // 脚本结果不是可解析内容时按无下一页处理
+          values = [];
+        }
       }
     } else if (text) {
       values = [text];
     }
 
-    return cleaned.cleans.length > 0
-      ? values.map((value) => applyCleanRules(value, cleaned.cleans))
+    return values;
+  }
+
+  if (containsEvalDirective(withoutPut)) {
+    const composed = await evaluateTemplate(withoutPut, toRuleItem(content), context);
+
+    if (templateTriggersRegexMode(withoutPut)) {
+      const templateCleaned = splitCleanRule(composed);
+      const output =
+        templateCleaned.cleans.length > 0
+          ? applyCleanRules(templateCleaned.rule, templateCleaned.cleans)
+          : templateCleaned.rule;
+
+      return output ? [output] : [];
+    }
+
+    const composedCleaned = splitCleanRule(composed);
+    const values = extractAllFromItem(
+      toRuleItem(content),
+      composedCleaned.rule,
+      context.baseUrl,
+      ruleEvalOptions(context),
+    );
+
+    return composedCleaned.cleans.length > 0
+      ? values.map((value) => applyCleanRules(value, composedCleaned.cleans))
       : values;
   }
 
-  if (containsEvalDirective(cleaned.rule)) {
-    const text = await evaluateTemplate(cleaned.rule, toRuleItem(content), context);
-    const output = cleaned.cleans.length > 0 ? applyCleanRules(text, cleaned.cleans) : text;
-
-    return output ? [output] : [];
-  }
-
-  return extractAllFromItem(toRuleItem(content), withoutPut, context.baseUrl, {
-    variables: ensureRuleVariables(context),
-  });
+  return extractAllFromItem(
+    toRuleItem(content),
+    withoutPut,
+    context.baseUrl,
+    ruleEvalOptions(context),
+  );
 }
 
 /** 带调试记录的整段多值规则执行 */

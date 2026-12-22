@@ -164,7 +164,7 @@ function getImageAttribute(tag: string): string | null {
  * - javascript 开头的地址返回空串；
  * - 其它带协议的地址原样保留，剩余情况按 base 解析。
  */
-function getAbsoluteUrl(baseUrl: string | null | undefined, relativePath: string): string {
+export function getAbsoluteUrl(baseUrl: string | null | undefined, relativePath: string): string {
   const relativeTrim = relativePath.trim();
   const baseText = baseUrl?.trim() ?? '';
 
@@ -178,23 +178,29 @@ function getAbsoluteUrl(baseUrl: string | null | undefined, relativePath: string
     return relativeTrim;
   }
 
-  if (/^https?:\/\//i.test(relativeTrim)) {
+  // 对齐 Legado AnalyzeUrl.paramPattern：先切出 `,{...}` 选项，只绝对化地址部分，
+  // 避免把选项里的双引号等字符交给 URL 规范化后变成 %22。
+  const optionMatch = /\s*,\s*(?=\s*\{)/.exec(relativeTrim);
+  const urlPart = optionMatch ? relativeTrim.slice(0, optionMatch.index) : relativeTrim;
+  const optionPart = optionMatch ? relativeTrim.slice(optionMatch.index) : '';
+
+  if (/^https?:\/\//i.test(urlPart)) {
     return relativeTrim;
   }
 
-  if (/^data:/i.test(relativeTrim)) {
+  if (/^data:/i.test(urlPart)) {
     return relativeTrim;
   }
 
-  if (relativeTrim.startsWith('javascript')) {
+  if (urlPart.startsWith('javascript')) {
     return '';
   }
 
-  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(relativeTrim)) {
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(urlPart)) {
     return relativeTrim;
   }
 
-  return resolveUrl(base, relativeTrim);
+  return resolveUrl(base, urlPart) + optionPart;
 }
 
 /**

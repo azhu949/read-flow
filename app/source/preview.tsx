@@ -102,6 +102,7 @@ export default function SourcePreviewScreen() {
   const [contentLoading, setContentLoading] = useState(false);
   const [contentError, setContentError] = useState<string | null>(null);
   const [contentText, setContentText] = useState('');
+  const [contentNotice, setContentNotice] = useState<string | null>(null);
   const [contentTitle, setContentTitle] = useState('');
   const [adding, setAdding] = useState(false);
   const [shelfBookId, setShelfBookId] = useState<string | null>(null);
@@ -270,11 +271,13 @@ export default function SourcePreviewScreen() {
       setContentLoading(true);
       setContentError(null);
       setContentText('');
+      setContentNotice(null);
       setContentTitle(chapter.name);
 
       try {
         const result = await loadSourceContent(sourceId, chapter.url);
         setContentText(result.text);
+        setContentNotice(result.contentFallback ? '书源未配置正文规则，以下为章节地址' : null);
       } catch (loadError) {
         setContentError(getErrorMessage(loadError));
       } finally {
@@ -1138,6 +1141,15 @@ export default function SourcePreviewScreen() {
             </View>
           ) : (
             <ScrollView contentContainerStyle={{ padding: theme.spacing.xl }}>
+              {contentNotice ? (
+                <AppText
+                  variant="footnote"
+                  color="warning"
+                  style={{ marginBottom: theme.spacing.md }}
+                >
+                  {contentNotice}
+                </AppText>
+              ) : null}
               <AppText style={{ fontSize: 17, lineHeight: 30, color: theme.colors.label }}>
                 {contentText}
               </AppText>

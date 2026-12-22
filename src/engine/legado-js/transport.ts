@@ -20,11 +20,8 @@ import type {
 } from './types';
 import {
   MAX_OPTION_RETRY,
-  encodeEscapeForm,
   encodeEscapeQuery,
   isEscapeCharset,
-  isJsonLike,
-  isXmlLike,
   looksLikeUrl,
   readOptionBody,
   readOptionBodyJs,
@@ -38,6 +35,8 @@ import {
   readOptionType,
   splitUrlOptions,
 } from './urlOptions';
+
+import { normalizePostBody } from '../network/charset';
 
 /**
  * Cookie 脱敏。
@@ -582,6 +581,12 @@ export interface SourceContentRequestOptions {
   sourceUrl?: string;
   /** 书源级并发限速（concurrentRate 原文）；为空时不限速 */
   concurrentRate?: string;
+  /** 合并 CookieJar 到最终请求头（参数为解析 URL 选项后的最终请求地址） */
+  applyCookies?: (headers: Record<string, string>, url: string) => Record<string, string>;
+  /** 响应下发的 Set-Cookie 持久化回调（是否保存由调用方按 enabledCookieJar 决定） */
+  onSetCookie?: (url: string, setCookie: string[]) => void;
+  /** 非 2xx 响应不抛错而是按真实状态与正文返回（loginCheckJs 需要看到真实响应） */
+  allowNon2xxResponse?: boolean;
   signal?: AbortSignal;
 }
 
@@ -606,11 +611,6 @@ function waitForRetry(ms: number, signal?: AbortSignal): Promise<void> {
     }, ms);
     signal?.addEventListener('abort', onAbort, { once: true });
   });
-}
-
-function hasRequestHeader(headers: Record<string, string>, name: string): boolean {
-  const target = name.toLowerCase();
-  return Object.keys(headers).some((key) => key.toLowerCase() === target);
 }
 
 function readHeaderValue(headers: Record<string, string> | undefined, name: string): string {
@@ -680,29 +680,33 @@ export async function requestSourceContent(
     : (inlineCharset ?? options.charset);
   const charset = isEscapeCharset(decodeCharset) ? undefined : decodeCharset;
   const optionHeaders = readOptionHeaders(inline);
-  const headers: Record<string, string> = {
+  let headers: Record<string, string> = {
     ...(options.headers ?? {}),
     ...optionHeaders,
   };
   let body = options.body !== undefined ? options.body : readOptionBody(inline);
   const escapeCharset = isEscapeCharset(encodeCharset);
 
-  if (escapeCharset) {
-    if (method !== 'POST') {
-      targetUrl = encodeEscapeQuery(targetUrl);
-    } else if (body !== null && !isJsonLike(body) && !isXmlLike(body)) {
-      body = encodeEscapeForm(body);
-
-      if (!hasRequestHeader(headers, 'content-type')) {
-        headers['Content-Type'] = 'application/x-www-form-urlencoded';
-      }
-    }
+  if (escapeCharset && method !== 'POST') {
+    targetUrl = encodeEscapeQuery(targetUrl);
   }
 
-  const retry = Math.max(
-    0,
-    Math.min(MAX_OPTION_RETRY, Math.floor(options.retry ?? readOptionRetry(inline))),
-  );
+  // 统一 POST 正文编码与默认 Content-Type，与脚本请求（interpreter）保持完全一致
+  body = normalizePostBody({
+    method,
+    body,
+    headers,
+    charset: encodeCharset,
+  });
+
+  if (options.applyCookies) {
+    headers = options.applyCookies(headers, targetUrl);
+  }
+
+  const requestedRetry = options.retry ?? readOptionRetry(inline, method);
+  const retry = Number.isFinite(requestedRetry)
+    ? Math.min(MAX_OPTION_RETRY, Math.max(0, Math.floor(requestedRetry)))
+    : 0;
   const responseType = options.responseType ?? readOptionType(inline) ?? undefined;
   const bodyJs = options.bodyJs ?? readOptionBodyJs(inline) ?? undefined;
   const webView = (options.webView ?? isWebViewEnabled(inline.webView)) && !responseType;
@@ -719,6 +723,12 @@ export async function requestSourceContent(
   // 之后的 WebView 尝试与网络重试都不再重复扣减，避免一次逻辑请求消耗多个额度。
   await waitSourceAccess();
 
+  const persistSetCookies = (url: string, setCookie?: string[]) => {
+    if (options.onSetCookie && setCookie && setCookie.length > 0) {
+      options.onSetCookie(url, setCookie);
+    }
+  };
+
   if (webView && hasSourceWebViewExecutor() && method === 'POST') {
     // 对齐 Legado executeStrRequest：POST 先发普通请求，followRedirects=false 且 3xx 时直接返回；
     // 否则把响应 URL 与 HTML 交给 WebView 渲染。
@@ -734,6 +744,7 @@ export async function requestSourceContent(
     });
 
     if (shouldReturnRedirectBeforeWebView(followRedirects, response.status)) {
+      persistSetCookies(response.url, response.setCookie);
       return {
         url: response.url,
         status: response.status,
@@ -758,11 +769,15 @@ export async function requestSourceContent(
         throw new AppError('CANCELLED', '已停止测试');
       }
 
+      const setCookie = mergeSetCookies(response.setCookie, result.cookie);
+      const finalUrl = result.url || response.url;
+      persistSetCookies(finalUrl, setCookie);
+
       return {
-        url: result.url || response.url,
+        url: finalUrl,
         status: 200,
         text: result.body,
-        setCookie: mergeSetCookies(response.setCookie, result.cookie),
+        setCookie,
       };
     } catch (error) {
       if (error instanceof AppError && error.code === 'CANCELLED') {
@@ -787,7 +802,18 @@ export async function requestSourceContent(
       text = result === null || result === undefined ? '' : String(result);
     }
 
+    persistSetCookies(response.url, response.setCookie);
+
     if (response.status < 200 || response.status >= 300) {
+      if (options.allowNon2xxResponse) {
+        return {
+          url: response.url,
+          status: response.status,
+          text,
+          setCookie: response.setCookie,
+        };
+      }
+
       throw new AppError('NETWORK_ERROR', `请求失败：HTTP ${response.status}`);
     }
 
@@ -815,11 +841,15 @@ export async function requestSourceContent(
         throw new AppError('CANCELLED', '已停止测试');
       }
 
+      const setCookie = toSetCookieList(result.cookie);
+      const finalUrl = result.url || targetUrl;
+      persistSetCookies(finalUrl, setCookie);
+
       return {
-        url: result.url || targetUrl,
+        url: finalUrl,
         status: 200,
         text: result.body,
-        setCookie: toSetCookieList(result.cookie),
+        setCookie,
       };
     } catch (error) {
       if (error instanceof AppError && error.code === 'CANCELLED') {
@@ -834,8 +864,8 @@ export async function requestSourceContent(
     }
   }
 
-  // POST 可能带有副作用，不自动重试；HTTP 非 2xx 属于确定性失败，也不重试。
-  const attempts = method === 'POST' ? 1 : retry + 1;
+  // 对齐 Rust 默认 retry=2：总尝试次数 retry+1；HTTP 非 2xx 属于确定性失败，不重试。
+  const attempts = retry + 1;
   let lastError: unknown = null;
   let settled: {
     url: string;
@@ -861,7 +891,19 @@ export async function requestSourceContent(
           signal: options.signal,
         });
 
+        const setCookie = bytesResponse.setCookie ?? [];
+        persistSetCookies(bytesResponse.url, setCookie);
+
         if (bytesResponse.status < 200 || bytesResponse.status >= 300) {
+          if (options.allowNon2xxResponse) {
+            return {
+              url: bytesResponse.url,
+              status: bytesResponse.status,
+              text: bytesToHex(bytesResponse.bytes),
+              setCookie,
+            };
+          }
+
           lastError = new AppError('NETWORK_ERROR', `请求失败：HTTP ${bytesResponse.status}`);
           break;
         }
@@ -870,7 +912,7 @@ export async function requestSourceContent(
           url: bytesResponse.url,
           status: bytesResponse.status,
           text: bytesToHex(bytesResponse.bytes),
-          setCookie: bytesResponse.setCookie ?? [],
+          setCookie,
         };
       }
 
@@ -885,7 +927,9 @@ export async function requestSourceContent(
         signal: options.signal,
       });
 
-      if (response.status < 200 || response.status >= 300) {
+      persistSetCookies(response.url, response.setCookie);
+
+      if ((response.status < 200 || response.status >= 300) && !options.allowNon2xxResponse) {
         lastError = new AppError('NETWORK_ERROR', `请求失败：HTTP ${response.status}`);
         break;
       }

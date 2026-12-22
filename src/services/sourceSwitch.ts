@@ -1,6 +1,7 @@
 import { createRepositories, getDatabase, insertChapter } from '@/database';
 import type { Book } from '@/domain';
 import { base64Decode } from '@/engine/legado-js/encoding';
+import { hasRuleBookUrl } from '@/engine/source/legadoSearch';
 import { deleteBookCoverFile, materializeBookCover } from '@/services/bookCover';
 import { parseWordCount } from '@/services/onlineBook';
 import { loadSourceCatalog } from '@/services/sourcePreview';
@@ -110,7 +111,7 @@ function collectSwitchCandidates(
 
   for (const group of result.groups) {
     for (const item of group.books) {
-      if (!item.bookUrl) {
+      if (!hasRuleBookUrl(item)) {
         continue;
       }
 

@@ -12,6 +12,8 @@ export type RuleVariables = Record<string, unknown>;
 export interface RuleEvalOptions {
   /** 规则变量表（@put 写入 / @get 读取） */
   variables?: RuleVariables;
+  /** 正文规则：`@text`/默认 text 按块级标签保留段落换行（默认按 Element.text 折叠空白） */
+  paragraphText?: boolean;
 }
 
 /** 对应 Legado 的 PUT_PATTERN：大小写不敏感，只支持到第一个 `}` 的简单 JSON */
@@ -123,6 +125,11 @@ export function replaceGroupReferences(rule: string, groups: readonly string[]):
   });
 }
 
+/** 规则文本里是否含 `$0` 或 `$1`~`$99` 分组引用标记（对齐 Legado 的 REGEX_PATTERN） */
+export function hasGroupReference(rule: string): boolean {
+  return /\$\d{1,2}/.test(rule);
+}
+
 /** `{{...}}` 内是规则而不是 JS 的判断（对应 Legado SourceRule.isRule） */
 export function isRuleExpression(expression: string): boolean {
   return (
@@ -131,6 +138,43 @@ export function isRuleExpression(expression: string): boolean {
     expression.startsWith('$[') ||
     expression.startsWith('//')
   );
+}
+
+/**
+ * 规范化 `{{@规则}}` / `{{@@规则}}` 里的规则表达式。
+ *
+ * Legado 的模板规则会把前导 `@` 当作取值标记重复书写，求值前去掉多余的 `@`；
+ * `@CSS:`/`@XPath:`/`@Json:`/`@regex:` 等显式模式前缀本身需要保留一个 `@`。
+ */
+export function normalizeTemplateRuleExpression(expression: string): string {
+  const trimmed = expression.trim();
+
+  if (!trimmed) {
+    return '';
+  }
+
+  const modePrefix = /^@+((?:css|xpath|json|regex|js|webjs):[\s\S]*)$/i.exec(trimmed);
+
+  if (modePrefix) {
+    return `@${modePrefix[1] ?? ''}`;
+  }
+
+  return trimmed.replace(/^@+/, '');
+}
+
+/**
+ * `@get` / `{{}}` 片段是否触发 Legado 的隐式 Regex 模式：
+ * 片段位于规则开头，或片段之前的文本不包含 `##`（含 `##` 时保留原模式）。
+ */
+export function templateTriggersRegexMode(rule: string): boolean {
+  const pattern = new RegExp(EVAL_TOKEN_PATTERN.source, 'i');
+  const match = pattern.exec(rule);
+
+  if (!match || match.index === undefined) {
+    return false;
+  }
+
+  return match.index === 0 || !rule.slice(0, match.index).includes('##');
 }
 
 /** 规则正文是否含任一可求值片段：`@get:{...}` 或 `{{...}}` */

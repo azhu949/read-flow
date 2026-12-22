@@ -1,12 +1,16 @@
 import type { Node as ParserNode } from 'node-html-parser';
 
-import type { HtmlNode } from './html';
+import { innerHtmlOf, outerHtmlOf, ownTextOf, type HtmlNode } from './html';
+import { tryCompileJavaRegex } from './javaRegex';
 
 /**
  * XPath 1.0 常用子集求值器。
  *
  * 书源里的 XPath 规则（`@xpath:` 或以 `/`、`//` 开头）直接作用于
  * node-html-parser 的节点树。支持位置路径、常用轴、谓词与 XPath 函数，
+ * 以及 Legado/JsoupXpath 的轴扩展后缀（`::text`/`::ownText`/`::html`/
+ * `::outerHtml`/`::allText`/`::textNodes`/`::node`）；字段节点上以 `/`
+ * 绝对路径开头的规则按相对当前节点处理（对齐 Legado 的 JXNode.sel 语义）。
  * 语法错误或不支持的表达式返回空结果，不影响其它书源。
  */
 
@@ -1194,11 +1198,7 @@ function contextString(env: EvalEnv): string {
 }
 
 function compileFunctionRegex(pattern: string): RegExp | null {
-  try {
-    return new RegExp(pattern);
-  } catch {
-    return null;
-  }
+  return tryCompileJavaRegex(pattern);
 }
 
 function evaluateFunction(name: string, args: XExpr[], env: EvalEnv): XValue {
@@ -1696,15 +1696,135 @@ function evaluateXPath(root: HtmlNode, expression: string): XValue | null {
   }
 }
 
-/** 执行 XPath 规则并返回每个结果的文本（属性值、文本节点或元素文本） */
+export type XPathAxisExtractor =
+  'text' | 'ownText' | 'html' | 'outerHtml' | 'allText' | 'textNodes' | 'node';
+
+/** Legado/JsoupXpath 的轴扩展提取器集合，只认这些名字，避免拆掉标准 XPath 轴 */
+const XPATH_AXIS_EXTRACTORS = new Set<string>([
+  'text',
+  'ownText',
+  'html',
+  'outerHtml',
+  'allText',
+  'textNodes',
+  'node',
+]);
+
+/** 标准 XPath 1.0 轴名：`::` 前是这些名字时属于轴限定（如 parent::node），不拆成提取器 */
+const STANDARD_XPATH_AXES = new Set<string>([
+  'ancestor',
+  'ancestor-or-self',
+  'attribute',
+  'child',
+  'descendant',
+  'descendant-or-self',
+  'following',
+  'following-sibling',
+  'namespace',
+  'parent',
+  'preceding',
+  'preceding-sibling',
+  'self',
+]);
+
+/**
+ * 拆分 Legado/JsoupXpath 的 XPath 轴扩展后缀（`//div::text`、`::ownText`、`::html` 等）。
+ * 只有末尾是 `::word`、word 属于已知提取器、且 `::` 前最后一段不是标准 XPath 轴名时才拆分，
+ * 避免破坏 `parent::node`、`child::span` 等合法 XPath 语法。
+ */
+export function splitXPathAxis(xpath: string): {
+  path: string;
+  extractor: XPathAxisExtractor | null;
+} {
+  const trimmed = xpath.trim();
+  const match = /::([A-Za-z]+)$/.exec(trimmed);
+
+  if (!match) {
+    return { path: trimmed, extractor: null };
+  }
+
+  const extractor = match[1] ?? '';
+
+  if (!XPATH_AXIS_EXTRACTORS.has(extractor)) {
+    return { path: trimmed, extractor: null };
+  }
+
+  const before = trimmed.slice(0, match.index).trimEnd();
+  const lastSegment = before.slice(before.lastIndexOf('/') + 1).trim();
+
+  if (STANDARD_XPATH_AXES.has(lastSegment)) {
+    return { path: trimmed, extractor: null };
+  }
+
+  return { path: before.trim(), extractor: extractor as XPathAxisExtractor };
+}
+
+/**
+ * 与 Legado `relativize_xpath` 一致：字段节点（非文档根）上以 `/` 开头的路径
+ * 改成相对当前节点（`//a` → `.//a`、`/div/a` → `./div/a`）；文档根保持绝对语义。
+ */
+function relativizeXPath(root: HtmlNode, xpath: string): string {
+  if (isDocumentRootElement(root) || !xpath.startsWith('/')) {
+    return xpath;
+  }
+
+  return `.${xpath}`;
+}
+
+function applyXPathExtractor(node: XNode, extractor: XPathAxisExtractor): string {
+  switch (extractor) {
+    case 'ownText':
+      return node.kind === 'element' ? ownTextOf(node.node) : '';
+
+    case 'html':
+      if (node.kind === 'element') {
+        return innerHtmlOf(node.node);
+      }
+
+      return node.kind === 'document' ? innerHtmlOf(node.root) : '';
+
+    case 'outerHtml':
+      if (node.kind === 'element') {
+        return outerHtmlOf(node.node);
+      }
+
+      if (node.kind === 'comment') {
+        return `<!--${stringValue(node)}-->`;
+      }
+
+      return node.kind === 'text' || node.kind === 'attribute' ? stringValue(node).trim() : '';
+
+    case 'text':
+    case 'textNodes':
+    case 'allText':
+    case 'node':
+      return outputString(node);
+  }
+}
+
+/** 执行 XPath 规则并返回每个结果的文本（支持 `::text` 等轴扩展提取器） */
 export function xpathToStrings(root: HtmlNode, expression: string): string[] {
-  const value = evaluateXPath(root, expression);
+  const axis = splitXPathAxis(expression);
+
+  if (!axis.path) {
+    return [];
+  }
+
+  const value = evaluateXPath(root, relativizeXPath(root, axis.path));
 
   if (!value) {
     return [];
   }
 
   if (value.type === 'nodes') {
+    if (axis.extractor) {
+      const extractor = axis.extractor;
+
+      return value.nodes
+        .map((node) => applyXPathExtractor(node, extractor).trim())
+        .filter((text) => text.length > 0);
+    }
+
     return value.nodes.map(outputString).filter((text) => text.length > 0);
   }
 
@@ -1712,9 +1832,18 @@ export function xpathToStrings(root: HtmlNode, expression: string): string[] {
   return text ? [text] : [];
 }
 
-/** 执行 XPath 列表规则并返回选中的元素节点 */
+/**
+ * 执行 XPath 列表规则并返回选中的元素节点。
+ * 与 Legado 的节点选择一致，提取器后缀（`::text` 等）在这里被忽略，只按路径选节点。
+ */
 export function xpathToElements(root: HtmlNode, expression: string): HtmlNode[] {
-  const value = evaluateXPath(root, expression);
+  const axis = splitXPathAxis(expression);
+
+  if (!axis.path) {
+    return [];
+  }
+
+  const value = evaluateXPath(root, relativizeXPath(root, axis.path));
 
   if (!value || value.type !== 'nodes') {
     return [];

@@ -90,6 +90,10 @@ export async function restoreChapterContent(input: RestoreChapterInput): Promise
         chapter,
       });
 
+      if (fetched.contentFromEmptyRule) {
+        throw new AppError('VALIDATION_FAILED', '书源未配置正文规则，无法恢复原文');
+      }
+
       if (fetched.title && fetched.title !== chapter.title) {
         await withRepositories((repositories) =>
           repositories.chapters.updateTitle(chapter.id, fetched.title ?? ''),

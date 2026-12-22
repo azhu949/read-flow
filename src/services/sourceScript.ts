@@ -3,6 +3,7 @@ import { appendSourceDebugLog } from '@/services/sourceDebugLogs';
 import {
   isSameSessionState,
   loadSourceSession,
+  mergeRuntimeSessionChanges,
   persistRuntimeSession,
 } from '@/services/sourceSession';
 import { AppError, getErrorMessage, toAppError } from '@/utils/errors';
@@ -13,7 +14,10 @@ import {
   maskSensitiveBody,
   maskSensitiveResponse,
   maskSensitiveUrl,
+  requestSourceContent,
   sanitizeRequestHeaders,
+  type SourceContentRequestOptions,
+  type SourceContentResponse,
 } from '@/engine/legado-js/transport';
 import type {
   LegadoBrowserHandler,
@@ -23,9 +27,14 @@ import type {
   LegadoScriptValues,
   LegadoSessionState,
 } from '@/engine/legado-js/types';
+import { isLegadoStrResponse } from '@/engine/legado-js/javaBridge';
+import { splitUrlOptions } from '@/engine/legado-js/urlOptions';
 import {
+  applyResponseCookies,
   cloneSessionState,
+  createResponseObject,
   createRuleVariableView,
+  jarCookieFor,
   readScriptGInt,
   runLegadoScript,
 } from '@/engine/legado-js/interpreter';
@@ -37,7 +46,11 @@ import {
   type RuleWebJsRequest,
 } from '@/engine/rule/script';
 import { readLegadoSourceConfig, type LegadoSourceConfig } from '@/engine/source/legadoConfig';
-import { isScriptHeader, resolveSourceHeaders } from '@/engine/source/legadoHeader';
+import {
+  isScriptHeader,
+  resolveSourceHeaders,
+  withSessionCookies,
+} from '@/engine/source/legadoHeader';
 import type { BookSource } from '@/domain';
 import { logger } from '@/utils/logger';
 
@@ -530,7 +543,13 @@ export async function runSourceScript(
   const sourceHeaders = options.skipSourceHeaderScript
     ? runtime.config.header
     : await resolveRuntimeSourceHeaders(runtime, options);
+  // 基线必须在 header 脚本（可能嵌套改写 runtime.state）之后取，且与传给解释器的
+  // 状态一致，脚本结束时只把相对本轮的改动合并回最新的 runtime.state。
+  const baseState = cloneSessionState(runtime.state);
   const actions: LegadoJsAction[] = [];
+  // 解释器内部持有状态副本，异常时不会返回 result.state；用 sink 取回失败前
+  // 已经写入的 Cookie / 会话变量（登录成功后解析抛错时尤其重要）。
+  const stateSink: { current: LegadoSessionState | null } = { current: null };
 
   const scriptOptions: LegadoScriptOptions = {
     input: {
@@ -539,11 +558,13 @@ export async function runSourceScript(
       values: options.values ?? {},
       sourceName: runtime.source.name,
       sourceUrl: runtime.source.url,
+      bookSourceType: runtime.config.bookSourceType,
       loginUi: runtime.config.loginUi,
       loginUrl: runtime.config.loginUrl,
       sourceHeaders,
     },
-    state: runtime.state,
+    state: baseState,
+    stateSink,
     send: createLoggedSender(runtime.source.id, options.onHttpExchange, options.signal, {
       sourceUrl: runtime.source.url,
       getConcurrentRate: () => runtime.config.concurrentRate,
@@ -591,8 +612,9 @@ export async function runSourceScript(
     throwIfCancelled(options.signal);
 
     // 会话状态必须立刻回写到运行时，后续规则（例如目录写 book_id、正文读取）
-    // 依赖它；persist 只控制是否落库。
-    runtime.state = result.state;
+    // 依赖它；按相对基线的差异合并，保留并发请求写入的 Cookie 与会话变量。
+    // persist 只控制是否落库。
+    runtime.state = mergeRuntimeSessionChanges(baseState, result.state, runtime.state);
 
     if (options.persist !== false) {
       await saveRuntimeSession(runtime);
@@ -600,12 +622,191 @@ export async function runSourceScript(
 
     return { ...result, state: runtime.state, actions };
   } catch (error) {
+    // 失败也要把相对基线的改动合回内存，保持与成功路径同一口径：
+    // 只做内存合并，不落库（persist 语义不变），是否写库仍由调用方
+    // flushSourceRuntime / saveRuntimeSession 决定。
+    if (stateSink.current) {
+      runtime.state = mergeRuntimeSessionChanges(baseState, stateSink.current, runtime.state);
+    }
+
     if (error instanceof AppError) {
       throw error;
     }
 
     throw toAppError(error, 'RULE_UNSUPPORTED', `书源脚本执行失败：${getErrorMessage(error)}`);
   }
+}
+
+export interface RuntimeRequestHooks {
+  onHttpExchange?: (exchange: SourceScriptHttpExchange) => void;
+}
+
+function readStrResponseField(value: unknown): unknown {
+  return typeof value === 'function' ? (value as () => unknown)() : value;
+}
+
+function readStrResponseText(value: unknown): string {
+  const raw = readStrResponseField(value);
+  return raw === null || raw === undefined ? '' : String(raw);
+}
+
+function strResponseToSourceContent(value: unknown, fallbackUrl: string): SourceContentResponse {
+  const record = value as Record<string, unknown>;
+  const code = Number(readStrResponseField(record.code));
+  const status = Number.isFinite(code) && code > 0 ? code : 500;
+
+  return {
+    url: readStrResponseText(record.url) || fallbackUrl,
+    status,
+    text: readStrResponseText(record.body),
+    setCookie: [],
+  };
+}
+
+function isCancellation(error: unknown, signal?: AbortSignal): boolean {
+  return (error instanceof AppError && error.code === 'CANCELLED') || signal?.aborted === true;
+}
+
+function throwCancelled(error?: unknown): never {
+  if (error instanceof AppError && error.code === 'CANCELLED') {
+    throw error;
+  }
+
+  throw new AppError('CANCELLED', '已停止测试');
+}
+
+async function evaluateLoginCheck(
+  runtime: SourceRuntime,
+  code: string,
+  result: Record<string, unknown>,
+  baseUrl: string,
+  options: SourceContentRequestOptions,
+  hooks: RuntimeRequestHooks,
+): Promise<unknown> {
+  const outcome = await runSourceScript(runtime, code, {
+    values: {
+      ...(options.scriptValues ?? {}),
+      result,
+      baseUrl: baseUrl || options.scriptValues?.baseUrl || '',
+    },
+    persist: false,
+    signal: options.signal,
+    onHttpExchange: hooks.onHttpExchange,
+  });
+
+  return outcome.value;
+}
+
+/**
+ * 书源规则请求入口：CookieJar 合并与保存、loginCheckJs 包装。
+ *
+ * 对齐 Legado WebBook 的公共模式：成功响应与异常响应都会交给 loginCheckJs，
+ * 脚本返回 StrResponse 时替换响应；异常路径中脚本返回非 500 响应时吞掉原错误。
+ */
+export async function requestRuntimeSourceContent(
+  runtime: SourceRuntime,
+  url: string,
+  options: SourceContentRequestOptions = {},
+  hooks: RuntimeRequestHooks = {},
+): Promise<SourceContentResponse> {
+  const enabledCookieJar = runtime.config.enabledCookieJar !== false;
+  const checkScript = runtime.config.loginCheckJs.trim();
+  const requestOptions: SourceContentRequestOptions = {
+    ...options,
+    // loginCheckJs 需要看到真实非 2xx 状态与响应正文，仅在配置了检查脚本时开启
+    ...(checkScript ? { allowNon2xxResponse: true } : {}),
+    applyCookies: (headers, targetUrl) =>
+      withSessionCookies(headers, (cookieUrl) => jarCookieFor(runtime.state, cookieUrl), targetUrl),
+    onSetCookie: enabledCookieJar
+      ? (targetUrl, setCookie) => applyResponseCookies(runtime.state, targetUrl, setCookie)
+      : undefined,
+  };
+
+  if (!checkScript) {
+    return requestSourceContent(url, requestOptions);
+  }
+
+  const baseRequestUrl = splitUrlOptions(url).url || url;
+
+  const runCheck = async (
+    resultResponse: Record<string, unknown>,
+    baseUrl: string,
+  ): Promise<SourceContentResponse | null> => {
+    const replaced = await evaluateLoginCheck(
+      runtime,
+      checkScript,
+      resultResponse,
+      baseUrl,
+      options,
+      hooks,
+    );
+
+    return isLegadoStrResponse(replaced) ? strResponseToSourceContent(replaced, baseUrl) : null;
+  };
+
+  const handleFailure = async (originalError: unknown): Promise<SourceContentResponse> => {
+    if (isCancellation(originalError, options.signal)) {
+      throwCancelled(originalError);
+    }
+
+    const message = getErrorMessage(originalError);
+    const errorBody =
+      originalError instanceof Error && originalError.stack ? originalError.stack : message;
+    const errorResponse = createResponseObject(
+      {
+        url: baseRequestUrl,
+        status: 500,
+        text: errorBody,
+      },
+      message,
+    );
+
+    try {
+      const handled = await runCheck(errorResponse, baseRequestUrl);
+
+      if (handled && handled.status !== 500) {
+        return handled;
+      }
+    } catch (checkError) {
+      if (isCancellation(checkError, options.signal)) {
+        throwCancelled(checkError);
+      }
+    }
+
+    throw originalError;
+  };
+
+  let response: SourceContentResponse;
+
+  try {
+    response = await requestSourceContent(url, requestOptions);
+  } catch (error) {
+    return handleFailure(error);
+  }
+
+  const responseObject = createResponseObject({
+    url: response.url,
+    status: response.status,
+    text: response.text,
+    setCookie: response.setCookie,
+  });
+
+  let replaced: SourceContentResponse | null = null;
+
+  try {
+    replaced = await runCheck(responseObject, response.url);
+  } catch (error) {
+    return handleFailure(error);
+  }
+
+  // 登录检查脚本没有替换响应时，真实非 2xx 仍按请求失败处理，
+  // 避免错误页/重定向页被当成正常内容解析成空结果。
+  if (!replaced && (response.status < 200 || response.status >= 300)) {
+    throwIfCancelled(options.signal);
+    throw new AppError('NETWORK_ERROR', `请求失败：HTTP ${response.status}`);
+  }
+
+  return replaced ?? response;
 }
 
 /**

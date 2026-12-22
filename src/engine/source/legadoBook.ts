@@ -2,12 +2,17 @@ import { decodeHtmlEntities, htmlToTextWithTagMarks } from '@/features/local-boo
 import { getNetworkSettings } from '@/services/networkSettings';
 import { AppError } from '@/utils/errors';
 
+import { formatIntro } from '../legado-js/htmlFormat';
 import { requestBytes } from '../network/client';
 import { resolveRuleUrl, resolveUrl } from '../network/url';
 import { waitForSourceRateLimit } from '../network/sourceRateLimit';
 import { base64EncodeBytes } from '../legado-js/encoding';
 import { toByteList } from '../legado-js/javaBridge';
-import { requestSourceContent } from '../legado-js/transport';
+import {
+  requestSourceContent,
+  type SourceContentRequestOptions,
+  type SourceContentResponse,
+} from '../legado-js/transport';
 import { splitUrlOptions } from '../legado-js/urlOptions';
 import { parseHtml } from '../rule/html';
 import {
@@ -28,12 +33,19 @@ import {
   tracedEvaluateContent,
   tracedEvaluateContentValues,
   tracedExtractField,
+  tracedExtractFieldValues,
   tracedSelectItems,
   type RuleEvaluationContext,
 } from '../rule/script';
 import { protectSpecialContent } from '../rule/specialContent';
 import { getLegadoBookKind, type LegadoBookKind, type LegadoSourceConfig } from './legadoConfig';
 import { isScriptHeader, resolveSourceHeaders, withSessionCookies } from './legadoHeader';
+import {
+  formatBookAuthor,
+  formatBookName,
+  joinBookKind,
+  wordCountFormat,
+} from './legadoBookFields';
 
 /**
  * 详情、目录与正文规则解析。
@@ -57,6 +69,8 @@ export interface SourceBookDetail {
   coverUrl: string | null;
   wordCount: string | null;
   tocUrl: string | null;
+  /** 目录地址回落详情地址时保存的详情响应原文（对应 Legado Book.tocHtml） */
+  tocHtml?: string | null;
   /** ruleBookInfo.downloadUrls 解析出的文件下载地址（去重、已绝对化） */
   downloadUrls: string[];
 }
@@ -64,6 +78,8 @@ export interface SourceBookDetail {
 export interface SourceChapter {
   name: string;
   url: string;
+  /** 章节在去重排序后的序号（从 0 开始） */
+  index?: number;
   /** 目录里的分卷标题，只用于分组展示，不对应正文 */
   isVolume?: boolean;
   /** 是否 VIP 章节，来自 ruleToc.isVip */
@@ -72,8 +88,12 @@ export interface SourceChapter {
   isPay?: boolean;
   /** 所属分卷，来自 updateTime 规则里的「卷名 | 时间」前缀 */
   volume?: string | null;
-  /** 章节更新时间 */
+  /** 章节更新时间（非卷已剥离字数） */
   updateTime?: string | null;
+  /** Legado BookChapter.tag 原文：分卷为 updateTime 规则原文，非卷为剥离字数后的文本 */
+  tag?: string | null;
+  /** 从 updateTime 中剥离出的字数文本（如 1.2万字） */
+  wordCount?: string | null;
 }
 
 /** Legado 规则脚本里的 book 字段，名称与 Legado Book 实体一致 */
@@ -112,6 +132,11 @@ export interface LegadoChapterContext {
   isVip?: boolean;
   isPay?: boolean;
   tag?: string | null;
+  wordCount?: string | null;
+  /** 章内变量表（chapter.putVariable / putLyric / putDanmaku），同一次正文解析内共享 */
+  variableMap?: Record<string, unknown>;
+  /** 章内大变量表（超过 10000 字符的变量），与 variableMap 同一次正文解析内共享 */
+  bigVariableMap?: Record<string, unknown>;
 }
 
 function contextText(value: string | number | null | undefined, fallback: unknown): string {
@@ -188,6 +213,12 @@ export function createLegadoBookContext(
   };
 }
 
+function asPlainRecord(value: unknown): Record<string, unknown> | null {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
 /** 构造规则脚本里的 chapter 对象，未提供的字段沿用 base 的已有值 */
 export function createLegadoChapterContext(
   input: LegadoChapterContext,
@@ -204,6 +235,11 @@ export function createLegadoChapterContext(
     isVip: contextBoolean(input.isVip, base.isVip),
     isPay: contextBoolean(input.isPay, base.isPay),
     tag: contextText(input.tag, base.tag),
+    wordCount: contextText(input.wordCount, base.wordCount),
+    // chapter.putVariable / putLyric / putDanmaku 写入章内变量表；同一次正文解析的
+    // 多次脚本执行共用同一个 map，超长值写入 bigVariableMap
+    variableMap: asPlainRecord(input.variableMap) ?? asPlainRecord(base.variableMap) ?? {},
+    bigVariableMap: asPlainRecord(input.bigVariableMap) ?? asPlainRecord(base.bigVariableMap) ?? {},
   };
 }
 
@@ -258,7 +294,7 @@ function splitChapterMeta(
   return { volume: volume ?? null, updateTime: updateTime?.trim() || null };
 }
 
-/** Legado String?.isTrue()：空白、"null"、false/no/not/0/0.0 为假，其余非空文本为真 */
+/** Legado String?.isTrue()：空白、"null"、false/no/not/none/off/0/0.0 为假，其余非空文本为真 */
 function isLegadoTrue(value: string | null | undefined): boolean {
   if (value === null || value === undefined) {
     return false;
@@ -270,7 +306,28 @@ function isLegadoTrue(value: string | null | undefined): boolean {
     return false;
   }
 
-  return !/^(?:false|no|not|0|0\.0)$/i.test(trimmed);
+  return !/^(?:false|no|not|none|off|0|0\.0)$/i.test(trimmed);
+}
+
+/** Legado AppPattern.wordCountRegex：从章节信息中拆出字数 */
+const CHAPTER_WORD_COUNT_PATTERN = /(?:^|字数[：:、]?|\s+)([0-9万千百.]{1,6}字)/;
+
+/** 从 updateTime 文本中剥离字数，返回剩余文本与字数原文 */
+function splitChapterWordCount(text: string | null): { text: string; wordCount: string | null } {
+  if (!text) {
+    return { text: '', wordCount: null };
+  }
+
+  const match = CHAPTER_WORD_COUNT_PATTERN.exec(text);
+
+  if (!match?.[1]) {
+    return { text: text.trim(), wordCount: null };
+  }
+
+  return {
+    text: text.replace(match[0], '').trim(),
+    wordCount: match[1].trim(),
+  };
 }
 
 /** 目录条目是分卷标题：书源用 is_volume 或 source=卷 标记 */
@@ -383,15 +440,29 @@ export interface ContentPageResponse {
 
 export type ContentPageFetcher = (url: string) => Promise<ContentPageResponse>;
 
+/** 规则地址请求执行器：服务层可注入带 CookieJar 与 loginCheckJs 的请求实现 */
+export type SourceContentRequester = (
+  url: string,
+  options?: SourceContentRequestOptions,
+) => Promise<SourceContentResponse>;
+
 export interface ParseCatalogOptions {
   /** 自定义分页请求，默认用书源 header/charset 请求下一页 */
   fetchPage?: ContentPageFetcher;
+  /** 自定义规则请求执行器，供默认分页请求使用 */
+  requestContent?: SourceContentRequester;
   /** 首屏实际响应地址，用于解析相对分页地址；默认取 baseUrl */
   firstPageUrl?: string;
   /** 最多抓取页数（含首屏），默认 100 */
   maxPages?: number;
   /** 取消信号，传给默认分页请求 */
   signal?: AbortSignal;
+  /**
+   * 调用方已执行过 preUpdateJs（例如需要捕获 reGetBook / refreshTocUrl 动作）。
+   * 传入后 parseCatalog 不再重复执行脚本；body 非空时用它替换首页目录内容，
+   * body 为 null 表示调用方已执行但忽略返回值，保留原目录页内容。
+   */
+  preUpdateJsResult?: { body?: string | null };
 }
 
 function parseDownloadUrlText(text: string | null): string[] {
@@ -482,7 +553,9 @@ export interface ParseBookDetailOptions {
 
 export async function parseBookDetail(
   content: string,
-  config: Pick<LegadoSourceConfig, 'ruleBookInfo'>,
+  config: Pick<LegadoSourceConfig, 'ruleBookInfo'> & {
+    bookSourceType?: LegadoSourceConfig['bookSourceType'];
+  },
   baseUrl: string,
   context: RuleEvaluationContext,
   options: ParseBookDetailOptions = {},
@@ -492,10 +565,15 @@ export async function parseBookDetail(
   let pageContent = content;
 
   if (initRule) {
-    pageContent = await tracedEvaluateContent(content, initRule, 'ruleBookInfo.init', {
+    const initOutput = await tracedEvaluateContent(content, initRule, 'ruleBookInfo.init', {
       ...context,
       baseUrl,
     });
+
+    // init 输出非空才替换后续字段的解析对象；失败或空输出保留原响应
+    if (initOutput.trim()) {
+      pageContent = initOutput;
+    }
   }
 
   const item = createPageItem(pageContent);
@@ -511,36 +589,72 @@ export async function parseBookDetail(
   const existingBook = context.values?.book;
   const existingName = typeof existingBook?.name === 'string' ? existingBook.name.trim() : '';
   const existingAuthor = typeof existingBook?.author === 'string' ? existingBook.author.trim() : '';
-  // Legado 导出里 canReName 可能是布尔值（经 readRuleSet 转为 "true"/"false"）：仅明确为 true 时允许
-  const canReNameRule = (rules.canReName ?? '').trim().toLowerCase();
-  const allowReName = options.canReName !== false && canReNameRule === 'true';
+  // 对齐 Android BookInfo.analyzeBookInfo：配置非空且调用方允许时视为允许改名（原字段为空时总会填入）；
+  // 书源显式声明的 "false" 视为不允许改名
+  const canReNameRule = (rules.canReName ?? '').trim();
+  const allowReName =
+    options.canReName !== false && canReNameRule !== '' && canReNameRule.toLowerCase() !== 'false';
 
   // 按 Legado BookInfo 的提取顺序逐项写入 book，后续字段的脚本能读到前面的结果
-  const parsedName = await field('name', rules.name ?? '');
+  const parsedName = formatBookName(await field('name', rules.name ?? ''));
   const name =
     parsedName && (allowReName || !existingName) ? parsedName : existingName || parsedName || null;
   updateBook({ name });
-  const parsedAuthor = await field('author', rules.author ?? '');
+  const parsedAuthor = formatBookAuthor(await field('author', rules.author ?? ''));
   const author =
     parsedAuthor && (allowReName || !existingAuthor)
       ? parsedAuthor
       : existingAuthor || parsedAuthor || null;
   updateBook({ author });
-  const kind = await field('kind', rules.kind ?? '');
+  const kind = joinBookKind(
+    await tracedExtractFieldValues(item, rules.kind ?? '', 'ruleBookInfo.kind', itemContext),
+  );
   updateBook({ kind });
-  const wordCount = await field('wordCount', rules.wordCount ?? '');
+  const wordCount = wordCountFormat(await field('wordCount', rules.wordCount ?? '')) || null;
   updateBook({ wordCount });
   const lastChapter = await field('lastChapter', rules.lastChapter ?? '');
   updateBook({ latestChapterTitle: lastChapter });
   const updateTime = await field('updateTime', rules.updateTime ?? '');
   updateBook({ updateTime });
-  const intro = await field('intro', rules.intro ?? '');
+  const introRaw = await field('intro', rules.intro ?? '');
+  const introTrimmed = (introRaw ?? '').trimStart();
+  let intro: string | null;
+
+  if (
+    introTrimmed.startsWith('<usehtml>') ||
+    introTrimmed.startsWith('<md>') ||
+    introTrimmed.startsWith('<useweb>')
+  ) {
+    intro = introTrimmed || null;
+  } else {
+    intro = formatIntro(introRaw ?? '') || null;
+  }
+
   updateBook({ intro });
   const coverRaw = await field('coverUrl', rules.coverUrl ?? '');
-  const coverUrl = coverRaw ? resolveRuleUrl(baseUrl, coverRaw) : null;
+  const coverUrl = coverRaw ? resolveRuleUrl(baseUrl, coverRaw) || null : null;
   updateBook({ coverUrl });
-  const tocRaw = await field('tocUrl', rules.tocUrl ?? '');
-  const tocUrl = tocRaw ? resolveRuleUrl(baseUrl, tocRaw) : null;
+
+  // 文件书源（bookSourceType=3）不取目录，详情规则取 downloadUrls 且为空时报错
+  const webFile = config.bookSourceType === 3;
+  let tocUrl: string | null = null;
+  let tocHtml: string | null = null;
+
+  if (!webFile) {
+    const tocRaw = await field('tocUrl', rules.tocUrl ?? '');
+    tocUrl = tocRaw ? resolveRuleUrl(baseUrl, tocRaw) || null : null;
+
+    if (!tocUrl) {
+      tocUrl = baseUrl;
+    }
+
+    if (tocUrl === baseUrl) {
+      tocHtml = content;
+    }
+
+    updateBook({ tocUrl });
+  }
+
   const downloadRule = (rules.downloadUrls ?? '').trim();
   let downloadUrls: string[] = [];
 
@@ -574,6 +688,19 @@ export async function parseBookDetail(
     });
   }
 
+  if (webFile && downloadUrls.length === 0) {
+    if (!downloadRule) {
+      itemContext.trace?.({
+        field: 'ruleBookInfo.downloadUrls',
+        rule: '',
+        status: 'error',
+        error: '下载链接为空',
+      });
+    }
+
+    throw new AppError('VALIDATION_FAILED', '下载链接为空');
+  }
+
   return {
     name,
     // 书源解析原值单独返回：刷新书籍信息时需要在 canReName=false 下比较解析值与本地值
@@ -587,6 +714,7 @@ export async function parseBookDetail(
     coverUrl,
     wordCount,
     tocUrl,
+    tocHtml,
     downloadUrls,
   };
 }
@@ -597,6 +725,8 @@ interface CatalogPageTask {
   baseUrl: string;
   /** 当前页最终响应地址，用于解析页面内相对地址与下一页地址 */
   pageUrl: string;
+  /** 是否继续解析本页 nextTocUrl（多地址并发抓取的页面不再继续） */
+  followNext?: boolean;
 }
 
 export async function parseCatalog(
@@ -622,8 +752,78 @@ export async function parseCatalog(
     throw new AppError('RULE_UNSUPPORTED', '书源没有配置目录规则 ruleToc.chapterList');
   }
 
+  // Legado prepare_toc_body：preUpdateJs 无开关总是执行，脚本返回非空文本时替换目录页内容，
+  // 返回空或执行失败都回退原页面（脚本里的 refreshTocUrl / reGetBook 动作由调用方处理）
+  const preUpdateScript = (rules.preUpdateJs ?? '').trim();
+  let tocContent = content;
+
+  if (preUpdateScript) {
+    if (options.preUpdateJsResult !== undefined) {
+      const callerBody = options.preUpdateJsResult.body;
+
+      if (typeof callerBody === 'string' && callerBody.trim()) {
+        tocContent = callerBody;
+        context.trace?.({
+          field: 'ruleToc.preUpdateJs',
+          rule: preUpdateScript,
+          status: 'success',
+          output: '已使用调用方执行 preUpdateJs 返回的内容替换目录页',
+        });
+      } else {
+        context.trace?.({
+          field: 'ruleToc.preUpdateJs',
+          rule: preUpdateScript,
+          status: 'success',
+          output: 'preUpdateJs 已由调用方执行，未替换目录页内容',
+        });
+      }
+    } else {
+      const startedAt = Date.now();
+
+      try {
+        const script = parseScriptRule(preUpdateScript);
+        const code = script?.code ?? preUpdateScript;
+        const output = scriptValueToText(
+          await context.runner(code, {
+            ...(context.values ?? {}),
+            baseUrl,
+            preUpdateJs: true,
+            src: tocContent,
+            result: tocContent,
+          }),
+        );
+
+        if (output.trim()) {
+          tocContent = output;
+        }
+
+        context.trace?.({
+          field: 'ruleToc.preUpdateJs',
+          rule: preUpdateScript,
+          status: output.trim() ? 'success' : 'empty',
+          output: output.trim() ? '已替换目录页内容' : 'preUpdateJs 返回为空，回退原目录页内容',
+          elapsedMs: Date.now() - startedAt,
+        });
+      } catch (error) {
+        if (error instanceof AppError && error.code === 'CANCELLED') {
+          throw error;
+        }
+
+        context.trace?.({
+          field: 'ruleToc.preUpdateJs',
+          rule: preUpdateScript,
+          status: 'error',
+          error: error instanceof Error ? error.message : 'preUpdateJs 执行失败',
+          note: 'preUpdateJs 执行失败，回退原目录页内容',
+          elapsedMs: Date.now() - startedAt,
+        });
+      }
+    }
+  }
+
   const nextRule = rules.nextTocUrl ?? '';
   const maxPages = Math.max(1, Math.floor(options.maxPages ?? DEFAULT_SOURCE_MAX_PAGES));
+  const requestContent = options.requestContent ?? requestSourceContent;
   const fetchPage: ContentPageFetcher =
     options.fetchPage ??
     (async (url: string) => {
@@ -632,7 +832,7 @@ export async function parseCatalog(
         baseUrl: url,
       });
 
-      return requestSourceContent(url, {
+      return requestContent(url, {
         headers,
         charset: config.charset ?? undefined,
         sourceUrl: config.sourceUrl || undefined,
@@ -644,8 +844,12 @@ export async function parseCatalog(
     });
   const firstPageUrl = (options.firstPageUrl ?? baseUrl).trim();
   const visited = new Set<string>();
-  const queue: CatalogPageTask[] = [{ content, baseUrl, pageUrl: firstPageUrl || baseUrl }];
+  const queue: CatalogPageTask[] = [
+    { content: tocContent, baseUrl, pageUrl: firstPageUrl || baseUrl, followNext: true },
+  ];
   const chapters: SourceChapter[] = [];
+  /** 未取到章节地址、URL 回落目录页的章节：共享同一回落地址，不能参与按 URL 去重 */
+  const fallbackChapters = new Set<SourceChapter>();
   const bookUrl =
     typeof context.values?.book?.bookUrl === 'string' ? context.values.book.bookUrl : '';
   let pageIndex = 0;
@@ -696,10 +900,12 @@ export async function parseCatalog(
         };
       };
       const shouldTrace = Boolean(context.trace) && index < TRACE_ITEM_LIMIT;
+      // 非 trace 条目同样经 traced 提取：单个字段的规则语法错误按空值降级，不中断整次目录解析
+      const fieldContext: RuleEvaluationContext = shouldTrace
+        ? itemContext
+        : { ...itemContext, trace: undefined };
       const extract = (field: string, rule: string): Promise<string | null> =>
-        shouldTrace
-          ? tracedExtractField(item, rule, `ruleToc.${field}`, itemContext, itemIndex)
-          : extractFieldAsync(item, rule, itemContext);
+        tracedExtractField(item, rule, `ruleToc.${field}`, fieldContext, itemIndex);
 
       const name = await extract('chapterName', rules.chapterName ?? '');
 
@@ -710,34 +916,64 @@ export async function parseCatalog(
       updateChapter({ title: name });
       const volumeRaw = rules.isVolume ? await extract('isVolume', rules.isVolume) : null;
       const isVolume = rules.isVolume ? isLegadoTrue(volumeRaw) : isVolumeItem(item);
-      const urlRaw = isVolume ? '' : await extract('chapterUrl', rules.chapterUrl ?? '');
+      const urlRule = rules.chapterUrl ?? '';
+      const urlRaw = urlRule.trim() ? await extract('chapterUrl', urlRule) : null;
+      const trimmedUrlRaw = urlRaw?.trim() ?? '';
+      /** 未取到地址的非卷章节：URL 只能回落目录页，不能作为去重身份 */
+      const isUrlFallback = !trimmedUrlRaw && !isVolume;
+      let url: string;
 
-      if (!isVolume && !urlRaw) {
-        continue;
+      if (trimmedUrlRaw) {
+        url = resolveRuleUrl(pageBaseUrl, trimmedUrlRaw);
+      } else if (isVolume) {
+        // Legado：分卷没有地址时用「卷名 + 序号」占位，正文解析据此识别分卷并直接返回 tag
+        url = `${name}${itemIndex}`;
+      } else {
+        // Legado：普通章节没取到地址时回落到目录页地址，不再整条丢弃
+        url = page.baseUrl || pageBaseUrl;
       }
 
-      const url = urlRaw ? resolveRuleUrl(pageBaseUrl, urlRaw) : '';
+      updateChapter({ url, isVolume });
       const updateRaw = rules.updateTime ? await extract('updateTime', rules.updateTime) : null;
       const meta = splitChapterMeta(updateRaw, item);
-      updateChapter({ url, isVolume, tag: meta.updateTime ?? '' });
+      let updateTime = meta.updateTime;
+      let wordCount: string | null = null;
+
+      if (!isVolume && updateTime) {
+        const counted = splitChapterWordCount(updateTime);
+        updateTime = counted.text || null;
+        wordCount = counted.wordCount;
+      }
+
+      // 分卷的 tag 是 updateTime 规则原文；非卷的 tag 与 updateTime 一致（已剥离字数）
+      const tagText = isVolume ? updateRaw?.trim() || meta.updateTime || '' : (updateTime ?? '');
+      updateChapter({ tag: tagText });
       const isVip = rules.isVip ? isLegadoTrue(await extract('isVip', rules.isVip)) : false;
       const isPay = rules.isPay ? isLegadoTrue(await extract('isPay', rules.isPay)) : false;
       updateChapter({ isVip, isPay });
 
-      chapters.push({
+      const chapter: SourceChapter = {
         name,
         url,
         isVolume,
         isVip,
         isPay,
         volume: meta.volume,
-        updateTime: meta.updateTime,
-      });
+        updateTime,
+        tag: tagText || null,
+        wordCount,
+      };
+
+      if (isUrlFallback) {
+        fallbackChapters.add(chapter);
+      }
+
+      chapters.push(chapter);
     }
 
     pageIndex += 1;
 
-    if (!nextRule.trim()) {
+    if (!nextRule.trim() || page.followNext === false) {
       continue;
     }
 
@@ -761,7 +997,7 @@ export async function parseCatalog(
     }
 
     const baseForNext = pageBaseUrl;
-    let truncated = false;
+    const candidates: string[] = [];
 
     for (const rawUrl of nextValues.flatMap((value) => parseNextPageUrls(value))) {
       const nextUrl = resolveRuleUrl(baseForNext, rawUrl);
@@ -770,37 +1006,64 @@ export async function parseCatalog(
         continue;
       }
 
-      if (pageIndex + queue.length >= maxPages) {
-        truncated = true;
-        break;
-      }
-
       visited.add(nextUrl);
+      candidates.push(nextUrl);
+    }
 
-      try {
-        const response = await fetchPage(nextUrl);
-        const pageUrl = (response.url || nextUrl).trim();
+    let truncated = false;
+    const remainingSlots = Math.max(0, maxPages - (pageIndex + queue.length));
+    const targets = candidates.slice(0, remainingSlots);
 
-        if (pageUrl && pageUrl !== nextUrl) {
-          if (visited.has(pageUrl)) {
-            continue;
+    if (targets.length < candidates.length) {
+      truncated = true;
+    }
+
+    if (targets.length > 0) {
+      // 单一下一页地址按链式继续；多个地址（如目录下拉框给出全部分页）并发抓取，
+      // 并发页不再继续解析各自的 nextTocUrl
+      const followNext = targets.length === 1;
+      const fetched = await runWithConcurrency(
+        targets,
+        SOURCE_PAGE_FETCH_CONCURRENCY,
+        async (nextUrl) => {
+          try {
+            const response = await fetchPage(nextUrl);
+            const pageUrl = (response.url || nextUrl).trim();
+
+            if (pageUrl && pageUrl !== nextUrl) {
+              if (visited.has(pageUrl)) {
+                return null;
+              }
+
+              visited.add(pageUrl);
+            }
+
+            return {
+              content: response.text,
+              baseUrl: nextUrl,
+              pageUrl: pageUrl || nextUrl,
+              followNext,
+            };
+          } catch (error) {
+            if (error instanceof AppError && error.code === 'CANCELLED') {
+              throw error;
+            }
+
+            context.trace?.({
+              field: 'ruleToc.nextTocUrl',
+              rule: nextRule,
+              status: 'error',
+              error: error instanceof Error ? error.message : '目录分页请求失败',
+            });
+            return null;
           }
+        },
+      );
 
-          visited.add(pageUrl);
+      for (const task of fetched) {
+        if (task) {
+          queue.push(task);
         }
-
-        queue.push({ content: response.text, baseUrl: nextUrl, pageUrl: pageUrl || nextUrl });
-      } catch (error) {
-        if (error instanceof AppError && error.code === 'CANCELLED') {
-          throw error;
-        }
-
-        context.trace?.({
-          field: 'ruleToc.nextTocUrl',
-          rule: nextRule,
-          status: 'error',
-          error: error instanceof Error ? error.message : '目录分页请求失败',
-        });
       }
     }
 
@@ -816,12 +1079,16 @@ export async function parseCatalog(
 
   // 分页目录可能重叠：默认按原序反向去重（后出现的数据覆盖先出现的旧数据）；
   // `-` 前缀的倒序目录按原序正向去重（保留首次出现）后整体反转。
+  // 回落章节共享目录页地址，按 URL 去重会把整页缺地址的章节压成一条，因此不参与去重。
+  const dedupeKey = (chapter: SourceChapter): string =>
+    !fallbackChapters.has(chapter) && !chapter.isVolume && chapter.url ? chapter.url : '';
+
   const unique: SourceChapter[] = [];
   const seenUrls = new Set<string>();
 
   if (reverse) {
     for (const chapter of chapters) {
-      const key = !chapter.isVolume && chapter.url ? chapter.url : '';
+      const key = dedupeKey(chapter);
 
       if (key) {
         if (seenUrls.has(key)) {
@@ -843,7 +1110,7 @@ export async function parseCatalog(
         continue;
       }
 
-      const key = !chapter.isVolume && chapter.url ? chapter.url : '';
+      const key = dedupeKey(chapter);
 
       if (key) {
         if (seenUrls.has(key)) {
@@ -858,6 +1125,11 @@ export async function parseCatalog(
 
     unique.reverse();
   }
+
+  // Legado BookChapterList：去重排序后按最终顺序写入章节序号（从 0 开始）
+  unique.forEach((chapter, index) => {
+    chapter.index = index;
+  });
 
   const formatJs = (rules.formatJs ?? '').trim();
 
@@ -919,6 +1191,7 @@ export async function parseCatalog(
         lastYieldAt = Date.now();
       }
 
+      const chapterTitleBeforeFormat = chapter.name;
       const chapterContext = createLegadoChapterContext(
         {
           url: chapter.url,
@@ -928,8 +1201,9 @@ export async function parseCatalog(
           isPay: chapter.isPay,
           baseUrl,
           bookUrl,
-          index,
-          tag: chapter.updateTime ?? '',
+          index: chapter.index ?? index,
+          tag: chapter.tag ?? chapter.updateTime ?? '',
+          wordCount: chapter.wordCount ?? null,
         },
         context.values?.chapter ?? {},
       );
@@ -953,6 +1227,16 @@ export async function parseCatalog(
 
         if (output) {
           chapter.name = output;
+
+          // 分卷占位地址由改写前的标题拼成；标题被 formatJs 改写后同步前缀，
+          // 保证正文解析的 url.startsWith(title) 判定与标题同源
+          if (
+            chapter.isVolume &&
+            chapterTitleBeforeFormat &&
+            chapter.url.startsWith(chapterTitleBeforeFormat)
+          ) {
+            chapter.url = `${chapter.name}${chapter.url.slice(chapterTitleBeforeFormat.length)}`;
+          }
         }
       } catch (error) {
         // 取消要立刻向上抛，否则空 catch 会让整份目录继续跑完
@@ -1138,13 +1422,6 @@ async function applySourceReplaceRegex(
     return text;
   }
 
-  if (trimmed.startsWith('@js:') || trimmed.includes('<js>')) {
-    const protectedContent = protectSpecialContent(text);
-    const output = await evaluateContentAsync(protectedContent.text, trimmed, context);
-
-    return protectedContent.restore(output);
-  }
-
   if (trimmed.startsWith('##')) {
     const parsed = parseReplaceRegexRule(trimmed);
 
@@ -1155,6 +1432,13 @@ async function applySourceReplaceRegex(
     const protectedContent = protectSpecialContent(text);
 
     return protectedContent.restore(applyReplaceRegex(protectedContent.text, parsed));
+  }
+
+  if (trimmed.startsWith('@js:') || trimmed.includes('<js>')) {
+    const protectedContent = protectSpecialContent(text);
+    const output = await evaluateContentAsync(protectedContent.text, trimmed, context);
+
+    return protectedContent.restore(output);
   }
 
   if (trimmed.includes('{{')) {
@@ -1208,6 +1492,8 @@ export function getContentWebViewOptions(
 export interface ParseContentOptions {
   /** 自定义分页请求，默认用书源 header/charset 请求下一页 */
   fetchPage?: ContentPageFetcher;
+  /** 自定义规则请求执行器，供默认分页请求与 subContent 二次请求使用 */
+  requestContent?: SourceContentRequester;
   /** 首屏实际响应地址，用于解析相对分页地址与停止条件；默认取 baseUrl */
   firstPageUrl?: string;
   /** 最多抓取页数（含首屏），默认 100 */
@@ -1254,6 +1540,34 @@ function parseNextPageUrls(value: string | null): string[] {
     .split(/\r?\n/)
     .map((item) => item.trim())
     .filter((item) => item.length > 0);
+}
+
+/** 多地址分页并发抓取的上限，避免一次发出过多请求 */
+const SOURCE_PAGE_FETCH_CONCURRENCY = 4;
+
+/** 按固定并发上限执行异步任务，结果保持输入顺序 */
+async function runWithConcurrency<T, R>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const results: R[] = new Array(items.length);
+  let cursor = 0;
+  const runners = Array.from({ length: Math.min(Math.max(1, limit), items.length) }, async () => {
+    while (true) {
+      const index = cursor;
+      cursor += 1;
+
+      if (index >= items.length) {
+        return;
+      }
+
+      results[index] = await worker(items[index] as T);
+    }
+  });
+
+  await Promise.all(runners);
+  return results;
 }
 
 /** 规范化地址用于分页停止判断：去 hash、忽略协议与默认端口、去尾斜杠、查询参数排序 */
@@ -1308,16 +1622,53 @@ function isSameStopUrl(candidate: string, stopUrl: string): boolean {
   return normalizeStopUrl(candidate) === stopUrl;
 }
 
+/** `<usehtml>...</usehtml>` 片段先占位保护，格式化后原样还原，供阅读页按 HTML 块解析 */
+const USEHTML_BLOCK_PATTERN = /<usehtml>[\s\S]*?<\/usehtml>/gi;
+
+function protectUseHtmlBlocks(raw: string): { text: string; blocks: string[] } {
+  if (!/<usehtml>/i.test(raw)) {
+    return { text: raw, blocks: [] };
+  }
+
+  const blocks: string[] = [];
+  const text = raw.replace(USEHTML_BLOCK_PATTERN, (block) => {
+    const placeholder = `{usehtml_${blocks.length}}`;
+    blocks.push(block);
+    return placeholder;
+  });
+
+  return { text, blocks };
+}
+
+function restoreUseHtmlBlocks(text: string, blocks: readonly string[]): string {
+  if (blocks.length === 0) {
+    return text;
+  }
+
+  let restored = text;
+
+  blocks.forEach((block, index) => {
+    restored = restored.split(`{usehtml_${index}}`).join(block);
+  });
+
+  return restored;
+}
+
 function renderContentPage(
   raw: string,
   baseUrl: string,
   imageStyle: ContentImageStyle | null = null,
 ): string {
+  // <usehtml> 片段内部保留完整 HTML，先占位保护，避免被 htmlToText 剥标签，
+  // 也避免内部的 <img> 被 extractBubbles 当成正文图片提前转换
+  const protectedHtml = protectUseHtmlBlocks(raw);
   // 先把段评气泡与正文图片替换成占位符，再由 htmlToText 去掉其余标签，
   // 否则图片会随 <img> 一起被剥掉。内联标签转成不可见标记，
   // 阅读页据此按高亮标签规则给指定内容着色。
-  const marked = extractBubbles(raw, baseUrl, imageStyle);
-  return marked.includes('<') ? htmlToTextWithTagMarks(marked) : marked;
+  const marked = extractBubbles(protectedHtml.text, baseUrl, imageStyle);
+  const rendered = marked.includes('<') ? htmlToTextWithTagMarks(marked) : marked;
+
+  return restoreUseHtmlBlocks(rendered, protectedHtml.blocks);
 }
 
 /** 图片书源（bookSourceType=2）的正文常按行给出图片地址 */
@@ -1386,6 +1737,8 @@ interface ContentPageTask {
   contentBaseUrl: string;
   /** 当前页最终响应地址，用于解析下一页地址 */
   pageUrl: string;
+  /** 是否继续解析本页 nextContentUrl（多地址并发抓取的页面不再继续） */
+  followNext?: boolean;
 }
 
 /**
@@ -1482,8 +1835,8 @@ async function resolveContentTitle(
 /**
  * 解析 ruleContent.subContent。
  *
- * 规则结果为 http(s) 地址时二次请求响应文本，否则直接作为文本，追加到正文。
- * 音频 / 视频书源的 subContent 是歌词 / 弹幕，阅读侧暂无消费方，由调用方跳过。
+ * 规则结果为 http(s) 地址时二次请求响应文本，否则直接作为文本：
+ * 文本/图片书源追加到正文；音频与视频书源由调用方在求值前跳过。
  */
 async function resolveSubContentText(
   content: string,
@@ -1492,6 +1845,7 @@ async function resolveSubContentText(
   context: RuleEvaluationContext,
   baseUrl: string,
   options: ParseContentOptions,
+  requestContent: SourceContentRequester,
 ): Promise<string | null> {
   const trimmedRule = rule.trim();
 
@@ -1519,7 +1873,7 @@ async function resolveSubContentText(
     ...(context.values ?? {}),
     baseUrl: value,
   });
-  const response = await requestSourceContent(value, {
+  const response = await requestContent(value, {
     headers,
     charset: config.charset ?? undefined,
     sourceUrl: config.sourceUrl || undefined,
@@ -1530,6 +1884,24 @@ async function resolveSubContentText(
   });
 
   return response.text.trim() || null;
+}
+
+/**
+ * 构造传给图片解密脚本的字节输入：保持数组语义（下标 / length / slice）供
+ * 按字节数组解密的脚本使用，并以不可枚举方法提供 read/available/close 模拟
+ * InputStream，兼容 `while ((b = data.read()) != -1)` 写法。
+ */
+function createScriptByteInput(bytes: Uint8Array): number[] {
+  const list = Array.from(bytes);
+  let position = 0;
+  const define = (name: string, value: () => unknown) => {
+    Object.defineProperty(list, name, { value, enumerable: false, configurable: true });
+  };
+
+  define('read', () => (position < list.length ? list[position++] : -1));
+  define('available', () => Math.max(0, list.length - position));
+  define('close', () => undefined);
+  return list;
 }
 
 function scriptOutputToImageBytes(value: unknown): Uint8Array | null {
@@ -1697,7 +2069,7 @@ export async function decodeSourceCover(
     const output = await context.runner(code, {
       ...(context.values ?? {}),
       baseUrl: src,
-      result: Array.from(response.bytes),
+      result: createScriptByteInput(response.bytes),
       src,
     });
     const bytes = scriptOutputToImageBytes(output);
@@ -1907,7 +2279,7 @@ async function applyContentImageDecode(
       const output = await context.runner(code, {
         ...(context.values ?? {}),
         baseUrl,
-        result: Array.from(bytes),
+        result: createScriptByteInput(bytes),
         src: source,
       });
       const result = scriptOutputToImageBytes(output);
@@ -2114,15 +2486,47 @@ export async function parseContentResult(
     throw new AppError('RULE_UNSUPPORTED', '文件书源不支持正文解析，请使用详情里的下载链接');
   }
 
-  const rule = config.ruleContent.content;
+  const contextChapter = asPlainRecord(context.values?.chapter);
+  const chapterUrl = typeof contextChapter?.url === 'string' ? contextChapter.url.trim() : '';
+  const chapterTitle = typeof contextChapter?.title === 'string' ? contextChapter.title.trim() : '';
+  const chapterIsVolume = contextChapter?.isVolume === true;
+  const rule = config.ruleContent.content ?? '';
 
-  if (!rule) {
-    throw new AppError('RULE_UNSUPPORTED', '书源没有配置正文规则 ruleContent.content');
+  if (!rule.trim()) {
+    // Legado：未配置正文规则时直接把章节地址当作正文返回
+    const fallbackContent = chapterUrl || baseUrl;
+
+    if (getLegadoBookKind(config.bookSourceType) === 'text') {
+      context.trace?.({
+        field: 'ruleContent.content',
+        rule: '',
+        status: 'empty',
+        error: '未配置正文规则，按 Legado 语义返回章节地址',
+        output: fallbackContent,
+      });
+    }
+
+    return {
+      content: fallbackContent,
+      title: null,
+      imageStyle: null,
+    };
+  }
+
+  if (chapterIsVolume && chapterTitle && chapterUrl.startsWith(chapterTitle)) {
+    // Legado：分卷章节正文直接返回 tag，不对应可请求的正文页面
+    const tag = typeof contextChapter?.tag === 'string' ? contextChapter.tag : '';
+    return {
+      content: tag,
+      title: null,
+      imageStyle: null,
+    };
   }
 
   const nextRule = config.ruleContent.nextContentUrl ?? '';
   const imageStyle = normalizeContentImageStyle(config.ruleContent.imageStyle);
   const maxPages = Math.max(1, Math.floor(options.maxPages ?? DEFAULT_SOURCE_MAX_PAGES));
+  const requestContent = options.requestContent ?? requestSourceContent;
   const fetchPage: ContentPageFetcher =
     options.fetchPage ??
     (async (url: string) => {
@@ -2131,7 +2535,7 @@ export async function parseContentResult(
         baseUrl: url,
       });
 
-      return requestSourceContent(url, {
+      return requestContent(url, {
         headers,
         charset: config.charset ?? undefined,
         sourceUrl: config.sourceUrl || undefined,
@@ -2149,7 +2553,7 @@ export async function parseContentResult(
   const stopUrl = stopRaw ? normalizeStopUrl(resolveRuleUrl(firstPageUrl || baseUrl, stopRaw)) : '';
   const visited = new Set<string>();
   const queue: ContentPageTask[] = [
-    { content, contentBaseUrl: baseUrl, pageUrl: firstPageUrl || baseUrl },
+    { content, contentBaseUrl: baseUrl, pageUrl: firstPageUrl || baseUrl, followNext: true },
   ];
 
   if (firstPageUrl) {
@@ -2166,7 +2570,12 @@ export async function parseContentResult(
       break;
     }
 
-    const pageContext: RuleEvaluationContext = { ...context, baseUrl: page.contentBaseUrl };
+    // 正文规则的 @text/默认 text 按块级标签保留段落换行，其余字段仍折叠空白
+    const pageContext: RuleEvaluationContext = {
+      ...context,
+      baseUrl: page.contentBaseUrl,
+      paragraphText: true,
+    };
     let raw = '';
 
     try {
@@ -2204,7 +2613,7 @@ export async function parseContentResult(
 
     pageIndex += 1;
 
-    if (!nextRule.trim()) {
+    if (!nextRule.trim() || page.followNext === false) {
       continue;
     }
 
@@ -2236,7 +2645,7 @@ export async function parseContentResult(
     }
 
     const baseForNext = page.pageUrl || page.contentBaseUrl;
-    let truncated = false;
+    const candidates: string[] = [];
 
     for (const rawUrl of nextValues.flatMap((value) => parseNextPageUrls(value))) {
       const nextUrl = resolveRuleUrl(baseForNext, rawUrl);
@@ -2245,45 +2654,68 @@ export async function parseContentResult(
         continue;
       }
 
-      if (pageIndex + queue.length >= maxPages) {
-        truncated = true;
-        break;
-      }
-
       visited.add(nextUrl);
+      candidates.push(nextUrl);
+    }
 
-      try {
-        const response = await fetchPage(nextUrl);
-        const pageUrl = (response.url || nextUrl).trim();
+    let truncated = false;
+    const remainingSlots = Math.max(0, maxPages - (pageIndex + queue.length));
+    const targets = candidates.slice(0, remainingSlots);
 
-        if (pageUrl && pageUrl !== nextUrl) {
-          if (visited.has(pageUrl)) {
-            continue;
+    if (targets.length < candidates.length) {
+      truncated = true;
+    }
+
+    if (targets.length > 0) {
+      // 单一下一页地址按链式继续；多个地址（如分页下拉框给出全部页）并发抓取，
+      // 并发页不再继续解析各自的 nextContentUrl
+      const followNext = targets.length === 1;
+      const fetched = await runWithConcurrency(
+        targets,
+        SOURCE_PAGE_FETCH_CONCURRENCY,
+        async (nextUrl) => {
+          try {
+            const response = await fetchPage(nextUrl);
+            const pageUrl = (response.url || nextUrl).trim();
+
+            if (pageUrl && pageUrl !== nextUrl) {
+              if (visited.has(pageUrl)) {
+                return null;
+              }
+
+              visited.add(pageUrl);
+            }
+
+            if (isSameStopUrl(pageUrl || nextUrl, stopUrl)) {
+              return null;
+            }
+
+            return {
+              content: response.text,
+              contentBaseUrl: page.contentBaseUrl,
+              pageUrl: pageUrl || nextUrl,
+              followNext,
+            };
+          } catch (error) {
+            if (error instanceof AppError && error.code === 'CANCELLED') {
+              throw error;
+            }
+
+            context.trace?.({
+              field: 'ruleContent.nextContentUrl',
+              rule: nextRule,
+              status: 'error',
+              error: error instanceof Error ? error.message : '正文分页请求失败',
+            });
+            return null;
           }
+        },
+      );
 
-          visited.add(pageUrl);
+      for (const task of fetched) {
+        if (task) {
+          queue.push(task);
         }
-
-        if (isSameStopUrl(pageUrl || nextUrl, stopUrl)) {
-          continue;
-        }
-
-        queue.push({
-          content: response.text,
-          contentBaseUrl: page.contentBaseUrl,
-          pageUrl: pageUrl || nextUrl,
-        });
-      } catch (error) {
-        if (error instanceof AppError && error.code === 'CANCELLED') {
-          throw error;
-        }
-
-        context.trace?.({
-          field: 'ruleContent.nextContentUrl',
-          rule: nextRule,
-          status: 'error',
-          error: error instanceof Error ? error.message : '正文分页请求失败',
-        });
       }
     }
 
@@ -2297,12 +2729,11 @@ export async function parseContentResult(
     }
   }
 
-  const subContentRule = config.ruleContent.subContent ?? '';
-  // 音频/视频书源的 subContent 分别是歌词与弹幕，阅读侧目前没有对应的展示能力，
-  // 解析出来也无处可去，这里不再请求与求值，避免每次抓正文都多打一次无谓的请求。
-  const supportsSubContent = bookKind !== 'audio' && bookKind !== 'video';
+  const subContentRule = (config.ruleContent.subContent ?? '').trim();
 
-  if (supportsSubContent && subContentRule.trim()) {
+  // 音频/视频书源的 subContent 分别是歌词与弹幕，阅读侧没有消费方，
+  // 这里在求值前就跳过，避免每次抓正文都多打一次无谓的请求。
+  if (subContentRule && bookKind !== 'audio' && bookKind !== 'video') {
     try {
       const subContent = await resolveSubContentText(
         content,
@@ -2311,6 +2742,7 @@ export async function parseContentResult(
         context,
         baseUrl,
         options,
+        requestContent,
       );
 
       if (subContent) {
@@ -2397,7 +2829,11 @@ export async function parseContentResult(
     baseUrl,
   );
 
-  return { content: normalized, title, imageStyle };
+  return {
+    content: normalized,
+    title,
+    imageStyle,
+  };
 }
 
 export async function parseContent(

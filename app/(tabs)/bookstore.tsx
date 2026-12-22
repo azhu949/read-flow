@@ -8,7 +8,7 @@ import { FormField } from '@/components/ui/FormField';
 import { Screen } from '@/components/ui/Screen';
 import { Spinner } from '@/components/ui/Spinner';
 import { TextButton } from '@/components/ui/TextButton';
-import type { SourceSearchBook } from '@/engine/source/legadoSearch';
+import { hasRuleBookUrl, type SourceSearchBook } from '@/engine/source/legadoSearch';
 import { BookshelfGlass } from '@/features/bookshelf/components/BookshelfGlass';
 import {
   BookstoreModeSwitch,
@@ -64,7 +64,7 @@ function buildSearchResult(groups: SourceSearchGroup[]): MultiSourceSearchResult
 }
 
 function searchBookKey(book: SourceSearchBook): string {
-  return book.bookUrl ? `url:${book.bookUrl}` : `name:${book.name}|${book.author ?? ''}`;
+  return hasRuleBookUrl(book) ? `url:${book.bookUrl}` : `name:${book.name}|${book.author ?? ''}`;
 }
 
 /** 把新一页的结果追加到已有列表，按详情地址（缺失时按书名 + 作者）去重。 */
@@ -436,7 +436,9 @@ export default function BookstoreScreen() {
         }
 
         const dedupKey = searchBookDedupKey(book);
-        const candidateKey = `${group.sourceId}|${book.bookUrl ?? book.name}`;
+        const candidateKey = `${group.sourceId}|${
+          hasRuleBookUrl(book) ? book.bookUrl : `${book.name}|${book.author ?? ''}`
+        }`;
         let seenCandidates = seenCandidatesByKey.get(dedupKey);
 
         if (!seenCandidates) {
@@ -519,7 +521,7 @@ export default function BookstoreScreen() {
   ]);
 
   const openPreview = (book: SourceSearchBook, sourceId: string) => {
-    if (!book.bookUrl) {
+    if (!hasRuleBookUrl(book)) {
       return;
     }
 
@@ -656,7 +658,7 @@ export default function BookstoreScreen() {
       key: `${candidate.group.sourceId}-${index}`,
       title: candidate.group.sourceName,
       meta: buildBookMeta(candidate.book) || '无附加信息',
-      disabled: !candidate.book.bookUrl,
+      disabled: !hasRuleBookUrl(candidate.book),
       accessibilityLabel: `使用 ${candidate.group.sourceName} 查看 ${candidate.book.name}`,
       onPress: () => chooseCandidate(candidate),
     })) ?? [];
@@ -873,6 +875,9 @@ export default function BookstoreScreen() {
                               <SearchResultRow
                                 key={`best-${index}`}
                                 book={match.book}
+                                canOpen={match.candidates.some((candidate) =>
+                                  hasRuleBookUrl(candidate.book),
+                                )}
                                 meta={buildBookMeta(
                                   match.book,
                                   `${match.candidates.length} 个来源`,

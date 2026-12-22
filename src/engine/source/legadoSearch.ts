@@ -3,6 +3,7 @@ import { AppError } from '@/utils/errors';
 import { encodeQueryValue, escapeEncode } from '../network/charset';
 import { resolveRuleUrl, resolveUrl } from '../network/url';
 import { isWebViewEnabled, parseWebViewDelay } from '../network/webView';
+import { formatIntro } from '../legado-js/htmlFormat';
 import {
   findTemplateEnd,
   isEscapeCharset,
@@ -20,18 +21,28 @@ import {
   splitUrlOptions,
 } from '../legado-js/urlOptions';
 import {
-  extractFieldAsync,
-  parseScriptRule,
+  evaluateUrlScriptSegments,
   scriptValueToText,
   selectItemsAsync,
   tracedExtractField,
+  tracedExtractFieldValues,
   tracedSelectItems,
   type RuleEvaluationContext,
   type RuleScriptRunner,
   type RuleTraceRecorder,
 } from '../rule/script';
 import { createLegadoBookContext, parseBookDetail } from './legadoBook';
-import { matchesBookUrlPattern, readLegadoSourceConfig } from './legadoConfig';
+import {
+  formatBookAuthor,
+  formatBookName,
+  joinBookKind,
+  wordCountFormat,
+} from './legadoBookFields';
+import {
+  matchesBookUrlPattern,
+  readLegadoSourceConfig,
+  type LegadoBookSourceType,
+} from './legadoConfig';
 import { resolveSourceHeaders } from './legadoHeader';
 import { replacePageRanges } from './pageRange';
 
@@ -45,6 +56,8 @@ import { replacePageRanges } from './pageRange';
 
 export interface LegadoSearchConfig {
   searchUrl: string;
+  /** 书源类型 bookSourceType，详情回退与文件书源判断使用 */
+  bookSourceType: LegadoBookSourceType;
   /** 检测/调试书源时使用的搜索关键词（ruleSearch.checkKeyWord） */
   checkKeyWord: string;
   /** 书籍详情页地址匹配规则，搜索响应地址命中时按详情页解析 */
@@ -54,7 +67,7 @@ export interface LegadoSearchConfig {
   headerText: string;
   charset: string | null;
   rules: Record<string, string>;
-  /** 详情规则，未配置 bookList 与 bookUrlPattern 时搜索无结果回退按详情页解析 */
+  /** 详情规则，列表为空且未配置 bookUrlPattern 时搜索回退按详情页解析 */
   ruleBookInfo: Record<string, string>;
 }
 
@@ -89,12 +102,29 @@ export interface SourceSearchBook {
   name: string;
   author: string | null;
   bookUrl: string | null;
+  /**
+   * bookUrl 是否来自 bookUrl 规则：false 表示列表规则没有取到地址，bookUrl 只是回落的响应地址，
+   * 只能用于展示，不能当详情页地址使用。
+   */
+  bookUrlFromRule?: boolean;
   coverUrl: string | null;
   intro: string | null;
   kind: string | null;
   latestChapter: string | null;
   updateTime: string | null;
   wordCount: string | null;
+}
+
+/**
+ * 判断搜索结果的书址能否作为详情地址使用。
+ *
+ * 列表规则取不到 bookUrl 时 bookUrl 会回落到搜索页地址（对齐 Legado 的 getAbsoluteURL 语义），
+ * 该地址只能用于展示；测源与 reGetBook 必须只接受来自规则的地址。
+ */
+export function hasRuleBookUrl(
+  book: SourceSearchBook,
+): book is SourceSearchBook & { bookUrl: string } {
+  return Boolean(book.bookUrl) && book.bookUrlFromRule !== false;
 }
 
 /**
@@ -118,6 +148,7 @@ export function readLegadoSearchConfig(rawConfig: string): LegadoSearchConfig {
 
   return {
     searchUrl: config.searchUrl,
+    bookSourceType: config.bookSourceType,
     checkKeyWord: config.ruleSearch.checkKeyWord ?? '',
     bookUrlPattern: config.bookUrlPattern,
     header: config.header,
@@ -308,21 +339,17 @@ async function resolveSearchUrl(
   keyword: string,
   runner: RuleScriptRunner | undefined,
   page: number,
+  baseUrl: string,
 ): Promise<string> {
-  const script = parseScriptRule(raw);
+  const resolved = await evaluateUrlScriptSegments(raw, async (code, current) => {
+    if (!runner) {
+      throw new AppError('RULE_UNSUPPORTED', '书源搜索地址是脚本，但没有提供脚本执行器');
+    }
 
-  if (!script) {
-    return raw;
-  }
+    return runner(code, { key: keyword, page, baseUrl, result: current });
+  });
 
-  if (!runner) {
-    throw new AppError('RULE_UNSUPPORTED', '书源搜索地址是脚本，但没有提供脚本执行器');
-  }
-
-  const result = await runner(script.code, { key: keyword, page });
-  const text = scriptValueToText(result).trim();
-
-  return text;
+  return resolved.text;
 }
 
 export async function buildSearchRequest(
@@ -339,7 +366,7 @@ export async function buildSearchRequest(
   }
 
   const safePage = Number.isFinite(page) && page >= 1 ? Math.floor(page) : 1;
-  const resolved = await resolveSearchUrl(raw, keyword, runner, safePage);
+  const resolved = await resolveSearchUrl(raw, keyword, runner, safePage, sourceUrl);
   const { url: urlTemplate, options } = splitUrlOptions(resolved, { skipTemplates: true });
   const optionCharset = readOptionCharset(options) ?? '';
   // charset=escape 只用于请求参数编码；响应解码使用真实的显式字符集或书源配置
@@ -366,7 +393,9 @@ export async function buildSearchRequest(
     encodeUrlResult: true,
   };
   const renderedUrl = await renderTemplate(urlTemplate, templateContext);
-  let urlPart = replacePageRanges(renderedUrl.text, safePage);
+  // `{{}}` 整体替换为空时不覆盖原地址（Legado replaceKeyPageJs 的 if (url) 语义）
+  const urlText = renderedUrl.text !== '' ? renderedUrl.text : urlTemplate;
+  let urlPart = replacePageRanges(urlText, safePage);
 
   if (!renderedUrl.usesKey && method === 'GET') {
     urlPart += encodedKey;
@@ -424,7 +453,7 @@ export async function buildSearchRequest(
     webView: isWebViewEnabled(options.webView),
     webViewDelayMs: parseWebViewDelay(options.webViewDelayTime),
     webViewJs: webViewJs || undefined,
-    retry: readOptionRetry(options),
+    retry: readOptionRetry(options, method),
     responseType: readOptionType(options) ?? undefined,
     bodyJs: readOptionBodyJs(options) ?? undefined,
     timeoutMs: readOptionTimeout(options) ?? undefined,
@@ -439,12 +468,17 @@ async function parseSearchBookFromDetail(
   runner: RuleScriptRunner,
   trace?: RuleTraceRecorder,
 ): Promise<SourceSearchBook | null> {
-  const detail = await parseBookDetail(content, { ruleBookInfo: config.ruleBookInfo }, baseUrl, {
-    runner,
+  const detail = await parseBookDetail(
+    content,
+    { ruleBookInfo: config.ruleBookInfo, bookSourceType: config.bookSourceType },
     baseUrl,
-    values: { book: createLegadoBookContext({ bookUrl: baseUrl }) },
-    trace,
-  });
+    {
+      runner,
+      baseUrl,
+      values: { book: createLegadoBookContext({ bookUrl: baseUrl }) },
+      trace,
+    },
+  );
   const name = detail.name?.trim() ?? '';
 
   if (!name || isPlaceholderBookName(name)) {
@@ -496,8 +530,17 @@ export async function parseSearchResults(
 
   // 未配置 bookUrlPattern 时回退详情页解析；响应地址命中 bookUrlPattern 的情况已在上方处理，
   // 配置了 bookUrlPattern（含 NONE，NONE 视为已配置）但响应地址未命中时不回退；
-  // 列表规则存在但结果为空时也不回退，避免把无结果页里的站点标题或推荐块解析成一本假书。
-  if (books.length === 0 && !listRule && !pattern) {
+  // 列表规则存在但结果为空时也不回退（有意偏离上游，避免把无结果页的站点标题或推荐块解析成一本假书）。
+  if (books.length === 0 && !pattern && listRule) {
+    trace?.({
+      field: 'ruleSearch.bookList',
+      rule: listRule,
+      status: 'empty',
+      output: '列表规则存在但结果为空，不按详情页解析',
+    });
+  }
+
+  if (books.length === 0 && !pattern && !listRule) {
     if (!(config.ruleBookInfo.name ?? '').trim()) {
       throw new AppError(
         'RULE_UNSUPPORTED',
@@ -507,7 +550,7 @@ export async function parseSearchResults(
 
     trace?.({
       field: 'ruleSearch.bookList',
-      rule: listRule,
+      rule: '',
       status: 'empty',
       output: '未配置书籍列表规则，按详情页解析',
     });
@@ -577,29 +620,44 @@ export async function parseBookList(
     }
 
     const shouldTrace = Boolean(trace) && index < TRACE_ITEM_LIMIT;
+    // 非 trace 条目同样经 traced 提取：单个字段的规则语法错误按空值降级，不中断整次搜索
+    const fieldContext: RuleEvaluationContext = shouldTrace
+      ? context
+      : { ...context, trace: undefined };
     const extract = (field: string, rule: string): Promise<string | null> =>
-      shouldTrace
-        ? tracedExtractField(item, rule, `${scope}.${field}`, context, index)
-        : extractFieldAsync(item, rule, context);
+      tracedExtractField(item, rule, `${scope}.${field}`, fieldContext, index);
+    const extractValues = (field: string, rule: string): Promise<string[]> =>
+      tracedExtractFieldValues(item, rule, `${scope}.${field}`, fieldContext, index);
 
-    const name = await extract('name', rules.name ?? '');
-    const bookUrlRaw = await extract('bookUrl', rules.bookUrl ?? '');
-    const coverRaw = await extract('coverUrl', rules.coverUrl ?? '');
+    const name = formatBookName(await extract('name', rules.name ?? ''));
 
     if (!name || isPlaceholderBookName(name)) {
       continue;
     }
 
+    const author = formatBookAuthor(await extract('author', rules.author ?? '')) || null;
+    const kind = joinBookKind(await extractValues('kind', rules.kind ?? ''));
+    const wordCount = wordCountFormat(await extract('wordCount', rules.wordCount ?? '')) || null;
+    const lastChapter = await extract('lastChapter', rules.lastChapter ?? '');
+    const introRaw = await extract('intro', rules.intro ?? '');
+    const intro = formatIntro(introRaw ?? '') || null;
+    const coverRaw = await extract('coverUrl', rules.coverUrl ?? '');
+    const coverUrl = coverRaw ? resolveRuleUrl(baseUrl, coverRaw) || null : null;
+    const bookUrlRaw = await extract('bookUrl', rules.bookUrl ?? '');
+    const bookUrlResolved = bookUrlRaw ? resolveRuleUrl(baseUrl, bookUrlRaw) : '';
+    const bookUrl = bookUrlResolved || baseUrl;
+
     books.push({
       name,
-      author: await extract('author', rules.author ?? ''),
-      bookUrl: bookUrlRaw ? resolveRuleUrl(baseUrl, bookUrlRaw) : null,
-      coverUrl: coverRaw ? resolveRuleUrl(baseUrl, coverRaw) : null,
-      intro: await extract('intro', rules.intro ?? ''),
-      kind: await extract('kind', rules.kind ?? ''),
-      latestChapter: await extract('lastChapter', rules.lastChapter ?? ''),
+      author,
+      bookUrl,
+      bookUrlFromRule: Boolean(bookUrlResolved),
+      coverUrl,
+      intro,
+      kind,
+      latestChapter: lastChapter,
       updateTime: await extract('updateTime', rules.updateTime ?? ''),
-      wordCount: await extract('wordCount', rules.wordCount ?? ''),
+      wordCount,
     });
   }
 

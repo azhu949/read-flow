@@ -8,7 +8,7 @@ import { Screen } from '@/components/ui/Screen';
 import { SourceWebPage } from '@/components/ui/SourceWebPage';
 import type { LegadoBrowserRequest, LegadoBrowserResult } from '@/engine/legado-js/types';
 import type { ExploreEntry } from '@/engine/source/legadoExplore';
-import type { SourceSearchBook } from '@/engine/source/legadoSearch';
+import { hasRuleBookUrl, type SourceSearchBook } from '@/engine/source/legadoSearch';
 import { SourceEmptyState } from '@/features/source/components/SourceEmptyState';
 import { SourceEntryRow } from '@/features/source/components/SourceEntryRow';
 import { SourceNavButton } from '@/features/source/components/SourceNavButton';
@@ -169,7 +169,7 @@ export default function SourceExploreScreen() {
   );
 
   const openPreview = (book: SourceSearchBook) => {
-    if (!book.bookUrl) {
+    if (!hasRuleBookUrl(book)) {
       return;
     }
 
@@ -266,7 +266,7 @@ export default function SourceExploreScreen() {
                 <Pressable
                   key={`${book.name}-${index}`}
                   onPress={() => openPreview(book)}
-                  disabled={!book.bookUrl}
+                  disabled={!hasRuleBookUrl(book)}
                   accessibilityRole="button"
                   accessibilityLabel={`查看 ${book.name}`}
                   style={({ pressed }) => [
@@ -276,7 +276,7 @@ export default function SourceExploreScreen() {
                       borderBottomColor: theme.colors.separator,
                       borderBottomWidth:
                         index < bookList.books.length - 1 ? StyleSheet.hairlineWidth : 0,
-                      opacity: book.bookUrl ? 1 : 0.6,
+                      opacity: hasRuleBookUrl(book) ? 1 : 0.6,
                     },
                   ]}
                 >

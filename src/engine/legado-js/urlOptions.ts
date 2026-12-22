@@ -567,16 +567,37 @@ export function readOptionBody(options: Record<string, unknown>): string | null 
 /** URL 选项 retry 上限：避免书源声明超大重试次数导致长时间挂起 */
 export const MAX_OPTION_RETRY = 3;
 
-export function readOptionRetry(options: Record<string, unknown>): number {
+/** 未配置 retry 时的默认重试次数（对齐 Rust url_analyzer 的 retry=2） */
+export const DEFAULT_OPTION_RETRY = 2;
+
+/** 未配置 retry 时按方法取默认值：GET/HEAD 保持 2；非 GET/HEAD 默认不重试，避免有副作用的 POST 被重复发送 */
+export function defaultOptionRetry(method: 'GET' | 'POST' | 'HEAD' = 'GET'): number {
+  return method === 'GET' || method === 'HEAD' ? DEFAULT_OPTION_RETRY : 0;
+}
+
+/** retry 选项是否显式配置（非 null/undefined/空串） */
+export function hasOptionRetry(options: Record<string, unknown>): boolean {
+  const value = options.retry;
+  return !(value === null || value === undefined || value === '');
+}
+
+export function readOptionRetry(
+  options: Record<string, unknown>,
+  method: 'GET' | 'POST' | 'HEAD' = 'GET',
+): number {
   const value = options.retry;
 
   if (value === null || value === undefined || value === '') {
-    return 0;
+    return defaultOptionRetry(method);
   }
 
   const parsed = Number.parseInt(String(value), 10);
 
-  return Number.isFinite(parsed) && parsed > 0 ? Math.min(Math.floor(parsed), MAX_OPTION_RETRY) : 0;
+  if (!Number.isFinite(parsed)) {
+    return 0;
+  }
+
+  return Math.min(MAX_OPTION_RETRY, Math.max(0, Math.floor(parsed)));
 }
 
 export function readOptionType(options: Record<string, unknown>): string | null {

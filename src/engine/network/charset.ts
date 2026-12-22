@@ -2,6 +2,8 @@ import { decodeUtf16, tryDecodeUtf8 } from '@/features/local-books/txt/decoding'
 import { decodeGbk } from '@/features/local-books/txt/gbk';
 import { GBK_TABLE } from '@/features/local-books/txt/gbkTable';
 
+import { utf8Encode } from '../legado-js/encoding';
+
 import { decodeBig5 } from './big5';
 import { BIG5_TABLE } from './big5Table';
 
@@ -782,6 +784,416 @@ export function escapeEncode(text: string): string {
   }
 
   return output;
+}
+
+function isFormUnreservedByte(byte: number): boolean {
+  return (
+    (byte >= 0x30 && byte <= 0x39) ||
+    (byte >= 0x41 && byte <= 0x5a) ||
+    (byte >= 0x61 && byte <= 0x7a) ||
+    byte === 0x2d ||
+    byte === 0x2e ||
+    byte === 0x5f ||
+    byte === 0x7e
+  );
+}
+
+function percentEncodeFormBytes(bytes: Uint8Array): string {
+  let output = '';
+
+  for (const byte of bytes) {
+    output += isFormUnreservedByte(byte)
+      ? String.fromCharCode(byte)
+      : `%${byte.toString(16).toUpperCase().padStart(2, '0')}`;
+  }
+
+  return output;
+}
+
+function formBytesOf(text: string, charset?: string | null): Uint8Array {
+  const normalized = normalizeCharset(charset);
+  const bytes = normalized ? encodeTextBytesForCharset(text, normalized) : null;
+
+  return bytes ?? utf8Encode(text);
+}
+
+/** charset=escape 表示整段转义；与 legado-js 的同名判定保持一致 */
+function isEscapeCharsetValue(charset?: string | null): boolean {
+  return typeof charset === 'string' && charset.trim().toLowerCase() === 'escape';
+}
+
+/**
+ * POST 表单单个键/值编码。
+ *
+ * 对齐 Rust `encode_form_value`：已含 `%` 的片段视为调用方自行编码，原样保留；
+ * `charset=escape` 使用 `%XX`/`%uXXXX`；其余字符集按字符集字节做 URL 百分号编码
+ * （保留 `A-Za-z0-9-_.~`）。未声明 charset 时按 UTF-8。
+ */
+export function encodeFormValue(text: string, charset?: string | null): string {
+  if (!text || text.includes('%')) {
+    return text;
+  }
+
+  if (isEscapeCharsetValue(charset)) {
+    return escapeEncode(text);
+  }
+
+  return percentEncodeFormBytes(formBytesOf(text, charset));
+}
+
+export type PostBodyKind = 'json' | 'xml' | 'form';
+
+const XML_DOCUMENT_PATTERN = /^<([A-Za-z_][\w:.-]*)(?:\s[^<>]*)?(?:\/>|>[\s\S]*<\/\1>)\s*$/;
+
+/** 判断 POST 正文形态：JSON 对象/数组、XML 文档，其余按表单处理（不单凭首字符 < 判断） */
+export function classifyPostBody(body: string): PostBodyKind {
+  const trimmed = body.trimStart();
+
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    return 'json';
+  }
+
+  if (/^<\?xml/i.test(trimmed) || XML_DOCUMENT_PATTERN.test(trimmed)) {
+    return 'xml';
+  }
+
+  return 'form';
+}
+
+/**
+ * 正文是否明确是 key=value&key=value 表单：每段都有非空键，且整段不含
+ * 空白、尖括号与控制字符。纯文本、protobuf 字节串、签名报文都不满足。
+ */
+const FORM_BODY_PATTERN = /^[^\s&=<>]+=[^\s&<>]*(?:&[^\s&=<>]+=[^\s&<>]*)*$/;
+
+/** 二进制/控制字符正文（protobuf、压缩块等）永远不是表单 */
+const CONTROL_BODY_PATTERN = /[\u0000-\u0008\u000E-\u001F\u007F]/;
+
+function isExplicitFormBody(body: string): boolean {
+  return body.length > 0 && FORM_BODY_PATTERN.test(body) && !CONTROL_BODY_PATTERN.test(body);
+}
+
+/** POST 正文未声明 Content-Type 时的默认值 */
+export function defaultPostContentType(kind: PostBodyKind): string {
+  if (kind === 'json') {
+    return 'application/json';
+  }
+
+  if (kind === 'xml') {
+    return 'application/xml';
+  }
+
+  return 'application/x-www-form-urlencoded';
+}
+
+function hasContentTypeHeader(headers: Record<string, string>): boolean {
+  return Object.keys(headers).some((key) => key.toLowerCase() === 'content-type');
+}
+
+/**
+ * 统一 POST 正文编码与默认 Content-Type：
+ * JSON/XML 原样发送并分别补 application/json、application/xml；
+ * charset=escape 或正文明确是表单时按 charset 编码并补 application/x-www-form-urlencoded；
+ * 其余正文（纯文本、protobuf、自定义签名报文）保持原样。已声明 Content-Type 时保持调用方设置。
+ */
+export function normalizePostBody(options: {
+  method: string;
+  body: string | null;
+  headers: Record<string, string>;
+  charset?: string | null;
+}): string | null {
+  if (options.method !== 'POST' || hasContentTypeHeader(options.headers)) {
+    return options.body;
+  }
+
+  if (options.body === null) {
+    options.headers['Content-Type'] = 'application/x-www-form-urlencoded';
+    return null;
+  }
+
+  const kind = classifyPostBody(options.body);
+
+  if (kind !== 'form') {
+    options.headers['Content-Type'] = defaultPostContentType(kind);
+    return options.body;
+  }
+
+  // charset=escape 是书源显式要求的整段转义，沿用旧行为；其余只有正文形态
+  // 明确是 key=value&key=value 时才按表单编码，纯文本 / protobuf / 签名报文原样发送。
+  if (!isEscapeCharsetValue(options.charset) && !isExplicitFormBody(options.body)) {
+    return options.body;
+  }
+
+  options.headers['Content-Type'] = 'application/x-www-form-urlencoded';
+  return encodePostFormBody(options.body, options.charset);
+}
+
+/**
+ * POST 表单正文编码。
+ *
+ * 对齐 Legado `AnalyzeUrl.analyzeFields` 与 Rust `encode_post_body`：
+ * - 已声明 Content-Type 时原样返回（调用方已指定正文格式）；
+ * - JSON 对象/数组与 XML 正文原样返回；
+ * - 其余按 `&` 拆字段、按首个 `=` 拆键值后逐段编码。
+ */
+export function encodePostFormBody(
+  body: string,
+  charset?: string | null,
+  hasContentType = false,
+): string {
+  if (hasContentType) {
+    return body;
+  }
+
+  if (classifyPostBody(body) !== 'form') {
+    return body;
+  }
+
+  return body
+    .split('&')
+    .map((part) => {
+      const equal = part.indexOf('=');
+
+      if (equal < 0) {
+        return encodeFormValue(part, charset);
+      }
+
+      return `${encodeFormValue(part.slice(0, equal), charset)}=${encodeFormValue(
+        part.slice(equal + 1),
+        charset,
+      )}`;
+    })
+    .join('&');
+}
+
+/**
+ * Java `URLEncoder.encode` 语义的编码。
+ *
+ * 空格编码为 `+`，保留 `A-Za-z0-9-_.*`，其余字节（包括 `%` 与 `~`）按字符集字节
+ * 编码为 `%XX`。供 `java.encodeURI` 与 `java.net.URLEncoder` 使用；POST 表单正文
+ * 走 `encodeFormValue`（已含 `%` 保留、保留 `~`）。
+ */
+export function javaUrlEncode(text: string, charset?: string | null): string {
+  const bytes = formBytesOf(text, charset);
+  let output = '';
+
+  for (const byte of bytes) {
+    if (
+      (byte >= 0x30 && byte <= 0x39) ||
+      (byte >= 0x41 && byte <= 0x5a) ||
+      (byte >= 0x61 && byte <= 0x7a) ||
+      byte === 0x2d ||
+      byte === 0x2e ||
+      byte === 0x5f ||
+      byte === 0x2a
+    ) {
+      output += String.fromCharCode(byte);
+    } else if (byte === 0x20) {
+      output += '+';
+    } else {
+      output += `%${byte.toString(16).toUpperCase().padStart(2, '0')}`;
+    }
+  }
+
+  return output;
+}
+
+function decodeFormUrlLegacy(replaced: string): string {
+  try {
+    return decodeURIComponent(replaced);
+  } catch {
+    return replaced;
+  }
+}
+
+/**
+ * Java `URLDecoder.decode` 语义的解码。
+ *
+ * `+` 转为空格，百分号转义按连续段解析为字节后交给字符集解码；charset 为空、
+ * 无法识别或解码失败时回落 UTF-8（与 javaUrlEncode 的不支持字符集回落一致），
+ * 非法百分号转义返回 `+` 替换后的原串。
+ */
+export function javaUrlDecode(text: string, charset?: string | null): string {
+  const replaced = text.replace(/\+/g, ' ');
+  const normalized = normalizeCharset(charset);
+
+  if (!replaced || !normalized || normalized === 'UTF-8') {
+    return decodeFormUrlLegacy(replaced);
+  }
+
+  if (/%(?![0-9A-Fa-f]{2})/.test(replaced)) {
+    return replaced;
+  }
+
+  let output = '';
+  let index = 0;
+
+  while (index < replaced.length) {
+    const char = replaced[index] ?? '';
+
+    if (char !== '%') {
+      output += char;
+      index += 1;
+      continue;
+    }
+
+    const bytes: number[] = [];
+
+    while (replaced[index] === '%' && index + 2 < replaced.length) {
+      bytes.push(Number.parseInt(replaced.slice(index + 1, index + 3), 16));
+      index += 3;
+    }
+
+    const decoded = decodeByCharset(Uint8Array.from(bytes), normalized);
+
+    if (decoded === null) {
+      return decodeFormUrlLegacy(replaced);
+    }
+
+    output += stripLeadingBom(decoded);
+  }
+
+  return output;
+}
+
+/** 按指定字符集严格解码；字符集不支持或解码失败返回 null，空字节返回空串 */
+export function decodeBytesWithCharset(bytes: Uint8Array, charset: string): string | null {
+  const normalized = normalizeCharset(charset);
+
+  if (!normalized) {
+    return null;
+  }
+
+  if (bytes.length === 0) {
+    return '';
+  }
+
+  const decoded = decodeByCharset(bytes, normalized);
+
+  if (decoded !== null) {
+    return decoded;
+  }
+
+  if (normalized === 'UTF-8') {
+    return decodeUtf8Lossy(bytes);
+  }
+
+  return null;
+}
+
+let windows1252EncodeMap: Map<number, number> | null = null;
+
+function getWindows1252EncodeMap(): Map<number, number> {
+  if (windows1252EncodeMap) {
+    return windows1252EncodeMap;
+  }
+
+  const map = new Map<number, number>();
+
+  Object.entries(WINDOWS_1252_EXTRA).forEach(([byte, code]) => {
+    map.set(Number(code), Number(byte));
+  });
+
+  windows1252EncodeMap = map;
+  return map;
+}
+
+function encodeSingleByte(text: string, reverse?: Map<number, number>): Uint8Array {
+  const bytes: number[] = [];
+
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+    const mapped = reverse?.get(code);
+
+    if (mapped !== undefined) {
+      bytes.push(mapped);
+      continue;
+    }
+
+    bytes.push(code <= 255 ? code : 63);
+  }
+
+  return Uint8Array.from(bytes);
+}
+
+function encodeUtf16Units(text: string, littleEndian: boolean): number[] {
+  const bytes: number[] = [];
+
+  for (let index = 0; index < text.length; index += 1) {
+    const unit = text.charCodeAt(index);
+
+    if (littleEndian) {
+      bytes.push(unit & 0xff, unit >> 8);
+    } else {
+      bytes.push(unit >> 8, unit & 0xff);
+    }
+  }
+
+  return bytes;
+}
+
+function encodeUtf32CodePoints(text: string, littleEndian: boolean): number[] {
+  const bytes: number[] = [];
+
+  for (const char of text) {
+    const codePoint = char.codePointAt(0) ?? 0;
+
+    if (littleEndian) {
+      bytes.push(
+        codePoint & 0xff,
+        (codePoint >>> 8) & 0xff,
+        (codePoint >>> 16) & 0xff,
+        (codePoint >>> 24) & 0xff,
+      );
+    } else {
+      bytes.push(
+        (codePoint >>> 24) & 0xff,
+        (codePoint >>> 16) & 0xff,
+        (codePoint >>> 8) & 0xff,
+        codePoint & 0xff,
+      );
+    }
+  }
+
+  return bytes;
+}
+
+/**
+ * 按指定字符集严格编码；字符集不支持或存在无法映射的字符时返回 null。
+ * 覆盖 UTF-8、UTF-16/32、ISO-8859-1、windows-1252 与内置 GB18030/Big5 编码表。
+ */
+export function encodeBytesWithCharset(text: string, charset: string): Uint8Array | null {
+  const normalized = normalizeCharset(charset);
+
+  if (!normalized) {
+    return null;
+  }
+
+  switch (normalized) {
+    case 'UTF-8':
+      return utf8Encode(text);
+    case 'UTF-16':
+      return Uint8Array.from([0xfe, 0xff, ...encodeUtf16Units(text, false)]);
+    case 'UTF-16LE':
+      return Uint8Array.from(encodeUtf16Units(text, true));
+    case 'UTF-16BE':
+      return Uint8Array.from(encodeUtf16Units(text, false));
+    case 'UTF-32':
+      return Uint8Array.from([0x00, 0x00, 0xfe, 0xff, ...encodeUtf32CodePoints(text, false)]);
+    case 'UTF-32LE':
+      return Uint8Array.from(encodeUtf32CodePoints(text, true));
+    case 'UTF-32BE':
+      return Uint8Array.from(encodeUtf32CodePoints(text, false));
+    case 'GB18030':
+    case 'Big5':
+      return encodeTextBytesForCharset(text, normalized);
+    case 'ISO-8859-1':
+      return encodeSingleByte(text);
+    case 'windows-1252':
+      return encodeSingleByte(text, getWindows1252EncodeMap());
+    default:
+      return null;
+  }
 }
 
 /**

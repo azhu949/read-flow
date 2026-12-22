@@ -1,11 +1,17 @@
-import { parse, type HTMLElement } from 'node-html-parser';
+import { HTMLElement, parse } from 'node-html-parser';
+
+import { AppError } from '@/utils/errors';
+
+import { tryCompileJavaRegex } from './javaRegex';
 
 /**
  * HTML 解析与查询封装。
  *
  * 书源规则里的 CSS 选择器交给 node-html-parser 处理，另外补齐
- * Jsoup 常用伪类（`:eq()`、`:lt()`、`:gt()`、`:containsOwn()`、`:matches()` 等）。
- * 非法选择器统一返回空结果，避免一条坏规则中断整次搜索。
+ * Jsoup 常用伪类与扩展选择器（`:eq()`、`:lt()`、`:gt()`、`:containsOwn()`、
+ * `:containsWholeText()`、`:containsData()`、`:matchText`、`:matches()`、
+ * `[attr~=regex]`、`[attr!=v]`、`[^attrPrefix]`、`*|ns` 等）。
+ * 语法错误与 Jsoup 一致向上抛 `VALIDATION_FAILED`，不再静默返回空。
  */
 
 export type HtmlNode = HTMLElement;
@@ -21,16 +27,26 @@ const SPECIAL_PSEUDOS = new Set([
   'gt',
   'contains',
   'containsown',
+  'containswholetext',
+  'containswholeowntext',
+  'containsdata',
   'matches',
   'matchesregex',
   'matchesown',
   'matcheswholetext',
   'matcheswholeowntext',
+  'matchtext',
 ]);
+
+const NO_ARG_SPECIAL_PSEUDOS = new Set(['matchtext']);
+
+const PSEUDO_TEXT_TAG = '__pseudotext';
 
 interface PseudoFilter {
   name: string;
   arg: string;
+  /** 属性选择器的属性名 */
+  key?: string;
 }
 
 interface SelectorGroup {
@@ -38,38 +54,24 @@ interface SelectorGroup {
   part: string;
 }
 
-function hasSpecialPseudo(selector: string): boolean {
-  let index = 0;
-
-  while (index < selector.length) {
-    const colon = selector.indexOf(':', index);
-
-    if (colon < 0) {
-      return false;
-    }
-
-    const rest = selector.slice(colon + 1);
-    const header = /^([a-zA-Z]+)\(/.exec(rest);
-
-    if (header?.[1] && SPECIAL_PSEUDOS.has(header[1].toLowerCase())) {
-      return true;
-    }
-
-    index = colon + 1;
-  }
-
-  return false;
+function selectorError(error: unknown): AppError {
+  const message = error instanceof Error ? error.message : String(error);
+  return new AppError('VALIDATION_FAILED', `非法 CSS 选择器：${message}`);
 }
 
-function querySelectorSafe(root: HtmlNode, selector: string): HtmlNode[] {
+function isElementNode(node: HtmlNode): boolean {
+  return Boolean(node.rawTagName);
+}
+
+function querySelectorStrict(root: HtmlNode, selector: string): HtmlNode[] {
   try {
     return root.querySelectorAll(selector);
-  } catch {
-    return [];
+  } catch (error) {
+    throw selectorError(error);
   }
 }
 
-function matchesSafe(node: HtmlNode, selector: string): boolean {
+function matchesStrict(node: HtmlNode, selector: string): boolean {
   const value = selector.trim();
 
   if (!value) {
@@ -78,9 +80,285 @@ function matchesSafe(node: HtmlNode, selector: string): boolean {
 
   try {
     return node.matches(value);
-  } catch {
-    return false;
+  } catch (error) {
+    throw selectorError(error);
   }
+}
+
+function findBracketEnd(source: string, start: number): number {
+  let depth = 0;
+  let quote: string | null = null;
+  let escaped = false;
+
+  for (let index = start; index < source.length; index += 1) {
+    const ch = source[index] ?? '';
+
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+
+    if (ch === '\\') {
+      escaped = true;
+      continue;
+    }
+
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+
+    if (ch === '[') {
+      depth += 1;
+    } else if (ch === ']') {
+      depth -= 1;
+
+      if (depth === 0) {
+        return index;
+      }
+    }
+  }
+
+  return -1;
+}
+
+function findAttributeOperator(inner: string): { operator: string; index: number } | null {
+  let quote: string | null = null;
+  let escaped = false;
+
+  for (let index = 0; index < inner.length; index += 1) {
+    const ch = inner[index] ?? '';
+
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+
+    if (ch === '\\') {
+      escaped = true;
+      continue;
+    }
+
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+
+    const pair = inner.slice(index, index + 2);
+
+    if (pair === '!=' || pair === '~=') {
+      return { operator: pair, index };
+    }
+  }
+
+  return null;
+}
+
+/** 识别 Jsoup 扩展属性选择器：`[attr!=v]`、`[attr~=regex]`、`[^attrPrefix]` */
+function parseExtendedAttribute(inner: string): PseudoFilter | null {
+  const value = inner.trim();
+
+  if (!value) {
+    return null;
+  }
+
+  const found = findAttributeOperator(value);
+
+  if (found) {
+    const key = value.slice(0, found.index).trim();
+    const rawValue = value.slice(found.index + 2).trim();
+
+    if (!key || !rawValue) {
+      throw new AppError('VALIDATION_FAILED', '非法 CSS 属性选择器');
+    }
+
+    return {
+      name: found.operator === '!=' ? 'attrnot' : 'attrregex',
+      arg: rawValue,
+      key,
+    };
+  }
+
+  if (value.startsWith('^') && !value.includes('=')) {
+    const prefix = value.slice(1).trim();
+
+    if (!prefix) {
+      throw new AppError('VALIDATION_FAILED', '非法 CSS 属性选择器');
+    }
+
+    return { name: 'attrprefix', arg: prefix };
+  }
+
+  return null;
+}
+
+function isNameStart(ch: string): boolean {
+  return /[A-Za-z_]/.test(ch);
+}
+
+function isNameChar(ch: string): boolean {
+  return /[A-Za-z0-9_-]/.test(ch);
+}
+
+/** 识别 Jsoup 命名空间标签：`*|tag`、`ns|tag` */
+function readNamespaceToken(source: string, index: number): { token: string; end: number } | null {
+  const ch = source[index] ?? '';
+
+  if (!(isNameStart(ch) || ch === '*')) {
+    return null;
+  }
+
+  if (index > 0) {
+    const previous = source[index - 1] ?? '';
+
+    if (
+      isNameChar(previous) ||
+      previous === '.' ||
+      previous === '#' ||
+      previous === '*' ||
+      previous === '|' ||
+      previous === ':'
+    ) {
+      return null;
+    }
+  }
+
+  let cursor = index + 1;
+
+  if (ch !== '*') {
+    while (cursor < source.length && isNameChar(source[cursor] ?? '')) {
+      cursor += 1;
+    }
+  }
+
+  if (source[cursor] !== '|' || source[cursor + 1] === '|') {
+    return null;
+  }
+
+  if (!isNameStart(source[cursor + 1] ?? '')) {
+    return null;
+  }
+
+  cursor += 2;
+
+  while (cursor < source.length && isNameChar(source[cursor] ?? '')) {
+    cursor += 1;
+  }
+
+  return { token: source.slice(index, cursor), end: cursor };
+}
+
+function hasSpecialPseudo(selector: string): boolean {
+  let quote: string | null = null;
+  let escaped = false;
+  let square = 0;
+  let round = 0;
+
+  for (let index = 0; index < selector.length; index += 1) {
+    const ch = selector[index] ?? '';
+
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+
+    if (ch === '\\') {
+      escaped = true;
+      continue;
+    }
+
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+
+    if (square === 0 && round === 0 && ch === '[') {
+      const end = findBracketEnd(selector, index);
+
+      if (end < 0) {
+        return false;
+      }
+
+      if (parseExtendedAttribute(selector.slice(index + 1, end))) {
+        return true;
+      }
+
+      index = end;
+      continue;
+    }
+
+    if (ch === '[') {
+      square += 1;
+      continue;
+    }
+
+    if (ch === ']') {
+      square = Math.max(0, square - 1);
+      continue;
+    }
+
+    if (ch === '(') {
+      round += 1;
+      continue;
+    }
+
+    if (ch === ')') {
+      round = Math.max(0, round - 1);
+      continue;
+    }
+
+    if (square > 0 || round > 0) {
+      continue;
+    }
+
+    if (ch === ':') {
+      const header = /^([a-zA-Z-]+)(\()?/.exec(selector.slice(index + 1));
+      const name = header?.[1]?.toLowerCase() ?? '';
+
+      if (
+        name &&
+        SPECIAL_PSEUDOS.has(name) &&
+        (header?.[2] === '(' || NO_ARG_SPECIAL_PSEUDOS.has(name))
+      ) {
+        return true;
+      }
+
+      if (header?.[1]) {
+        index += header[1].length;
+      }
+
+      continue;
+    }
+
+    if (ch === '|' || ch === '*' || isNameStart(ch)) {
+      if (readNamespaceToken(selector, index)) {
+        return true;
+      }
+    }
+  }
+
+  return false;
 }
 
 function splitSelectorList(selector: string): string[] {
@@ -292,6 +570,25 @@ function extractStageFilters(part: string): { base: string; filters: PseudoFilte
       continue;
     }
 
+    if (square === 0 && round === 0 && ch === '[') {
+      const end = findBracketEnd(part, index);
+
+      if (end < 0) {
+        throw new AppError('VALIDATION_FAILED', '非法 CSS 选择器：属性选择器缺少 ]');
+      }
+
+      const filter = parseExtendedAttribute(part.slice(index + 1, end));
+
+      if (filter) {
+        filters.push(filter);
+      } else {
+        base += part.slice(index, end + 1);
+      }
+
+      index = end;
+      continue;
+    }
+
     if (ch === '[') {
       square += 1;
       base += ch;
@@ -317,10 +614,20 @@ function extractStageFilters(part: string): { base: string; filters: PseudoFilte
     }
 
     if (square === 0 && round === 0 && ch === ':') {
-      const header = /^([a-zA-Z]+)\(/.exec(part.slice(index + 1));
+      const header = /^([a-zA-Z-]+)(\()?/.exec(part.slice(index + 1));
       const name = header?.[1]?.toLowerCase() ?? '';
 
-      if (header && SPECIAL_PSEUDOS.has(name)) {
+      if (
+        header &&
+        SPECIAL_PSEUDOS.has(name) &&
+        (header[2] === '(' || NO_ARG_SPECIAL_PSEUDOS.has(name))
+      ) {
+        if (header[2] !== '(') {
+          filters.push({ name, arg: '' });
+          index += header[1]?.length ?? 0;
+          continue;
+        }
+
         let cursor = index + 1 + (header[0]?.length ?? 0);
         let depth = 1;
         let arg = '';
@@ -394,6 +701,27 @@ function extractStageFilters(part: string): { base: string; filters: PseudoFilte
           index = cursor;
           continue;
         }
+
+        throw new AppError('VALIDATION_FAILED', `非法 CSS 选择器：:${header[1]} 缺少 )`);
+      }
+
+      base += ch;
+
+      if (header?.[1]) {
+        base += header[1];
+        index += header[1].length;
+      }
+
+      continue;
+    }
+
+    if (square === 0 && round === 0) {
+      const namespace = readNamespaceToken(part, index);
+
+      if (namespace) {
+        filters.push({ name: 'tag', arg: namespace.token });
+        index = namespace.end - 1;
+        continue;
       }
     }
 
@@ -403,38 +731,24 @@ function extractStageFilters(part: string): { base: string; filters: PseudoFilte
   return { base: base.trim(), filters };
 }
 
-function toBound(value: string, total: number): number | null {
-  const parsed = Number.parseInt(value.trim(), 10);
+function parsePseudoIndex(value: string): number {
+  const trimmed = value.trim();
 
-  if (Number.isNaN(parsed)) {
-    return null;
+  if (!/^[+-]?\d+$/.test(trimmed)) {
+    throw new AppError('VALIDATION_FAILED', `非法 CSS 选择器伪类参数：${value}`);
   }
 
-  return parsed < 0 ? total + parsed : parsed;
+  return Number.parseInt(trimmed, 10);
 }
 
-function compilePseudoRegex(pattern: string): RegExp | null {
-  let source = pattern;
-  let flags = '';
-  const leading = /^(?:\(\?[ims]+\))+/.exec(source);
+function compilePseudoRegex(pattern: string): RegExp {
+  const regex = tryCompileJavaRegex(pattern);
 
-  if (leading) {
-    for (const match of leading[0].matchAll(/\(\?([ims]+)\)/g)) {
-      for (const flag of match[1] ?? '') {
-        if (!flags.includes(flag)) {
-          flags += flag;
-        }
-      }
-    }
-
-    source = source.slice(leading[0].length);
+  if (!regex) {
+    throw new AppError('VALIDATION_FAILED', `非法 CSS 伪类正则：${pattern}`);
   }
 
-  try {
-    return new RegExp(source, flags);
-  } catch {
-    return null;
-  }
+  return regex;
 }
 
 function matchWhole(regex: RegExp, value: string): boolean {
@@ -442,25 +756,137 @@ function matchWhole(regex: RegExp, value: string): boolean {
   return anchored.test(value);
 }
 
-function applyPseudoFilters(nodes: HtmlNode[], filters: PseudoFilter[]): HtmlNode[] {
+function elementSiblingIndex(node: HtmlNode): number {
+  const parent = node.parentNode;
+
+  if (!parent) {
+    return 0;
+  }
+
+  const index = parent.children.indexOf(node);
+  return index >= 0 ? index : 0;
+}
+
+function resolveSiblingBound(node: HtmlNode, raw: number): number {
+  if (raw >= 0) {
+    return raw;
+  }
+
+  const total = node.parentNode ? node.parentNode.children.length : 1;
+  return total + raw;
+}
+
+/** 未规范化整段文本（对应 Jsoup Element.wholeText）：只累加文本节点，`<br>` 记为换行 */
+function wholeTextOf(node: HtmlNode): string {
+  let output = '';
+
+  const walk = (current: HtmlNode) => {
+    if ((current.rawTagName ?? '').toLowerCase() === 'br') {
+      output += '\n';
+      return;
+    }
+
+    current.childNodes.forEach((child) => {
+      if (child.nodeType === 3) {
+        output += child.textContent ?? '';
+        return;
+      }
+
+      if (child.nodeType === 1) {
+        walk(child as HtmlNode);
+      }
+    });
+  };
+
+  walk(node);
+  return output;
+}
+
+/** 未规范化的自身文本（对应 Jsoup Element.wholeOwnText） */
+function wholeOwnTextOf(node: HtmlNode): string {
+  let output = '';
+
+  node.childNodes.forEach((child) => {
+    if (child.nodeType === 3) {
+      output += child.textContent ?? '';
+      return;
+    }
+
+    if (child.nodeType === 1 && ((child as HtmlNode).rawTagName ?? '').toLowerCase() === 'br') {
+      output += '\n';
+    }
+  });
+
+  return output;
+}
+
+/** 对应 Jsoup AttributeKeyPair 的值归一：带引号时只转小写，否则 trim 后转小写 */
+function normalizeAttributeValue(value: string): string {
+  const trimmed = value.trim();
+
+  if (trimmed.length >= 2) {
+    const first = trimmed[0];
+    const last = trimmed[trimmed.length - 1];
+
+    if ((first === '"' || first === "'") && first === last) {
+      return trimmed.slice(1, -1).toLowerCase();
+    }
+  }
+
+  return trimmed.toLowerCase();
+}
+
+/** 把元素的直接文本子节点替换成 `__pseudotext` 伪元素，对应 Jsoup :matchText */
+function wrapDirectTextNodes(node: HtmlNode): HtmlNode[] {
+  const wrapped: HtmlNode[] = [];
+
+  for (const child of node.childNodes) {
+    if (!child || child.nodeType !== 3) {
+      continue;
+    }
+
+    const pseudo = new HTMLElement(PSEUDO_TEXT_TAG, {});
+    // 伪元素只作为本次选择的返回值，不写回原树：同一解析的后续字段仍应看到原始 HTML
+    pseudo.parentNode = node;
+
+    // 克隆文本节点，原文本节点留在原树，避免 :matchText 永久改写共享 DOM
+    const cloned = child.clone();
+    cloned.parentNode = pseudo;
+    pseudo.childNodes.push(cloned);
+    wrapped.push(pseudo);
+  }
+
+  return wrapped;
+}
+
+function applyPseudoFilters(
+  nodes: HtmlNode[],
+  filters: PseudoFilter[],
+  root: HtmlNode,
+): HtmlNode[] {
   let result = nodes;
 
   for (const filter of filters) {
     switch (filter.name) {
       case 'eq': {
-        const bound = toBound(filter.arg, result.length);
-        const node = bound === null ? undefined : result[bound];
-        result = node ? [node] : [];
+        const bound = parsePseudoIndex(filter.arg);
+        result = result.filter(
+          (node) => elementSiblingIndex(node) === resolveSiblingBound(node, bound),
+        );
         break;
       }
       case 'lt': {
-        const bound = toBound(filter.arg, result.length);
-        result = bound === null ? [] : result.slice(0, Math.max(0, bound));
+        const bound = parsePseudoIndex(filter.arg);
+        result = result.filter(
+          (node) => node !== root && elementSiblingIndex(node) < resolveSiblingBound(node, bound),
+        );
         break;
       }
       case 'gt': {
-        const bound = toBound(filter.arg, result.length);
-        result = bound === null ? [] : result.slice(bound + 1);
+        const bound = parsePseudoIndex(filter.arg);
+        result = result.filter(
+          (node) => elementSiblingIndex(node) > resolveSiblingBound(node, bound),
+        );
         break;
       }
       case 'contains': {
@@ -473,25 +899,88 @@ function applyPseudoFilters(nodes: HtmlNode[], filters: PseudoFilter[]): HtmlNod
         result = result.filter((node) => ownTextOf(node).toLowerCase().includes(needle));
         break;
       }
+      case 'containswholetext': {
+        result = result.filter((node) => wholeTextOf(node).includes(filter.arg));
+        break;
+      }
+      case 'containswholeowntext': {
+        result = result.filter((node) => wholeOwnTextOf(node).includes(filter.arg));
+        break;
+      }
+      case 'containsdata': {
+        const needle = filter.arg.toLowerCase();
+        result = result.filter((node) => dataOf(node).toLowerCase().includes(needle));
+        break;
+      }
       case 'matches':
       case 'matchesregex': {
         const regex = compilePseudoRegex(filter.arg);
-        result = regex ? result.filter((node) => regex.test(textOf(node))) : [];
+        result = result.filter((node) => regex.test(textOf(node)));
         break;
       }
       case 'matchesown': {
         const regex = compilePseudoRegex(filter.arg);
-        result = regex ? result.filter((node) => regex.test(ownTextOf(node))) : [];
+        result = result.filter((node) => regex.test(ownTextOf(node)));
         break;
       }
       case 'matcheswholetext': {
         const regex = compilePseudoRegex(filter.arg);
-        result = regex ? result.filter((node) => matchWhole(regex, textOf(node))) : [];
+        result = result.filter((node) => matchWhole(regex, textOf(node)));
         break;
       }
       case 'matcheswholeowntext': {
         const regex = compilePseudoRegex(filter.arg);
-        result = regex ? result.filter((node) => matchWhole(regex, ownTextOf(node))) : [];
+        result = result.filter((node) => matchWhole(regex, ownTextOf(node)));
+        break;
+      }
+      case 'matchtext': {
+        const pseudoNodes: HtmlNode[] = [];
+
+        for (const node of result) {
+          if ((node.rawTagName ?? '').toLowerCase() === PSEUDO_TEXT_TAG) {
+            pseudoNodes.push(node);
+            continue;
+          }
+
+          pseudoNodes.push(...wrapDirectTextNodes(node));
+        }
+
+        result = pseudoNodes;
+        break;
+      }
+      case 'attrprefix': {
+        const prefix = filter.arg.toLowerCase();
+        result = result.filter((node) =>
+          Object.keys(node.attributes).some((key) => key.toLowerCase().startsWith(prefix)),
+        );
+        break;
+      }
+      case 'attrnot': {
+        const key = filter.key ?? '';
+        const expected = normalizeAttributeValue(filter.arg);
+        result = result.filter((node) => expected !== (node.getAttribute(key) ?? '').toLowerCase());
+        break;
+      }
+      case 'attrregex': {
+        const key = filter.key ?? '';
+        const regex = compilePseudoRegex(filter.arg);
+        result = result.filter(
+          (node) => node.hasAttribute(key) && regex.test(node.getAttribute(key) ?? ''),
+        );
+        break;
+      }
+      case 'tag': {
+        const token = filter.arg.toLowerCase();
+        result = result.filter((node) => {
+          const tag = (node.rawTagName ?? '').toLowerCase();
+
+          if (token.startsWith('*|')) {
+            const plain = token.slice(2);
+            return tag === plain || tag.endsWith(`:${plain}`);
+          }
+
+          return tag === token.replace(/\|/g, ':');
+        });
         break;
       }
       default:
@@ -529,14 +1018,14 @@ function selectSingleWithPseudo(root: HtmlNode, selector: string): HtmlNode[] {
     if (combinator === '>' || combinator === '+' || combinator === '~') {
       for (const parent of current) {
         if (combinator === '>') {
-          append(parent.children.filter((child) => matchesSafe(child, base)));
+          append(parent.children.filter((child) => matchesStrict(child, base)));
           continue;
         }
 
         let sibling = parent.nextElementSibling;
 
         while (sibling) {
-          if (matchesSafe(sibling, base)) {
+          if (matchesStrict(sibling, base)) {
             append([sibling]);
 
             if (combinator === '+') {
@@ -551,11 +1040,26 @@ function selectSingleWithPseudo(root: HtmlNode, selector: string): HtmlNode[] {
       }
     } else {
       for (const parent of current) {
-        append(base ? querySelectorSafe(parent, base) : parent.querySelectorAll('*'));
+        const includeSelf = combinator === null && isElementNode(parent);
+
+        if (!base) {
+          if (includeSelf) {
+            append([parent]);
+          }
+
+          append(parent.querySelectorAll('*'));
+          continue;
+        }
+
+        if (includeSelf && matchesStrict(parent, base)) {
+          append([parent]);
+        }
+
+        append(querySelectorStrict(parent, base));
       }
     }
 
-    current = applyPseudoFilters(candidates, filters);
+    current = applyPseudoFilters(candidates, filters, root);
 
     if (current.length === 0) {
       return [];
@@ -589,10 +1093,32 @@ export function selectNodes(root: HtmlNode, selector: string): HtmlNode[] {
   }
 
   if (!hasSpecialPseudo(value)) {
-    return querySelectorSafe(root, value);
+    const descendants = querySelectorStrict(root, value);
+
+    if (isElementNode(root) && matchesStrict(root, value)) {
+      return [root, ...descendants];
+    }
+
+    return descendants;
   }
 
   return selectWithPseudo(root, value);
+}
+
+/**
+ * 规则解析路径的容错入口：非法选择器按空结果降级，避免一条坏规则中断整次搜索或详情解析。
+ * JS 脚本桥仍直接使用 selectNodes，保持 Jsoup 的抛错语义。
+ */
+export function selectNodesLenient(root: HtmlNode, selector: string): HtmlNode[] {
+  try {
+    return selectNodes(root, selector);
+  } catch (error) {
+    if (error instanceof AppError && error.code === 'VALIDATION_FAILED') {
+      return [];
+    }
+
+    throw error;
+  }
 }
 
 /** Jsoup 判定为块级元素的标签（用于 Element.text() 在块边界补空格） */
@@ -777,6 +1303,110 @@ export function textOf(node: HtmlNode): string {
   walk(node);
 
   return acc.join('').trim();
+}
+
+/** 正文块级文本跳过的标签（对应 Rust collect_block_text） */
+const PARAGRAPH_SKIP_TAGS = new Set(['script', 'style', 'noscript', 'iframe', 'template', 'svg']);
+
+/** 正文块级文本视为分段的标签 */
+const PARAGRAPH_BLOCK_TAGS = new Set([
+  'p',
+  'div',
+  'section',
+  'article',
+  'header',
+  'footer',
+  'main',
+  'aside',
+  'nav',
+  'blockquote',
+  'pre',
+  'h1',
+  'h2',
+  'h3',
+  'h4',
+  'h5',
+  'h6',
+  'ul',
+  'ol',
+  'li',
+  'table',
+  'thead',
+  'tbody',
+  'tfoot',
+  'tr',
+  'td',
+  'th',
+  'dl',
+  'dt',
+  'dd',
+  'figure',
+  'figcaption',
+  'form',
+  'fieldset',
+  'address',
+  'hr',
+  'center',
+]);
+
+/**
+ * 正文专用文本（对应 Rust extract_block_text）：块级标签与 `<br>` 保留换行，
+ * 每行折叠空白并过滤空行。其余字段仍使用 Element.text() 语义的 textOf。
+ */
+export function blockTextOf(node: HtmlNode): string {
+  const rootTag = (node.rawTagName ?? '').toLowerCase();
+
+  if (rootTag === 'script' || rootTag === 'style') {
+    return '';
+  }
+
+  const parts: string[] = [];
+
+  const walk = (current: HtmlNode) => {
+    current.childNodes.forEach((child) => {
+      if (child.nodeType === 3) {
+        parts.push(child.textContent ?? '');
+        return;
+      }
+
+      if (child.nodeType !== 1) {
+        return;
+      }
+
+      const element = child as HtmlNode;
+      const tag = (element.rawTagName ?? '').toLowerCase();
+
+      if (PARAGRAPH_SKIP_TAGS.has(tag)) {
+        return;
+      }
+
+      if (tag === 'br') {
+        parts.push('\n');
+        return;
+      }
+
+      const block = PARAGRAPH_BLOCK_TAGS.has(tag);
+
+      if (block) {
+        parts.push('\n');
+      }
+
+      walk(element);
+
+      if (block) {
+        parts.push('\n');
+      }
+    });
+  };
+
+  walk(node);
+
+  return parts
+    .join('')
+    .split('\n')
+    .map((line) => line.split(/\s+/).filter(Boolean).join(' '))
+    .filter((line) => line.length > 0)
+    .join('\n');
 }
 
 /** 节点自身的直接文本（不含子元素文本），对应 Jsoup ownText() */

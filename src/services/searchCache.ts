@@ -78,6 +78,8 @@ function toCachedBook(book: SourceSearchBook): SourceSearchBook {
     name: book.name.slice(0, MAX_CACHED_NAME_LENGTH),
     author: truncateOptionalString(book.author, MAX_CACHED_AUTHOR_LENGTH),
     bookUrl: truncateOptionalString(book.bookUrl, MAX_CACHED_URL_LENGTH),
+    // 缓存必须保留书址来源标记，否则命中缓存后回落地址会被误判为可打开
+    bookUrlFromRule: book.bookUrlFromRule !== false,
     coverUrl: truncateOptionalString(book.coverUrl, MAX_CACHED_URL_LENGTH),
     intro: null,
     kind: null,
@@ -98,10 +100,16 @@ function normalizeBook(value: unknown): SourceSearchBook | null {
     return null;
   }
 
+  // 旧缓存缺少书址来源标记，无法区分回落地址，丢弃后等待重新搜索
+  if (typeof value.bookUrlFromRule !== 'boolean') {
+    return null;
+  }
+
   return toCachedBook({
     name,
     author: readOptionalString(value.author),
     bookUrl: readOptionalString(value.bookUrl),
+    bookUrlFromRule: value.bookUrlFromRule,
     coverUrl: readOptionalString(value.coverUrl),
     intro: readOptionalString(value.intro),
     kind: readOptionalString(value.kind),

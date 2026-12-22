@@ -1,3 +1,5 @@
+import { tryCompileJavaRegex } from './javaRegex';
+
 /**
  * JSONPath 子集实现，对齐 Legado（Jayway JsonPath）的常见写法。
  *
@@ -510,11 +512,7 @@ function toRegExp(literal: string): RegExp | null {
   const pattern = literal.slice(1, last);
   const flags = literal.slice(last + 1).replace(/[^imsu]/g, '');
 
-  try {
-    return new RegExp(pattern, flags);
-  } catch {
-    return null;
-  }
+  return tryCompileJavaRegex(pattern, flags);
 }
 
 function isTruthy(value: unknown): boolean {

@@ -3,6 +3,7 @@ import { AppError } from '@/utils/errors';
 import { resolveUrl } from '../network/url';
 import {
   attributeOf,
+  blockTextOf,
   dataOf,
   firstTextCharOf,
   htmlOf,
@@ -10,10 +11,12 @@ import {
   ownTextOf,
   parseHtml,
   selectNodes,
+  selectNodesLenient,
   textNodesOf,
   textOf,
   type HtmlNode,
 } from './html';
+import { tryCompileJavaRegex } from './javaRegex';
 import { jsonValueToText, queryJsonPath } from './jsonpath';
 import {
   parseCssFieldRule,
@@ -30,9 +33,12 @@ import {
   EVAL_TOKEN_PATTERN,
   extractPutRules,
   getRuleVariableKey,
+  hasGroupReference,
   isRuleExpression,
+  normalizeTemplateRuleExpression,
   readRuleVariable,
   replaceGroupReferences,
+  templateTriggersRegexMode,
   writeRuleVariable,
   type RuleEvalOptions,
 } from './ruleSyntax';
@@ -219,8 +225,14 @@ function resolveRuleTemplates(
       const inner = text.slice(2, -2).trim();
 
       if (inner && isRuleExpression(inner) && !inner.includes('{{')) {
-        matched = true;
-        output += extractField(item, inner, baseUrl, options) ?? '';
+        const expression = normalizeTemplateRuleExpression(inner);
+
+        if (expression) {
+          matched = true;
+          output += extractField(item, expression, baseUrl, options) ?? '';
+        } else {
+          output += text;
+        }
       } else {
         output += text;
       }
@@ -323,13 +335,23 @@ function selectStageCandidates(parent: HtmlNode, stage: SelectorStage): HtmlNode
         return [];
       }
 
-      return parent
-        .querySelectorAll('*')
-        .filter((node) => ownTextOf(node).toLowerCase().includes(needle));
+      const matched: HtmlNode[] = [];
+
+      if (parent.rawTagName && ownTextOf(parent).toLowerCase().includes(needle)) {
+        matched.push(parent);
+      }
+
+      matched.push(
+        ...parent
+          .querySelectorAll('*')
+          .filter((node) => ownTextOf(node).toLowerCase().includes(needle)),
+      );
+
+      return matched;
     }
 
     default:
-      return stage.css ? selectNodes(parent, stage.css) : [];
+      return stage.css ? selectNodesLenient(parent, stage.css) : [];
   }
 }
 
@@ -455,11 +477,16 @@ function isAttributeExtractor(extractor: string): boolean {
   );
 }
 
-function readNodeValue(node: HtmlNode, extractor: string, baseUrl?: string): string | null {
+function readNodeValue(
+  node: HtmlNode,
+  extractor: string,
+  baseUrl?: string,
+  paragraphText = false,
+): string | null {
   const key = extractor.toLowerCase();
 
   if (key === 'text') {
-    return textOf(node) || null;
+    return (paragraphText ? blockTextOf(node) : textOf(node)) || null;
   }
 
   if (key === 'html') {
@@ -495,7 +522,12 @@ function readNodeValue(node: HtmlNode, extractor: string, baseUrl?: string): str
  * 对应 Legado AnalyzeByJSoup.getResultLast 的多节点取值：
  * html/all 合并全部匹配节点的 outerHtml；属性跳过空值并按出现顺序去重。
  */
-function readHtmlValues(nodes: HtmlNode[], extractor: string, baseUrl?: string): string[] {
+function readHtmlValues(
+  nodes: HtmlNode[],
+  extractor: string,
+  baseUrl?: string,
+  paragraphText = false,
+): string[] {
   const key = extractor.toLowerCase();
 
   if (key === 'html') {
@@ -521,7 +553,7 @@ function readHtmlValues(nodes: HtmlNode[], extractor: string, baseUrl?: string):
   const values: string[] = [];
 
   for (const node of nodes) {
-    const value = readNodeValue(node, extractor, baseUrl);
+    const value = readNodeValue(node, extractor, baseUrl, paragraphText);
 
     if (!value) {
       continue;
@@ -539,6 +571,31 @@ function readHtmlValues(nodes: HtmlNode[], extractor: string, baseUrl?: string):
   }
 
   return values;
+}
+
+/** JSON 字段取值的多值展开：数组逐项转文本，对应 Legado 的 List join('\n') 与逐项列表 */
+function jsonValueTexts(value: unknown): string[] {
+  if (Array.isArray(value)) {
+    const texts: string[] = [];
+
+    value.forEach((entry) => {
+      if (entry === undefined) {
+        return;
+      }
+
+      const text = jsonValueToText(entry);
+
+      if (text.length > 0) {
+        texts.push(text);
+      }
+    });
+
+    return texts;
+  }
+
+  const text = jsonValueToText(value);
+
+  return text.length > 0 ? [text] : [];
 }
 
 function evaluateJsonField(data: unknown, rule: string): string | null {
@@ -559,7 +616,17 @@ function evaluateJsonField(data: unknown, rule: string): string | null {
 
   const results = queryJsonPath(data, stripPrefix(JSON_PREFIX, value));
   const first = results[0];
-  const text = first === undefined ? '' : jsonValueToText(first);
+
+  if (first === undefined) {
+    return null;
+  }
+
+  if (Array.isArray(first)) {
+    const text = jsonValueTexts(first).join('\n');
+    return text || null;
+  }
+
+  const text = jsonValueToText(first);
 
   return text || null;
 }
@@ -580,9 +647,9 @@ function evaluateJsonAll(data: unknown, rule: string): string[] {
     );
   }
 
-  return queryJsonPath(data, stripPrefix(JSON_PREFIX, value))
-    .map((item) => jsonValueToText(item))
-    .filter((text) => text.length > 0);
+  return queryJsonPath(data, stripPrefix(JSON_PREFIX, value)).flatMap((item) =>
+    jsonValueTexts(item),
+  );
 }
 
 function jsonItemsFromPath(data: unknown, rule: string): RuleItem[] {
@@ -620,11 +687,6 @@ function regexPatternOf(rule: string, allowColon = false): string | null {
 
   // 空模式会匹配任意位置，按非正则规则处理，避免把只有前缀的规则当成有效正则
   return pattern && pattern.trim().length > 0 ? pattern : null;
-}
-
-/** 规则里是否含 `$1`~`$99` 分组引用（`$0` 与 `$.` 路径不算） */
-function hasRegexGroupReference(rule: string): boolean {
-  return /\$[1-9]\d?/.test(rule);
 }
 
 function selectJsonItems(data: unknown, rule: string): RuleItem[] {
@@ -754,7 +816,7 @@ function extractFieldRaw(
   // 不含 $n 时把首个捕获组（无捕获组时取整段匹配）当作新内容再走正常解析，
   // 否则 `.author@text`、`@json:$.author` 这类字段规则会把规则原文当成取值
   if (item.kind === 'regex') {
-    if (hasRegexGroupReference(value)) {
+    if (hasGroupReference(value)) {
       const text = replaceGroupReferences(value, item.groups);
       return text || null;
     }
@@ -772,6 +834,11 @@ function extractFieldRaw(
     const source = item.kind === 'json' ? jsonValueToText(item.value) : textOf(item.node);
 
     return extractByRegex(source, regexPattern)[0] ?? null;
+  }
+
+  // `$0`/`$1`~`$99` 分组引用在非正则列表条目上保留为字面文本（隐式 Regex 模式）
+  if (hasGroupReference(value)) {
+    return value || null;
   }
 
   if (startsWithPrefix(value, JSON_PREFIX)) {
@@ -810,7 +877,7 @@ function extractFieldRaw(
     const parsed = parseCssFieldRule(body);
     const nodes = runSelectorChain([root], parsed.stages);
 
-    return readHtmlValues(nodes, parsed.extractor, baseUrl)[0] ?? null;
+    return readHtmlValues(nodes, parsed.extractor, baseUrl, options.paragraphText)[0] ?? null;
   }
 
   if (isXPathRule(value)) {
@@ -841,7 +908,7 @@ function extractFieldRaw(
     const parsed = parseCssFieldRule(body);
     const nodes = runSelectorChain([root], parsed.stages);
 
-    return readHtmlValues(nodes, parsed.extractor, baseUrl)[0] ?? null;
+    return readHtmlValues(nodes, parsed.extractor, baseUrl, options.paragraphText)[0] ?? null;
   }
 
   // 条目为 JSON 时字段规则默认按 JSONPath 求值（Legado 的 JSON 模式推断）
@@ -874,7 +941,7 @@ function extractFieldRaw(
   const nodes =
     parsed.stages.length > 0 ? runSelectorChain([item.node], parsed.stages) : [item.node];
 
-  return readHtmlValues(nodes, parsed.extractor, baseUrl)[0] ?? null;
+  return readHtmlValues(nodes, parsed.extractor, baseUrl, options.paragraphText)[0] ?? null;
 }
 
 /** 在单个条目上执行字段规则并返回全部取值，对应 Legado 的 getStringList */
@@ -893,7 +960,7 @@ function extractAllRawFromItem(
   assertSupported(value);
 
   if (item.kind === 'regex') {
-    if (!hasRegexGroupReference(value)) {
+    if (!hasGroupReference(value)) {
       const groupText = item.groups[1] ?? item.groups[0] ?? '';
 
       return groupText
@@ -913,6 +980,14 @@ function extractAllRawFromItem(
     const source = item.kind === 'json' ? jsonValueToText(item.value) : textOf(item.node);
 
     return extractByRegex(source, regexPattern);
+  }
+
+  // `$0`/`$1`~`$99` 分组引用在非正则列表条目上保留为字面文本（隐式 Regex 模式）
+  if (hasGroupReference(value)) {
+    return value
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0);
   }
 
   if (startsWithPrefix(value, JSON_PREFIX)) {
@@ -950,7 +1025,12 @@ function extractAllRawFromItem(
 
     const parsed = parseCssFieldRule(body);
 
-    return readHtmlValues(runSelectorChain([root], parsed.stages), parsed.extractor, baseUrl);
+    return readHtmlValues(
+      runSelectorChain([root], parsed.stages),
+      parsed.extractor,
+      baseUrl,
+      options.paragraphText,
+    );
   }
 
   if (isXPathRule(value)) {
@@ -975,7 +1055,12 @@ function extractAllRawFromItem(
 
     const parsed = parseCssFieldRule(body);
 
-    return readHtmlValues(runSelectorChain([root], parsed.stages), parsed.extractor, baseUrl);
+    return readHtmlValues(
+      runSelectorChain([root], parsed.stages),
+      parsed.extractor,
+      baseUrl,
+      options.paragraphText,
+    );
   }
 
   // 条目为 JSON 时字段规则默认按 JSONPath 求值（Legado 的 JSON 模式推断）
@@ -1008,7 +1093,7 @@ function extractAllRawFromItem(
   const nodes =
     parsed.stages.length > 0 ? runSelectorChain([item.node], parsed.stages) : [item.node];
 
-  return readHtmlValues(nodes, parsed.extractor, baseUrl);
+  return readHtmlValues(nodes, parsed.extractor, baseUrl, options.paragraphText);
 }
 
 export function extractAllFromItem(
@@ -1036,18 +1121,27 @@ export function extractAllFromItem(
     return [];
   }
 
-  const cleaned = splitCleanRule(working, item.kind === 'regex');
+  let activeRule = working;
 
-  if (containsRuleTemplate(cleaned.rule)) {
-    const template = resolveRuleTemplates(item, cleaned.rule, baseUrl, effective);
+  if (containsRuleTemplate(working)) {
+    const template = resolveRuleTemplates(item, working, baseUrl, effective);
 
     if (template.matched) {
-      const output =
-        cleaned.cleans.length > 0 ? applyCleanRules(template.text, cleaned.cleans) : template.text;
-      return output ? [output] : [];
+      if (templateTriggersRegexMode(working)) {
+        const templateCleaned = splitCleanRule(template.text, item.kind === 'regex');
+        const output =
+          templateCleaned.cleans.length > 0
+            ? applyCleanRules(templateCleaned.rule, templateCleaned.cleans)
+            : templateCleaned.rule;
+
+        return output ? [output] : [];
+      }
+
+      activeRule = template.text;
     }
   }
 
+  const cleaned = splitCleanRule(activeRule, item.kind === 'regex');
   const values = extractAllRawFromItem(item, cleaned.rule, baseUrl, effective);
 
   if (cleaned.cleans.length === 0) {
@@ -1076,6 +1170,13 @@ function extractAllRaw(
 
   if (regexPattern !== null) {
     return extractByRegex(content, regexPattern);
+  }
+
+  if (hasGroupReference(value)) {
+    return value
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0);
   }
 
   if (startsWithPrefix(value, JSON_PREFIX)) {
@@ -1108,7 +1209,12 @@ function extractAllRaw(
 
     const parsed = parseCssFieldRule(body);
 
-    return readHtmlValues(runSelectorChain([root], parsed.stages), parsed.extractor, baseUrl);
+    return readHtmlValues(
+      runSelectorChain([root], parsed.stages),
+      parsed.extractor,
+      baseUrl,
+      options.paragraphText,
+    );
   }
 
   if (startsWithPrefix(value, CSS_PREFIX)) {
@@ -1122,7 +1228,12 @@ function extractAllRaw(
 
     const parsed = parseCssFieldRule(body);
 
-    return readHtmlValues(runSelectorChain([root], parsed.stages), parsed.extractor, baseUrl);
+    return readHtmlValues(
+      runSelectorChain([root], parsed.stages),
+      parsed.extractor,
+      baseUrl,
+      options.paragraphText,
+    );
   }
 
   // 整段响应为 JSON 或规则以 $. / $[ 开头时自动走 JSONPath（对齐 Legado 的 JSON 模式推断）
@@ -1141,12 +1252,14 @@ function extractAllRaw(
 
   const nodes = parsed.stages.length > 0 ? runSelectorChain([root], parsed.stages) : [root];
 
-  return readHtmlValues(nodes, parsed.extractor, baseUrl);
+  return readHtmlValues(nodes, parsed.extractor, baseUrl, options.paragraphText);
 }
 
 export interface CleanRule {
   pattern: string;
   replacement: string;
+  /** 出现第三段（如 `##正则##替换###`）时只替换首个匹配 */
+  replaceFirst: boolean;
 }
 
 /** 统计规则里 `##` 分隔符的出现次数，用于区分正则替换写法与净化段写法 */
@@ -1158,7 +1271,8 @@ function countCleanSeparators(rule: string): number {
  * 拆分规则末尾的净化段：`规则##正则##替换`。
  *
  * Legado 用这种写法清理书名里的别名、站点后缀等噪音，
- * 替换内容为空表示删除匹配内容。
+ * 替换内容为空表示删除匹配内容；`##` 之后只取前两段（模式、替换），
+ * 出现第三段（例如末尾 `###` 或 `##正则##替换##多余`）时只替换首个匹配。
  *
  * `regexItem` 表示这条规则作用在正则列表条目（`:` / `@regex:` 列表产出）上：
  * 列表阶段已经完成正则匹配，此处的 `##` 只可能是字段规则的净化段，
@@ -1183,52 +1297,19 @@ export function splitCleanRule(
 
   const base = rule.slice(0, index).trim();
   const segments = rule.slice(index + 2).split('##');
-  const cleans: CleanRule[] = [];
-
-  for (let position = 0; position + 1 < segments.length; position += 2) {
-    const pattern = segments[position] ?? '';
-    const replacement = segments[position + 1] ?? '';
-
-    if (pattern.trim()) {
-      cleans.push({ pattern, replacement });
-    }
-  }
+  const pattern = segments[0] ?? '';
+  const replacement = segments[1] ?? '';
+  const replaceFirst = segments.length > 2;
+  const cleans: CleanRule[] = pattern.trim() ? [{ pattern, replacement, replaceFirst }] : [];
 
   return { rule: base || rule, cleans };
-}
-
-/** 解析 Java 风格的内联标志前缀 `(?m) (?s) (?i)` 并映射到 JS 正则标志 */
-function compileRegex(pattern: string, flags: string): RegExp | null {
-  let source = pattern;
-  let finalFlags = flags;
-  const leading = /^(?:\(\?[ims]+\))+/.exec(source);
-
-  if (leading) {
-    const inline = leading[0];
-
-    for (const match of inline.matchAll(/\(\?([ims]+)\)/g)) {
-      for (const flag of match[1] ?? '') {
-        if (!finalFlags.includes(flag)) {
-          finalFlags += flag;
-        }
-      }
-    }
-
-    source = source.slice(inline.length);
-  }
-
-  try {
-    return new RegExp(source, finalFlags);
-  } catch {
-    return null;
-  }
 }
 
 export function applyCleanRules(text: string, cleans: readonly CleanRule[]): string {
   let result = text;
 
-  cleans.forEach(({ pattern, replacement }) => {
-    const regex = compileRegex(pattern, 'g');
+  cleans.forEach(({ pattern, replacement, replaceFirst }) => {
+    const regex = tryCompileJavaRegex(pattern, replaceFirst ? '' : 'g');
 
     if (regex) {
       result = result.replace(regex, replacement);
@@ -1274,7 +1355,7 @@ export function parseReplaceRegexRule(rule: string): ReplaceRegexRule | null {
 
 /** 执行一条 `##正则##替换` 规则；非法正则按原文返回 */
 export function applyReplaceRegex(text: string, rule: ReplaceRegexRule): string {
-  const regex = compileRegex(rule.pattern, rule.replaceFirst ? '' : 'g');
+  const regex = tryCompileJavaRegex(rule.pattern, rule.replaceFirst ? '' : 'g');
 
   return regex ? text.replace(regex, rule.replacement) : text;
 }
@@ -1305,18 +1386,27 @@ export function extractField(
     return null;
   }
 
-  const cleaned = splitCleanRule(working, item.kind === 'regex');
+  let activeRule = working;
 
-  if (containsRuleTemplate(cleaned.rule)) {
-    const template = resolveRuleTemplates(item, cleaned.rule, baseUrl, effective);
+  if (containsRuleTemplate(working)) {
+    const template = resolveRuleTemplates(item, working, baseUrl, effective);
 
     if (template.matched) {
-      const output =
-        cleaned.cleans.length > 0 ? applyCleanRules(template.text, cleaned.cleans) : template.text;
-      return output || null;
+      if (templateTriggersRegexMode(working)) {
+        const templateCleaned = splitCleanRule(template.text, item.kind === 'regex');
+        const output =
+          templateCleaned.cleans.length > 0
+            ? applyCleanRules(templateCleaned.rule, templateCleaned.cleans)
+            : templateCleaned.rule;
+
+        return output || null;
+      }
+
+      activeRule = template.text;
     }
   }
 
+  const cleaned = splitCleanRule(activeRule, item.kind === 'regex');
   const value = extractFieldRaw(item, cleaned.rule, baseUrl, effective);
 
   if (value === null) {
@@ -1352,23 +1442,27 @@ export function extractAll(
     return [];
   }
 
-  const cleaned = splitCleanRule(working);
+  let activeRule = working;
 
-  if (containsRuleTemplate(cleaned.rule)) {
-    const template = resolveRuleTemplates(
-      createContentItem(content),
-      cleaned.rule,
-      baseUrl,
-      effective,
-    );
+  if (containsRuleTemplate(working)) {
+    const template = resolveRuleTemplates(createContentItem(content), working, baseUrl, effective);
 
     if (template.matched) {
-      const output =
-        cleaned.cleans.length > 0 ? applyCleanRules(template.text, cleaned.cleans) : template.text;
-      return output ? [output] : [];
+      if (templateTriggersRegexMode(working)) {
+        const templateCleaned = splitCleanRule(template.text);
+        const output =
+          templateCleaned.cleans.length > 0
+            ? applyCleanRules(templateCleaned.rule, templateCleaned.cleans)
+            : templateCleaned.rule;
+
+        return output ? [output] : [];
+      }
+
+      activeRule = template.text;
     }
   }
 
+  const cleaned = splitCleanRule(activeRule);
   const values = extractAllRaw(content, cleaned.rule, baseUrl, effective);
 
   if (cleaned.cleans.length === 0) {
@@ -1385,6 +1479,43 @@ export function extractFirst(
   options?: RuleEvalOptions,
 ): string | null {
   return extractAll(content, rule, baseUrl, options)[0] ?? null;
+}
+
+/**
+ * 规则文本的 `makeUpRule`：执行 `@put` 并把 `@get` 与规则型 `{{...}}` 模板
+ * 替换为当前内容上的求值结果，返回改写后的规则文本。
+ *
+ * `java.getElement` 与 `java.getElements` 都先执行这一步再选元素：集合结果无法应用净化，
+ * 只剥离 `##` 净化段后取选择器主体。
+ */
+export function applyRuleTemplatesToRuleText(
+  content: string,
+  rule: string,
+  baseUrl?: string,
+  options?: RuleEvalOptions,
+): string {
+  const effective = normalizeEvalOptions(options);
+  const put = extractPutRules(rule);
+
+  if (Object.keys(put.putMap).length > 0) {
+    applyPutRulesSync(createContentItem(content), put.putMap, baseUrl, effective);
+  }
+
+  const working = put.rule.trim();
+
+  if (!working) {
+    return '';
+  }
+
+  if (containsRuleTemplate(working)) {
+    const template = resolveRuleTemplates(createContentItem(content), working, baseUrl, effective);
+
+    if (template.matched) {
+      return template.text;
+    }
+  }
+
+  return working;
 }
 
 export { parseHtml, selectNodes, textOf, type HtmlNode };

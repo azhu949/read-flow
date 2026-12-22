@@ -16,6 +16,8 @@
  *   - `@` 分隔不会切到引号、方括号与圆括号里的内容
  */
 
+import { AppError } from '@/utils/errors';
+
 export type CombineOperator = '&&' | '||' | '%%';
 
 export type IndexItem =
@@ -214,8 +216,10 @@ export function splitAtSegments(rule: string): string[] {
  *
  * 与 Legado `RuleAnalyzer.splitRule` 一致：按最先出现的顶层运算符切分，段内的其它
  * 运算符由调用方递归解析，因此三种运算符可以混用。方括号、圆括号、花括号（含
- * `{{...}}` 模板与 `{$.xxx}` 内嵌规则）、引号与 `<js>...</js>` 脚本段内的运算符属于
- * 选择器、JSONPath、模板或脚本本身，不做切分。
+ * `{{...}}` 模板与 `{$.xxx}` 内嵌规则）、括号内的引号、`<js>...</js>` 脚本段与 `@js:` 之后
+ * 的整段脚本内的运算符属于选择器、JSONPath、模板或脚本本身，不做切分。
+ * 括号内引号未闭合或括号未闭合（含多余的闭合括号）时抛 `VALIDATION_FAILED`，与 Legado
+ * `RuleAnalyzer` 的「后未平衡」报错一致。
  */
 export function splitCombinedRule(rule: string): CombinedRule {
   let operator: CombineOperator | null = null;
@@ -243,15 +247,6 @@ export function splitCombinedRule(rule: string): CombinedRule {
       continue;
     }
 
-    if (rule.slice(index, index + 4).toLowerCase() === '<js>') {
-      current += rule.slice(index, index + 4);
-      index += 3;
-      inJs = true;
-      quote = null;
-      escaped = false;
-      continue;
-    }
-
     const ch = rule[index] ?? '';
 
     if (escaped) {
@@ -274,7 +269,7 @@ export function splitCombinedRule(rule: string): CombinedRule {
       continue;
     }
 
-    if (ch === '"' || ch === "'") {
+    if ((square > 0 || round > 0 || brace > 0) && (ch === '"' || ch === "'")) {
       quote = ch;
       current += ch;
       continue;
@@ -287,7 +282,11 @@ export function splitCombinedRule(rule: string): CombinedRule {
     }
 
     if (ch === ']') {
-      square = Math.max(0, square - 1);
+      if (square === 0) {
+        throw new AppError('VALIDATION_FAILED', `规则括号未平衡：${rule}`);
+      }
+
+      square -= 1;
       current += ch;
       continue;
     }
@@ -299,7 +298,11 @@ export function splitCombinedRule(rule: string): CombinedRule {
     }
 
     if (ch === ')') {
-      round = Math.max(0, round - 1);
+      if (round === 0) {
+        throw new AppError('VALIDATION_FAILED', `规则括号未平衡：${rule}`);
+      }
+
+      round -= 1;
       current += ch;
       continue;
     }
@@ -311,9 +314,28 @@ export function splitCombinedRule(rule: string): CombinedRule {
     }
 
     if (ch === '}') {
-      brace = Math.max(0, brace - 1);
+      if (brace === 0) {
+        throw new AppError('VALIDATION_FAILED', `规则括号未平衡：${rule}`);
+      }
+
+      brace -= 1;
       current += ch;
       continue;
+    }
+
+    if (square === 0 && round === 0 && brace === 0) {
+      if (rule.slice(index, index + 4).toLowerCase() === '<js>') {
+        current += rule.slice(index, index + 4);
+        index += 3;
+        inJs = true;
+        continue;
+      }
+
+      // `@js:` 吞掉后续整段（含其中的组合运算符），与 Legado 的 JS_PATTERN 一致
+      if (rule.slice(index, index + 4).toLowerCase() === '@js:') {
+        current += rule.slice(index);
+        break;
+      }
     }
 
     if (square === 0 && round === 0 && brace === 0 && (ch === '&' || ch === '|' || ch === '%')) {
@@ -330,6 +352,14 @@ export function splitCombinedRule(rule: string): CombinedRule {
     }
 
     current += ch;
+  }
+
+  if (quote !== null) {
+    throw new AppError('VALIDATION_FAILED', `规则引号未平衡：${rule}`);
+  }
+
+  if (square > 0 || round > 0 || brace > 0) {
+    throw new AppError('VALIDATION_FAILED', `规则括号未平衡：${rule}`);
   }
 
   parts.push(current);
@@ -708,26 +738,81 @@ export function parseCssStages(rule: string): SelectorStage[] {
     .filter((stage) => stage.css.length > 0);
 }
 
-/** `@css:` 字段规则：`selector@text` 或 `selector@属性`，缺省提取 text */
-export function parseCssFieldRule(rule: string): { stages: SelectorStage[]; extractor: string } {
-  const segments = splitAtSegments(rule);
+function lastTopLevelAt(rule: string): number {
+  let last = -1;
+  let quote: string | null = null;
+  let escaped = false;
+  let square = 0;
+  let round = 0;
 
-  if (segments.length === 0) {
+  for (let index = 0; index < rule.length; index += 1) {
+    const ch = rule[index] ?? '';
+
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+
+    if (ch === '\\') {
+      escaped = true;
+      continue;
+    }
+
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+
+    if (ch === '[') {
+      square += 1;
+    } else if (ch === ']') {
+      square = Math.max(0, square - 1);
+    } else if (ch === '(') {
+      round += 1;
+    } else if (ch === ')') {
+      round = Math.max(0, round - 1);
+    }
+
+    if (ch === '@' && square === 0 && round === 0) {
+      last = index;
+    }
+  }
+
+  return last;
+}
+
+/**
+ * `@css:` 字段规则：按最后一个 `@` 切出「选择器@末段」。
+ *
+ * 对应 Legado AnalyzeByJSoup.getStringList 的 isCss 分支：`lastIndexOf('@')`
+ * 之前整段是一个 CSS 选择器（可含组合符与属性选择器），之后是 text / html /
+ * 属性名等末段提取方式；没有 `@` 时整段作为选择器，默认提取 text。
+ */
+export function parseCssFieldRule(rule: string): { stages: SelectorStage[]; extractor: string } {
+  const value = rule.trim();
+
+  if (!value) {
     return { stages: [], extractor: 'text' };
   }
 
-  if (segments.length === 1) {
-    return {
-      stages: parseCssStages(segments[0] ?? ''),
-      extractor: 'text',
-    };
+  const at = lastTopLevelAt(value);
+
+  if (at < 0) {
+    return { stages: [createCssStage(value)], extractor: 'text' };
   }
 
-  const output = segments[segments.length - 1] ?? 'text';
-  const stages = segments
-    .slice(0, -1)
-    .map(createCssStage)
-    .filter((stage) => stage.css.length > 0);
+  const selector = value.slice(0, at).trim();
+  const output = value.slice(at + 1).trim();
 
-  return { stages, extractor: output || 'text' };
+  return {
+    stages: selector ? [createCssStage(selector)] : [],
+    extractor: output || 'text',
+  };
 }

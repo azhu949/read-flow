@@ -3,7 +3,6 @@ import {
   maskSensitiveBody,
   maskSensitiveResponse,
   maskSensitiveUrl,
-  requestSourceContent,
   sanitizeRequestHeaders,
   type SourceContentRequestOptions,
   type SourceContentResponse,
@@ -11,6 +10,7 @@ import {
 import { resolveRuleUrl } from '@/engine/network/url';
 import type { LegadoJsAction, LegadoScriptValues } from '@/engine/legado-js/types';
 import type { RuleTraceRecorder } from '@/engine/rule/script';
+import { parseScriptRule, scriptValueToText } from '@/engine/rule/script';
 import {
   createLegadoBookContext,
   createLegadoChapterContext,
@@ -22,6 +22,7 @@ import {
 import { resolveSourceHeaders } from '@/engine/source/legadoHeader';
 import {
   buildSearchRequest,
+  hasRuleBookUrl,
   parseSearchResults,
   readLegadoSearchConfig,
   resolveCheckKeyWord,
@@ -33,6 +34,7 @@ import {
   createRuleRunner,
   createSourceRuntime,
   flushSourceRuntime,
+  requestRuntimeSourceContent,
   runSourceScript,
   type SourceRuntime,
   type SourceScriptHttpExchange,
@@ -225,6 +227,7 @@ async function captureExchange(
   options: SourceContentRequestOptions,
   exchanges: SourceDebugExchange[],
   rateLimit: { sourceUrl?: string; concurrentRate?: string },
+  runtime: SourceRuntime,
 ): Promise<SourceContentResponse> {
   const startedAt = Date.now();
   const displayRequest = {
@@ -235,11 +238,20 @@ async function captureExchange(
   };
 
   try {
-    const response = await requestSourceContent(url, {
-      ...options,
-      sourceUrl: rateLimit.sourceUrl ?? options.sourceUrl,
-      concurrentRate: rateLimit.concurrentRate ?? options.concurrentRate,
-    });
+    const response = await requestRuntimeSourceContent(
+      runtime,
+      url,
+      {
+        ...options,
+        sourceUrl: rateLimit.sourceUrl ?? options.sourceUrl,
+        concurrentRate: rateLimit.concurrentRate ?? options.concurrentRate,
+      },
+      {
+        onHttpExchange: (exchange) => {
+          exchanges.push(buildScriptExchange(stage, exchange));
+        },
+      },
+    );
     exchanges.push(
       buildExchange(
         stage,
@@ -314,6 +326,7 @@ export async function debugSource(
     const { source } = await loadBookSource(sourceId);
     sourceName = source.name;
     runtime = await createSourceRuntime(source);
+    const activeRuntime = runtime;
     const searchConfig = readLegadoSearchConfig(source.rawConfig);
     const fullConfig = runtime.config;
     const rateLimit = { sourceUrl: source.url, concurrentRate: fullConfig.concurrentRate };
@@ -360,6 +373,7 @@ export async function debugSource(
         },
         exchanges,
         rateLimit,
+        runtime,
       );
       books = await parseSearchResults(
         response.text,
@@ -380,7 +394,7 @@ export async function debugSource(
     }
 
     if (status === 'success' && depth !== 'search') {
-      const matchedBook = books.find((book) => Boolean(book.bookUrl));
+      const matchedBook = books.find(hasRuleBookUrl);
       const bookUrl = matchedBook?.bookUrl?.trim() ?? null;
 
       if (!bookUrl) {
@@ -414,6 +428,7 @@ export async function debugSource(
               },
               exchanges,
               rateLimit,
+              activeRuntime,
             );
             const detail = await parseBookDetail(
               detailResponse.text,
@@ -454,13 +469,23 @@ export async function debugSource(
           let tocUrl = detailPage.tocUrl;
           let detailResponse = detailPage.detailResponse;
           const preUpdateJs = (fullConfig.ruleToc.preUpdateJs ?? '').trim();
+          /** preUpdateJs 的输入与返回值：目录页内容与地址都没变时交给 parseCatalog 复用 */
+          let preUpdateRun: { baseUrl: string; input: string; output: string } | null = null;
 
           if (preUpdateJs) {
             const requested: { action: LegadoJsAction | null } = { action: null };
+            const preUpdateCode = parseScriptRule(preUpdateJs)?.code ?? preUpdateJs;
+            const preUpdateInput = detailResponse.text;
 
             try {
-              const result = await runSourceScript(runtime, preUpdateJs, {
-                values: { book: bookContext, baseUrl: tocUrl, preUpdateJs: true },
+              const result = await runSourceScript(runtime, preUpdateCode, {
+                values: {
+                  book: bookContext,
+                  baseUrl: tocUrl,
+                  preUpdateJs: true,
+                  src: preUpdateInput,
+                  result: preUpdateInput,
+                },
                 persist: false,
                 onSourceAction: (action) => {
                   if (
@@ -471,6 +496,12 @@ export async function debugSource(
                   }
                 },
               });
+
+              preUpdateRun = {
+                baseUrl: tocUrl,
+                input: preUpdateInput,
+                output: scriptValueToText(result.value),
+              };
 
               if (!requested.action) {
                 const found = result.actions.find(
@@ -523,11 +554,18 @@ export async function debugSource(
               },
               exchanges,
               rateLimit,
+              runtime,
             );
             tocHtml = tocResponse.text;
             tocPageUrl = tocResponse.url;
           }
 
+          const preUpdateJsResult =
+            preUpdateRun !== null &&
+            preUpdateRun.baseUrl === tocUrl &&
+            preUpdateRun.input === tocHtml
+              ? { body: preUpdateRun.output }
+              : null;
           const chapters = await parseCatalog(
             tocHtml,
             fullConfig,
@@ -539,6 +577,7 @@ export async function debugSource(
             },
             {
               firstPageUrl: tocPageUrl,
+              ...(preUpdateJsResult ? { preUpdateJsResult } : {}),
               fetchPage: async (url) => {
                 const pageResponse = await captureExchange(
                   'toc',
@@ -551,6 +590,7 @@ export async function debugSource(
                   },
                   exchanges,
                   rateLimit,
+                  activeRuntime,
                 );
 
                 return { text: pageResponse.text, url: pageResponse.url };
@@ -601,6 +641,7 @@ export async function debugSource(
                 },
                 exchanges,
                 rateLimit,
+                runtime,
               );
               const content = await parseContent(
                 contentResponse.text,
@@ -614,6 +655,15 @@ export async function debugSource(
                 {
                   firstPageUrl: contentResponse.url,
                   decodeImages: false,
+                  requestContent: (targetUrl, requestOptions) =>
+                    captureExchange(
+                      'content',
+                      targetUrl,
+                      requestOptions ?? {},
+                      exchanges,
+                      rateLimit,
+                      activeRuntime,
+                    ),
                   fetchPage: async (url) => {
                     const pageResponse = await captureExchange(
                       'content',
@@ -627,6 +677,7 @@ export async function debugSource(
                       },
                       exchanges,
                       rateLimit,
+                      activeRuntime,
                     );
 
                     return { text: pageResponse.text, url: pageResponse.url };

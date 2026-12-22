@@ -79,6 +79,8 @@ export interface LegadoSessionState {
   cookies: Record<string, string>;
   /** 对应 java.put / java.get，跨规则保留（例如目录写 book_id、正文读取） */
   locals: Record<string, unknown>;
+  /** 发现页筛选参数 InfoMap（脚本 infoMap / saveKeys 持久化） */
+  infoMap: Record<string, string>;
   /** java.androidId 返回值，与 Legado 一样取真实的 ANDROID_ID */
   deviceId: string;
 }
@@ -123,11 +125,13 @@ export interface LegadoScriptValues {
   nextChapterUrl?: string;
   /** 当前处于 preUpdateJs 上下文（java.reGetBook / java.refreshTocUrl 只能在此调用） */
   preUpdateJs?: boolean;
+  /** 当前处于详情页刷新/目录来自详情页的脚本上下文，对应 fromBookInfo */
+  fromBookInfo?: boolean;
   /** 目录格式化脚本的章节序号（从 1 开始），对应 formatJs 的 index */
   index?: number;
   /** 目录格式化脚本的全局整数变量，对应 formatJs 的 gInt */
   gInt?: number;
-  /** 登录界面取值，对应脚本里的 infoMap */
+  /** 登录界面取值或发现页 InfoMap，对应脚本里的 infoMap */
   infoMap?: Record<string, string>;
   /** RSS 文章上下文，对应脚本里的 rssArticle；书源脚本不传 */
   rssArticle?: LegadoRssArticleState;
@@ -143,6 +147,8 @@ export interface LegadoScriptInput {
   sourceName: string;
   /** 书源标识，对应 source.getKey */
   sourceUrl: string;
+  /** 书源类型 bookSourceType，对应 source.bookSourceType / getBookType */
+  bookSourceType?: number;
   /** 登录界面定义原文，对应 source.loginUi */
   loginUi: string;
   /** 登录脚本原文（loginUrl），对应 source.login()；RSS 等无登录脚本的调用方不传 */
@@ -196,6 +202,14 @@ export type LegadoJsAction =
 export interface LegadoScriptOptions {
   input: LegadoScriptInput;
   state: LegadoSessionState;
+  /**
+   * 执行期间最新已知的会话状态引用。
+   *
+   * 重放引擎按轮次克隆状态，异常抛出时没有 result 可供取回；宿主通过这个
+   * 可写引用拿到失败前已产生的 Cookie 与会话变量（典型：登录成功后解析抛错）。
+   * 引擎只写入 current，不读回；不传时行为完全不变。
+   */
+  stateSink?: { current: LegadoSessionState | null };
   send: LegadoHttpSender;
   /**
    * 打开网页并返回用户完成后的 HTML。

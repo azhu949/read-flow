@@ -1,11 +1,11 @@
-import { requestSourceContent } from '@/engine/legado-js/transport';
 import {
   buildSearchRequest,
+  hasRuleBookUrl,
   parseSearchResults,
   readLegadoSearchConfig,
 } from '@/engine/source/legadoSearch';
 import type { RuleScriptRunner } from '@/engine/rule/script';
-import type { SourceRuntime } from '@/services/sourceScript';
+import { requestRuntimeSourceContent, type SourceRuntime } from '@/services/sourceScript';
 import { AppError } from '@/utils/errors';
 
 /**
@@ -30,7 +30,7 @@ export async function searchBookUrlForRefresh(
   try {
     const searchConfig = readLegadoSearchConfig(runtime.source.rawConfig);
     const request = await buildSearchRequest(runtime.source.url, searchConfig, nameText, runner);
-    const response = await requestSourceContent(request.url, {
+    const response = await requestRuntimeSourceContent(runtime, request.url, {
       method: request.method,
       headers: request.headers,
       body: request.body,
@@ -53,8 +53,12 @@ export async function searchBookUrlForRefresh(
     const books = await parseSearchResults(response.text, searchConfig, response.url, runner);
     const authorText = author.trim();
     const exact =
-      books.find((book) => book.name === nameText && (!authorText || book.author === authorText)) ??
-      books.find((book) => book.name === nameText);
+      books.find(
+        (book) =>
+          hasRuleBookUrl(book) &&
+          book.name === nameText &&
+          (!authorText || book.author === authorText),
+      ) ?? books.find((book) => hasRuleBookUrl(book) && book.name === nameText);
 
     return exact?.bookUrl ?? null;
   } catch (error) {

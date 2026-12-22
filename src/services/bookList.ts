@@ -2,6 +2,7 @@ import { File, Paths } from 'expo-file-system';
 import * as FileSystem from 'expo-file-system/legacy';
 
 import { createRepositories, getDatabase } from '@/database';
+import { hasRuleBookUrl } from '@/engine/source/legadoSearch';
 import { loadSources } from '@/services/bookSources';
 import { addOnlineBook } from '@/services/onlineBook';
 import { searchAcrossSources, type SearchAcrossSourcesOptions } from '@/services/sourceSearch';
@@ -241,7 +242,7 @@ async function findOnlineBookForListItem(
 
   for (const group of search.groups) {
     for (const candidate of group.books) {
-      if (!candidate.bookUrl) {
+      if (!hasRuleBookUrl(candidate)) {
         continue;
       }
 

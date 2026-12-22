@@ -1,5 +1,4 @@
 import type { BookSource } from '@/domain';
-import { requestSourceContent } from '@/engine/legado-js/transport';
 import {
   buildSearchRequest,
   parseSearchResults,
@@ -12,6 +11,7 @@ import {
   createRuleRunner,
   createSourceRuntime,
   flushSourceRuntime,
+  requestRuntimeSourceContent,
   type SourceRuntime,
 } from '@/services/sourceScript';
 import { appendSourceDebugLog } from '@/services/sourceDebugLogs';
@@ -119,7 +119,8 @@ export async function searchAcrossSources(
 
       try {
         runtime = await createSourceRuntime(source);
-        const runner = createRuleRunner(runtime);
+        const activeRuntime = runtime;
+        const runner = createRuleRunner(activeRuntime);
         const config = readLegadoSearchConfig(source.rawConfig);
         const request = await buildSearchRequest(source.url, config, trimmed, runner);
 
@@ -128,7 +129,7 @@ export async function searchAcrossSources(
           break;
         }
 
-        const response = await requestSourceContent(request.url, {
+        const response = await requestRuntimeSourceContent(activeRuntime, request.url, {
           method: request.method,
           headers: request.headers,
           body: request.body,
@@ -233,10 +234,11 @@ export async function searchSourcePage(
 
   try {
     runtime = await createSourceRuntime(source);
-    const runner = createRuleRunner(runtime);
+    const activeRuntime = runtime;
+    const runner = createRuleRunner(activeRuntime);
     const config = readLegadoSearchConfig(source.rawConfig);
     const request = await buildSearchRequest(source.url, config, trimmed, runner, safePage);
-    const response = await requestSourceContent(request.url, {
+    const response = await requestRuntimeSourceContent(activeRuntime, request.url, {
       method: request.method,
       headers: request.headers,
       body: request.body,

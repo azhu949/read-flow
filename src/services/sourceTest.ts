@@ -1,6 +1,7 @@
-import { maskSensitiveUrl, requestSourceContent } from '@/engine/legado-js/transport';
+import { maskSensitiveUrl } from '@/engine/legado-js/transport';
 import {
   buildSearchRequest,
+  hasRuleBookUrl,
   parseSearchResults,
   readLegadoSearchConfig,
   resolveCheckKeyWord,
@@ -14,6 +15,7 @@ import {
   createRuleRunner,
   flushSourceRuntime,
   loadSourceRuntime,
+  requestRuntimeSourceContent,
   type SourceRuntime,
 } from '@/services/sourceScript';
 import { appendSourceDebugLog } from '@/services/sourceDebugLogs';
@@ -66,11 +68,12 @@ export async function testSourceSearch(
     trimmed = trimmed || resolveCheckKeyWord(config.checkKeyWord);
 
     runtime = await loadSourceRuntime(sourceId);
-    const runner = createRuleRunner(runtime, { signal: options.signal });
+    const activeRuntime = runtime;
+    const runner = createRuleRunner(activeRuntime, { signal: options.signal });
     const request = await buildSearchRequest(source.url, config, trimmed, runner);
     requestUrl = request.url;
 
-    const response = await requestSourceContent(request.url, {
+    const response = await requestRuntimeSourceContent(activeRuntime, request.url, {
       method: request.method,
       headers: request.headers,
       body: request.body,
@@ -281,7 +284,7 @@ async function runBatchItem(
     total = result.total;
 
     if (result.total > 0) {
-      matchedBook = result.books.find((book) => Boolean(book.bookUrl)) ?? null;
+      matchedBook = result.books.find(hasRuleBookUrl) ?? null;
       bookUrl = matchedBook?.bookUrl?.trim() ?? null;
       addStep({
         key: 'search',
@@ -498,7 +501,15 @@ async function runBatchItem(
     });
     const length = content.text.trim().length;
 
-    if (length > 0) {
+    if (content.contentFallback) {
+      addStep({
+        key: 'content',
+        status: 'empty',
+        count: 0,
+        elapsedMs: Date.now() - contentStartedAt,
+        message: '书源未配置正文规则',
+      });
+    } else if (length > 0) {
       addStep({
         key: 'content',
         status: 'success',

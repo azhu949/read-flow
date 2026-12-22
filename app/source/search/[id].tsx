@@ -6,7 +6,7 @@ import { AppText } from '@/components/ui/AppText';
 import { Card } from '@/components/ui/Card';
 import { Screen } from '@/components/ui/Screen';
 import type { BookSource } from '@/domain';
-import type { SourceSearchBook } from '@/engine/source/legadoSearch';
+import { hasRuleBookUrl, type SourceSearchBook } from '@/engine/source/legadoSearch';
 import { BookstoreSearchField } from '@/features/bookstore/components/BookstoreSearchField';
 import { SearchResultRow } from '@/features/bookstore/components/SearchResultRow';
 import { SourceActionButton } from '@/features/source/components/SourceActionButton';
@@ -144,7 +144,7 @@ export default function SourceSearchScreen() {
   }, [searchedBooks, searchedKeyword]);
 
   const openPreview = (book: SourceSearchBook) => {
-    if (!book.bookUrl) {
+    if (!hasRuleBookUrl(book)) {
       return;
     }
 

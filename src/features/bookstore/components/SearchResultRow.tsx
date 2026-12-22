@@ -2,7 +2,7 @@ import { SymbolView } from 'expo-symbols';
 import { Pressable, StyleSheet, View } from 'react-native';
 
 import { AppText } from '@/components/ui/AppText';
-import type { SourceSearchBook } from '@/engine/source/legadoSearch';
+import { hasRuleBookUrl, type SourceSearchBook } from '@/engine/source/legadoSearch';
 import { BookCover } from '@/features/bookshelf/components/BookCover';
 import { coverToneIndex } from '@/features/bookshelf/utils/coverTone';
 import { useAppTheme } from '@/theme';
@@ -14,6 +14,8 @@ interface SearchResultRowProps {
   book: SourceSearchBook;
   meta: string;
   onPress: () => void;
+  /** 是否允许打开详情；默认按书源规则是否取到书址判断 */
+  canOpen?: boolean;
   /** 分组卡片内最后一行传 false */
   showDivider?: boolean;
 }
@@ -26,6 +28,7 @@ export function SearchResultRow({
   book,
   meta,
   onPress,
+  canOpen = hasRuleBookUrl(book),
   showDivider = false,
 }: SearchResultRowProps) {
   const theme = useAppTheme();
@@ -35,7 +38,7 @@ export function SearchResultRow({
   return (
     <Pressable
       onPress={onPress}
-      disabled={!book.bookUrl}
+      disabled={!canOpen}
       accessibilityRole="button"
       accessibilityLabel={`查看 ${book.name}`}
       style={({ pressed }) => [
@@ -44,7 +47,7 @@ export function SearchResultRow({
           paddingHorizontal: theme.layout.cardPadding,
           paddingVertical: theme.spacing.md,
           backgroundColor: pressed ? theme.colors.fill : 'transparent',
-          opacity: book.bookUrl ? 1 : 0.6,
+          opacity: canOpen ? 1 : 0.6,
         },
       ]}
     >

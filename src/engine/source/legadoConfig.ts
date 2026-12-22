@@ -1,6 +1,7 @@
 import { AppError } from '@/utils/errors';
 
 import { parseLooseJson } from '../legado-js/urlOptions';
+import { tryCompileJavaRegex } from '../rule/javaRegex';
 import { migrateLegadoSourceConfig } from './legadoLegacy';
 
 /**
@@ -166,7 +167,7 @@ export function parseSourceHeaders(value: unknown): Record<string, string> {
   return headers;
 }
 
-/** 书籍地址规则是否完整匹配地址：按 ^(?:pattern)$ 锚定；空串与 NONE 视为不匹配 */
+/** 书籍地址规则是否完整匹配地址：按 Java 正则语义以 ^(?:pattern)$ 锚定；空串与 NONE 视为不匹配 */
 export function matchesBookUrlPattern(pattern: string, url: string): boolean {
   const trimmed = pattern.trim();
 
@@ -174,11 +175,9 @@ export function matchesBookUrlPattern(pattern: string, url: string): boolean {
     return false;
   }
 
-  try {
-    return new RegExp(`^(?:${trimmed})$`).test(url);
-  } catch {
-    return false;
-  }
+  const regex = tryCompileJavaRegex(`^(?:${trimmed})$`);
+
+  return regex ? regex.test(url) : false;
 }
 
 function readHeaderText(value: unknown): string {

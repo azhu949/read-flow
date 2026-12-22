@@ -1,4 +1,3 @@
-import { requestSourceContent } from '@/engine/legado-js/transport';
 import type { LegadoBrowserHandler } from '@/engine/legado-js/types';
 import { splitUrlOptions } from '@/engine/legado-js/urlOptions';
 import { resolveSourceHeaders } from '@/engine/source/legadoHeader';
@@ -6,6 +5,7 @@ import {
   applyExplorePageUrl,
   canExplorePagePaginate,
   readLegadoExploreConfig,
+  resolveExploreBookRules,
   resolveExploreUrl,
   type ExploreEntry,
 } from '@/engine/source/legadoExplore';
@@ -16,6 +16,7 @@ import {
   createRuleRunner,
   flushSourceRuntime,
   loadSourceRuntime,
+  requestRuntimeSourceContent,
   runSourceScript,
 } from './sourceScript';
 import { appendSourceDebugLog } from './sourceDebugLogs';
@@ -92,7 +93,7 @@ export async function loadExploreBooks(
       baseUrl: runtime.source.url,
       page: safePage,
     });
-    const response = await requestSourceContent(rawEntryUrl, {
+    const response = await requestRuntimeSourceContent(runtime, rawEntryUrl, {
       headers: sourceHeaders,
       charset: config.charset ?? undefined,
       runScript: runner,
@@ -101,13 +102,9 @@ export async function loadExploreBooks(
       concurrentRate: runtime.config.concurrentRate,
       signal,
     });
-    const books = await parseBookList(
-      response.text,
-      config.rules,
-      response.url,
-      runner,
-      'ruleExplore',
-    );
+    // 对齐 Legado BookList.analyzeBookList：发现规则没有 bookList 时回退搜索规则
+    const { rules, scope } = resolveExploreBookRules(config);
+    const books = await parseBookList(response.text, rules, response.url, runner, scope);
 
     await appendSourceDebugLog({
       sourceId,

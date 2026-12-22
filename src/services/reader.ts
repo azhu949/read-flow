@@ -138,13 +138,16 @@ export async function loadChapterContent(input: LoadChapterInput): Promise<strin
       chapter: input.chapter,
     });
 
-    // 先写正文缓存再修正标题：标题回调会更新会话并可能触发布局重算，
-    // 提前落缓存保证重入时直接命中，不再重复请求书源
-    await withRepositories((repositories) =>
-      repositories.chapters.saveContent(input.chapter.id, fetched.content),
-    );
+    // 文本书源未配置正文规则时回落的是章节地址，不写入正文缓存，避免把 URL 当成正文缓存
+    if (!fetched.contentFromEmptyRule) {
+      // 先写正文缓存再修正标题：标题回调会更新会话并可能触发布局重算，
+      // 提前落缓存保证重入时直接命中，不再重复请求书源
+      await withRepositories((repositories) =>
+        repositories.chapters.saveContent(input.chapter.id, fetched.content),
+      );
 
-    scheduleChapterCacheLimitCleanup({ protectChapterIds: [input.chapter.id] });
+      scheduleChapterCacheLimitCleanup({ protectChapterIds: [input.chapter.id] });
+    }
 
     if (fetched.title && fetched.title !== input.chapter.title) {
       await withRepositories((repositories) =>

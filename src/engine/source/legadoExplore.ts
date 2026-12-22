@@ -20,6 +20,8 @@ export interface LegadoExploreConfig {
   headerText: string;
   charset: string | null;
   rules: Record<string, string>;
+  /** 发现页 bookList 为空时回退使用的搜索规则（ruleSearch） */
+  searchRules: Record<string, string>;
   /** 发现页页码参数名（ruleExplore.pageParam），留空时按 page */
   pageParam: string;
 }
@@ -48,7 +50,20 @@ export function readLegadoExploreConfig(rawConfig: string): LegadoExploreConfig 
     headerText: config.headerText,
     charset: config.charset,
     rules: config.ruleExplore,
+    searchRules: config.ruleSearch,
     pageParam: (config.ruleExplore.pageParam ?? '').trim(),
+  };
+}
+
+/** 发现页解析规则选择：ruleExplore.bookList 为空时回退 ruleSearch */
+export function resolveExploreBookRules(
+  config: Pick<LegadoExploreConfig, 'rules' | 'searchRules'>,
+): { rules: Record<string, string>; scope: 'ruleExplore' | 'ruleSearch' } {
+  const hasExploreList = Boolean((config.rules.bookList ?? '').trim());
+
+  return {
+    rules: hasExploreList ? config.rules : config.searchRules,
+    scope: hasExploreList ? 'ruleExplore' : 'ruleSearch',
   };
 }
 

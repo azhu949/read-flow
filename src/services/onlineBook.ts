@@ -1,6 +1,5 @@
 import { createRepositories, getDatabase } from '@/database';
 import type { Book, Chapter } from '@/domain';
-import { requestSourceContent } from '@/engine/legado-js/transport';
 import { hostOfUrl, jarCookieFor } from '@/engine/legado-js/interpreter';
 import type { LegadoScriptValues } from '@/engine/legado-js/types';
 import {
@@ -11,6 +10,7 @@ import {
   type SourceBookDetail,
   type SourceChapter,
 } from '@/engine/source/legadoBook';
+import { getLegadoBookKind } from '@/engine/source/legadoConfig';
 import { resolveSourceHeaders } from '@/engine/source/legadoHeader';
 import { getOrigin } from '@/engine/network/url';
 import { scriptValueToText } from '@/engine/rule/script';
@@ -22,6 +22,7 @@ import {
   createRuleRunner,
   flushSourceRuntime,
   loadSourceRuntime,
+  requestRuntimeSourceContent,
   runSourceScript,
 } from '@/services/sourceScript';
 import { AppError, getErrorMessage, toAppError } from '@/utils/errors';
@@ -1119,6 +1120,13 @@ async function runCacheOnlineBookContent(
           continue;
         }
 
+        // 文本书源未配置正文规则时回落的是章节地址，跳过缓存并计入失败，等待规则修复后重试
+        if (fetched.contentFromEmptyRule) {
+          failed += 1;
+          failedChapterIds.push(chapter.id);
+          continue;
+        }
+
         // 标题按仓储写入时的规范化规则比较，避免仅空白差异触发多余的 UPDATE
         const nextTitle = fetched.title ? normalizeCatalogTitle(fetched.title) : '';
 
@@ -1179,6 +1187,8 @@ export interface OnlineChapterResult {
   content: string;
   /** ruleContent.title 解析出的章节标题；未配置或解析为空时为 null */
   title: string | null;
+  /** 文本书源未配置正文规则时按 Legado 语义回落的章节地址，缓存层据此跳过保存 */
+  contentFromEmptyRule?: boolean;
 }
 
 export interface FetchOnlineChapterContext {
@@ -1197,6 +1207,47 @@ export async function fetchOnlineChapter(
   const runtime = await loadSourceRuntime(sourceId);
 
   try {
+    const contentRule = (runtime.config.ruleContent.content ?? '').trim();
+
+    if (!contentRule) {
+      // Legado：正文规则为空时直接把章节地址作为正文，不再请求章节页
+      const emptyRuleText = getLegadoBookKind(runtime.config.bookSourceType) === 'text';
+
+      if (emptyRuleText) {
+        await appendSourceDebugLog({
+          sourceId,
+          level: 'warn',
+          message: '书源未配置正文规则，已按 Legado 语义把章节地址作为正文',
+          detail: chapterUrl,
+        }).catch(() => undefined);
+      }
+
+      return {
+        content: chapterUrl,
+        title: null,
+        ...(emptyRuleText ? { contentFromEmptyRule: true } : {}),
+      };
+    }
+
+    const chapterMeta = context.chapter as unknown as
+      | {
+          title?: string;
+          isVolume?: boolean;
+          tag?: string | null;
+          chapterUpdatedAt?: string | null;
+        }
+      | undefined;
+
+    if (
+      chapterMeta?.isVolume === true &&
+      typeof chapterMeta.title === 'string' &&
+      chapterMeta.title &&
+      chapterUrl.startsWith(chapterMeta.title)
+    ) {
+      // 分卷章节没有正文页，直接返回其 tag
+      return { content: chapterMeta.tag ?? chapterMeta.chapterUpdatedAt ?? '', title: null };
+    }
+
     const runner = createRuleRunner(runtime);
     let nextChapterUrl = context.nextChapterUrl;
 
@@ -1225,7 +1276,7 @@ export async function fetchOnlineChapter(
         baseUrl: chapterUrl,
       },
     );
-    const response = await requestSourceContent(chapterUrl, {
+    const response = await requestRuntimeSourceContent(runtime, chapterUrl, {
       headers,
       charset: runtime.config.charset ?? undefined,
       sourceUrl: runtime.source.url,
@@ -1261,7 +1312,11 @@ export async function fetchOnlineChapter(
         // 正文图片走独立下载通道，需要会话 Cookie 才能访问需要登录的图床
         cookieFor: (url: string) => jarCookieFor(runtime.state, hostOfUrl(url)),
       },
-      { firstPageUrl: response.url },
+      {
+        firstPageUrl: response.url,
+        requestContent: (url, requestOptions) =>
+          requestRuntimeSourceContent(runtime, url, requestOptions),
+      },
     );
 
     return {

@@ -81,6 +81,7 @@ export function parseSessionState(text: string | null): LegadoSessionState {
       cookies: toStringMap(parsed.cookies),
       // java.cacheFile 的缓存索引已改为进程内表，旧版本写入的前缀记录在读取时丢弃
       locals: dropStaleLocals(parsed.locals),
+      infoMap: toStringMap(parsed.infoMap),
       deviceId:
         typeof parsed.deviceId === 'string' && parsed.deviceId ? parsed.deviceId : base.deviceId,
     };
@@ -218,6 +219,72 @@ function mergeChangedEntries<T>(
   return next;
 }
 
+/** 把域名下的 Cookie 串拆成 name=value 表；会话里的 Cookie 已只保留 name=value 形式 */
+function parseCookieEntries(text: string | undefined): Map<string, string> {
+  const entries = new Map<string, string>();
+
+  (text ?? '').split(';').forEach((raw) => {
+    const part = raw.trim();
+    const index = part.indexOf('=');
+
+    if (index > 0) {
+      entries.set(part.slice(0, index).trim(), part.slice(index + 1).trim());
+    }
+  });
+
+  return entries;
+}
+
+/** 同一域名只合并相对基线发生过变化的 Cookie 名，保留 latest 中其他并发写入的字段 */
+function mergeCookieValue(
+  base: string | undefined,
+  current: string | undefined,
+  latest: string | undefined,
+): string {
+  const baseMap = parseCookieEntries(base);
+  const currentMap = parseCookieEntries(current);
+  const merged = parseCookieEntries(latest);
+
+  new Set([...baseMap.keys(), ...currentMap.keys()]).forEach((name) => {
+    const inBase = baseMap.has(name);
+    const inCurrent = currentMap.has(name);
+    const unchanged =
+      inBase === inCurrent && (!inBase || baseMap.get(name) === currentMap.get(name));
+
+    if (unchanged) {
+      return;
+    }
+
+    if (inCurrent) {
+      merged.set(name, currentMap.get(name) as string);
+    } else {
+      merged.delete(name);
+    }
+  });
+
+  return [...merged.entries()].map(([name, value]) => `${name}=${value}`).join('; ');
+}
+
+function mergeCookieMaps(
+  base: Record<string, string>,
+  current: Record<string, string>,
+  latest: Record<string, string>,
+): Record<string, string> {
+  const next: Record<string, string> = { ...latest };
+
+  new Set([...Object.keys(base), ...Object.keys(current)]).forEach((host) => {
+    const merged = mergeCookieValue(base[host], current[host], latest[host]);
+
+    if (!merged) {
+      delete next[host];
+    } else if (merged !== (latest[host] ?? '')) {
+      next[host] = merged;
+    }
+  });
+
+  return next;
+}
+
 /** 把运行时相对基线的改动合并进最新会话状态，避免旧快照复活并发清理的数据 */
 export function mergeSessionChanges(
   base: LegadoSessionState,
@@ -227,9 +294,29 @@ export function mergeSessionChanges(
   return {
     variables: mergeChangedEntries(base.variables, current.variables, latest.variables),
     loginInfo: mergeChangedEntries(base.loginInfo, current.loginInfo, latest.loginInfo),
-    cookies: mergeChangedEntries(base.cookies, current.cookies, latest.cookies),
+    cookies: mergeCookieMaps(base.cookies, current.cookies, latest.cookies),
     // 章节变量不再落盘：合并结果同样过滤，避免运行时快照把旧键写回会话
     locals: dropStaleLocals(mergeChangedEntries(base.locals, current.locals, latest.locals)),
+    infoMap: mergeChangedEntries(base.infoMap, current.infoMap, latest.infoMap),
+    deviceId: current.deviceId !== base.deviceId ? current.deviceId : latest.deviceId,
+  };
+}
+
+/**
+ * 脚本结束时的内存写回：按条目合并到最新的 runtime.state。
+ * 与落库合并的区别：locals 不做落盘专用过滤（运行期写入的任意键在内存中必须可用）。
+ */
+export function mergeRuntimeSessionChanges(
+  base: LegadoSessionState,
+  current: LegadoSessionState,
+  latest: LegadoSessionState,
+): LegadoSessionState {
+  return {
+    variables: mergeChangedEntries(base.variables, current.variables, latest.variables),
+    loginInfo: mergeChangedEntries(base.loginInfo, current.loginInfo, latest.loginInfo),
+    cookies: mergeCookieMaps(base.cookies, current.cookies, latest.cookies),
+    locals: mergeChangedEntries(base.locals, current.locals, latest.locals),
+    infoMap: mergeChangedEntries(base.infoMap, current.infoMap, latest.infoMap),
     deviceId: current.deviceId !== base.deviceId ? current.deviceId : latest.deviceId,
   };
 }
