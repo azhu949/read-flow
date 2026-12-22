@@ -211,7 +211,11 @@ export function splitAtSegments(rule: string): string[] {
 
 /**
  * 按 Legado 的 `&&`、`||`、`%%` 拆分组合规则。
- * 方括号、圆括号与引号内的运算符属于选择器或正则本身，不做切分。
+ *
+ * 与 Legado `RuleAnalyzer.splitRule` 一致：按最先出现的顶层运算符切分，段内的其它
+ * 运算符由调用方递归解析，因此三种运算符可以混用。方括号、圆括号、花括号（含
+ * `{{...}}` 模板与 `{$.xxx}` 内嵌规则）、引号与 `<js>...</js>` 脚本段内的运算符属于
+ * 选择器、JSONPath、模板或脚本本身，不做切分。
  */
 export function splitCombinedRule(rule: string): CombinedRule {
   let operator: CombineOperator | null = null;
@@ -221,8 +225,33 @@ export function splitCombinedRule(rule: string): CombinedRule {
   let escaped = false;
   let square = 0;
   let round = 0;
+  let brace = 0;
+  let inJs = false;
 
   for (let index = 0; index < rule.length; index += 1) {
+    if (inJs) {
+      const closing = rule.slice(index, index + 5);
+
+      if (closing.toLowerCase() === '</js>') {
+        current += closing;
+        index += 4;
+        inJs = false;
+      } else {
+        current += rule[index] ?? '';
+      }
+
+      continue;
+    }
+
+    if (rule.slice(index, index + 4).toLowerCase() === '<js>') {
+      current += rule.slice(index, index + 4);
+      index += 3;
+      inJs = true;
+      quote = null;
+      escaped = false;
+      continue;
+    }
+
     const ch = rule[index] ?? '';
 
     if (escaped) {
@@ -275,7 +304,19 @@ export function splitCombinedRule(rule: string): CombinedRule {
       continue;
     }
 
-    if (square === 0 && round === 0 && (ch === '&' || ch === '|' || ch === '%')) {
+    if (ch === '{') {
+      brace += 1;
+      current += ch;
+      continue;
+    }
+
+    if (ch === '}') {
+      brace = Math.max(0, brace - 1);
+      current += ch;
+      continue;
+    }
+
+    if (square === 0 && round === 0 && brace === 0 && (ch === '&' || ch === '|' || ch === '%')) {
       const pair = rule.slice(index, index + 2);
       const candidate = COMBINE_OPERATORS.find((item) => item === pair) ?? null;
 

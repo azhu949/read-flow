@@ -3,6 +3,8 @@ import type { LegadoBrowserHandler } from '@/engine/legado-js/types';
 import { splitUrlOptions } from '@/engine/legado-js/urlOptions';
 import { resolveSourceHeaders } from '@/engine/source/legadoHeader';
 import {
+  applyExplorePageUrl,
+  canExplorePagePaginate,
   readLegadoExploreConfig,
   resolveExploreUrl,
   type ExploreEntry,
@@ -65,26 +67,36 @@ export async function loadExploreEntries(sourceId: string): Promise<ExploreEntry
   }
 }
 
+export interface ExploreBooksResult {
+  books: SourceSearchBook[];
+  /** 当前分类地址是否能随页码变化；为 false 时前端不应启用下一页 */
+  canPaginate: boolean;
+}
+
 export async function loadExploreBooks(
   sourceId: string,
   entryUrl: string,
   signal?: AbortSignal,
-): Promise<SourceSearchBook[]> {
+  page = 1,
+): Promise<ExploreBooksResult> {
   const runtime = await loadSourceRuntime(sourceId);
   const config = readLegadoExploreConfig(runtime.source.rawConfig);
   const runner = createRuleRunner(runtime);
+  const safePage = Number.isFinite(page) && page >= 1 ? Math.floor(page) : 1;
+  const canPaginate = canExplorePagePaginate(entryUrl, config.pageParam);
 
   try {
-    const rawEntryUrl = entryUrl.replace(/\{\{page\}\}/g, '1');
+    const rawEntryUrl = applyExplorePageUrl(entryUrl, safePage, config.pageParam);
     const { url } = splitUrlOptions(rawEntryUrl);
     const sourceHeaders = await resolveSourceHeaders(config.headerText, config.header, runner, {
       baseUrl: runtime.source.url,
+      page: safePage,
     });
     const response = await requestSourceContent(rawEntryUrl, {
       headers: sourceHeaders,
       charset: config.charset ?? undefined,
       runScript: runner,
-      scriptValues: { baseUrl: runtime.source.url },
+      scriptValues: { baseUrl: runtime.source.url, page: safePage },
       sourceUrl: runtime.source.url,
       concurrentRate: runtime.config.concurrentRate,
       signal,
@@ -104,7 +116,7 @@ export async function loadExploreBooks(
       detail: url,
     }).catch(() => undefined);
 
-    return books;
+    return { books, canPaginate };
   } catch (error) {
     if (signal?.aborted) {
       throw error;

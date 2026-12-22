@@ -1,8 +1,9 @@
 import type { LegadoScriptValues } from '@/engine/legado-js/types';
+import { getNetworkSettings, resolveUserAgent } from '@/services/networkSettings';
 
 import { compactCookieHeader, mergeCookieStrings } from '../legado-js/interpreter';
 import { parseScriptRule, type RuleScriptRunner } from '../rule/script';
-import { parseSourceHeaders } from './legadoConfig';
+import { mergeSourceHeader, parseSourceHeaders } from './legadoConfig';
 
 /**
  * 书源请求头解析。
@@ -31,13 +32,31 @@ export async function resolveSourceHeaders(
   const script = parseScriptRule(headerText);
 
   if (!script || !runner) {
-    return staticHeaders;
+    return withDefaultUserAgent(staticHeaders);
   }
 
   const result = await runner(script.code, values);
   const scripted = parseSourceHeaders(result);
+  const merged: Record<string, string> = { ...staticHeaders };
 
-  return { ...staticHeaders, ...scripted };
+  // 脚本返回的头覆盖静态头：同名不区分大小写，非法头名与 proxy 在合并时丢弃
+  Object.entries(scripted).forEach(([name, value]) => {
+    mergeSourceHeader(merged, name, value);
+  });
+
+  return withDefaultUserAgent(merged);
+}
+
+/** 无 User-Agent 时补网络设置中的默认 UA（与请求层 client 的兜底一致） */
+function withDefaultUserAgent(headers: Record<string, string>): Record<string, string> {
+  const result = { ...headers };
+  const hasUserAgent = Object.keys(result).some((key) => key.toLowerCase() === 'user-agent');
+
+  if (!hasUserAgent) {
+    result['User-Agent'] = resolveUserAgent(getNetworkSettings());
+  }
+
+  return result;
 }
 
 /**

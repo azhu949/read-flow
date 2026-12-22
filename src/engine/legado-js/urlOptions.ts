@@ -583,6 +583,82 @@ export function readOptionType(options: Record<string, unknown>): string | null 
   return readOptionString(options.type);
 }
 
+/** followRedirects 选项：对齐 Legado parseBooleanOption，未配置或无法识别时返回 null */
+export function readOptionFollowRedirects(options: Record<string, unknown>): boolean | null {
+  const value = options.followRedirects;
+
+  if (typeof value === 'boolean') {
+    return value;
+  }
+
+  if (typeof value === 'number') {
+    if (value === 0) {
+      return false;
+    }
+
+    if (value === 1) {
+      return true;
+    }
+
+    return null;
+  }
+
+  if (typeof value === 'string') {
+    const trimmed = value.trim().toLowerCase();
+
+    if (trimmed === 'true' || trimmed === '1') {
+      return true;
+    }
+
+    if (trimmed === 'false' || trimmed === '0') {
+      return false;
+    }
+  }
+
+  return null;
+}
+
+/** URL 选项 timeout 上限，对齐 Legado parseRequestTimeoutMillis 的 Int.MAX_VALUE */
+export const MAX_OPTION_TIMEOUT_MS = 2_147_483_647;
+
+/**
+ * 读取 URL 选项 timeout（毫秒）。
+ *
+ * 对齐 Legado parseRequestTimeoutMillis：整数数值、整除的浮点数或整数字符串，
+ * 结果必须落在 1..Int.MAX_VALUE，否则视为未配置（返回 null）。
+ */
+export function readOptionTimeout(options: Record<string, unknown>): number | null {
+  const value = options.timeout;
+
+  if (value === null || value === undefined) {
+    return null;
+  }
+
+  let timeout: number;
+
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value) || !Number.isInteger(value)) {
+      return null;
+    }
+
+    timeout = value;
+  } else if (typeof value === 'string') {
+    const trimmed = value.trim();
+
+    if (!/^[+-]?\d+$/.test(trimmed)) {
+      return null;
+    }
+
+    timeout = Number(trimmed);
+  } else {
+    return null;
+  }
+
+  return Number.isInteger(timeout) && timeout >= 1 && timeout <= MAX_OPTION_TIMEOUT_MS
+    ? timeout
+    : null;
+}
+
 export function readOptionJs(options: Record<string, unknown>): string | null {
   return readOptionCode(options.js);
 }

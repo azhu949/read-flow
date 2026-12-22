@@ -30,7 +30,12 @@ import {
   runLegadoScript,
 } from '@/engine/legado-js/interpreter';
 import { parseConcurrentRate, waitForSourceRateLimit } from '@/engine/network/sourceRateLimit';
-import type { RuleScriptRunner } from '@/engine/rule/script';
+import {
+  buildWebJsRuleScript,
+  scriptValueToText,
+  type RuleScriptRunner,
+  type RuleWebJsRequest,
+} from '@/engine/rule/script';
 import { readLegadoSourceConfig, type LegadoSourceConfig } from '@/engine/source/legadoConfig';
 import { isScriptHeader, resolveSourceHeaders } from '@/engine/source/legadoHeader';
 import type { BookSource } from '@/domain';
@@ -121,6 +126,19 @@ export function createRuleRunner(
   const pendingErrors: string[] = [];
   let lastGInt: number | undefined;
 
+  const recordFailure = async (error: unknown, code: string): Promise<string> => {
+    const message = getErrorMessage(error);
+    pendingErrors.push(message);
+    await appendSourceDebugLog({
+      sourceId: runtime.source.id,
+      level: 'error',
+      message: `字段脚本执行失败：${message}`,
+      detail: code.trim().slice(0, 800),
+    }).catch(() => undefined);
+
+    return '';
+  };
+
   const runner: RuleScriptRunner = async (code, values) => {
     throwIfCancelled(hooks?.signal);
 
@@ -161,16 +179,7 @@ export function createRuleRunner(
 
       // 单个字段的脚本异常不能中断整本书的解析。书源里常见对空字段直接调用
       // split / 下标访问的写法，Legado 对字段规则同样容错，否则详情与目录会整体打不开。
-      const message = getErrorMessage(error);
-      pendingErrors.push(message);
-      await appendSourceDebugLog({
-        sourceId: runtime.source.id,
-        level: 'error',
-        message: `字段脚本执行失败：${message}`,
-        detail: code.trim().slice(0, 800),
-      }).catch(() => undefined);
-
-      return '';
+      return recordFailure(error, code);
     }
   };
 
@@ -183,6 +192,26 @@ export function createRuleRunner(
       onWarning: (message) => logger.warn('[legado-session]', message),
     });
   runner.lastGInt = () => lastGInt;
+  runner.webJs = async (request) => {
+    throwIfCancelled(hooks?.signal);
+
+    try {
+      const result = await runSourceWebJs(runtime, request, hooks);
+      throwIfCancelled(hooks?.signal);
+      return result;
+    } catch (error) {
+      if (error instanceof AppError && error.code === 'CANCELLED') {
+        throw error;
+      }
+
+      if (hooks?.signal?.aborted) {
+        throw new AppError('CANCELLED', '已停止测试');
+      }
+
+      // 与普通字段脚本一致：@webjs 失败按空值处理，由调试轨迹标注错误原因
+      return recordFailure(error, request.code);
+    }
+  };
 
   return runner;
 }
@@ -577,4 +606,38 @@ export async function runSourceScript(
 
     throw toAppError(error, 'RULE_UNSUPPORTED', `书源脚本执行失败：${getErrorMessage(error)}`);
   }
+}
+
+/**
+ * 执行 @webjs: 规则。
+ *
+ * 生成调用解释器内部 java.webViewRule 的脚本，交给 runSourceScript 走同一套重放、
+ * 取消与错误处理后返回 WebView 页面里脚本的完成值。
+ */
+export async function runSourceWebJs(
+  runtime: SourceRuntime,
+  request: RuleWebJsRequest,
+  hooks?: RuleRunnerHooks,
+): Promise<string> {
+  throwIfCancelled(hooks?.signal);
+
+  const code = buildWebJsRuleScript(request);
+  const result = await runSourceScript(runtime, code, {
+    values: {
+      ...(request.values ?? {}),
+      baseUrl: request.baseUrl ?? request.values?.baseUrl ?? '',
+      result: request.result,
+    },
+    persist: false,
+    onHttpExchange: hooks?.onHttpExchange,
+    signal: hooks?.signal,
+    openBrowser: hooks?.openBrowser,
+    onOpenUrl: hooks?.onOpenUrl,
+    requestVerificationCode: hooks?.requestVerificationCode,
+    onSourceAction: hooks?.onSourceAction,
+  });
+
+  throwIfCancelled(hooks?.signal);
+
+  return scriptValueToText(result.value);
 }

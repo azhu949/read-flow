@@ -21,6 +21,7 @@ import {
   ensureRuleVariables,
   evaluateContentAsync,
   extractFieldAsync,
+  isScriptRule,
   parseScriptRule,
   scriptValueToText,
   selectItemsAsync,
@@ -428,7 +429,7 @@ function parseDownloadUrlText(text: string | null): string[] {
  * 解析 ruleBookInfo.downloadUrls。
  *
  * 选择器、XPath、JSON 路径与正则规则一次取出全部值；
- * 脚本或模板规则按文本结果（JSON 数组或换行分隔）拆分。
+ * 脚本、模板或 @webjs 规则按文本结果（JSON 数组或换行分隔）拆分。
  * 结果按 Legado getStringList(..., isUrl = true) 语义绝对化并去重。
  */
 async function extractBookDownloadUrls(
@@ -439,7 +440,7 @@ async function extractBookDownloadUrls(
 ): Promise<string[]> {
   let values: string[];
 
-  if (parseScriptRule(rule) || rule.includes('{{')) {
+  if (isScriptRule(rule)) {
     values = parseDownloadUrlText(await extractFieldAsync(item, rule, context));
   } else {
     values = extractAllFromItem(item, rule, baseUrl, {

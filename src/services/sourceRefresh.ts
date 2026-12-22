@@ -42,6 +42,8 @@ export async function searchBookUrlForRefresh(
       retry: request.retry,
       responseType: request.responseType,
       bodyJs: request.bodyJs,
+      timeoutMs: request.timeoutMs,
+      followRedirects: request.followRedirects,
       runScript: runner,
       scriptValues: { key: nameText, page: 1, baseUrl: runtime.source.url },
       sourceUrl: runtime.source.url,

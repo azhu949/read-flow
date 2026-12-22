@@ -353,6 +353,8 @@ export async function debugSource(
           retry: request.retry,
           responseType: request.responseType,
           bodyJs: request.bodyJs,
+          timeoutMs: request.timeoutMs,
+          followRedirects: request.followRedirects,
           runScript: runner,
           scriptValues: { key: trimmed, page: 1, baseUrl: source.url },
         },

@@ -104,7 +104,7 @@ export default function SourceExploreScreen() {
       setMessage(null);
 
       try {
-        const books = await loadExploreBooks(sourceId, entry.url);
+        const { books } = await loadExploreBooks(sourceId, entry.url);
         setBookList({ title: plainLabel(entry.title), books });
       } catch (bookError) {
         setError(getErrorMessage(bookError));

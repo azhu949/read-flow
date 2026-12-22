@@ -10,10 +10,12 @@ import {
   readOptionBody,
   readOptionBodyJs,
   readOptionCharset,
+  readOptionFollowRedirects,
   readOptionHeaders,
   readOptionJs,
   readOptionMethod,
   readOptionRetry,
+  readOptionTimeout,
   readOptionType,
   splitUrlOptions,
 } from '../legado-js/urlOptions';
@@ -31,6 +33,7 @@ import {
 import { createLegadoBookContext, parseBookDetail } from './legadoBook';
 import { matchesBookUrlPattern, readLegadoSourceConfig } from './legadoConfig';
 import { resolveSourceHeaders } from './legadoHeader';
+import { replacePageRanges } from './pageRange';
 
 /**
  * Legado 搜索规则解析。
@@ -76,6 +79,10 @@ export interface SearchRequest {
   responseType?: string;
   /** URL 选项 bodyJs：响应二次处理脚本 */
   bodyJs?: string;
+  /** URL 选项 timeout：请求超时（毫秒），未配置时跟随网络设置 */
+  timeoutMs?: number;
+  /** URL 选项 followRedirects：false 时不跟随重定向 */
+  followRedirects?: boolean;
 }
 
 export interface SourceSearchBook {
@@ -151,7 +158,6 @@ export function resolveCheckKeyWord(
 /** 匹配模板表达式中引用 key 变量的写法，忽略字符串字面量里的 key */
 const QUOTED_SEGMENT_PATTERN = /(['"`])(?:\\.|(?!\1)[\s\S])*\1/g;
 const KEY_IDENTIFIER_PATTERN = /\bkey\b/;
-const PAGE_RANGE_PATTERN = /<([^<>]*?)>/g;
 /** URL 中可直接保留的 ASCII 字符（RFC 3986 保留/非保留字符与 %；#、&、+ 会破坏查询串结构或语义，不保留） */
 const URL_PRESERVED_ASCII = "-._~!$'()*,;=:@/?[]%";
 
@@ -297,21 +303,6 @@ async function renderTemplate(
   return { text: output, usesKey };
 }
 
-/** 替换 `<1,2,3>` 形式的页码区间：页码超出时取最后一个 */
-function replacePageRanges(template: string, page: number): string {
-  return template.replace(PAGE_RANGE_PATTERN, (match, content: string) => {
-    const pages = content.split(',').map((item) => item.trim());
-
-    if (pages.length === 0) {
-      return match;
-    }
-
-    const index = page < pages.length ? page - 1 : pages.length - 1;
-
-    return pages[index] ?? match;
-  });
-}
-
 async function resolveSearchUrl(
   raw: string,
   keyword: string,
@@ -436,6 +427,8 @@ export async function buildSearchRequest(
     retry: readOptionRetry(options),
     responseType: readOptionType(options) ?? undefined,
     bodyJs: readOptionBodyJs(options) ?? undefined,
+    timeoutMs: readOptionTimeout(options) ?? undefined,
+    followRedirects: readOptionFollowRedirects(options) ?? undefined,
   };
 }
 

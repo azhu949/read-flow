@@ -11,7 +11,8 @@ import { parse, type HTMLElement } from 'node-html-parser';
 export type HtmlNode = HTMLElement;
 
 export function parseHtml(html: string): HtmlNode {
-  return parse(html, { comment: false });
+  // 注释节点保留下来供空规则回退 element.data() 使用，textOf 会跳过注释与脚本样式内容
+  return parse(html, { comment: true });
 }
 
 const SPECIAL_PSEUDOS = new Set([
@@ -594,18 +595,268 @@ export function selectNodes(root: HtmlNode, selector: string): HtmlNode[] {
   return selectWithPseudo(root, value);
 }
 
+/** Jsoup 判定为块级元素的标签（用于 Element.text() 在块边界补空格） */
+const BLOCK_TAGS = new Set([
+  'html',
+  'head',
+  'body',
+  'frameset',
+  'script',
+  'noscript',
+  'style',
+  'meta',
+  'link',
+  'title',
+  'frame',
+  'noframes',
+  'section',
+  'nav',
+  'aside',
+  'hgroup',
+  'header',
+  'footer',
+  'p',
+  'h1',
+  'h2',
+  'h3',
+  'h4',
+  'h5',
+  'h6',
+  'ul',
+  'ol',
+  'pre',
+  'div',
+  'blockquote',
+  'hr',
+  'address',
+  'figure',
+  'figcaption',
+  'form',
+  'fieldset',
+  'ins',
+  'del',
+  's',
+  'dl',
+  'dt',
+  'dd',
+  'li',
+  'table',
+  'caption',
+  'thead',
+  'tfoot',
+  'tbody',
+  'colgroup',
+  'col',
+  'tr',
+  'th',
+  'td',
+  'video',
+  'audio',
+  'canvas',
+  'details',
+  'menu',
+  'plaintext',
+  'template',
+  'article',
+  'main',
+  'svg',
+  'math',
+  'center',
+]);
+
+/** Element.text()/ownText() 保留原始空白的父标签 */
+const PRESERVE_WHITESPACE_TAGS = new Set(['pre', 'plaintext', 'title', 'textarea']);
+
+function isActuallyWhitespace(ch: string): boolean {
+  return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\f' || ch === '\r' || ch === '\u00a0';
+}
+
+function isInvisibleChar(ch: string): boolean {
+  const code = ch.codePointAt(0) ?? 0;
+
+  return (
+    code === 0x200b || (code >= 0x200c && code <= 0x200f) || code === 0xfeff || code === 0x2060
+  );
+}
+
+/** 节点自身或其祖先（最多 5 层）是否保留原始空白，对应 Jsoup Element.preserveWhitespace */
+function preservesWhitespace(node: HtmlNode): boolean {
+  let current: HtmlNode | null = node;
+  let depth = 0;
+
+  while (current && depth < 6) {
+    if (PRESERVE_WHITESPACE_TAGS.has((current.rawTagName ?? '').toLowerCase())) {
+      return true;
+    }
+
+    current = current.parentNode;
+    depth += 1;
+  }
+
+  return false;
+}
+
+/** 判断累积文本的最后一个字符是否为空白 */
+function lastCharIsWhitespace(acc: string[]): boolean {
+  if (acc.length === 0) {
+    return false;
+  }
+
+  const last = acc[acc.length - 1] ?? '';
+  return last.length > 0 && isActuallyWhitespace(last[last.length - 1] ?? '');
+}
+
+/** 对应 Jsoup StringUtil.appendNormalisedWhitespace */
+function appendNormalisedWhitespace(acc: string[], text: string, stripLeading: boolean): void {
+  for (let offset = 0; offset < text.length; offset += 1) {
+    const ch = text[offset] ?? '';
+
+    if (isActuallyWhitespace(ch)) {
+      if (
+        (offset === 0 && stripLeading) ||
+        (offset > 0 && isActuallyWhitespace(text[offset - 1] ?? '')) ||
+        lastCharIsWhitespace(acc)
+      ) {
+        continue;
+      }
+
+      acc.push(' ');
+    } else if (!isInvisibleChar(ch)) {
+      acc.push(ch);
+    }
+  }
+}
+
+/** 元素文本（对应 Jsoup Element.text()）：跳过注释与 script/style 内容，折叠空白并在块边界补空格 */
 export function textOf(node: HtmlNode): string {
-  return node.textContent.replace(/\s+/g, ' ').trim();
+  const rootTag = (node.rawTagName ?? '').toLowerCase();
+
+  if (rootTag === 'script' || rootTag === 'style') {
+    return '';
+  }
+
+  const acc: string[] = [];
+
+  const walk = (current: HtmlNode) => {
+    const preserveWhitespace = preservesWhitespace(current);
+
+    current.childNodes.forEach((child) => {
+      if (child.nodeType === 3) {
+        const text = child.textContent ?? '';
+
+        if (preserveWhitespace) {
+          acc.push(text);
+        } else {
+          appendNormalisedWhitespace(acc, text, lastCharIsWhitespace(acc));
+        }
+
+        return;
+      }
+
+      if (child.nodeType !== 1) {
+        return;
+      }
+
+      const element = child as HtmlNode;
+      const tag = (element.rawTagName ?? '').toLowerCase();
+
+      if (acc.length > 0 && (BLOCK_TAGS.has(tag) || tag === 'br') && !lastCharIsWhitespace(acc)) {
+        acc.push(' ');
+      }
+
+      if (tag !== 'script' && tag !== 'style') {
+        walk(element);
+      }
+
+      if (acc.length > 0 && BLOCK_TAGS.has(tag) && !lastCharIsWhitespace(acc)) {
+        acc.push(' ');
+      }
+    });
+  };
+
+  walk(node);
+
+  return acc.join('').trim();
 }
 
 /** 节点自身的直接文本（不含子元素文本），对应 Jsoup ownText() */
 export function ownTextOf(node: HtmlNode): string {
-  return node.childNodes
-    .filter((child) => child.nodeType === 3)
-    .map((child) => child.textContent ?? '')
-    .join('')
-    .replace(/\s+/g, ' ')
-    .trim();
+  const tag = (node.rawTagName ?? '').toLowerCase();
+
+  if (tag === 'script' || tag === 'style') {
+    return '';
+  }
+
+  const preserveWhitespace = preservesWhitespace(node);
+  const acc: string[] = [];
+
+  node.childNodes.forEach((child) => {
+    if (child.nodeType === 3) {
+      const text = child.textContent ?? '';
+
+      if (preserveWhitespace) {
+        acc.push(text);
+      } else {
+        appendNormalisedWhitespace(acc, text, lastCharIsWhitespace(acc));
+      }
+
+      return;
+    }
+
+    if (child.nodeType === 1) {
+      const childTag = ((child as HtmlNode).rawTagName ?? '').toLowerCase();
+
+      if (childTag === 'br' && acc.length > 0 && !lastCharIsWhitespace(acc)) {
+        acc.push(' ');
+      }
+    }
+  });
+
+  return acc.join('').trim();
+}
+
+/** 首个有效文本字符：跳过 script/style、注释、空白与不可见字符，用于低成本判断条目文本是否以 { 或 [ 开头 */
+export function firstTextCharOf(node: HtmlNode): string {
+  const rootTag = (node.rawTagName ?? '').toLowerCase();
+
+  if (rootTag === 'script' || rootTag === 'style') {
+    return '';
+  }
+
+  for (const child of node.childNodes) {
+    if (child.nodeType === 3) {
+      const text = child.textContent ?? '';
+
+      for (const ch of text) {
+        if (/\s/.test(ch) || isInvisibleChar(ch)) {
+          continue;
+        }
+
+        return ch;
+      }
+
+      continue;
+    }
+
+    if (child.nodeType !== 1) {
+      continue;
+    }
+
+    const element = child as HtmlNode;
+    const tag = (element.rawTagName ?? '').toLowerCase();
+
+    if (tag === 'script' || tag === 'style') {
+      continue;
+    }
+
+    const next = firstTextCharOf(element);
+
+    if (next) {
+      return next;
+    }
+  }
+
+  return '';
 }
 
 /** 节点的直接文本节点，每个非空文本一行，对应 Legado 的 textNodes 输出 */
@@ -617,14 +868,70 @@ export function textNodesOf(node: HtmlNode): string {
     .join('\n');
 }
 
-/** 元素的内部 HTML（保留 script/style），对应 Jsoup/Legado 的 html 输出 */
+/** 元素 HTML：先删除 script/style 再取完整 HTML，对应 Legado 的 html 提取 */
 export function htmlOf(node: HtmlNode): string {
-  return node.innerHTML.trim();
+  const tag = (node.rawTagName ?? '').toLowerCase();
+
+  // Legado 的 elements.select("script").remove() 会移除元素自身，选中脚本或样式节点时结果为空
+  if (tag === 'script' || tag === 'style') {
+    return '';
+  }
+
+  const html = node.outerHTML.trim();
+
+  if (!/<\s*(?:script|style)\b/i.test(html)) {
+    return html;
+  }
+
+  // clone 后再删除，避免修改原始 DOM 影响后续规则
+  const clone = node.clone() as HtmlNode;
+  clone.querySelectorAll('script, style').forEach((child) => child.remove());
+
+  return clone.outerHTML.trim();
 }
 
 /** 元素的完整 HTML（保留 script/style），对应 Legado 的 all 输出 */
 export function outerHtmlOf(node: HtmlNode): string {
   return node.outerHTML.trim();
+}
+
+/** 元素内部 HTML，对应 Jsoup Element.html()，供脚本桥使用 */
+export function innerHtmlOf(node: HtmlNode): string {
+  return node.innerHTML.trim();
+}
+
+/**
+ * 元素数据（对应 Jsoup Element.data()）：收集元素自身的 script/style 内容与后代注释文本。
+ * 空选择器规则（`@@` / `@CSS:`）按 Legado 回退到这份数据。
+ */
+export function dataOf(node: HtmlNode): string {
+  const rootTag = (node.rawTagName ?? '').toLowerCase();
+
+  if (rootTag === 'script' || rootTag === 'style') {
+    return node.textContent;
+  }
+
+  const parts: string[] = [];
+
+  const visit = (current: HtmlNode) => {
+    const tag = (current.rawTagName ?? '').toLowerCase();
+
+    if (tag === 'script' || tag === 'style') {
+      parts.push(current.textContent);
+      return;
+    }
+
+    current.childNodes.forEach((child) => {
+      if (child.nodeType === 8) {
+        parts.push(child.textContent ?? '');
+      } else if (child.nodeType === 1) {
+        visit(child as HtmlNode);
+      }
+    });
+  };
+
+  visit(node);
+  return parts.join('');
 }
 
 export function attributeOf(node: HtmlNode, name: string): string | null {

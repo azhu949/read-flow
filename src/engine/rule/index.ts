@@ -3,6 +3,8 @@ import { AppError } from '@/utils/errors';
 import { resolveUrl } from '../network/url';
 import {
   attributeOf,
+  dataOf,
+  firstTextCharOf,
   htmlOf,
   outerHtmlOf,
   ownTextOf,
@@ -115,6 +117,55 @@ function createContentItem(content: string): RuleItem {
   }
 
   return { kind: 'html', node: parseHtml(content) };
+}
+
+/** 规则以 `$.` / `$[` 开头时强制走 JSONPath，对应 Legado 的 JSON 模式推断 */
+function isJsonPrefixedRule(rule: string): boolean {
+  return rule.startsWith('$.') || rule.startsWith('$[');
+}
+
+/** 条目首个有效文本字符是否为 JSON 起始符，避免对每个 HTML 条目做完整 textOf */
+function looksLikeJsonText(node: HtmlNode): boolean {
+  const ch = firstTextCharOf(node);
+
+  return ch === '{' || ch === '[';
+}
+
+/** 内容是否为 JSON 对象或数组（对齐 Legado AnalyzeRule.isJSON：仅 `{` / `[` 开头的可解析文本） */
+function isJsonContent(content: string): boolean {
+  const trimmed = content.trim();
+
+  if (!trimmed || (trimmed[0] !== '{' && trimmed[0] !== '[')) {
+    return false;
+  }
+
+  try {
+    JSON.parse(trimmed);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** 自动推断 JSON 模式时的安全解析：非 JSON 内容返回 undefined，交给其它模式处理 */
+function tryParseRuleJson(content: string): unknown {
+  try {
+    return JSON.parse(content);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * 显式 HTML 模式（`@CSS:` / `@@` / XPath）作用在 JSON 条目上时，
+ * 把 JSON 文本重新按 HTML 解析，对应 Legado 中改走 Jsoup 解析的路径。
+ */
+function htmlRootOf(item: RuleItem): HtmlNode | null {
+  if (item.kind === 'html') {
+    return item.node;
+  }
+
+  return item.kind === 'json' ? parseHtml(jsonValueToText(item.value)) : null;
 }
 
 /** 求值并写入一条规则上的 `@put` 变量（同步版） */
@@ -394,7 +445,17 @@ function runSelectorChain(parents: HtmlNode[], stages: SelectorStage[]): HtmlNod
   return current;
 }
 
-function readHtmlValue(node: HtmlNode, extractor: string, baseUrl?: string): string | null {
+const URL_ATTRIBUTE_KEYS = new Set(['href', 'src', 'xlink:href', 'data-src', 'data-original']);
+
+function isAttributeExtractor(extractor: string): boolean {
+  const key = extractor.toLowerCase();
+
+  return (
+    key !== 'text' && key !== 'html' && key !== 'all' && key !== 'owntext' && key !== 'textnodes'
+  );
+}
+
+function readNodeValue(node: HtmlNode, extractor: string, baseUrl?: string): string | null {
   const key = extractor.toLowerCase();
 
   if (key === 'text') {
@@ -423,17 +484,61 @@ function readHtmlValue(node: HtmlNode, extractor: string, baseUrl?: string): str
     return null;
   }
 
-  if (
-    key === 'href' ||
-    key === 'src' ||
-    key === 'xlink:href' ||
-    key === 'data-src' ||
-    key === 'data-original'
-  ) {
+  if (URL_ATTRIBUTE_KEYS.has(key)) {
     return baseUrl ? resolveUrl(baseUrl, value) : value;
   }
 
   return value;
+}
+
+/**
+ * 对应 Legado AnalyzeByJSoup.getResultLast 的多节点取值：
+ * html/all 合并全部匹配节点的 outerHtml；属性跳过空值并按出现顺序去重。
+ */
+function readHtmlValues(nodes: HtmlNode[], extractor: string, baseUrl?: string): string[] {
+  const key = extractor.toLowerCase();
+
+  if (key === 'html') {
+    const html = nodes
+      .map((node) => htmlOf(node))
+      .join('')
+      .trim();
+
+    return html ? [html] : [];
+  }
+
+  if (key === 'all') {
+    const html = nodes
+      .map((node) => outerHtmlOf(node))
+      .join('')
+      .trim();
+
+    return html ? [html] : [];
+  }
+
+  const attribute = isAttributeExtractor(extractor);
+  const seen = new Set<string>();
+  const values: string[] = [];
+
+  for (const node of nodes) {
+    const value = readNodeValue(node, extractor, baseUrl);
+
+    if (!value) {
+      continue;
+    }
+
+    if (attribute) {
+      if (seen.has(value)) {
+        continue;
+      }
+
+      seen.add(value);
+    }
+
+    values.push(value);
+  }
+
+  return values;
 }
 
 function evaluateJsonField(data: unknown, rule: string): string | null {
@@ -586,26 +691,36 @@ export function selectItems(content: string, rule: string, options?: RuleEvalOpt
     );
   }
 
-  const root = parseHtml(content);
-
   if (isXPathRule(value)) {
     const expression = xpathExpression(value);
 
     return expression
-      ? xpathToElements(root, expression).map((node) => ({ kind: 'html' as const, node }))
+      ? xpathToElements(parseHtml(content), expression).map((node) => ({
+          kind: 'html' as const,
+          node,
+        }))
       : [];
   }
 
   if (value.startsWith('@@')) {
-    const stages = parseCssStages(value.slice(2));
+    const root = parseHtml(content);
+    const cssStages = parseCssStages(value.slice(2));
 
-    return runSelectorChain([root], stages).map((node) => ({ kind: 'html' as const, node }));
+    return runSelectorChain([root], cssStages).map((node) => ({ kind: 'html' as const, node }));
   }
 
   if (startsWithPrefix(value, CSS_PREFIX)) {
-    const stages = parseCssStages(value.slice(CSS_PREFIX.length));
+    const root = parseHtml(content);
+    const cssStages = parseCssStages(value.slice(CSS_PREFIX.length));
 
-    return runSelectorChain([root], stages).map((node) => ({ kind: 'html' as const, node }));
+    return runSelectorChain([root], cssStages).map((node) => ({ kind: 'html' as const, node }));
+  }
+
+  // 响应为 JSON 或规则以 $. / $[ 开头时自动按 JSONPath 拆分条目（对齐 Legado 的 JSON 模式推断）
+  if (isJsonPrefixedRule(value) || isJsonContent(content)) {
+    const data = tryParseRuleJson(content);
+
+    return data === undefined ? [] : selectJsonItems(data, value);
   }
 
   const stages = parseSelectorStages(value);
@@ -614,7 +729,10 @@ export function selectItems(content: string, rule: string, options?: RuleEvalOpt
     return [];
   }
 
-  return runSelectorChain([root], stages).map((node) => ({ kind: 'html' as const, node }));
+  return runSelectorChain([parseHtml(content)], stages).map((node) => ({
+    kind: 'html' as const,
+    node,
+  }));
 }
 
 /** 在单个条目上执行字段规则 */
@@ -677,37 +795,74 @@ function extractFieldRaw(
 
   // `@@` 强制按 CSS 选择器解析，忽略 `/`、`$` 等默认前缀推断
   if (value.startsWith('@@')) {
-    if (item.kind !== 'html') {
+    const root = htmlRootOf(item);
+
+    if (!root) {
       return null;
     }
 
-    const parsed = parseCssFieldRule(value.slice(2));
-    const target = runSelectorChain([item.node], parsed.stages)[0];
+    const body = value.slice(2);
 
-    return target ? readHtmlValue(target, parsed.extractor, baseUrl) : null;
-  }
+    if (!body.trim()) {
+      return dataOf(root) || null;
+    }
 
-  if (item.kind === 'json') {
-    return evaluateJsonField(item.value, value);
+    const parsed = parseCssFieldRule(body);
+    const nodes = runSelectorChain([root], parsed.stages);
+
+    return readHtmlValues(nodes, parsed.extractor, baseUrl)[0] ?? null;
   }
 
   if (isXPathRule(value)) {
+    const root = htmlRootOf(item);
     const expression = xpathExpression(value);
 
-    if (!expression) {
+    if (!root || !expression) {
       return null;
     }
 
-    const values = xpathToStrings(item.node, expression);
+    const values = xpathToStrings(root, expression);
 
     return values.length > 0 ? values.join('\n') : null;
   }
 
   if (startsWithPrefix(value, CSS_PREFIX)) {
-    const parsed = parseCssFieldRule(value.slice(CSS_PREFIX.length));
-    const target = runSelectorChain([item.node], parsed.stages)[0];
+    const root = htmlRootOf(item);
+    const body = value.slice(CSS_PREFIX.length);
 
-    return target ? readHtmlValue(target, parsed.extractor, baseUrl) : null;
+    if (!root) {
+      return null;
+    }
+
+    if (!body.trim()) {
+      return dataOf(root) || null;
+    }
+
+    const parsed = parseCssFieldRule(body);
+    const nodes = runSelectorChain([root], parsed.stages);
+
+    return readHtmlValues(nodes, parsed.extractor, baseUrl)[0] ?? null;
+  }
+
+  // 条目为 JSON 时字段规则默认按 JSONPath 求值（Legado 的 JSON 模式推断）
+  if (item.kind === 'json') {
+    return evaluateJsonField(item.value, value);
+  }
+
+  if (isJsonPrefixedRule(value)) {
+    const data = tryParseRuleJson(textOf(item.node));
+
+    return data === undefined ? null : evaluateJsonField(data, value);
+  }
+
+  if (looksLikeJsonText(item.node)) {
+    const itemText = textOf(item.node);
+
+    if (isJsonContent(itemText)) {
+      const data = tryParseRuleJson(itemText);
+
+      return data === undefined ? null : evaluateJsonField(data, value);
+    }
   }
 
   const parsed = parseFieldRule(value);
@@ -718,9 +873,8 @@ function extractFieldRaw(
 
   const nodes =
     parsed.stages.length > 0 ? runSelectorChain([item.node], parsed.stages) : [item.node];
-  const target = nodes[0];
 
-  return target ? readHtmlValue(target, parsed.extractor, baseUrl) : null;
+  return readHtmlValues(nodes, parsed.extractor, baseUrl)[0] ?? null;
 }
 
 /** 在单个条目上执行字段规则并返回全部取值，对应 Legado 的 getStringList */
@@ -781,35 +935,68 @@ function extractAllRawFromItem(
   }
 
   if (value.startsWith('@@')) {
-    if (item.kind !== 'html') {
+    const root = htmlRootOf(item);
+
+    if (!root) {
       return [];
     }
 
-    const parsed = parseCssFieldRule(value.slice(2));
-    const nodes = runSelectorChain([item.node], parsed.stages);
+    const body = value.slice(2);
 
-    return nodes
-      .map((node) => readHtmlValue(node, parsed.extractor, baseUrl))
-      .filter((text): text is string => text !== null && text.length > 0);
+    if (!body.trim()) {
+      const data = dataOf(root);
+      return data ? [data] : [];
+    }
+
+    const parsed = parseCssFieldRule(body);
+
+    return readHtmlValues(runSelectorChain([root], parsed.stages), parsed.extractor, baseUrl);
   }
 
+  if (isXPathRule(value)) {
+    const root = htmlRootOf(item);
+    const expression = xpathExpression(value);
+
+    return root && expression ? xpathToStrings(root, expression) : [];
+  }
+
+  if (startsWithPrefix(value, CSS_PREFIX)) {
+    const root = htmlRootOf(item);
+    const body = value.slice(CSS_PREFIX.length);
+
+    if (!root) {
+      return [];
+    }
+
+    if (!body.trim()) {
+      const data = dataOf(root);
+      return data ? [data] : [];
+    }
+
+    const parsed = parseCssFieldRule(body);
+
+    return readHtmlValues(runSelectorChain([root], parsed.stages), parsed.extractor, baseUrl);
+  }
+
+  // 条目为 JSON 时字段规则默认按 JSONPath 求值（Legado 的 JSON 模式推断）
   if (item.kind === 'json') {
     return evaluateJsonAll(item.value, value);
   }
 
-  if (isXPathRule(value)) {
-    const expression = xpathExpression(value);
+  if (isJsonPrefixedRule(value)) {
+    const data = tryParseRuleJson(textOf(item.node));
 
-    return expression ? xpathToStrings(item.node, expression) : [];
+    return data === undefined ? [] : evaluateJsonAll(data, value);
   }
 
-  if (startsWithPrefix(value, CSS_PREFIX)) {
-    const parsed = parseCssFieldRule(value.slice(CSS_PREFIX.length));
-    const nodes = runSelectorChain([item.node], parsed.stages);
+  if (looksLikeJsonText(item.node)) {
+    const itemText = textOf(item.node);
 
-    return nodes
-      .map((node) => readHtmlValue(node, parsed.extractor, baseUrl))
-      .filter((text): text is string => text !== null && text.length > 0);
+    if (isJsonContent(itemText)) {
+      const data = tryParseRuleJson(itemText);
+
+      return data === undefined ? [] : evaluateJsonAll(data, value);
+    }
   }
 
   const parsed = parseFieldRule(value);
@@ -821,9 +1008,7 @@ function extractAllRawFromItem(
   const nodes =
     parsed.stages.length > 0 ? runSelectorChain([item.node], parsed.stages) : [item.node];
 
-  return nodes
-    .map((node) => readHtmlValue(node, parsed.extractor, baseUrl))
-    .filter((text): text is string => text !== null && text.length > 0);
+  return readHtmlValues(nodes, parsed.extractor, baseUrl);
 }
 
 export function extractAllFromItem(
@@ -906,32 +1091,48 @@ function extractAllRaw(
     );
   }
 
-  const root = parseHtml(content);
-
   if (isXPathRule(value)) {
     const expression = xpathExpression(value);
 
-    return expression ? xpathToStrings(root, expression) : [];
+    return expression ? xpathToStrings(parseHtml(content), expression) : [];
   }
 
   if (value.startsWith('@@')) {
-    const parsed = parseCssFieldRule(value.slice(2));
-    const nodes = runSelectorChain([root], parsed.stages);
+    const root = parseHtml(content);
+    const body = value.slice(2);
 
-    return nodes
-      .map((node) => readHtmlValue(node, parsed.extractor, baseUrl))
-      .filter((text): text is string => text !== null && text.length > 0);
+    if (!body.trim()) {
+      const data = dataOf(root);
+      return data ? [data] : [];
+    }
+
+    const parsed = parseCssFieldRule(body);
+
+    return readHtmlValues(runSelectorChain([root], parsed.stages), parsed.extractor, baseUrl);
   }
 
   if (startsWithPrefix(value, CSS_PREFIX)) {
-    const parsed = parseCssFieldRule(value.slice(CSS_PREFIX.length));
-    const nodes = runSelectorChain([root], parsed.stages);
+    const root = parseHtml(content);
+    const body = value.slice(CSS_PREFIX.length);
 
-    return nodes
-      .map((node) => readHtmlValue(node, parsed.extractor, baseUrl))
-      .filter((text): text is string => text !== null && text.length > 0);
+    if (!body.trim()) {
+      const data = dataOf(root);
+      return data ? [data] : [];
+    }
+
+    const parsed = parseCssFieldRule(body);
+
+    return readHtmlValues(runSelectorChain([root], parsed.stages), parsed.extractor, baseUrl);
   }
 
+  // 整段响应为 JSON 或规则以 $. / $[ 开头时自动走 JSONPath（对齐 Legado 的 JSON 模式推断）
+  if (isJsonPrefixedRule(value) || isJsonContent(content)) {
+    const data = tryParseRuleJson(content);
+
+    return data === undefined ? [] : evaluateJsonAll(data, value);
+  }
+
+  const root = parseHtml(content);
   const parsed = parseFieldRule(value);
 
   if (!parsed) {
@@ -940,9 +1141,7 @@ function extractAllRaw(
 
   const nodes = parsed.stages.length > 0 ? runSelectorChain([root], parsed.stages) : [root];
 
-  return nodes
-    .map((node) => readHtmlValue(node, parsed.extractor, baseUrl))
-    .filter((text): text is string => text !== null && text.length > 0);
+  return readHtmlValues(nodes, parsed.extractor, baseUrl);
 }
 
 export interface CleanRule {

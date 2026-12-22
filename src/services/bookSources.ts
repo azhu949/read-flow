@@ -7,6 +7,7 @@ import {
   type Repositories,
 } from '@/database';
 import type { BookSource, BookSourceGroup } from '@/domain';
+import { migrateLegadoSourceConfig } from '@/engine/source/legadoLegacy';
 import { parseLegadoSources } from '@/features/sources/legado/importer';
 import { enqueueBookSourceWrite } from '@/services/bookSourceWriteQueue';
 import {
@@ -337,7 +338,10 @@ function mergeRawConfig(rawConfig: string, updates: Record<string, unknown>): st
     const parsed: unknown = JSON.parse(rawConfig);
 
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      return JSON.stringify({ ...(parsed as Record<string, unknown>), ...updates });
+      return JSON.stringify({
+        ...migrateLegadoSourceConfig(parsed as Record<string, unknown>),
+        ...updates,
+      });
     }
   } catch {
     // 原始配置不是合法 JSON 时保持原样，导出会以数据库字段覆盖
@@ -428,7 +432,7 @@ function buildLegadoSourceItem(
     const parsed: unknown = JSON.parse(source.rawConfig);
 
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      base = parsed as Record<string, unknown>;
+      base = migrateLegadoSourceConfig(parsed as Record<string, unknown>);
     }
   } catch {
     base = {};

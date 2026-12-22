@@ -1,5 +1,8 @@
 import { AppError } from '@/utils/errors';
 
+import { parseLooseJson } from '../legado-js/urlOptions';
+import { migrateLegadoSourceConfig } from './legadoLegacy';
+
 /**
  * Legado 书源规则配置读取。
  *
@@ -76,31 +79,91 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function toStringRecord(value: Record<string, unknown>): Record<string, string> {
-  const result: Record<string, string> = {};
+/** 请求头名只允许 RFC 7230 token 字符 */
+const INVALID_HEADER_NAME_PATTERN = /[^A-Za-z0-9!#$%&'*+\-.^_`|~]/;
 
-  Object.entries(value).forEach(([key, item]) => {
-    if (typeof item === 'string') {
-      result[key] = item;
-    } else if (typeof item === 'number' || typeof item === 'boolean') {
-      result[key] = String(item);
-    }
-  });
+/** 网页复制请求头时可能混入的 Unicode 连字符变体（U+2010..U+2015、U+2212） */
+const HEADER_DASH_VARIANT_PATTERN = /[\u2010-\u2015\u2212]/g;
 
-  return result;
+/** 归一化请求头名：去掉首尾空白并把 Unicode 连字符还原为 ASCII `-` */
+export function sanitizeSourceHeaderName(name: string): string {
+  return name.trim().replace(HEADER_DASH_VARIANT_PATTERN, '-');
 }
 
-export function parseSourceHeaders(value: unknown): Record<string, string> {
+/** 请求头名是否合法：空名、空白、冒号与非 ASCII 字符一律丢弃 */
+export function isValidSourceHeaderName(name: string): boolean {
+  return name.length > 0 && !INVALID_HEADER_NAME_PATTERN.test(name);
+}
+
+/** 请求头值转字符串：标量转文本，对象/数组按 JSON 文本保留（对齐 Rust value_to_header_string） */
+function headerValueToString(value: unknown): string | null {
   if (typeof value === 'string') {
+    return value;
+  }
+
+  if (typeof value === 'number' || typeof value === 'boolean') {
+    return String(value);
+  }
+
+  if (Array.isArray(value) || isRecord(value)) {
     try {
-      const parsed: unknown = JSON.parse(value);
-      return isRecord(parsed) ? toStringRecord(parsed) : {};
+      return JSON.stringify(value);
     } catch {
-      return {};
+      return null;
     }
   }
 
-  return isRecord(value) ? toStringRecord(value) : {};
+  return null;
+}
+
+/**
+ * 合并一条请求头。
+ *
+ * 头名先清洗；非法头名丢弃；`proxy` 是 Legado 的代理地址而不是 HTTP 请求头，
+ * 当前宿主不支持按书源设置出站代理，从 headers 中剔除；同名不区分大小写覆盖
+ * （保留首次出现的键名写法）。
+ */
+export function mergeSourceHeader(
+  headers: Record<string, string>,
+  rawName: string,
+  value: string,
+): void {
+  const name = sanitizeSourceHeaderName(rawName);
+
+  if (!isValidSourceHeaderName(name) || name.toLowerCase() === 'proxy') {
+    return;
+  }
+
+  const existingKey = Object.keys(headers).find((key) => key.toLowerCase() === name.toLowerCase());
+
+  headers[existingKey ?? name] = value;
+}
+
+/**
+ * 解析书源请求头。
+ *
+ * 对齐 Legado 的宽松解析：严格 JSON 失败后按 Gson lenient 语义继续（单引号、
+ * 裸键、裸值、尾逗号），再清洗头名、丢弃非法头与 `proxy`、同名大小写归一。
+ * 解析失败或结果不是对象时返回空对象。
+ */
+export function parseSourceHeaders(value: unknown): Record<string, string> {
+  const parsed = typeof value === 'string' ? parseLooseJson(value) : value;
+
+  if (!isRecord(parsed)) {
+    return {};
+  }
+
+  const headers: Record<string, string> = {};
+
+  Object.entries(parsed).forEach(([rawName, item]) => {
+    const text = headerValueToString(item);
+
+    if (text !== null) {
+      mergeSourceHeader(headers, rawName, text);
+    }
+  });
+
+  return headers;
 }
 
 /** 书籍地址规则是否完整匹配地址：按 ^(?:pattern)$ 锚定；空串与 NONE 视为不匹配 */
@@ -162,31 +225,34 @@ export function readLegadoSourceConfig(rawConfig: string): LegadoSourceConfig {
     throw new AppError('VALIDATION_FAILED', '书源原始配置格式不正确');
   }
 
+  // 旧版书源字段、旧 URL 语法与 Gson 宽松类型在这里统一迁移，下游只读新字段
+  const config = migrateLegadoSourceConfig(parsed);
+
   return {
-    bookSourceType: readBookSourceType(parsed.bookSourceType),
-    coverDecodeJs: typeof parsed.coverDecodeJs === 'string' ? parsed.coverDecodeJs : '',
-    sourceUrl: typeof parsed.bookSourceUrl === 'string' ? parsed.bookSourceUrl.trim() : '',
-    concurrentRate: readConcurrentRate(parsed.concurrentRate),
-    header: parseSourceHeaders(parsed.header),
-    headerText: readHeaderText(parsed.header),
+    bookSourceType: readBookSourceType(config.bookSourceType),
+    coverDecodeJs: typeof config.coverDecodeJs === 'string' ? config.coverDecodeJs : '',
+    sourceUrl: typeof config.bookSourceUrl === 'string' ? config.bookSourceUrl.trim() : '',
+    concurrentRate: readConcurrentRate(config.concurrentRate),
+    header: parseSourceHeaders(config.header),
+    headerText: readHeaderText(config.header),
     charset:
-      typeof parsed.charset === 'string' && parsed.charset.trim().length > 0
-        ? parsed.charset.trim()
+      typeof config.charset === 'string' && config.charset.trim().length > 0
+        ? config.charset.trim()
         : null,
-    searchUrl: typeof parsed.searchUrl === 'string' ? parsed.searchUrl : '',
-    bookUrlPattern: typeof parsed.bookUrlPattern === 'string' ? parsed.bookUrlPattern.trim() : '',
-    ruleSearch: readRuleSet(parsed.ruleSearch),
-    ruleExplore: readRuleSet(parsed.ruleExplore),
-    ruleBookInfo: readRuleSet(parsed.ruleBookInfo),
-    ruleToc: readRuleSet(parsed.ruleToc),
-    ruleContent: readRuleSet(parsed.ruleContent),
-    ruleReview: readRuleSet(parsed.ruleReview),
-    jsLib: typeof parsed.jsLib === 'string' ? parsed.jsLib : '',
-    loginUrl: typeof parsed.loginUrl === 'string' ? parsed.loginUrl : '',
-    loginUi: readLoginUi(parsed.loginUi),
-    loginCheckJs: typeof parsed.loginCheckJs === 'string' ? parsed.loginCheckJs : '',
-    exploreUrl: typeof parsed.exploreUrl === 'string' ? parsed.exploreUrl : '',
-    enabledCookieJar: parsed.enabledCookieJar !== false,
+    searchUrl: typeof config.searchUrl === 'string' ? config.searchUrl : '',
+    bookUrlPattern: typeof config.bookUrlPattern === 'string' ? config.bookUrlPattern.trim() : '',
+    ruleSearch: readRuleSet(config.ruleSearch),
+    ruleExplore: readRuleSet(config.ruleExplore),
+    ruleBookInfo: readRuleSet(config.ruleBookInfo),
+    ruleToc: readRuleSet(config.ruleToc),
+    ruleContent: readRuleSet(config.ruleContent),
+    ruleReview: readRuleSet(config.ruleReview),
+    jsLib: typeof config.jsLib === 'string' ? config.jsLib : '',
+    loginUrl: typeof config.loginUrl === 'string' ? config.loginUrl : '',
+    loginUi: readLoginUi(config.loginUi),
+    loginCheckJs: typeof config.loginCheckJs === 'string' ? config.loginCheckJs : '',
+    exploreUrl: typeof config.exploreUrl === 'string' ? config.exploreUrl : '',
+    enabledCookieJar: config.enabledCookieJar !== false,
   };
 }
 

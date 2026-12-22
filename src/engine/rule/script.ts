@@ -1,7 +1,7 @@
 import { AppError } from '@/utils/errors';
 
 import type { LegadoScriptValues } from '@/engine/legado-js/types';
-import { textOf, parseHtml } from './html';
+import { outerHtmlOf, parseHtml, textOf } from './html';
 import { jsonValueToText, queryJsonPath } from './jsonpath';
 import {
   applyCleanRules,
@@ -31,8 +31,26 @@ import { MAX_LIST_ITEMS } from './regex';
  * 这些规则需要交给脚本内核执行；纯选择器规则仍然走同步实现。
  */
 
+/** @webjs: 规则的一次页面脚本执行请求 */
+export interface RuleWebJsRequest {
+  /** 页面内执行的 JS 代码（@webjs: 之后的内容） */
+  code: string;
+  /** 作为页面加载的原始内容 */
+  html: string;
+  /** 当前页面地址，作为 WebView 的 baseUrl */
+  baseUrl?: string;
+  /** 前缀规则的结果，对齐 Legado getWebJsResult 的 result */
+  result: unknown;
+  /** 规则上下文（book / chapter / key 等），供书源 header 脚本使用 */
+  values?: LegadoScriptValues;
+}
+
+export type RuleWebJsRunner = (request: RuleWebJsRequest) => Promise<unknown>;
+
 export interface RuleScriptRunner {
   (code: string, values: LegadoScriptValues): Promise<unknown>;
+  /** 执行 @webjs: 规则，由承载体提供后台 WebView 能力 */
+  webJs?: RuleWebJsRunner;
   /** 取出并清空自上次读取以来被容错吞掉的脚本错误，供调试轨迹标注失败原因 */
   takeErrors?: () => string[];
   /**
@@ -109,7 +127,12 @@ export function scriptValueToText(value: unknown): string {
 
 export function isScriptRule(rule: string): boolean {
   const trimmed = rule.trim();
-  return trimmed.includes(JS_OPEN) || trimmed.startsWith('@js:') || trimmed.includes('{{');
+  return (
+    trimmed.includes(JS_OPEN) ||
+    trimmed.startsWith('@js:') ||
+    trimmed.includes('{{') ||
+    WEB_JS_PATTERN.test(trimmed)
+  );
 }
 
 export function parseScriptRule(rule: string): ParsedScriptRule | null {
@@ -154,6 +177,143 @@ function parseJsBlock(rule: string): ParsedScriptRule | null {
     code: rule.slice(JS_OPEN.length, end),
     rest: rule.slice(end + JS_CLOSE.length).trim(),
   };
+}
+
+/** 对齐 Legado AppPattern.WebJS_PATTERN：大小写不敏感，脚本至少 5 个字符 */
+const WEB_JS_PATTERN = /@webjs:([\w\W]{5,})/i;
+
+export interface ParsedWebJsRule {
+  /** @webjs: 之前的部分，先按普通规则求值 */
+  prefix: string;
+  /** @webjs: 之后的页面脚本 */
+  code: string;
+}
+
+/** 拆分 @webjs: 规则：匹配前为普通规则，匹配后整段为页面脚本 */
+export function parseWebJsRule(rule: string): ParsedWebJsRule | null {
+  const match = WEB_JS_PATTERN.exec(rule);
+
+  if (!match || match.index === undefined) {
+    return null;
+  }
+
+  return {
+    prefix: rule.slice(0, match.index).trim(),
+    code: match[1] ?? '',
+  };
+}
+
+/** 把前缀规则结果序列化成 JSON 文本，对齐 Legado 的 GSON.toJson(result) */
+export function serializeWebJsResult(value: unknown): string {
+  if (value === undefined) {
+    return 'null';
+  }
+
+  try {
+    const json = JSON.stringify(value);
+    return json === undefined ? 'null' : json;
+  } catch {
+    return JSON.stringify(String(value));
+  }
+}
+
+/** 生成调用解释器内部 java.webViewRule 的脚本，供书源与 RSS 的 @webjs 规则共用 */
+export function buildWebJsRuleScript(request: RuleWebJsRequest): string {
+  return (
+    'java.webViewRule(' +
+    JSON.stringify(request.html ?? '') +
+    ', ' +
+    JSON.stringify(request.baseUrl ?? '') +
+    ', ' +
+    JSON.stringify(request.code ?? '') +
+    ', ' +
+    JSON.stringify(serializeWebJsResult(request.result)) +
+    ')'
+  );
+}
+
+function htmlOfItem(item: RuleItem): string {
+  if (item.kind === 'html') {
+    return outerHtmlOf(item.node);
+  }
+
+  return scriptValueToText(itemValue(item));
+}
+
+/** 当前条目原始内容文本，对应脚本里的 src：HTML 保留 outerHTML，JSON/正则条目转文本 */
+function sourceOfItem(item: RuleItem): string {
+  return htmlOfItem(item);
+}
+
+async function runWebJsRule(
+  webJs: ParsedWebJsRule,
+  html: string,
+  prefixResult: unknown,
+  context: RuleEvaluationContext,
+): Promise<string> {
+  const runner = context.runner.webJs;
+
+  if (!runner) {
+    throw new AppError('RULE_UNSUPPORTED', '当前环境不支持 @webjs 规则');
+  }
+
+  const value = await runner({
+    code: webJs.code,
+    html,
+    baseUrl: context.baseUrl ?? context.values?.baseUrl ?? '',
+    result: prefixResult,
+    values: context.values,
+  });
+
+  return typeof value === 'string' ? value : scriptValueToText(value);
+}
+
+/** @webjs 列表规则结果按 Legado getElements 语义解析为 JSON 对象数组 */
+function parseWebJsItems(body: string): RuleItem[] {
+  const trimmed = body.trim();
+
+  if (!trimmed) {
+    return [];
+  }
+
+  let parsed: unknown;
+
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return [];
+  }
+
+  if (!Array.isArray(parsed)) {
+    return [];
+  }
+
+  return parsed.map((value) => ({ kind: 'json' as const, value }));
+}
+
+/** @webjs 多值规则结果按 Legado getStringList 语义解析：字符串数组优先，否则按换行拆分 */
+function parseWebJsStringList(body: string): string[] {
+  if (!body.trim()) {
+    return [];
+  }
+
+  try {
+    const parsed: unknown = JSON.parse(body);
+
+    if (Array.isArray(parsed)) {
+      return parsed.map((value) =>
+        value === null || value === undefined
+          ? ''
+          : typeof value === 'string'
+            ? value
+            : String(value),
+      );
+    }
+  } catch {
+    // 不是 JSON 数组时按 Legado 的字符串分支拆分成多行
+  }
+
+  return body.split('\n');
 }
 
 function itemValue(item: RuleItem): unknown {
@@ -276,6 +436,8 @@ async function evaluateTemplate(
             ...(context.values ?? {}),
             baseUrl: context.baseUrl ?? context.values?.baseUrl ?? '',
             result: source,
+            src: sourceOfItem(item),
+            nextChapterUrl: context.values?.nextChapterUrl ?? '',
           });
           value = scriptValueToText(result);
         }
@@ -315,6 +477,21 @@ export async function extractFieldAsync(
   }
 
   const cleaned = splitCleanRule(withoutPut, item.kind === 'regex');
+  const webJs = parseWebJsRule(cleaned.rule);
+
+  if (webJs) {
+    const html = htmlOfItem(item);
+    const prefixResult = webJs.prefix
+      ? (extractField(item, webJs.prefix, context.baseUrl, {
+          variables: ensureRuleVariables(context),
+        }) ?? '')
+      : html;
+    const body = await runWebJsRule(webJs, html, prefixResult, context);
+    const output = cleaned.cleans.length > 0 ? applyCleanRules(body, cleaned.cleans) : body;
+
+    return output || null;
+  }
+
   const script = parseScriptRule(cleaned.rule);
 
   if (script) {
@@ -322,6 +499,8 @@ export async function extractFieldAsync(
       ...(context.values ?? {}),
       baseUrl: context.baseUrl ?? context.values?.baseUrl ?? '',
       result: itemValue(item),
+      src: sourceOfItem(item),
+      nextChapterUrl: context.values?.nextChapterUrl ?? '',
     });
     const text = scriptValueToText(result);
     let output = text;
@@ -381,6 +560,23 @@ export async function selectItemsAsync(
     return [];
   }
 
+  const webJs = parseWebJsRule(withoutPut);
+
+  if (webJs) {
+    let prefixResult: unknown = content;
+
+    if (webJs.prefix) {
+      const prefixItems = selectItems(content, webJs.prefix, {
+        variables: ensureRuleVariables(context),
+      });
+      prefixResult = prefixItems.map((item) => itemValue(item));
+    }
+
+    const body = await runWebJsRule(webJs, content, prefixResult, context);
+
+    return parseWebJsItems(body);
+  }
+
   const script = parseScriptRule(withoutPut);
 
   if (!script) {
@@ -395,6 +591,8 @@ export async function selectItemsAsync(
     ...(context.values ?? {}),
     baseUrl: context.baseUrl ?? context.values?.baseUrl ?? '',
     result: content,
+    src: content,
+    nextChapterUrl: context.values?.nextChapterUrl ?? '',
   });
   const text = scriptValueToText(result).trim();
 
@@ -601,6 +799,18 @@ export async function evaluateContentAsync(
     return content;
   }
 
+  const webJs = parseWebJsRule(withoutPut);
+
+  if (webJs) {
+    const prefixResult = webJs.prefix
+      ? (extractField(toRuleItem(content), webJs.prefix, context.baseUrl, {
+          variables: ensureRuleVariables(context),
+        }) ?? '')
+      : content;
+
+    return runWebJsRule(webJs, content, prefixResult, context);
+  }
+
   const script = parseScriptRule(withoutPut);
 
   if (!script) {
@@ -613,6 +823,8 @@ export async function evaluateContentAsync(
     ...(context.values ?? {}),
     baseUrl: context.baseUrl ?? context.values?.baseUrl ?? '',
     result: content,
+    src: content,
+    nextChapterUrl: context.values?.nextChapterUrl ?? '',
   });
   const text = scriptValueToText(result);
 
@@ -660,14 +872,32 @@ export async function evaluateContentValuesAsync(
   }
 
   const cleaned = splitCleanRule(withoutPut);
-  const script = parseScriptRule(cleaned.rule);
   const baseUrl = context.baseUrl ?? context.values?.baseUrl ?? '';
+  const webJs = parseWebJsRule(cleaned.rule);
+
+  if (webJs) {
+    const prefixResult = webJs.prefix
+      ? extractAllFromItem(toRuleItem(content), webJs.prefix, context.baseUrl, {
+          variables: ensureRuleVariables(context),
+        })
+      : content;
+    const body = await runWebJsRule(webJs, content, prefixResult, context);
+    const values = parseWebJsStringList(body);
+
+    return cleaned.cleans.length > 0
+      ? values.map((value) => applyCleanRules(value, cleaned.cleans))
+      : values;
+  }
+
+  const script = parseScriptRule(cleaned.rule);
 
   if (script) {
     const result = await context.runner(script.code, {
       ...(context.values ?? {}),
       baseUrl,
       result: content,
+      src: content,
+      nextChapterUrl: context.values?.nextChapterUrl ?? '',
     });
     const text = scriptValueToText(result);
     let values: string[] = [];

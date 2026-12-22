@@ -1,8 +1,10 @@
 import type { LegadoScriptValues } from '@/engine/legado-js/types';
 import { AppError } from '@/utils/errors';
+import { findUrlOptionsSeparator, readOptionJs, splitUrlOptions } from '../legado-js/urlOptions';
 import { resolveUrl } from '../network/url';
 import { parseScriptRule, scriptValueToText } from '../rule/script';
 import { readLegadoSourceConfig } from './legadoConfig';
+import { replacePageRanges } from './pageRange';
 
 /**
  * 发现页配置。
@@ -18,6 +20,8 @@ export interface LegadoExploreConfig {
   headerText: string;
   charset: string | null;
   rules: Record<string, string>;
+  /** 发现页页码参数名（ruleExplore.pageParam），留空时按 page */
+  pageParam: string;
 }
 
 export interface ExploreEntry {
@@ -25,6 +29,14 @@ export interface ExploreEntry {
   url: string | null;
   action: string | null;
   type: string | null;
+  /** 筛选型条目的候选值（ExploreKind.chars） */
+  chars: string[];
+  /** 筛选型条目的默认值（ExploreKind.default） */
+  default: string | null;
+  /** 展示名模板或脚本（ExploreKind.viewName） */
+  viewName: string | null;
+  /** 布局样式（ExploreKind.style），原样保留供后续 UI 消费 */
+  style: Record<string, unknown> | null;
 }
 
 export function readLegadoExploreConfig(rawConfig: string): LegadoExploreConfig {
@@ -36,6 +48,7 @@ export function readLegadoExploreConfig(rawConfig: string): LegadoExploreConfig 
     headerText: config.headerText,
     charset: config.charset,
     rules: config.ruleExplore,
+    pageParam: (config.ruleExplore.pageParam ?? '').trim(),
   };
 }
 
@@ -72,12 +85,27 @@ function parseExploreEntryList(items: unknown[]): ExploreEntry[] {
     const url = readText(item.url).trim();
     const action = readText(item.action).trim();
     const type = readText(item.type).trim() || 'url';
+    const chars = Array.isArray(item.chars)
+      ? item.chars
+          .map((value) =>
+            typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean'
+              ? String(value)
+              : null,
+          )
+          .filter((value): value is string => value !== null)
+      : [];
+    const defaultValue = readText(item.default).trim();
+    const viewName = readText(item.viewName).trim();
 
     entries.push({
       title,
       url: url || null,
       action: action || null,
       type,
+      chars,
+      default: defaultValue || null,
+      viewName: viewName || null,
+      style: isRecord(item.style) ? item.style : null,
     });
   });
 
@@ -140,6 +168,10 @@ export function parseExploreTextEntries(text: string): ExploreEntry[] {
       url: url || null,
       action: null,
       type: 'url',
+      chars: [],
+      default: null,
+      viewName: null,
+      style: null,
     });
   });
 
@@ -462,6 +494,131 @@ export function parseExploreEntries(value: unknown): ExploreEntry[] {
   return Array.isArray(value) ? parseExploreEntryList(value) : [];
 }
 
+const EXPLORE_PAGE_TEMPLATE = /\{\{\s*page\s*\}\}/gi;
+
+/**
+ * URL 是否可以自动追加或替换 pageParam。
+ *
+ * 与 Legado fork 的 supportsParamPagination 一致：地址包含 `{{}}` 模板、
+ * 旧版 `<...>` 页码语法、JS 规则段或 `,{...}` URL 选项时，页码由地址自身处理，
+ * 不能再改写查询参数。
+ */
+export function supportsExplorePageParam(url: string): boolean {
+  if (!url) {
+    return false;
+  }
+
+  if (url.includes('{{') || url.includes('<')) {
+    return false;
+  }
+
+  if (url.includes(',{') || /,\s+\{/.test(url)) {
+    return false;
+  }
+
+  if (/@js:|<js>/i.test(url)) {
+    return false;
+  }
+
+  return true;
+}
+
+/** 替换或追加 URL 查询参数，保留 fragment 与其它查询参数 */
+function setQueryParam(url: string, key: string, value: string): string {
+  const hashIndex = url.indexOf('#');
+  const fragment = hashIndex >= 0 ? url.slice(hashIndex) : '';
+  const withoutFragment = hashIndex >= 0 ? url.slice(0, hashIndex) : url;
+  const queryIndex = withoutFragment.indexOf('?');
+  const base = queryIndex >= 0 ? withoutFragment.slice(0, queryIndex) : withoutFragment;
+  const query = queryIndex >= 0 ? withoutFragment.slice(queryIndex + 1) : '';
+  const encodedValue = encodeURIComponent(value);
+  let replaced = false;
+  const params = query
+    .split('&')
+    .filter((part) => part.length > 0)
+    .map((part) => {
+      const equal = part.indexOf('=');
+      const rawKey = equal >= 0 ? part.slice(0, equal) : part;
+      let decodedKey = rawKey;
+
+      try {
+        decodedKey = decodeURIComponent(rawKey);
+      } catch {
+        // 非法的百分号编码保持原样比较
+      }
+
+      if (decodedKey !== key) {
+        return part;
+      }
+
+      replaced = true;
+      return `${rawKey}=${encodedValue}`;
+    });
+
+  if (!replaced) {
+    params.push(`${encodeURIComponent(key)}=${encodedValue}`);
+  }
+
+  const nextQuery = params.join('&');
+
+  return `${base}${nextQuery ? `?${nextQuery}` : ''}${fragment}`;
+}
+
+/**
+ * 生成发现页第 page 页的请求地址。
+ *
+ * `{{page}}` 模板与 `<1,2,3>` 页码区间始终按页码替换；没有模板时，第 2 页起按 pageParam（留空用 page）
+ * 替换或追加查询参数；地址自带选项 JSON、脚本段或 `<...>` 语法时不改写查询参数。
+ */
+export function applyExplorePageUrl(entryUrl: string, page: number, pageParam: string): string {
+  const safePage = Number.isFinite(page) && page >= 1 ? Math.floor(page) : 1;
+  const allowPageParam = supportsExplorePageParam(entryUrl);
+  const rendered = entryUrl.replace(EXPLORE_PAGE_TEMPLATE, String(safePage));
+  const paged = replaceExplorePageRanges(rendered, safePage);
+
+  if (safePage <= 1 || !allowPageParam) {
+    return paged;
+  }
+
+  return setQueryParam(paged, pageParam.trim() || 'page', String(safePage));
+}
+
+/**
+ * 分类地址能否随页码变化。
+ *
+ * 第 1 页与第 2 页渲染出的地址不同即视为可翻页；地址不变时，
+ * 只有 URL 选项 js 引用 page 变量才可能在发送前改写请求地址。
+ */
+export function canExplorePagePaginate(entryUrl: string, pageParam: string): boolean {
+  if (!entryUrl.trim()) {
+    return false;
+  }
+
+  if (applyExplorePageUrl(entryUrl, 1, pageParam) !== applyExplorePageUrl(entryUrl, 2, pageParam)) {
+    return true;
+  }
+
+  const { options } = splitUrlOptions(entryUrl);
+  const js = readOptionJs(options);
+
+  return Boolean(js && /\bpage\b/.test(js));
+}
+
+/** 替换地址里的 <1,2> 页码区间；跳过脚本地址与 ,{...} 选项 JSON */
+function replaceExplorePageRanges(url: string, page: number): string {
+  if (/@js:|<js>/i.test(url)) {
+    return url;
+  }
+
+  const separator = findUrlOptionsSeparator(url, true);
+
+  if (separator < 0) {
+    return replacePageRanges(url, page);
+  }
+
+  return `${replacePageRanges(url.slice(0, separator), page)}${url.slice(separator)}`;
+}
+
 export async function resolveExploreUrl(
   exploreUrl: string,
   sourceUrl: string,
@@ -477,7 +634,7 @@ export async function resolveExploreUrl(
   let entries: ExploreEntry[];
 
   if (script) {
-    const result = await runner(script.code, { page: 1 });
+    const result = await runner(script.code, { page: 1, baseUrl: sourceUrl });
     entries = parseExploreEntries(scriptValueToText(result));
   } else if (raw.startsWith('[')) {
     const parsed = parseExploreJsonArray(raw);

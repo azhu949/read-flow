@@ -34,7 +34,13 @@ export interface ExploreFeed {
   books: SourceSearchBook[];
   booksStatus: AsyncStatus;
   booksError: string | null;
+  /** 当前分类已加载到的页码（从 1 开始） */
+  page: number;
+  /** 当前页之后是否还有下一页（成功返回空列表即视为末页） */
+  hasNext: boolean;
   selectEntry: (entry: ExploreEntry) => void;
+  prevPage: () => void;
+  nextPage: () => void;
   refresh: (options?: { reloadCategories?: boolean }) => Promise<BookSource[] | null>;
   retryCategories: () => void;
   retryBooks: () => void;
@@ -57,6 +63,8 @@ export function useExploreFeed(active: boolean): ExploreFeed {
   const [books, setBooks] = useState<SourceSearchBook[]>([]);
   const [booksStatus, setBooksStatus] = useState<AsyncStatus>('idle');
   const [booksError, setBooksError] = useState<string | null>(null);
+  const [page, setPage] = useState(1);
+  const [hasNext, setHasNext] = useState(true);
 
   /** 分类与书籍请求各自递增，切换过快时丢弃过期结果 */
   const categoryRequestRef = useRef(0);
@@ -64,16 +72,23 @@ export function useExploreFeed(active: boolean): ExploreFeed {
   /** 与 activeSourceId 同步的引用，供异步回调判断当前书源 */
   const activeSourceIdRef = useRef<string | null>(null);
 
-  const loadBooks = useCallback(async (sourceId: string, entryUrl: string) => {
+  const loadBooks = useCallback(async (sourceId: string, entryUrl: string, pageNumber = 1) => {
     const requestId = booksRequestRef.current + 1;
     booksRequestRef.current = requestId;
+    const safePage = Number.isFinite(pageNumber) && pageNumber >= 1 ? Math.floor(pageNumber) : 1;
 
+    setPage(safePage);
     setBooksStatus('loading');
     setBooksError(null);
     setBooks([]);
 
     try {
-      const list = await loadExploreBooks(sourceId, entryUrl);
+      const { books: list, canPaginate } = await loadExploreBooks(
+        sourceId,
+        entryUrl,
+        undefined,
+        safePage,
+      );
 
       if (booksRequestRef.current !== requestId) {
         return;
@@ -81,6 +96,7 @@ export function useExploreFeed(active: boolean): ExploreFeed {
 
       setBooks(list);
       setBooksStatus('success');
+      setHasNext(canPaginate && list.length > 0);
     } catch (error) {
       if (booksRequestRef.current !== requestId) {
         return;
@@ -107,6 +123,8 @@ export function useExploreFeed(active: boolean): ExploreFeed {
       setBooks([]);
       setBooksStatus('idle');
       setBooksError(null);
+      setPage(1);
+      setHasNext(true);
 
       try {
         const list = await loadExploreEntries(sourceId);
@@ -126,7 +144,7 @@ export function useExploreFeed(active: boolean): ExploreFeed {
         if (first?.url) {
           setActiveEntryUrl(first.url);
           setActiveEntryTitle(first.title);
-          void loadBooks(sourceId, first.url);
+          void loadBooks(sourceId, first.url, 1);
         }
       } catch (error) {
         if (categoryRequestRef.current !== requestId) {
@@ -151,6 +169,8 @@ export function useExploreFeed(active: boolean): ExploreFeed {
     setBooks([]);
     setBooksStatus('idle');
     setBooksError(null);
+    setPage(1);
+    setHasNext(true);
   }, []);
 
   const selectSource = useCallback(
@@ -227,10 +247,22 @@ export function useExploreFeed(active: boolean): ExploreFeed {
 
       setActiveEntryUrl(entry.url);
       setActiveEntryTitle(entry.title);
-      void loadBooks(activeSourceId, entry.url);
+      void loadBooks(activeSourceId, entry.url, 1);
     },
     [activeSourceId, loadBooks],
   );
+
+  const prevPage = useCallback(() => {
+    if (activeSourceId && activeEntryUrl && page > 1) {
+      void loadBooks(activeSourceId, activeEntryUrl, page - 1);
+    }
+  }, [activeEntryUrl, activeSourceId, loadBooks, page]);
+
+  const nextPage = useCallback(() => {
+    if (activeSourceId && activeEntryUrl && hasNext) {
+      void loadBooks(activeSourceId, activeEntryUrl, page + 1);
+    }
+  }, [activeEntryUrl, activeSourceId, hasNext, loadBooks, page]);
 
   const refresh = useCallback(
     async (options?: { reloadCategories?: boolean }): Promise<BookSource[] | null> => {
@@ -260,9 +292,9 @@ export function useExploreFeed(active: boolean): ExploreFeed {
 
   const retryBooks = useCallback(() => {
     if (activeSourceId && activeEntryUrl) {
-      void loadBooks(activeSourceId, activeEntryUrl);
+      void loadBooks(activeSourceId, activeEntryUrl, page);
     }
-  }, [activeEntryUrl, activeSourceId, loadBooks]);
+  }, [activeEntryUrl, activeSourceId, loadBooks, page]);
 
   return {
     sources,
@@ -278,7 +310,11 @@ export function useExploreFeed(active: boolean): ExploreFeed {
     books,
     booksStatus,
     booksError,
+    page,
+    hasNext,
     selectEntry,
+    prevPage,
+    nextPage,
     refresh,
     retryCategories,
     retryBooks,

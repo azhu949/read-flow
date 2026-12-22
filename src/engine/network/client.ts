@@ -1,3 +1,5 @@
+import { fetch as expoFetch } from 'expo/fetch';
+
 import { decodeResponseText } from '@/engine/network/charset';
 import { loadNetworkSettings, resolveUserAgent } from '@/services/networkSettings';
 import { AppError, getErrorMessage } from '@/utils/errors';
@@ -32,6 +34,11 @@ export interface SourceRequestOptions {
   signal?: AbortSignal;
   /** 书源规则选项或书源配置声明的字符集，不传时自动识别 */
   charset?: string;
+  /**
+   * 是否跟随 HTTP 重定向，对齐 Legado URL 选项 followRedirects。
+   * false 时交给底层 fetch 的 manual 模式，响应保留 3xx 状态码。
+   */
+  followRedirects?: boolean;
 }
 
 export interface SourceResponse {
@@ -133,11 +140,15 @@ async function requestSource(
   }
 
   try {
-    const response = await fetch(url, {
+    // followRedirects=false 需要底层 fetch 支持 redirect: 'manual'，RN 自带 whatwg-fetch 会忽略该选项
+    const fetchImpl: typeof fetch =
+      options.followRedirects === false ? (expoFetch as unknown as typeof fetch) : fetch;
+    const response = await fetchImpl(url, {
       method,
       headers,
       body: method === 'POST' ? (options.body ?? '') : undefined,
       signal: controller.signal,
+      redirect: options.followRedirects === false ? 'manual' : 'follow',
     });
 
     if (!response.ok && options.throwOnHttpError !== false) {

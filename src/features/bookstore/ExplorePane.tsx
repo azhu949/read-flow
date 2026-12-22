@@ -142,6 +142,44 @@ export function ExplorePane({ active }: ExplorePaneProps) {
     openAggregatedSource(source, title);
   };
 
+  const renderPageControls = () => {
+    const nextDisabled = !feed.hasNext || feed.booksStatus !== 'success';
+
+    return (
+      <View style={[styles.pageControls, { gap: theme.spacing.md }]}>
+        <Pressable
+          onPress={feed.prevPage}
+          disabled={feed.page <= 1}
+          accessibilityRole="button"
+          accessibilityLabel="上一页"
+          hitSlop={8}
+          style={({ pressed }) => ({ opacity: pressed ? 0.5 : 1 })}
+        >
+          <AppText variant="footnote" color={feed.page <= 1 ? 'tertiaryLabel' : 'accent'}>
+            上一页
+          </AppText>
+        </Pressable>
+
+        <AppText variant="footnote" color="secondaryLabel">
+          第 {feed.page} 页
+        </AppText>
+
+        <Pressable
+          onPress={feed.nextPage}
+          disabled={nextDisabled}
+          accessibilityRole="button"
+          accessibilityLabel="下一页"
+          hitSlop={8}
+          style={({ pressed }) => ({ opacity: pressed ? 0.5 : 1 })}
+        >
+          <AppText variant="footnote" color={nextDisabled ? 'tertiaryLabel' : 'accent'}>
+            下一页
+          </AppText>
+        </Pressable>
+      </View>
+    );
+  };
+
   const renderSourceContent = () => {
     if (feed.categoryStatus === 'idle' || feed.categoryStatus === 'loading') {
       return <LoadingView label="正在读取书源分类" />;
@@ -171,13 +209,29 @@ export function ExplorePane({ active }: ExplorePaneProps) {
 
     if (feed.booksStatus === 'error') {
       return (
-        <SourceEmptyState
-          symbol="exclamationmark.triangle"
-          title="分类书籍加载失败"
-          description={feed.booksError ?? '请稍后重试或换一个分类'}
-          actionLabel="重试"
-          onAction={feed.retryBooks}
-        />
+        <>
+          {feed.page > 1 ? (
+            <View style={[styles.listHeader, { marginTop: theme.spacing.sm }]}>
+              <AppText
+                variant="footnote"
+                color="secondaryLabel"
+                numberOfLines={1}
+                style={styles.listTitle}
+              >
+                {plainLabel(feed.activeEntryTitle) || '发现'}
+              </AppText>
+              {renderPageControls()}
+            </View>
+          ) : null}
+
+          <SourceEmptyState
+            symbol="exclamationmark.triangle"
+            title="分类书籍加载失败"
+            description={feed.booksError ?? '请稍后重试或换一个分类'}
+            actionLabel="重试"
+            onAction={feed.retryBooks}
+          />
+        </>
       );
     }
 
@@ -187,11 +241,31 @@ export function ExplorePane({ active }: ExplorePaneProps) {
 
     if (feed.books.length === 0) {
       return (
-        <SourceEmptyState
-          symbol="safari"
-          title="该分类下暂无书籍"
-          description="换一个分类，或刷新后再试"
-        />
+        <>
+          {feed.page > 1 ? (
+            <View style={[styles.listHeader, { marginTop: theme.spacing.sm }]}>
+              <AppText
+                variant="footnote"
+                color="secondaryLabel"
+                numberOfLines={1}
+                style={styles.listTitle}
+              >
+                {plainLabel(feed.activeEntryTitle) || '发现'}
+              </AppText>
+              {renderPageControls()}
+            </View>
+          ) : null}
+
+          <SourceEmptyState
+            symbol="safari"
+            title="该分类下暂无书籍"
+            description={
+              feed.page > 1
+                ? '当前页没有更多书籍，可返回上一页或换一个分类'
+                : '换一个分类，或刷新后再试'
+            }
+          />
+        </>
       );
     }
 
@@ -206,6 +280,8 @@ export function ExplorePane({ active }: ExplorePaneProps) {
           >
             {plainLabel(feed.activeEntryTitle) || '发现'} · {feed.books.length} 本
           </AppText>
+
+          {renderPageControls()}
         </View>
 
         <FlatList
@@ -627,6 +703,10 @@ const styles = StyleSheet.create({
   },
   listTitle: {
     flex: 1,
+  },
+  pageControls: {
+    flexDirection: 'row',
+    alignItems: 'center',
   },
   grid: {
     flex: 1,

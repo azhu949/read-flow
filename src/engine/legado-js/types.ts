@@ -29,6 +29,10 @@ export interface LegadoHttpRequest {
   webViewDelayMs?: number;
   /** WebView 页面加载完成后执行的 JS，用于取回页面内容 */
   webViewJs?: string;
+  /** WebView 嗅探资源地址的正则（对应 Legado getStrResponseAwait 的 sourceRegex 参数） */
+  sourceRegex?: string;
+  /** 规则 URL 选项 followRedirects：false 时不跟随重定向 */
+  followRedirects?: boolean;
   /**
    * 响应体字节上限（仅用于二进制下载）。
    *
@@ -61,6 +65,8 @@ export interface LegadoHttpResponse {
   error?: string;
   /** 响应下发的 Set-Cookie，等价于 Legado CookieJar 收到的内容 */
   setCookie?: string[];
+  /** 本次请求耗时（毫秒），对应 StrResponse.callTime()；脚本测速失败时可置为负错误码 */
+  callTimeMs?: number;
 }
 
 /** 一次脚本执行期间跨轮次保留的书源状态 */

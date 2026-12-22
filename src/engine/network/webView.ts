@@ -27,6 +27,12 @@ export interface SourceWebViewRequest {
   timeoutMs?: number;
   /** 优先使用缓存，对齐 Legado 参数 */
   cacheFirst?: boolean;
+  /** @webjs 规则模式：页面里的 window.result 初值（JSON 文本） */
+  result?: string;
+  /** @webjs 规则模式：对齐 BackstageWebView isRule，注入 java/source/cache 声明 */
+  isRule?: boolean;
+  /** @webjs 规则模式：注入给页面 source.getKey() 的书源地址 */
+  sourceUrl?: string;
   /** 外部取消信号：中止后宿主立即卸载 WebView 并拒绝本次执行 */
   signal?: AbortSignal;
 }

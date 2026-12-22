@@ -1,5 +1,7 @@
 import { AppError } from '@/utils/errors';
 
+import { migrateLegadoSourceConfig } from '@/engine/source/legadoLegacy';
+
 import type { LegadoSourceDTO } from './dto';
 
 /**
@@ -122,7 +124,9 @@ function toDraft(value: unknown): BookSourceDraft | null {
     return null;
   }
 
-  const dto = value as LegadoSourceDTO;
+  // 旧版字段名、旧 URL 语法与 Gson 宽松类型在导入时迁移，落库的 rawConfig 直接是新格式
+  const migrated = migrateLegadoSourceConfig(value);
+  const dto = migrated as LegadoSourceDTO;
   const url = readText(dto.bookSourceUrl);
 
   if (!url) {
@@ -140,7 +144,7 @@ function toDraft(value: unknown): BookSourceDraft | null {
     enabledSearch: readBoolean(dto.enabledSearch, true),
     enabledExplore: readBoolean(dto.enabledExplore, true),
     weight: readInteger(dto.customOrder ?? dto.weight),
-    rawConfig: JSON.stringify(value),
+    rawConfig: JSON.stringify(migrated),
   };
 }
 

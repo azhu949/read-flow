@@ -51,10 +51,27 @@ interface WebViewJob {
 }
 
 /** 在页面里执行 JS 表达式并把结果连同 cookie、地址一起回传 */
-function buildResultScript(code: string): string {
+function buildResultScript(code: string, request: SourceWebViewRequest): string {
+  const prelude: string[] = [];
+
+  if (request.result !== undefined) {
+    prelude.push(`window.result=${request.result};`);
+  }
+
+  if (request.isRule) {
+    const sourceStub = request.sourceUrl
+      ? `{getKey:function(){return ${JSON.stringify(request.sourceUrl)};}}`
+      : '{}';
+    prelude.push(
+      `try{var cache=window.cache||{},source=window.source||${sourceStub},java=window.java||{};}catch(e){}`,
+    );
+  }
+
+  const scriptBody = prelude.length > 0 ? `${prelude.join('')}\n${code}` : code;
+
   return (
     '(function(){try{' +
-    `var __v=eval(${JSON.stringify(code)});` +
+    `var __v=eval(${JSON.stringify(scriptBody)});` +
     "var __t=__v==null?'':(typeof __v==='string'?__v:String(__v));" +
     'var __p={type:"' +
     RESULT_TYPE +
@@ -283,7 +300,7 @@ export function SourceWebViewHost() {
           ? active.request.js
           : 'document.documentElement.outerHTML';
 
-      webRef.current.injectJavaScript(buildResultScript(code));
+      webRef.current.injectJavaScript(buildResultScript(code, active.request));
     }, settleDelay);
   }, []);
 

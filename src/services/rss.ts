@@ -14,11 +14,14 @@ import type {
 import { requestText } from '@/engine/network/client';
 import { resolveRuleUrl } from '@/engine/network/url';
 import {
+  buildWebJsRuleScript,
   evaluateContentAsync,
   extractFieldAsync,
   parseScriptRule,
+  scriptValueToText,
   selectItemsAsync,
   type RuleScriptRunner,
+  type RuleWebJsRunner,
 } from '@/engine/rule/script';
 import { decodeHtmlEntities, htmlToText } from '@/features/local-books/epub/html';
 import { AppError } from '@/utils/errors';
@@ -150,7 +153,7 @@ async function createRssRunner(source: RssSource): Promise<RssRunner> {
 
   let state = cloneSessionState(base);
 
-  const run: RuleScriptRunner = async (code, values) => {
+  const execute = async (code: string, values: LegadoScriptValues): Promise<unknown> => {
     try {
       const result = await runLegadoScript({
         input: {
@@ -179,6 +182,17 @@ async function createRssRunner(source: RssSource): Promise<RssRunner> {
     }
   };
 
+  const run: RuleScriptRunner = async (code, values) => execute(code, values);
+  const runWebJs: RuleWebJsRunner = async (request) => {
+    const value = await execute(buildWebJsRuleScript(request), {
+      ...(request.values ?? {}),
+      baseUrl: request.baseUrl ?? '',
+      result: request.result,
+    });
+
+    return typeof value === 'string' ? value : scriptValueToText(value);
+  };
+
   const flush = async (): Promise<void> => {
     let unchanged = false;
 
@@ -200,6 +214,7 @@ async function createRssRunner(source: RssSource): Promise<RssRunner> {
   };
 
   return Object.assign(run, {
+    webJs: runWebJs,
     flush,
     getVariables: () => ({ ...state.variables }),
     ruleVariables: () => createRuleVariableView(state),

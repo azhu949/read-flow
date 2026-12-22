@@ -29,7 +29,7 @@ import {
 } from '@/engine/rule';
 import {
   attributeOf,
-  htmlOf,
+  innerHtmlOf,
   outerHtmlOf,
   ownTextOf,
   selectNodes,
@@ -43,6 +43,7 @@ import {
   type SourceWebViewRequest,
   type SourceWebViewResult,
 } from '@/engine/network/webView';
+import { mergeSourceHeader, parseSourceHeaders } from '../source/legadoConfig';
 
 import { digestBytes, hmacBytes, md5Hex, md5Hex16 } from './crypto';
 import { simplifiedToTraditional, traditionalToSimplified } from './chineseTransfer';
@@ -101,10 +102,12 @@ import {
   readOptionBody,
   readOptionBodyJs,
   readOptionCharset,
+  readOptionFollowRedirects,
   readOptionHeaders,
   readOptionJs,
   readOptionMethod,
   readOptionRetry,
+  readOptionTimeout,
   readOptionType,
   splitUrlOptions,
 } from './urlOptions';
@@ -569,6 +572,8 @@ interface RequestOverrides {
   timeoutMs?: number;
   responseType?: string;
   maxBytes?: number;
+  /** 跳过书源限速（ajaxAll / ajaxTestAll 的 skipRateLimit 参数） */
+  skipRateLimit?: boolean;
 }
 
 function headersArgument(value: unknown): Record<string, string> {
@@ -605,12 +610,86 @@ function timeoutArgument(value: unknown): number | undefined {
   return undefined;
 }
 
+function skipRateLimitArgument(value: unknown): boolean {
+  return value === true || value === 1 || value === 'true';
+}
+
 function firstUrlString(value: unknown): string {
   if (Array.isArray(value)) {
     return value.length > 0 ? String(value[0] ?? '') : '';
   }
 
   return value === null || value === undefined ? '' : String(value);
+}
+
+interface RequestItemSpec {
+  raw: string;
+  options?: Record<string, unknown>;
+}
+
+/**
+ * 归一化 ajaxAll / ajaxTestAll 的入参。
+ *
+ * 支持字符串、逗号分隔的 http(s) 地址串、数组，以及 `{url, options}` 对象；
+ * 对象没有 options 时，url 之外的字段按 URL 选项处理。逗号串只在后续每段都是
+ * http(s) 地址时才拆分，避免把 data: 地址或查询串里的逗号误当成多条。
+ */
+function normalizeRequestItems(urls: unknown): RequestItemSpec[] {
+  let list: unknown[];
+
+  if (Array.isArray(urls)) {
+    list = urls;
+  } else if (typeof urls === 'string') {
+    const trimmed = urls.trim();
+
+    if (!trimmed) {
+      return [];
+    }
+
+    const parts = trimmed
+      .split(',')
+      .map((part) => part.trim())
+      .filter((part) => part.length > 0);
+    const commaList =
+      parts.length > 1 &&
+      !trimmed.toLowerCase().startsWith('data:') &&
+      parts.every((part, index) => index === 0 || /^(?:https?:)?\/\//i.test(part));
+
+    list = commaList ? parts : [trimmed];
+  } else if (urls === null || urls === undefined) {
+    list = [];
+  } else {
+    list = [urls];
+  }
+
+  const specs: RequestItemSpec[] = [];
+
+  for (const item of list) {
+    if (isRecord(item)) {
+      const rawValue = item.url ?? item.urlStr ?? '';
+      const raw = rawValue === null || rawValue === undefined ? '' : String(rawValue);
+
+      if (isRecord(item.options)) {
+        specs.push({ raw, options: item.options });
+        continue;
+      }
+
+      const rest: Record<string, unknown> = {};
+
+      Object.keys(item).forEach((key) => {
+        if (key === 'url' || key === 'urlStr') {
+          return;
+        }
+
+        rest[key] = item[key];
+      });
+      specs.push({ raw, options: Object.keys(rest).length > 0 ? rest : undefined });
+    } else if (item !== null && item !== undefined) {
+      specs.push({ raw: String(item) });
+    }
+  }
+
+  return specs;
 }
 
 type CallableValue<T> = (() => T) & { toString: () => string; valueOf: () => T };
@@ -684,6 +763,8 @@ function createResponseObject(response: LegadoHttpResponse): Record<string, unkn
   const urlText = response.url ?? '';
   const headers = response.headers ?? {};
   const body = callableValue(text);
+  const callTime = response.callTimeMs ?? 0;
+  const callTimeValue = callableValue(callTime);
 
   RESPONSE_BODY_FORWARDERS.forEach((name) => {
     (body as unknown as Record<string, unknown>)[name] = (...args: unknown[]) => {
@@ -712,7 +793,7 @@ function createResponseObject(response: LegadoHttpResponse): Record<string, unkn
     header: (name: unknown) => headerValueOf(headers, String(name ?? '')),
     headers: () => headersObject,
     bodyBytes: () => Array.from(utf8Encode(text)),
-    callTime: 0,
+    callTime: callTimeValue,
     isSuccessful: () => status >= 200 && status < 300,
     raw: () => result,
     toString: () => text,
@@ -1341,7 +1422,7 @@ function applyResponseCookies(jar: LegadoSessionState, url: string, setCookie: s
   });
 }
 
-/** 读取书源登录脚本保存的登录 header，解析失败或非 JSON 时返回空对象 */
+/** 读取书源登录脚本保存的登录 header，宽松解析并清洗头名；无值或解析失败时返回空对象 */
 function readLoginHeaderMap(state: LegadoSessionState, sourceUrl: string): Record<string, string> {
   const stored = state.locals[`loginHeader.${sourceUrl}`];
 
@@ -1349,11 +1430,24 @@ function readLoginHeaderMap(state: LegadoSessionState, sourceUrl: string): Recor
     return {};
   }
 
-  try {
-    return toTextMap(JSON.parse(stored));
-  } catch {
-    return {};
-  }
+  return parseSourceHeaders(stored);
+}
+
+/** 依次合并多个请求头表：头名清洗、非法头与 proxy 丢弃、同名不区分大小写覆盖 */
+function mergeHeaderMaps(...maps: (Record<string, string> | undefined)[]): Record<string, string> {
+  const headers: Record<string, string> = {};
+
+  maps.forEach((map) => {
+    if (!map) {
+      return;
+    }
+
+    Object.entries(map).forEach(([name, value]) => {
+      mergeSourceHeader(headers, name, value);
+    });
+  });
+
+  return headers;
 }
 
 function buildRequest(
@@ -1363,21 +1457,27 @@ function buildRequest(
   overrides: RequestOverrides = {},
   resolveUrlScript?: (code: string, currentUrl: string) => string | null,
   input?: Pick<LegadoScriptInput, 'sourceHeaders' | 'sourceUrl'>,
+  extraOptions?: Record<string, unknown>,
 ): LegadoHttpRequest {
-  const { url: optionUrl, options } = splitUrlOptions(raw);
+  const { url: optionUrl, options: urlOptions } = splitUrlOptions(raw);
+  const options = extraOptions ? { ...urlOptions, ...extraOptions } : urlOptions;
   const optionMethod = readOptionMethod(options);
   const method: LegadoHttpRequest['method'] = overrides.method ?? optionMethod ?? 'GET';
   const optionCharset = readOptionCharset(options);
   const charset = optionCharset ?? undefined;
   const optionHeaders = readOptionHeaders(options);
   // 对齐 Legado AnalyzeUrl：先合并书源 header 与登录 header，
-  // 再由脚本传入的 headers、URL 选项 headers 依次覆盖
-  const headers: Record<string, string> = {
-    ...(input?.sourceHeaders ?? {}),
-    ...readLoginHeaderMap(state, input?.sourceUrl ?? ''),
-    ...(overrides.headers ?? {}),
-    ...optionHeaders,
-  };
+  // 再由脚本传入的 headers、URL 选项 headers 依次覆盖；最后补默认 UA
+  const headers = mergeHeaderMaps(
+    input?.sourceHeaders,
+    readLoginHeaderMap(state, input?.sourceUrl ?? ''),
+    overrides.headers,
+    optionHeaders,
+  );
+
+  if (!hasHeader(headers, 'user-agent')) {
+    headers['User-Agent'] = resolveUserAgent(getNetworkSettings());
+  }
 
   let body: string | null = null;
 
@@ -1459,15 +1559,17 @@ function buildRequest(
     }
   }
 
-  const webViewEnabled = method === 'GET' && isWebViewEnabled(options.webView);
+  const webViewEnabled = isWebViewEnabled(options.webView);
   const rawWebJs = typeof options.webJs === 'string' ? options.webJs.trim() : '';
+  const followRedirects = readOptionFollowRedirects(options);
+  const rawSourceRegex = typeof options.sourceRegex === 'string' ? options.sourceRegex.trim() : '';
 
   return {
     url,
     method,
     headers,
     body,
-    timeoutMs: overrides.timeoutMs,
+    timeoutMs: overrides.timeoutMs ?? readOptionTimeout(options) ?? undefined,
     charset,
     responseType: overrides.responseType ?? readOptionType(options) ?? undefined,
     retry: readOptionRetry(options),
@@ -1475,7 +1577,10 @@ function buildRequest(
     webView: webViewEnabled || undefined,
     webViewDelayMs: webViewEnabled ? parseWebViewDelay(options.webViewDelayTime) : undefined,
     webViewJs: webViewEnabled && rawWebJs ? rawWebJs : undefined,
+    sourceRegex: rawSourceRegex || undefined,
+    followRedirects: followRedirects ?? undefined,
     maxBytes: overrides.maxBytes,
+    skipRateLimit: overrides.skipRateLimit || undefined,
   };
 }
 
@@ -1496,9 +1601,13 @@ function signatureOf(request: LegadoHttpRequest): string {
     request.webView ?? false,
     request.webViewDelayMs ?? 0,
     request.webViewJs ?? '',
+    request.sourceRegex ?? '',
+    request.followRedirects ?? null,
     // 上限不同会得到不同的响应结果，必须参与缓存签名，否则受限请求会复用
     // 未受限请求的结果、反之亦然
     request.maxBytes ?? 0,
+    // 超时不同可能导致一次失败一次成功，必须参与缓存签名
+    request.timeoutMs ?? 0,
   ]);
 }
 
@@ -1859,24 +1968,41 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
    *
    * Legado 的 ajaxAll 会把整批地址交给宿主并行请求。这里同样先把整批
    * 未命中的请求全部登记下来再中断，宿主一次发完，重放轮数不会随批量增大。
+   * 入参支持字符串数组、单个字符串、逗号分隔字符串与 `{url, options}` 对象；
+   * tolerant 用于 ajaxTestAll：失败线路返回错误响应，而不是让整批抛错。
    */
-  const requestAll = (urls: unknown): LegadoHttpResponse[] => {
-    const list = Array.isArray(urls) ? urls : [];
+  const requestAll = (
+    urls: unknown,
+    overrides: RequestOverrides = {},
+    tolerant = false,
+  ): LegadoHttpResponse[] => {
+    const specs = normalizeRequestItems(urls);
     const responses: LegadoHttpResponse[] = [];
     let firstMiss: PendingHttpError | null = null;
 
-    for (const item of list) {
+    for (const spec of specs) {
       const request = buildRequest(
-        String(item),
+        spec.raw,
         state,
         options.enabledCookieJar !== false,
-        {},
+        overrides,
         resolveUrlScript,
         input,
+        spec.options,
       );
       const located = locateRequest(request);
 
       if (located.hit) {
+        if (tolerant && located.hit.error) {
+          responses.push({
+            url: located.request.url,
+            status: 0,
+            text: located.hit.error,
+            callTimeMs: -1,
+          });
+          continue;
+        }
+
         responses.push(finalizeResponse(located.request, resolveHit(located.hit)));
         continue;
       }
@@ -1913,6 +2039,9 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
         request.overrideUrlRegex ?? '',
         request.delayMs ?? 0,
         request.headers ?? {},
+        request.result ?? '',
+        request.isRule ? 1 : 0,
+        request.sourceUrl ?? '',
       ]),
     );
 
@@ -1943,16 +2072,10 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
 
   /** 后台 WebView 加载页面时携带的请求头：书源 header、登录 header、CookieJar 与全局 UA */
   const sourceHeaderMap = (url?: string): Record<string, string> => {
-    const headers: Record<string, string> = { ...(input.sourceHeaders ?? {}) };
-    const stored = state.locals[`loginHeader.${input.sourceUrl}`];
-
-    if (typeof stored === 'string' && stored.trim()) {
-      try {
-        Object.assign(headers, toTextMap(JSON.parse(stored)));
-      } catch {
-        // 非 JSON 请求头忽略
-      }
-    }
+    const headers = mergeHeaderMaps(
+      input.sourceHeaders,
+      readLoginHeaderMap(state, input.sourceUrl),
+    );
 
     const targetUrl = url?.trim();
 
@@ -2208,7 +2331,7 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
       attr: (name: unknown) => attributeOf(node, String(name ?? '')) ?? '',
       select: (selector: unknown) => wrapElements(selectNodes(node, String(selector ?? ''))),
       outerHtml: () => outerHtmlOf(node),
-      html: () => htmlOf(node),
+      html: () => innerHtmlOf(node),
       children: () => wrapElements((node.children ?? []) as unknown as HtmlNode[]),
       toString: () => textOf(node),
       valueOf: () => textOf(node),
@@ -2349,10 +2472,21 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
         firstUrlString(raw),
         timeout === undefined ? undefined : { timeoutMs: timeoutArgument(timeout) },
       ).text,
-    ajaxAll: (urls: unknown) => requestAll(urls).map((response) => createResponseObject(response)),
-    ajaxTestAll: (urls: unknown, timeout?: unknown) => {
-      void timeout;
-      return requestAll(urls).map((response) => createResponseObject(response));
+    ajaxAll: (urls: unknown, skipRateLimit?: unknown) =>
+      requestAll(urls, {
+        skipRateLimit: skipRateLimitArgument(skipRateLimit) || undefined,
+      }).map((response) => createResponseObject(response)),
+    ajaxTestAll: (urls: unknown, timeout?: unknown, skipRateLimit?: unknown) => {
+      const timeoutMs = timeout === undefined ? undefined : timeoutArgument(timeout);
+
+      return requestAll(
+        urls,
+        {
+          timeoutMs,
+          skipRateLimit: skipRateLimitArgument(skipRateLimit) || undefined,
+        },
+        true,
+      ).map((response) => createResponseObject(response));
     },
     connect: (url: unknown, header?: unknown, timeout?: unknown) =>
       requestDirect('GET', url, header, undefined, timeout),
@@ -2453,6 +2587,24 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
       });
 
       return result.body;
+    },
+    // @webjs 规则专用：规则模式 WebView（注入 java/source/cache 与 window.result）
+    webViewRule: (html?: unknown, url?: unknown, js?: unknown, result?: unknown) => {
+      const targetUrl = url === undefined || url === null ? '' : String(url);
+      const resultJson = result === undefined || result === null ? 'null' : String(result);
+      const view = runWebView({
+        html: html === undefined || html === null ? '' : String(html),
+        url: targetUrl,
+        js: js === undefined || js === null ? '' : String(js),
+        headers: sourceHeaderMap(targetUrl || input.sourceUrl),
+        cacheFirst: true,
+        timeoutMs: 10000,
+        result: resultJson,
+        isRule: true,
+        sourceUrl: input.sourceUrl,
+      });
+
+      return view.body;
     },
     // 后台 WebView：嗅探页面加载的资源地址，按正则返回第一个匹配项
     webViewGetSource: (
@@ -2784,25 +2936,17 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
       removeCookie(state, input.sourceUrl);
     },
     getHeaderMap: (includeLoginHeader?: unknown) => {
-      const map: Record<string, unknown> = {};
+      // 对齐 Legado BaseSource.getHeaderMap：书源 header + 默认 UA + 可选登录 header
+      const headers = mergeHeaderMaps(
+        input.sourceHeaders,
+        includeLoginHeader !== false ? readLoginHeaderMap(state, input.sourceUrl) : undefined,
+      );
 
-      if (includeLoginHeader !== false) {
-        const stored = state.locals[`loginHeader.${input.sourceUrl}`];
-
-        if (typeof stored === 'string' && stored.trim()) {
-          try {
-            Object.assign(map, toTextMap(JSON.parse(stored)));
-          } catch {
-            // 忽略非 JSON 请求头
-          }
-        }
+      if (!hasHeader(headers, 'user-agent')) {
+        headers['User-Agent'] = resolveUserAgent(getNetworkSettings());
       }
 
-      const hasUserAgent = Object.keys(map).some((key) => key.toLowerCase() === 'user-agent');
-
-      if (!hasUserAgent) {
-        map['User-Agent'] = resolveUserAgent(getNetworkSettings());
-      }
+      const map: Record<string, unknown> = { ...headers };
 
       Object.defineProperties(map, {
         put: {
@@ -3574,11 +3718,13 @@ async function sendPending(
       for (let attempt = 0; attempt < attempts; attempt += 1) {
         try {
           // 同一次逻辑请求的重试不再重复占用书源限速额度
+          const startedAt = Date.now();
           const response = await send(
             attempt === 0 ? item.request : { ...item.request, skipRateLimit: true },
             { signal },
           );
-          cache.set(item.key, response);
+          const callTimeMs = response.callTimeMs ?? Date.now() - startedAt;
+          cache.set(item.key, { ...response, callTimeMs });
 
           if (response.setCookie && response.setCookie.length > 0) {
             applyResponseCookies(jar, item.request.url, response.setCookie);

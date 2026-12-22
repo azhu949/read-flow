@@ -12,10 +12,12 @@ import {
   readOptionBody,
   readOptionBodyJs,
   readOptionCharset,
+  readOptionFollowRedirects,
   readOptionHeaders,
   readOptionJs,
   readOptionMethod,
   readOptionRetry,
+  readOptionTimeout,
   readOptionType,
   splitUrlOptions,
 } from '@/engine/legado-js/urlOptions';
@@ -118,6 +120,10 @@ interface ReviewRequest {
   retry: number;
   responseType?: string;
   bodyJs?: string;
+  /** URL 选项 timeout：请求超时（毫秒），未配置时跟随网络设置 */
+  timeoutMs?: number;
+  /** URL 选项 followRedirects：false 时不跟随重定向 */
+  followRedirects?: boolean;
 }
 
 function readChapterReviewRule(config: SourceRuntime['config']): ChapterReviewRule {
@@ -443,6 +449,8 @@ async function buildReviewRequest(
     retry: readOptionRetry(options),
     responseType: readOptionType(options) ?? undefined,
     bodyJs: readOptionBodyJs(options) ?? undefined,
+    timeoutMs: readOptionTimeout(options) ?? undefined,
+    followRedirects: readOptionFollowRedirects(options) ?? undefined,
   };
 }
 
@@ -492,6 +500,8 @@ async function loadCommentPage(
       retry: firstRequest.retry,
       responseType: firstRequest.responseType,
       bodyJs: firstRequest.bodyJs,
+      timeoutMs: firstRequest.timeoutMs,
+      followRedirects: firstRequest.followRedirects,
     };
   }
 
@@ -504,6 +514,8 @@ async function loadCommentPage(
     retry: request.retry,
     responseType: request.responseType,
     bodyJs: request.bodyJs,
+    timeoutMs: request.timeoutMs,
+    followRedirects: request.followRedirects,
     runScript: runner,
     scriptValues: buildScriptValues(input),
     sourceUrl: runtime.source.url,

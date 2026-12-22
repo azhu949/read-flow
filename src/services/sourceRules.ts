@@ -1,6 +1,7 @@
 import { createRepositories, getDatabase } from '@/database';
 import type { BookSource } from '@/domain';
 import { parseSourceHeaders } from '@/engine/source/legadoConfig';
+import { migrateLegadoSourceConfig } from '@/engine/source/legadoLegacy';
 import { enqueueBookSourceWrite } from '@/services/bookSourceWriteQueue';
 import { AppError } from '@/utils/errors';
 
@@ -155,7 +156,8 @@ function parseRawConfig(rawConfig: string): Record<string, unknown> {
     throw new AppError('VALIDATION_FAILED', '书源原始配置格式不正确，无法编辑规则');
   }
 
-  return parsed;
+  // 旧书源（旧字段名 / 旧 URL 语法）在读取与保存时按同一迁移规则规范化
+  return migrateLegadoSourceConfig(parsed);
 }
 
 /**

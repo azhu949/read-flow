@@ -251,7 +251,7 @@ export async function loadAggregatedBooks(
     concurrency,
     async (item) => {
       try {
-        const books = await loadExploreBooks(item.ref.sourceId, item.entry.url, options.signal);
+        const { books } = await loadExploreBooks(item.ref.sourceId, item.entry.url, options.signal);
 
         if (isAggregateCanceled(options)) {
           throw new AppError('CANCELLED', '已取消聚合书籍加载');
