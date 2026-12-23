@@ -48,6 +48,11 @@ import { formatRelocationNotice, refreshOnlineBook } from '@/services/onlineBook
 import { exportBookFile } from '@/services/bookExport';
 import { convertRssSourceToBook } from '@/services/rssToBook';
 import { findRssSourceByUrl } from '@/services/rssSources';
+import {
+  dispatchSourceCallback,
+  SOURCE_CALLBACK_EVENTS,
+  type SourceCallbackEvent,
+} from '@/services/sourceCallback';
 import { rebuildTxtChapters } from '@/services/txtImport';
 import { useAppStore } from '@/stores/appStore';
 import { useOfflineBooksStore } from '@/stores/offlineBooksStore';
@@ -293,6 +298,15 @@ export default function BookDetailScreen() {
     router.replace('/(tabs)/bookshelf');
   };
 
+  /** 缺口 71：详情页交互事件按书源 callBackJs 派发（无原操作时只派发不拦截） */
+  const dispatchBookCallback = (event: SourceCallbackEvent) => {
+    if (!book || book.format !== 'online' || !book.sourceId) {
+      return;
+    }
+
+    void dispatchSourceCallback({ sourceId: book.sourceId, event, book });
+  };
+
   const openReader = () => {
     router.push({ pathname: '/reader/[id]', params: { id: bookId } });
   };
@@ -522,6 +536,18 @@ export default function BookDetailScreen() {
     setExportBusy(true);
 
     try {
+      if (book.format === 'online' && book.sourceId) {
+        const callback = await dispatchSourceCallback({
+          sourceId: book.sourceId,
+          event: SOURCE_CALLBACK_EVENTS.clickShareBook,
+          book,
+        });
+
+        if (!callback.proceed) {
+          return;
+        }
+      }
+
       const file = await exportBookFile(book.id);
       const available = await Sharing.isAvailableAsync();
 
@@ -818,13 +844,27 @@ export default function BookDetailScreen() {
               />
 
               <View style={styles.heroInfo}>
-                <AppText variant="title2" numberOfLines={3}>
-                  {book.title}
-                </AppText>
+                <Pressable
+                  onPress={() => dispatchBookCallback(SOURCE_CALLBACK_EVENTS.clickBookName)}
+                  onLongPress={() => dispatchBookCallback(SOURCE_CALLBACK_EVENTS.longClickBookName)}
+                  accessibilityRole="button"
+                  accessibilityLabel={`书名 ${book.title}`}
+                >
+                  <AppText variant="title2" numberOfLines={3}>
+                    {book.title}
+                  </AppText>
+                </Pressable>
 
-                <AppText variant="footnote" color="secondaryLabel" numberOfLines={1}>
-                  {book.author ?? '未知作者'}
-                </AppText>
+                <Pressable
+                  onPress={() => dispatchBookCallback(SOURCE_CALLBACK_EVENTS.clickAuthor)}
+                  onLongPress={() => dispatchBookCallback(SOURCE_CALLBACK_EVENTS.longClickAuthor)}
+                  accessibilityRole="button"
+                  accessibilityLabel={`作者 ${book.author ?? '未知作者'}`}
+                >
+                  <AppText variant="footnote" color="secondaryLabel" numberOfLines={1}>
+                    {book.author ?? '未知作者'}
+                  </AppText>
+                </Pressable>
 
                 <View style={styles.tagRow}>
                   <Chip label={STATUS_LABELS[book.status]} />

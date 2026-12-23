@@ -86,6 +86,7 @@ function toCachedBook(book: SourceSearchBook): SourceSearchBook {
     latestChapter: truncateOptionalString(book.latestChapter, MAX_CACHED_LATEST_CHAPTER_LENGTH),
     updateTime: truncateOptionalString(book.updateTime, MAX_CACHED_UPDATE_TIME_LENGTH),
     wordCount: null,
+    ...(typeof book.type === 'number' ? { type: book.type } : {}),
   };
 }
 
@@ -116,6 +117,7 @@ function normalizeBook(value: unknown): SourceSearchBook | null {
     latestChapter: readOptionalString(value.latestChapter),
     updateTime: readOptionalString(value.updateTime),
     wordCount: readOptionalString(value.wordCount),
+    ...(typeof value.type === 'number' && Number.isInteger(value.type) ? { type: value.type } : {}),
   });
 }
 

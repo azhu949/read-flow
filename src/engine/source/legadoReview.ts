@@ -12,7 +12,7 @@ import {
   type RuleEvaluationContext,
   type RuleScriptRunner,
 } from '../rule/script';
-import type { RuleItem } from '../rule';
+import type { RuleFieldOptions, RuleItem } from '../rule';
 import { createPageItem } from './legadoBook';
 
 /**
@@ -301,6 +301,7 @@ async function safeExtractString(
   item: RuleItem,
   rule: string,
   context: RuleEvaluationContext,
+  fieldOptions?: RuleFieldOptions,
 ): Promise<string | null> {
   const trimmed = rule.trim();
 
@@ -309,7 +310,7 @@ async function safeExtractString(
   }
 
   try {
-    const value = await extractFieldAsync(item, trimmed, context);
+    const value = await extractFieldAsync(item, trimmed, context, fieldOptions);
     const text = value?.trim() ?? '';
     return text || null;
   } catch (error) {
@@ -711,8 +712,9 @@ async function parseDetailItem(
   const badgeRule = isReply ? rule.replyBadgeRule : rule.detailBadgeRule;
   const contentRule = isReply ? rule.replyContentRule : effectiveReviewDetailContentRule(rule);
 
-  const id = await safeExtractString(item, idRule, context);
-  const avatarRaw = await safeExtractString(item, avatarRule, context);
+  // 标识与地址字段按取首值，其余字段默认多值合并
+  const id = await safeExtractString(item, idRule, context, { mergeHtmlValues: false });
+  const avatarRaw = await safeExtractString(item, avatarRule, context, { mergeHtmlValues: false });
   const avatar = avatarRaw ? absolutizeReviewUrl(baseUrl, avatarRaw) : null;
   const name = await safeExtractString(item, nameRule, context);
   const badges = await safeExtractBadges(item, badgeRule, context);
@@ -777,7 +779,7 @@ export async function parseReviewDetailPage(
 
   if (nextRule) {
     const pageItem = createPageItem(body);
-    const raw = await safeExtractString(pageItem, nextRule, context);
+    const raw = await safeExtractString(pageItem, nextRule, context, { mergeHtmlValues: false });
 
     if (raw) {
       const absolute = absolutizeReviewUrl(options.baseUrl, raw).trim();

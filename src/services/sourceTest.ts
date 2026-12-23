@@ -103,6 +103,7 @@ export async function testSourceSearch(
         sourceUrl: source.url,
         concurrentRate: runtime.config.concurrentRate,
         signal: options.signal,
+        urlTemplateEvaluated: true,
       });
 
       responseUrl = response.url;

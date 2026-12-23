@@ -27,6 +27,8 @@ export const bookSchema = z.object({
   localPath: z.string().nullable(),
   /** 在线书籍的来源详情页地址，本地书籍为 null */
   originUrl: z.string().nullable(),
+  /** 书籍类型位掩码（Legado BookType，来自来源书源 bookSourceType 或 JS 源覆盖），旧数据为 null/undefined */
+  sourceType: z.number().int().nonnegative().nullable().optional(),
   format: bookFormatSchema,
   status: bookStatusSchema,
   totalChapters: z.number().int().nonnegative(),

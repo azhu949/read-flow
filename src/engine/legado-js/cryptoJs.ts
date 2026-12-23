@@ -44,6 +44,18 @@ let initializationError: string | null = null;
 let cachedCryptoJs: CryptoJsModule | null = null;
 let cryptoJsBaseline: CryptoJsNodeSnapshot[] | null = null;
 let hostCryptoRandomSource: HostCryptoLike | null | undefined;
+/**
+ * 解释器在脚本执行窗口内注入的确定性随机字来源（缺口 62）。
+ *
+ * WordArray.random 调用时按需读取它：同一调用序号跨重放轮次返回同一个随机字。
+ * 为 null 时沿用宿主安全随机源或 Math.random。
+ */
+let deterministicRandomWordSource: (() => number) | null = null;
+
+/** 设置/清除 WordArray.random 的确定性随机字来源；传 null 恢复真实随机源 */
+export function setCryptoJsRandomWordSource(source: (() => number) | null): void {
+  deterministicRandomWordSource = source;
+}
 /** 基线对象图中的全部节点，用于判断脚本保存的全局别名是否引用了 CryptoJS */
 let cryptoJsGraphNodes = new WeakSet<object>();
 
@@ -413,7 +425,9 @@ function patchWordArrayRandom(cryptoJs: MutableCryptoJs): boolean {
     const words: number[] = [];
 
     for (let index = 0; index < nBytes; index += 4) {
-      words.push(nextRandomWord());
+      words.push(
+        deterministicRandomWordSource ? deterministicRandomWordSource() : nextRandomWord(),
+      );
     }
 
     return wordArray.create(words, nBytes);

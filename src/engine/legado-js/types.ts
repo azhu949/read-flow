@@ -93,7 +93,13 @@ export interface LegadoSessionState {
   loginInfo: Record<string, string>;
   /** 按主机名保存的 Cookie 串，等价于 Legado 的 CookieJar */
   cookies: Record<string, string>;
-  /** 对应 java.put / java.get，跨规则保留（例如目录写 book_id、正文读取） */
+  /**
+   * 会话变量表，按前缀分桶：
+   * - 裸键：来源层（source.put / source.get 与无层级上下文的 java.put）
+   * - `ruleData.<key>`：规则求值上下文的 ruleData 层（规则 @put 与规则脚本 java.put）
+   * - `book.<bucket>.<key>`：书籍分桶变量
+   * - `cache.*` / `loginHeader.*` / `source.put.*`（旧版兼容读取）
+   */
   locals: Record<string, unknown>;
   /** 发现页筛选参数 InfoMap（脚本 infoMap / saveKeys 持久化） */
   infoMap: Record<string, string>;
@@ -159,8 +165,24 @@ export interface LegadoScriptValues {
   infoMap?: Record<string, string>;
   /** 登录按钮是否为长按触发，对应 Legado SourceLoginDialog 的 isLongClick */
   isLongClick?: boolean;
+  /** 书源事件回调的事件名（ruleContent.callBackJs），对应 event */
+  event?: string;
+  /** 登录 UI v2 渲染状态原文，对应 __loginState */
+  __loginState?: string;
+  /** 登录 UI v2 动作名，对应 __loginAction */
+  __loginAction?: string;
+  /** 登录 UI v2 动作表单 JSON，对应 __loginForm */
+  __loginForm?: string;
   /** RSS 文章上下文，对应脚本里的 rssArticle；书源脚本不传 */
   rssArticle?: LegadoRssArticleState;
+  /**
+   * 当前脚本由规则引擎执行（字段 / 列表 / 正文规则里的 @js、模板与 @webjs）。
+   *
+   * 缺口 65：java.put / java.get 与规则 @put / @get 共用 chapter → book → ruleData → source
+   * 变量层级；只有规则求值上下文才启用 ruleData 层，直接执行的来源脚本（登录等）
+   * 写回来源层，对齐 Legado BaseSource.evalJs 中 java === source 的绑定。
+   */
+  ruleContext?: boolean;
 }
 
 export interface LegadoScriptInput {
@@ -305,6 +327,16 @@ export interface LegadoScriptOptions {
   enabledCookieJar?: boolean;
   /** 单次执行的网络补齐轮数上限，防止脚本因重放不收敛而死循环 */
   maxRounds?: number;
+  /**
+   * 单次 run 内脚本随机数与时间的确定性（缺口 62），默认开启。
+   *
+   * 开启时按调用序号跨重放轮次复用 Math.random / java.randomUUID /
+   * crypto.getRandomValues / CryptoJS WordArray.random 的结果，并把脚本可见的
+   * Date.now() 与 new Date() 冻结在 run 起点时间，使 nonce/签名类脚本可收敛重放。
+   * 宿主自身的超时、Cookie 过期、缓存 deadline 与网络耗时仍使用真实时钟。
+   * 传 false 关闭，恢复到每次调用真实随机与真实时间。
+   */
+  deterministic?: boolean;
 }
 
 export interface LegadoScriptResult {

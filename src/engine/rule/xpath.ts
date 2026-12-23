@@ -1,6 +1,6 @@
 import type { Node as ParserNode } from 'node-html-parser';
 
-import { innerHtmlOf, outerHtmlOf, ownTextOf, type HtmlNode } from './html';
+import { innerHtmlOf, isXmlDocument, outerHtmlOf, ownTextOf, type HtmlNode } from './html';
 import { tryCompileJavaRegex } from './javaRegex';
 
 /**
@@ -72,6 +72,8 @@ interface XPathRuntime {
   rootNode: XNode;
   order: WeakMap<object, number>;
   allNodesCache?: XNode[];
+  /** XML 模式：标签与属性名按大小写敏感匹配（HTML 模式保持小写本地名匹配） */
+  xmlMode: boolean;
 }
 
 interface EvalEnv {
@@ -168,6 +170,7 @@ function createRuntime(contextRoot: HtmlNode): XPathRuntime {
   return {
     rootNode,
     order: orderMapOf(document),
+    xmlMode: isXmlDocument(document),
   };
 }
 
@@ -184,7 +187,8 @@ function nodeKey(node: XNode, runtime: XPathRuntime): string {
   const order = orderOf(node, runtime);
 
   if (node.kind === 'attribute') {
-    return `a:${order}:${node.name.toLowerCase()}`;
+    const name = runtime.xmlMode ? node.name : node.name.toLowerCase();
+    return `a:${order}:${name}`;
   }
 
   return `${node.kind}:${order}`;
@@ -441,16 +445,22 @@ function outputString(node: XNode): string {
   return stringValue(node).trim();
 }
 
-function elementName(node: HtmlNode): string {
-  return (node.rawTagName ?? '').toLowerCase();
+function elementName(node: HtmlNode, preserveCase = false): string {
+  const raw = node.rawTagName ?? '';
+  return preserveCase ? raw : raw.toLowerCase();
 }
 
-function getAttributeValue(node: HtmlNode, name: string): string | null {
+function localNameOf(name: string): string {
+  const colon = name.indexOf(':');
+  return colon >= 0 ? name.slice(colon + 1) : name;
+}
+
+function getAttributeValue(node: HtmlNode, name: string, caseSensitive = false): string | null {
   const attributes = node.attributes ?? {};
   const lower = name.toLowerCase();
 
   for (const key of Object.keys(attributes)) {
-    if (key.toLowerCase() === lower) {
+    if (caseSensitive ? key === name : key.toLowerCase() === lower) {
       return String(attributes[key] ?? '');
     }
   }
@@ -458,7 +468,7 @@ function getAttributeValue(node: HtmlNode, name: string): string | null {
   return null;
 }
 
-function matchesNodeTest(node: XNode, test: NodeTest, axis: Axis): boolean {
+function matchesNodeTest(node: XNode, test: NodeTest, axis: Axis, xmlMode = false): boolean {
   if (test.type === 'node') {
     return true;
   }
@@ -479,6 +489,25 @@ function matchesNodeTest(node: XNode, test: NodeTest, axis: Axis): boolean {
 
   if (test.type === 'any') {
     return attributeAxis ? node.kind === 'attribute' : node.kind === 'element';
+  }
+
+  if (xmlMode) {
+    const wanted = test.name;
+
+    if (attributeAxis) {
+      return (
+        node.kind === 'attribute' &&
+        (node.name === wanted || localNameOf(node.name) === localNameOf(wanted))
+      );
+    }
+
+    if (node.kind !== 'element') {
+      return false;
+    }
+
+    const actual = elementName(node.node, true);
+
+    return actual === wanted || localNameOf(actual) === localNameOf(wanted);
   }
 
   const wanted = test.name.toLowerCase();
@@ -1245,7 +1274,7 @@ function evaluateFunction(name: string, args: XExpr[], env: EvalEnv): XValue {
           continue;
         }
 
-        const id = getAttributeValue(node.node, 'id');
+        const id = getAttributeValue(node.node, 'id', env.runtime.xmlMode);
 
         if (id !== null && ids.has(id.trim())) {
           matches.push(node);
@@ -1265,7 +1294,7 @@ function evaluateFunction(name: string, args: XExpr[], env: EvalEnv): XValue {
       }
 
       if (target.kind === 'element') {
-        const actual = elementName(target.node);
+        const actual = elementName(target.node, env.runtime.xmlMode);
         const colon = actual.indexOf(':');
         return {
           type: 'string',
@@ -1274,7 +1303,10 @@ function evaluateFunction(name: string, args: XExpr[], env: EvalEnv): XValue {
       }
 
       if (target.kind === 'attribute') {
-        return { type: 'string', value: target.name.toLowerCase() };
+        return {
+          type: 'string',
+          value: env.runtime.xmlMode ? target.name : target.name.toLowerCase(),
+        };
       }
 
       return { type: 'string', value: '' };
@@ -1523,7 +1555,7 @@ function evaluatePath(expr: Extract<XExpr, { type: 'path' }>, env: EvalEnv): XVa
 
     for (const contextNode of current) {
       let candidates = axisNodes(contextNode, step.axis, env.runtime).filter((node) =>
-        matchesNodeTest(node, step.test, step.axis),
+        matchesNodeTest(node, step.test, step.axis, env.runtime.xmlMode),
       );
 
       for (const predicate of step.predicates) {

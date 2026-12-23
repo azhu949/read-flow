@@ -22,6 +22,12 @@ import { readOptionType, splitUrlOptions } from './urlOptions';
  */
 export const FILE_BRIDGE_MAX_BYTES = 8 * 1024 * 1024;
 
+/**
+ * 宿主真实时钟（缺口 62）：脚本执行窗口内 globalThis.Date 会被冻结为确定性版本，
+ * 文件缓存的过期判断必须继续使用宿主真实时间。
+ */
+const hostDateNow = Date.now.bind(Date);
+
 export interface FileBridgeDeps {
   /** 以二进制方式请求地址，返回响应字节的十六进制字符串 */
   requestBinary: (url: string) => string;
@@ -222,7 +228,7 @@ export function createFileBridge(deps: FileBridgeDeps): FileBridge {
     const key = md5Hex16(urlText);
     const record = parseCacheRecord(deps.getCacheRecord(key));
 
-    if (record && (record.expireAt <= 0 || Date.now() < record.expireAt)) {
+    if (record && (record.expireAt <= 0 || hostDateNow() < record.expireAt)) {
       const bytes = readCacheBytes(record.path);
 
       if (bytes) {
@@ -235,7 +241,7 @@ export function createFileBridge(deps: FileBridgeDeps): FileBridge {
     deps.log?.(`首次下载 ${urlText} >> ${path}`);
 
     const seconds = Number(saveTime);
-    const expireAt = Number.isFinite(seconds) && seconds > 0 ? Date.now() + seconds * 1000 : 0;
+    const expireAt = Number.isFinite(seconds) && seconds > 0 ? hostDateNow() + seconds * 1000 : 0;
 
     deps.setCacheRecord(key, JSON.stringify({ path, expireAt }));
 

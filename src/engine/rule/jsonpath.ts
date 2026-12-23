@@ -24,15 +24,36 @@ type Selector =
 
 type Step =
   | { type: 'selector'; selector: Selector }
-  | { type: 'union'; selectors: Selector[] }
+  | { type: 'union'; steps: Step[] }
   | { type: 'slice'; start: number | null; end: number | null; step: number }
-  | { type: 'filter'; predicate: string };
+  | { type: 'filter'; predicate: string }
+  | { type: 'scriptIndex'; expression: string };
 
 type Segment = { type: 'child'; step: Step } | { type: 'recursive'; step: Step };
 
 const MAX_RECURSIVE_DEPTH = 100;
 
-const COMPARISON_OPERATORS = ['==', '!=', '>=', '<=', '=~', '>', '<'];
+const SYMBOL_COMPARISON_OPERATORS = ['==', '!=', '>=', '<=', '=~', '>', '<'];
+const WORD_COMPARISON_OPERATORS = ['nin', 'in', 'contains'];
+
+/** JSONPath 过滤器支持的函数调用名（对应 Jayway length/size/min/max 等） */
+const JSONPATH_FUNCTIONS = new Set([
+  'length',
+  'size',
+  'min',
+  'max',
+  'avg',
+  'sum',
+  'first',
+  'last',
+  'empty',
+]);
+
+/** 脚本索引执行器：同步求值 `[(@.length-1)]` 这类表达式，未注入时脚本索引按空结果处理 */
+export type JsonPathScriptRunner = (
+  expression: string,
+  scope: { current: unknown; root: unknown },
+) => unknown;
 
 /** JSONPath 错误分类：路径不存在（正常空结果）与表达式解析/求值错误 */
 export type JsonPathErrorKind = 'pathNotFound' | 'expressionError';
@@ -243,6 +264,54 @@ function tryParseSlice(content: string): Step | null {
   return { type: 'slice', start, end, step };
 }
 
+function isWrappedInParens(text: string): boolean {
+  if (!text.startsWith('(') || !text.endsWith(')')) {
+    return false;
+  }
+
+  let quote: string | null = null;
+  let escaped = false;
+  let depth = 0;
+
+  for (let index = 0; index < text.length; index += 1) {
+    const ch = text[index] ?? '';
+
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+
+    if (ch === '\\') {
+      escaped = true;
+      continue;
+    }
+
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+
+    if (ch === '(') {
+      depth += 1;
+    } else if (ch === ')') {
+      depth -= 1;
+
+      if (depth === 0 && index < text.length - 1) {
+        return false;
+      }
+    }
+  }
+
+  return depth === 0;
+}
+
 function parseBracketContent(content: string, report?: (message: string) => void): Step {
   if (!content) {
     return { type: 'selector', selector: { type: 'key', key: '' } };
@@ -262,10 +331,19 @@ function parseBracketContent(content: string, report?: (message: string) => void
     return { type: 'selector', selector: { type: 'wildcard' } };
   }
 
+  // Jayway 脚本索引：`[(@.length-1)]`，外层括号必须包住整个方括号内容
+  if (isWrappedInParens(content)) {
+    const expression = content.slice(1, -1).trim();
+
+    if (expression) {
+      return { type: 'scriptIndex', expression };
+    }
+  }
+
   const unionParts = splitTopLevel(content, ',');
 
   if (unionParts.length > 1) {
-    return { type: 'union', selectors: unionParts.map((part) => parseSelector(part)) };
+    return { type: 'union', steps: unionParts.map((part) => parseBracketContent(part, report)) };
   }
 
   if (!isQuoted(content)) {
@@ -701,7 +779,43 @@ function compareOrder(left: unknown, right: unknown): number | null {
   return leftText < rightText ? -1 : 1;
 }
 
+function matchesInSet(candidate: unknown, expected: unknown): boolean {
+  if (Array.isArray(expected)) {
+    return expected.some((item) => valuesEqual(candidate, item));
+  }
+
+  return valuesEqual(candidate, expected);
+}
+
+function matchesContains(target: unknown, needle: unknown): boolean {
+  if (Array.isArray(target)) {
+    return target.some((item) => valuesEqual(item, needle));
+  }
+
+  if (typeof target === 'string' && typeof needle === 'string') {
+    return target.includes(needle);
+  }
+
+  return valuesEqual(target, needle);
+}
+
 function compareValues(left: unknown, right: unknown, operator: string): boolean {
+  if (operator === 'in' || operator === 'nin') {
+    const matched = Array.isArray(left)
+      ? left.some((item) => matchesInSet(item, right))
+      : matchesInSet(left, right);
+
+    return operator === 'nin' ? !matched : matched;
+  }
+
+  if (operator === 'contains') {
+    if (Array.isArray(left)) {
+      return left.some((item) => matchesContains(item, right));
+    }
+
+    return matchesContains(left, right);
+  }
+
   if (Array.isArray(left)) {
     return left.some((item) => compareValues(item, right, operator));
   }
@@ -887,6 +1001,39 @@ function splitLogical(source: string, operator: string): string[] {
   return parts;
 }
 
+function isIdentifierChar(ch: string | undefined): boolean {
+  return ch !== undefined && /[A-Za-z0-9_$]/.test(ch);
+}
+
+function matchesComparisonOperator(source: string, index: number): string | null {
+  for (const operator of SYMBOL_COMPARISON_OPERATORS) {
+    if (source.startsWith(operator, index)) {
+      return operator;
+    }
+  }
+
+  for (const operator of WORD_COMPARISON_OPERATORS) {
+    if (!source.startsWith(operator, index)) {
+      continue;
+    }
+
+    const previous = source[index - 1];
+
+    // 词级运算符要求前一个字符不是标识符且不能是属性访问点，避免 @.contains / @.in 被误拆
+    if (isIdentifierChar(previous) || previous === '.') {
+      continue;
+    }
+
+    if (isIdentifierChar(source[index + operator.length])) {
+      continue;
+    }
+
+    return operator;
+  }
+
+  return null;
+}
+
 function findComparison(source: string): { operator: string; index: number } | null {
   let quote: string | null = null;
   let regex = false;
@@ -949,10 +1096,10 @@ function findComparison(source: string): { operator: string; index: number } | n
     }
 
     if (round === 0 && square === 0) {
-      for (const operator of COMPARISON_OPERATORS) {
-        if (source.startsWith(operator, index)) {
-          return { operator, index };
-        }
+      const operator = matchesComparisonOperator(source, index);
+
+      if (operator) {
+        return { operator, index };
       }
     }
   }
@@ -994,6 +1141,20 @@ function resolveOperand(source: string, candidate: unknown, root: unknown): unkn
 
   if (value.startsWith('$')) {
     return resolveRelativePath(value, root);
+  }
+
+  // 数组字面量：`[?(@.type in ['a', 'b'])]`
+  if (value.startsWith('[') && value.endsWith(']')) {
+    const inner = value.slice(1, -1).trim();
+
+    if (!inner) {
+      return [];
+    }
+
+    const items = splitTopLevel(inner, ',').flatMap((part) =>
+      resolveOperand(part, candidate, root),
+    );
+    return [items];
   }
 
   if (value === 'true') {
@@ -1060,6 +1221,12 @@ function matchesPredicate(source: string, candidate: unknown, root: unknown): bo
       return false;
     }
 
+    if (comparison.operator === 'in' || comparison.operator === 'nin') {
+      const expected = right.length === 1 ? right[0] : right;
+
+      return left.some((leftValue) => compareValues(leftValue, expected, comparison.operator));
+    }
+
     return left.some((leftValue) =>
       right.some((rightValue) => compareValues(leftValue, rightValue, comparison.operator)),
     );
@@ -1068,8 +1235,122 @@ function matchesPredicate(source: string, candidate: unknown, root: unknown): bo
   return resolveOperand(predicate, candidate, root).some(isTruthy);
 }
 
+function isRecordLike(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function functionSize(value: unknown): number {
+  if (Array.isArray(value)) {
+    return value.length;
+  }
+
+  if (typeof value === 'string') {
+    return value.length;
+  }
+
+  if (isRecordLike(value)) {
+    return Object.keys(value).length;
+  }
+
+  return 0;
+}
+
+function functionNumbers(value: unknown): number[] {
+  const items = Array.isArray(value) ? value : [value];
+  const numbers: number[] = [];
+
+  for (const item of items) {
+    if (typeof item === 'number' && Number.isFinite(item)) {
+      numbers.push(item);
+      continue;
+    }
+
+    if (typeof item === 'string' && item.trim() !== '') {
+      const parsed = Number(item);
+
+      if (Number.isFinite(parsed)) {
+        numbers.push(parsed);
+      }
+    }
+  }
+
+  return numbers;
+}
+
+function applyJsonPathFunction(name: string, value: unknown): unknown {
+  switch (name) {
+    case 'length':
+    case 'size':
+      return functionSize(value);
+
+    case 'min':
+    case 'max':
+    case 'avg':
+    case 'sum': {
+      const numbers = functionNumbers(value);
+
+      if (numbers.length === 0) {
+        return null;
+      }
+
+      if (name === 'sum') {
+        return numbers.reduce((total, item) => total + item, 0);
+      }
+
+      if (name === 'avg') {
+        return numbers.reduce((total, item) => total + item, 0) / numbers.length;
+      }
+
+      if (name === 'min') {
+        return Math.min(...numbers);
+      }
+
+      return Math.max(...numbers);
+    }
+
+    case 'first': {
+      if (Array.isArray(value)) {
+        return value.length > 0 ? value[0] : null;
+      }
+
+      return value ?? null;
+    }
+
+    case 'last': {
+      if (Array.isArray(value)) {
+        return value.length > 0 ? value[value.length - 1] : null;
+      }
+
+      return value ?? null;
+    }
+
+    case 'empty':
+      return functionSize(value) === 0;
+
+    default:
+      return undefined;
+  }
+}
+
+function functionCallName(key: string): string | null {
+  const match = /^([A-Za-z_][A-Za-z0-9_]*)\(\)$/.exec(key.trim());
+
+  if (!match) {
+    return null;
+  }
+
+  const name = match[1] ?? '';
+  return JSONPATH_FUNCTIONS.has(name) ? name : null;
+}
+
 function applySelector(value: unknown, selector: Selector): unknown[] {
   if (selector.type === 'key') {
+    const functionName = functionCallName(selector.key);
+
+    if (functionName) {
+      return [applyJsonPathFunction(functionName, value)];
+    }
+
     if (isRecord(value) && selector.key in value) {
       return [value[selector.key]];
     }
@@ -1165,7 +1446,88 @@ function applyFilter(value: unknown, predicate: string, root: unknown): unknown[
   return matchesPredicate(predicate, value, root) ? [value] : [];
 }
 
-function applyStepToValue(value: unknown, step: Step, root: unknown): unknown[] {
+function rewriteScriptExpression(expression: string): string {
+  let output = '';
+  let quote: string | null = null;
+  let escaped = false;
+
+  for (const ch of expression) {
+    if (escaped) {
+      output += ch;
+      escaped = false;
+      continue;
+    }
+
+    if (ch === '\\') {
+      output += ch;
+      escaped = true;
+      continue;
+    }
+
+    if (quote) {
+      output += ch;
+
+      if (ch === quote) {
+        quote = null;
+      }
+
+      continue;
+    }
+
+    if (ch === '"' || ch === "'" || ch === '`') {
+      quote = ch;
+      output += ch;
+      continue;
+    }
+
+    if (ch === '@') {
+      output += 'current';
+      continue;
+    }
+
+    if (ch === '$') {
+      output += 'root';
+      continue;
+    }
+
+    output += ch;
+  }
+
+  return output;
+}
+
+function applyScriptIndex(
+  value: unknown,
+  expression: string,
+  root: unknown,
+  scriptRunner?: JsonPathScriptRunner,
+): unknown[] {
+  // 脚本索引表达式只能由宿主注入的受控执行器求值；未注入时按空结果处理
+  if (!scriptRunner || !Array.isArray(value)) {
+    return [];
+  }
+
+  const result = scriptRunner(rewriteScriptExpression(expression), { current: value, root });
+  const index =
+    typeof result === 'number'
+      ? result
+      : typeof result === 'string' && /^\s*-?\d+\s*$/.test(result)
+        ? Number(result)
+        : Number.NaN;
+
+  if (!Number.isInteger(index)) {
+    return [];
+  }
+
+  return applySelector(value, { type: 'index', index });
+}
+
+function applyStepToValue(
+  value: unknown,
+  step: Step,
+  root: unknown,
+  scriptRunner?: JsonPathScriptRunner,
+): unknown[] {
   if (step.type === 'selector') {
     return applySelector(value, step.selector);
   }
@@ -1173,8 +1535,8 @@ function applyStepToValue(value: unknown, step: Step, root: unknown): unknown[] 
   if (step.type === 'union') {
     const result: unknown[] = [];
 
-    step.selectors.forEach((selector) => {
-      result.push(...applySelector(value, selector));
+    step.steps.forEach((child) => {
+      result.push(...applyStepToValue(value, child, root, scriptRunner));
     });
 
     return result;
@@ -1184,14 +1546,23 @@ function applyStepToValue(value: unknown, step: Step, root: unknown): unknown[] 
     return applySlice(value, step);
   }
 
+  if (step.type === 'scriptIndex') {
+    return applyScriptIndex(value, step.expression, root, scriptRunner);
+  }
+
   return applyFilter(value, step.predicate, root);
 }
 
-function applyStep(values: unknown[], step: Step, root: unknown): unknown[] {
+function applyStep(
+  values: unknown[],
+  step: Step,
+  root: unknown,
+  scriptRunner?: JsonPathScriptRunner,
+): unknown[] {
   const result: unknown[] = [];
 
   values.forEach((value) => {
-    result.push(...applyStepToValue(value, step, root));
+    result.push(...applyStepToValue(value, step, root, scriptRunner));
   });
 
   return result;
@@ -1203,6 +1574,7 @@ function collectRecursive(
   root: unknown,
   result: unknown[],
   depth: number,
+  scriptRunner?: JsonPathScriptRunner,
 ): void {
   if (depth > MAX_RECURSIVE_DEPTH) {
     return;
@@ -1213,23 +1585,30 @@ function collectRecursive(
       result.push(value);
     }
   } else {
-    result.push(...applyStepToValue(value, step, root));
+    result.push(...applyStepToValue(value, step, root, scriptRunner));
   }
 
   if (Array.isArray(value)) {
-    value.forEach((item) => collectRecursive(item, step, root, result, depth + 1));
+    value.forEach((item) => collectRecursive(item, step, root, result, depth + 1, scriptRunner));
     return;
   }
 
   if (isRecord(value)) {
-    Object.values(value).forEach((item) => collectRecursive(item, step, root, result, depth + 1));
+    Object.values(value).forEach((item) =>
+      collectRecursive(item, step, root, result, depth + 1, scriptRunner),
+    );
   }
 }
 
-function applyRecursive(values: unknown[], step: Step, root: unknown): unknown[] {
+function applyRecursive(
+  values: unknown[],
+  step: Step,
+  root: unknown,
+  scriptRunner?: JsonPathScriptRunner,
+): unknown[] {
   const result: unknown[] = [];
 
-  values.forEach((value) => collectRecursive(value, step, root, result, 0));
+  values.forEach((value) => collectRecursive(value, step, root, result, 0, scriptRunner));
 
   return result;
 }
@@ -1379,6 +1758,7 @@ export function queryJsonPath(
   value: unknown,
   path: string,
   onError?: JsonPathErrorHandler,
+  scriptRunner?: JsonPathScriptRunner,
 ): unknown[] {
   const expression = path.trim();
 
@@ -1413,8 +1793,8 @@ export function queryJsonPath(
     segments.forEach((segment) => {
       current =
         segment.type === 'child'
-          ? applyStep(current, segment.step, value)
-          : applyRecursive(current, segment.step, value);
+          ? applyStep(current, segment.step, value, scriptRunner)
+          : applyRecursive(current, segment.step, value, scriptRunner);
     });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);

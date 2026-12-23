@@ -13,7 +13,12 @@ import {
   type SourceBookDetail,
   type SourceChapter,
 } from '@/engine/source/legadoBook';
-import { getLegadoBookKind, isJsSource, type LegadoBookKind } from '@/engine/source/legadoConfig';
+import {
+  getLegadoBookKind,
+  isJsSource,
+  legadoBookTypeOf,
+  type LegadoBookKind,
+} from '@/engine/source/legadoConfig';
 import { resolveSourceHeaders } from '@/engine/source/legadoHeader';
 import { stripReaderImageMarkers } from '@/features/reader/utils/formatChapter';
 import { stripTagMarks } from '@/features/reader/utils/tagMarks';
@@ -105,7 +110,12 @@ export async function loadSourceCatalog(
     const { runner } = preview;
     const config = runtime.config;
     const bookKind = getLegadoBookKind(config.bookSourceType);
-    const initialBook = createLegadoBookContext({ bookUrl }, options.book ?? {});
+    const optionBookType =
+      typeof options.book?.type === 'number' && options.book.type > 0 ? options.book.type : null;
+    const initialBook = createLegadoBookContext(
+      { bookUrl, type: optionBookType ?? legadoBookTypeOf(config.bookSourceType) },
+      options.book ?? {},
+    );
     // 封面解密与正文图片走独立下载通道，需要会话 Cookie 才能访问需要登录的图床
     const cookieFor = (url: string) => jarCookieFor(runtime.state, hostOfUrl(url));
     throwIfCancelled(options);
@@ -553,7 +563,15 @@ export async function loadSourceContent(
 
     // 正文里的内联标签标记只服务于阅读页着色，图片占位符也只用于阅读页渲染；
     // 预览显示前统一转成纯文本，避免露出标记与图片地址
-    const bookContext = createLegadoBookContext({}, options.book ?? {});
+    const bookContext = createLegadoBookContext(
+      {
+        type:
+          typeof options.book?.type === 'number' && options.book.type > 0
+            ? options.book.type
+            : legadoBookTypeOf(preview.runtime.config.bookSourceType),
+      },
+      options.book ?? {},
+    );
     const chapterBase = { bookUrl: bookContext.bookUrl, ...(options.chapter ?? {}) };
     const chapterContext = createLegadoChapterContext({ url: chapterUrl }, chapterBase);
     const values = {

@@ -248,6 +248,11 @@ export default function OfflineBooksScreen() {
 
     try {
       const result = await clearBookCache(item.bookId);
+
+      if (result.skipped) {
+        return;
+      }
+
       Alert.alert(
         '已清除',
         result.preservedCount > 0

@@ -4,6 +4,12 @@ import { createRepositories, getDatabase, type BookQuery, type Repositories } fr
 import type { Book, BookGroup, BookStatus, BookWithProgress, ReadingProgress } from '@/domain';
 import { AppError, toAppError } from '@/utils/errors';
 
+import {
+  dispatchSourceCallbacks,
+  SOURCE_CALLBACK_EVENTS,
+  type SourceCallbackInput,
+} from './sourceCallback';
+
 /**
  * 书架与阅读器共用的数据服务。
  * 页面只调用这里，不直接接触 Repository 或 SQL。
@@ -152,7 +158,18 @@ export async function deleteBooks(bookIds: string[]): Promise<void> {
 
   try {
     const db = await getDatabase();
+    const repositories = createRepositories(db);
     const localPaths: string[] = [];
+    // 删除前取出在线书，删除完成后按 delBookShelf 派发回调（回调失败不影响删除结果）
+    const onlineBooks: Book[] = [];
+
+    for (const ids of chunkBookIds(uniqueIds)) {
+      const books = await repositories.books.getByIds(ids);
+
+      onlineBooks.push(
+        ...books.filter((book) => book.format === 'online' && Boolean(book.sourceId)),
+      );
+    }
 
     await db.withTransactionAsync(async () => {
       for (const ids of chunkBookIds(uniqueIds)) {
@@ -195,6 +212,16 @@ export async function deleteBooks(bookIds: string[]): Promise<void> {
       } catch {
         // 本地文件可能已被系统清理，忽略
       }
+    }
+
+    const callbackInputs: SourceCallbackInput[] = onlineBooks.flatMap((book) =>
+      book.sourceId
+        ? [{ sourceId: book.sourceId, event: SOURCE_CALLBACK_EVENTS.delBookShelf, book }]
+        : [],
+    );
+
+    if (callbackInputs.length > 0) {
+      void dispatchSourceCallbacks(callbackInputs).catch(() => undefined);
     }
   } catch (error) {
     throw toAppError(error, 'DATABASE_QUERY_FAILED', '删除书籍失败');

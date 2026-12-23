@@ -156,6 +156,7 @@ export async function searchAcrossSources(
             sourceUrl: source.url,
             concurrentRate: runtime.config.concurrentRate,
             signal: options.signal,
+            urlTemplateEvaluated: true,
           });
 
           if (canceled || isCanceled()) {
@@ -275,6 +276,7 @@ export async function searchSourcePage(
         scriptValues: { key: trimmed, page: safePage, baseUrl: source.url },
         sourceUrl: source.url,
         concurrentRate: runtime.config.concurrentRate,
+        urlTemplateEvaluated: true,
       });
       books = await parseSearchResults(response.text, config, response.url, runner);
     }

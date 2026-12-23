@@ -6,17 +6,29 @@
  */
 
 import { parseLooseJson } from '../legado-js/urlOptions';
-import type { JsonPathErrorHandler } from './jsonpath';
+import type { JsonPathErrorHandler, JsonPathScriptRunner } from './jsonpath';
 
 export type RuleVariables = Record<string, unknown>;
 
-export interface RuleEvalOptions {
+/** 字段取值行为选项（extractField / extractFieldAsync 可传） */
+export interface RuleFieldOptions {
+  /**
+   * HTML 默认模式（选择器 / @CSS: / @@）多节点结果是否合并：
+   * true（默认）对应 Legado getString 的多值 join('\n')；
+   * false 只取首个非空节点，用于 isUrl 等取首值场景。
+   */
+  mergeHtmlValues?: boolean;
+}
+
+export interface RuleEvalOptions extends RuleFieldOptions {
   /** 规则变量表（@put 写入 / @get 读取） */
   variables?: RuleVariables;
   /** 正文规则：`@text`/默认 text 按块级标签保留段落换行（默认按 Element.text 折叠空白） */
   paragraphText?: boolean;
   /** JSONPath 错误回调（调试轨迹据此区分路径不存在与表达式错误） */
   jsonPathError?: JsonPathErrorHandler;
+  /** JSONPath 脚本索引同步执行器（宿主注入；缺省时 `[(@.length-1)]` 按空结果处理） */
+  jsonPathRunner?: JsonPathScriptRunner;
 }
 
 /** 对应 Legado 的 PUT_PATTERN：大小写不敏感，只支持到第一个 `}` 的简单 JSON */

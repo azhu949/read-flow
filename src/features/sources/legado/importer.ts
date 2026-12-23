@@ -119,6 +119,26 @@ function hostOf(url: string): string | null {
   return match?.[1] ?? null;
 }
 
+/**
+ * 判断文本是否为 JS 单文件书源（mainJs 脚本）。
+ * JSON 书源（数组/对象）返回 false；非 JSON 且存在顶层 config/source 对象赋值时返回 true。
+ */
+export function isJsSourceText(text: string): boolean {
+  const normalized = text.replace(/^\uFEFF/, '').trim();
+
+  if (!normalized) {
+    return false;
+  }
+
+  if (normalized.startsWith('{') || normalized.startsWith('[')) {
+    return false;
+  }
+
+  return /(?:^|[\r\n;])\s*(?:(?:var|let|const)\s+)?(?:config|source)\s*=(?![=>])\s*\{/.test(
+    normalized,
+  );
+}
+
 function toDraft(value: unknown): BookSourceDraft | null {
   if (!isRecord(value)) {
     return null;
@@ -134,6 +154,12 @@ function toDraft(value: unknown): BookSourceDraft | null {
   }
 
   const groups = readGroups(dto.bookSourceGroup);
+  // JS 单文件书源：mainJs 随 rawConfig 保留，配置字段由运行层/JS 源导入服务归一
+  const sourceRecord: Record<string, unknown> = { ...migrated };
+
+  if (typeof dto.mainJs === 'string' && dto.mainJs.trim()) {
+    sourceRecord.mainJs = dto.mainJs;
+  }
 
   return {
     name: readText(dto.bookSourceName) ?? hostOf(url) ?? '未命名书源',
@@ -144,7 +170,7 @@ function toDraft(value: unknown): BookSourceDraft | null {
     enabledSearch: readBoolean(dto.enabledSearch, true),
     enabledExplore: readBoolean(dto.enabledExplore, true),
     weight: readInteger(dto.customOrder ?? dto.weight),
-    rawConfig: JSON.stringify(migrated),
+    rawConfig: JSON.stringify(sourceRecord),
   };
 }
 
@@ -172,6 +198,10 @@ export function parseLegadoSources(text: string): LegadoImportParseResult {
   try {
     parsed = JSON.parse(normalized);
   } catch {
+    if (isJsSourceText(normalized)) {
+      throw new AppError('VALIDATION_FAILED', '这是 JS 单文件书源，请通过书源导入入口按 JS 源处理');
+    }
+
     throw new AppError('VALIDATION_FAILED', 'JSON 格式不正确，请确认是 Legado 书源文件');
   }
 

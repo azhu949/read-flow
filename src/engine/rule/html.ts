@@ -16,13 +16,46 @@ import { tryCompileJavaRegex } from './javaRegex';
 
 export type HtmlNode = HTMLElement;
 
-export function parseHtml(html: string): HtmlNode {
+export interface ParseHtmlOptions {
+  /** 强制 XML 解析模式；省略时按内容前导 `<?xml` 自动检测 */
+  xml?: boolean;
+}
+
+const XML_DECLARATION = /^\s*<\?xml[\s\S]*?\?>/i;
+
+/** 记录按 XML 模式解析的文档根，供 XPath / CSS 按大小写敏感与命名空间语义求值 */
+const XML_DOCUMENTS = new WeakSet<HtmlNode>();
+
+export function parseHtml(html: string, options?: ParseHtmlOptions): HtmlNode {
+  const xml = options?.xml ?? XML_DECLARATION.test(html);
+
+  if (xml) {
+    // node-html-parser 没有 xmlMode：去掉 XML 声明（避免被当成文本节点），
+    // 保留原始标签大小写（lowerCaseTagName: false）与原有自闭合标签语义，
+    // 并通过 XML_DOCUMENTS 标记让 XPath / CSS 走大小写敏感分支。
+    const body = html.replace(XML_DECLARATION, '');
+    const root = parse(body, { comment: true, lowerCaseTagName: false });
+    XML_DOCUMENTS.add(root);
+    return root;
+  }
+
   // 注释节点保留下来供空规则回退 element.data() 使用，textOf 会跳过注释与脚本样式内容。
   // node-html-parser 9.0.17 已把非 void 标签的 `<a/>`、`<div/>` 按自闭合空元素解析
   // （已用临时样本核对：`<div><a/>text<span>s</span></div>`、`<div>before<div/>after</div>`、
   // `<ul><li/><li>b</li></ul>` 等与 Jsoup TagSet.Html().onNewTag { tag.set(Tag.SelfClose) } 一致，
   // 属性值、注释、script/style 文本保持原样），因此无需额外预处理；CSS 与 XPath 继续共用这一份 DOM。
   return parse(html, { comment: true });
+}
+
+/** 节点所属文档是否按 XML 模式解析 */
+export function isXmlDocument(node: HtmlNode): boolean {
+  let current: HtmlNode | null = node;
+
+  while (current?.parentNode) {
+    current = current.parentNode as HtmlNode;
+  }
+
+  return current ? XML_DOCUMENTS.has(current) : false;
 }
 
 const SPECIAL_PSEUDOS = new Set([
@@ -67,23 +100,43 @@ function isElementNode(node: HtmlNode): boolean {
   return Boolean(node.rawTagName);
 }
 
-function querySelectorStrict(root: HtmlNode, selector: string): HtmlNode[] {
+function splitXmlSelectorTag(selector: string): { query: string; tag: string | null } {
+  const match = /^([A-Za-z_][A-Za-z0-9_-]*)/.exec(selector);
+
+  if (!match) {
+    return { query: selector, tag: null };
+  }
+
+  const tag = match[1] ?? '';
+  return { query: `${tag.toLowerCase()}${selector.slice(tag.length)}`, tag };
+}
+
+function querySelectorStrict(root: HtmlNode, selector: string, xml = false): HtmlNode[] {
+  const prepared = xml ? splitXmlSelectorTag(selector) : { query: selector, tag: null };
+
   try {
-    return root.querySelectorAll(selector);
+    const nodes = root.querySelectorAll(prepared.query);
+    return prepared.tag ? nodes.filter((node) => node.rawTagName === prepared.tag) : nodes;
   } catch (error) {
     throw selectorError(error);
   }
 }
 
-function matchesStrict(node: HtmlNode, selector: string): boolean {
+function matchesStrict(node: HtmlNode, selector: string, xml = false): boolean {
   const value = selector.trim();
 
   if (!value) {
     return true;
   }
 
+  const prepared = xml ? splitXmlSelectorTag(value) : { query: value, tag: null };
+
+  if (prepared.tag && node.rawTagName !== prepared.tag) {
+    return false;
+  }
+
   try {
-    return node.matches(value);
+    return node.matches(prepared.query);
   } catch (error) {
     throw selectorError(error);
   }
@@ -867,6 +920,7 @@ function applyPseudoFilters(
   nodes: HtmlNode[],
   filters: PseudoFilter[],
   root: HtmlNode,
+  xml = false,
 ): HtmlNode[] {
   let result = nodes;
 
@@ -974,9 +1028,10 @@ function applyPseudoFilters(
         break;
       }
       case 'tag': {
-        const token = filter.arg.toLowerCase();
+        const token = xml ? filter.arg : filter.arg.toLowerCase();
         result = result.filter((node) => {
-          const tag = (node.rawTagName ?? '').toLowerCase();
+          const rawTag = node.rawTagName ?? '';
+          const tag = xml ? rawTag : rawTag.toLowerCase();
 
           if (token.startsWith('*|')) {
             const plain = token.slice(2);
@@ -995,7 +1050,7 @@ function applyPseudoFilters(
   return result;
 }
 
-function selectSingleWithPseudo(root: HtmlNode, selector: string): HtmlNode[] {
+function selectSingleWithPseudo(root: HtmlNode, selector: string, xml = false): HtmlNode[] {
   const groups = parseSelectorGroups(selector);
 
   if (groups.length === 0) {
@@ -1022,14 +1077,14 @@ function selectSingleWithPseudo(root: HtmlNode, selector: string): HtmlNode[] {
     if (combinator === '>' || combinator === '+' || combinator === '~') {
       for (const parent of current) {
         if (combinator === '>') {
-          append(parent.children.filter((child) => matchesStrict(child, base)));
+          append(parent.children.filter((child) => matchesStrict(child, base, xml)));
           continue;
         }
 
         let sibling = parent.nextElementSibling;
 
         while (sibling) {
-          if (matchesStrict(sibling, base)) {
+          if (matchesStrict(sibling, base, xml)) {
             append([sibling]);
 
             if (combinator === '+') {
@@ -1055,15 +1110,15 @@ function selectSingleWithPseudo(root: HtmlNode, selector: string): HtmlNode[] {
           continue;
         }
 
-        if (includeSelf && matchesStrict(parent, base)) {
+        if (includeSelf && matchesStrict(parent, base, xml)) {
           append([parent]);
         }
 
-        append(querySelectorStrict(parent, base));
+        append(querySelectorStrict(parent, base, xml));
       }
     }
 
-    current = applyPseudoFilters(candidates, filters, root);
+    current = applyPseudoFilters(candidates, filters, root, xml);
 
     if (current.length === 0) {
       return [];
@@ -1073,12 +1128,12 @@ function selectSingleWithPseudo(root: HtmlNode, selector: string): HtmlNode[] {
   return current;
 }
 
-function selectWithPseudo(root: HtmlNode, selector: string): HtmlNode[] {
+function selectWithPseudo(root: HtmlNode, selector: string, xml = false): HtmlNode[] {
   const seen = new Set<HtmlNode>();
   const results: HtmlNode[] = [];
 
   for (const item of splitSelectorList(selector)) {
-    for (const node of selectSingleWithPseudo(root, item)) {
+    for (const node of selectSingleWithPseudo(root, item, xml)) {
       if (!seen.has(node)) {
         seen.add(node);
         results.push(node);
@@ -1096,7 +1151,9 @@ export function selectNodes(root: HtmlNode, selector: string): HtmlNode[] {
     return [];
   }
 
-  if (!hasSpecialPseudo(value)) {
+  const xml = isXmlDocument(root);
+
+  if (!xml && !hasSpecialPseudo(value)) {
     const descendants = querySelectorStrict(root, value);
 
     if (isElementNode(root) && matchesStrict(root, value)) {
@@ -1106,7 +1163,7 @@ export function selectNodes(root: HtmlNode, selector: string): HtmlNode[] {
     return descendants;
   }
 
-  return selectWithPseudo(root, value);
+  return selectWithPseudo(root, value, xml);
 }
 
 /**

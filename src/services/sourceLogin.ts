@@ -1,6 +1,15 @@
 import type { LegadoBrowserHandler, LegadoSessionState } from '@/engine/legado-js/types';
 import { scriptValueToText } from '@/engine/rule/script';
 import { isJsSource, resolveSourceLoginScript } from '@/engine/source/legadoConfig';
+import {
+  extractLoginUiJs,
+  isLoginUiV2,
+  parseLoginUiV2ActionResult,
+  parseLoginUiV2Render,
+  resolveLoginUiV2FieldValue,
+  type LoginUiV2ActionResult,
+  type LoginUiV2Row,
+} from '@/engine/source/loginUiV2';
 import { AppError, getErrorMessage } from '@/utils/errors';
 
 import { loadJsSourceMeta } from './jsSource';
@@ -15,7 +24,7 @@ import { resetSourceSession, saveSourceSession } from './sourceSession';
  * - loginUrl 或 jsLib 里的 login() 负责发起请求并写入 Cookie。
  */
 
-export type LoginFieldType = 'text' | 'secret' | 'button' | 'select';
+export type LoginFieldType = 'text' | 'secret' | 'button' | 'select' | 'label';
 
 /** loginUi 字段的用途：登录凭据还是书源设置项 */
 export type LoginFieldScope = 'login' | 'setting';
@@ -31,6 +40,12 @@ export interface LoginUiField {
   defaultValue: string;
   /** 用途，决定它出现在登录表单还是书源设置里 */
   scope: LoginFieldScope;
+  /** 显示标签；登录 UI v2 的 name 是标签，key 才是字段名 */
+  label?: string;
+  /** 输入提示（v2 hint） */
+  hint?: string;
+  /** 倒计时秒数（v2 countdown，UI 行为先保留） */
+  countdown?: number | null;
 }
 
 function toDefaultText(value: unknown): string {
@@ -52,11 +67,11 @@ function toDefaultText(value: unknown): string {
  * 带 action 或 select 的字段属于设置，纯输入且没有 action 的才是登录表单。
  */
 export function isLoginInputField(field: LoginUiField): boolean {
-  return field.type !== 'button' && field.scope === 'login';
+  return field.type !== 'button' && field.type !== 'label' && field.scope === 'login';
 }
 
 export function isLoginSettingField(field: LoginUiField): boolean {
-  return field.type !== 'button' && field.scope === 'setting';
+  return field.type !== 'button' && field.type !== 'label' && field.scope === 'setting';
 }
 
 /** loginUi 声明的默认值，界面在尚未保存过设置时用它回显 */
@@ -64,6 +79,10 @@ export function defaultLoginValues(fields: LoginUiField[]): Record<string, strin
   const result: Record<string, string> = {};
 
   fields.forEach((field) => {
+    if (field.type === 'label') {
+      return;
+    }
+
     result[field.name] = field.defaultValue;
   });
 
@@ -111,7 +130,7 @@ export function parseLoginUi(raw: string): LoginUiField[] {
 
   const fields: LoginUiField[] = [];
 
-  parsed.forEach((item) => {
+  parsed.forEach((item, index) => {
     if (!isRecord(item)) {
       return;
     }
@@ -126,6 +145,19 @@ export function parseLoginUi(raw: string): LoginUiField[] {
     const action =
       typeof item.action === 'string' && item.action.trim() ? item.action.trim() : null;
     const defaultValue = toDefaultText(item.default);
+
+    if (rawType === 'label') {
+      fields.push({
+        name: `__label__${index}`,
+        label: name,
+        type: 'label',
+        action: null,
+        options: [],
+        defaultValue,
+        scope: 'login',
+      });
+      return;
+    }
 
     if (rawType === 'button') {
       fields.push({ name, type: 'button', action, options: [], defaultValue, scope: 'setting' });
@@ -298,7 +330,7 @@ function refineFieldScopes(
   }
 
   return fields.map((field) => {
-    if (field.type === 'button' || field.type === 'select') {
+    if (field.type === 'button' || field.type === 'select' || field.type === 'label') {
       return field;
     }
 
@@ -374,6 +406,12 @@ function buildLogoutCode(loginUrl: string, jsLib: string): string | null {
   return 'logout();';
 }
 
+/** 登录 UI v2 的渲染状态：rows 为校验后的 RowUi，stateJson 交给动作与再次渲染 */
+export interface SourceLoginV2State {
+  rows: LoginUiV2Row[];
+  stateJson: string;
+}
+
 export interface SourceLoginStatus {
   hasLoginUi: boolean;
   /** 书源是否提供了可执行的登录脚本 */
@@ -383,6 +421,10 @@ export interface SourceLoginStatus {
   loggedIn: boolean;
   /** 登录态判断依据，供界面展示 */
   hint: string;
+  /** 登录 UI v2 渲染结果；非 v2 书源为 null */
+  loginUiV2: SourceLoginV2State | null;
+  /** 登录界面解析或 v2 渲染失败时的提示 */
+  loginUiError: string | null;
 }
 
 /** 网页登录与缺少 login() 的书源都无法在应用内执行登录 */
@@ -398,6 +440,330 @@ function canRunLoginScript(loginUrl: string, jsLib: string): boolean {
 
 function hasCookie(state: LegadoSessionState): boolean {
   return Object.values(state.cookies).some((value) => value.trim().length > 0);
+}
+
+function isHttpUrl(text: string): boolean {
+  return /^https?:\/\//i.test(text.trim());
+}
+
+function parseObjectText(text: string | null | undefined): Record<string, unknown> {
+  const raw = text?.trim() ?? '';
+
+  if (!raw) {
+    return {};
+  }
+
+  try {
+    const parsed: unknown = JSON.parse(raw);
+
+    return isRecord(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function toStringRecord(value: Record<string, unknown>): Record<string, string> {
+  const result: Record<string, string> = {};
+
+  Object.entries(value).forEach(([key, item]) => {
+    result[key] = toDefaultText(item);
+  });
+
+  return result;
+}
+
+/** 登录 UI v2 的 rows 映射为界面字段：name 用 key（参与表单），label 保留书源标签 */
+export function loginUiV2RowsToFields(
+  rows: LoginUiV2Row[],
+  stored: Record<string, string> = {},
+  sessionInput: Record<string, string> = {},
+): LoginUiField[] {
+  const fields: LoginUiField[] = [];
+
+  rows.forEach((row, index) => {
+    if (row.type === 'label') {
+      fields.push({
+        name: `__label__${index}`,
+        label: row.name,
+        type: 'label',
+        action: null,
+        options: [],
+        defaultValue: '',
+        scope: 'login',
+      });
+      return;
+    }
+
+    if (row.type === 'button') {
+      fields.push({
+        name: row.action ?? row.name,
+        label: row.name,
+        type: 'button',
+        action: row.action,
+        options: [],
+        defaultValue: '',
+        scope: 'setting',
+        countdown: row.countdown ?? null,
+      });
+      return;
+    }
+
+    const key = row.key ?? row.name;
+    const rendered = resolveLoginUiV2FieldValue(row.value, sessionInput[key], stored[key]);
+
+    if (row.type === 'select') {
+      const options =
+        row.options ??
+        row.chars?.filter((item): item is string => typeof item === 'string' && item.length > 0) ??
+        [];
+      fields.push({
+        name: key,
+        label: row.name,
+        type: 'select',
+        action: row.action,
+        options,
+        defaultValue: rendered ?? row.default ?? options[0] ?? '',
+        scope: 'setting',
+      });
+      return;
+    }
+
+    if (row.type === 'toggle') {
+      const current = rendered ?? row.default ?? 'false';
+      fields.push({
+        name: key,
+        label: row.name,
+        type: 'select',
+        action: row.action,
+        options: ['false', 'true'],
+        defaultValue: current === 'true' ? 'true' : 'false',
+        scope: 'setting',
+      });
+      return;
+    }
+
+    fields.push({
+      name: key,
+      label: row.name,
+      type: row.type === 'password' ? 'secret' : 'text',
+      action: row.action,
+      options: [],
+      defaultValue: rendered ?? row.default ?? '',
+      scope: 'login',
+      hint: row.hint ?? undefined,
+    });
+  });
+
+  return fields;
+}
+
+/** 求出 loginUi 定义文本：<js>/@js: 先抽脚本执行，其余原样返回 */
+async function evaluateLoginUiText(runtime: SourceRuntime, loginUiText: string): Promise<string> {
+  const loginUiJs = extractLoginUiJs(loginUiText);
+
+  if (loginUiJs === null) {
+    return loginUiText;
+  }
+
+  const loginScript = resolveSourceLoginScript(runtime.config);
+
+  if (isHttpUrl(loginScript)) {
+    throw new AppError(
+      'VALIDATION_FAILED',
+      '该书源使用网页登录，当前版本请在系统浏览器完成登录后再回到应用',
+    );
+  }
+
+  const result = await runSourceScript(runtime, `${loginScript}\n;${loginUiJs}`, {
+    values: {
+      result: runtime.state.loginInfo,
+      infoMap: runtime.state.loginInfo,
+      book: undefined,
+      chapter: undefined,
+    },
+    persist: false,
+  });
+
+  return scriptValueToText(result.value).trim();
+}
+
+function requireLoginUiV2Script(runtime: SourceRuntime): string {
+  const loginScript = resolveSourceLoginScript(runtime.config).trim();
+
+  if (!loginScript) {
+    throw new AppError('VALIDATION_FAILED', '登录UI v2 缺少 loginUi/loginAction 脚本');
+  }
+
+  if (isHttpUrl(loginScript)) {
+    throw new AppError(
+      'VALIDATION_FAILED',
+      '该书源使用网页登录，当前版本请在系统浏览器完成登录后再回到应用',
+    );
+  }
+
+  return loginScript;
+}
+
+/** 在已有运行时上求值 loginUi(state)，返回校验后的 rows */
+async function renderLoginUiV2Rows(
+  runtime: SourceRuntime,
+  stateJson: string,
+): Promise<LoginUiV2Row[] | null> {
+  const loginScript = requireLoginUiV2Script(runtime);
+  const code = `${loginScript}\n;(function(){ return loginUi(JSON.parse(String(__loginState))); })()`;
+  const result = await runSourceScript(runtime, code, {
+    values: {
+      __loginState: stateJson,
+      result: {},
+      book: undefined,
+      chapter: undefined,
+    },
+    persist: false,
+  });
+
+  return parseLoginUiV2Render(scriptValueToText(result.value));
+}
+
+export interface SourceLoginV2RenderResult {
+  rows: LoginUiV2Row[];
+  fields: LoginUiField[];
+  stateJson: string;
+  loginInfo: Record<string, string>;
+}
+
+/** 登录 UI v2：按 stateJson（默认空对象）渲染 rows 与界面字段 */
+export async function renderSourceLoginV2(
+  sourceId: string,
+  stateJson = '{}',
+): Promise<SourceLoginV2RenderResult> {
+  const runtime = await loadSourceRuntime(sourceId);
+  const normalizedState = stateJson.trim() || '{}';
+  const rows = await renderLoginUiV2Rows(runtime, normalizedState);
+
+  if (!rows) {
+    throw new AppError('RULE_UNSUPPORTED', '登录UI v2 渲染结果格式错误');
+  }
+
+  return {
+    rows,
+    fields: loginUiV2RowsToFields(rows, runtime.state.loginInfo),
+    stateJson: normalizedState,
+    loginInfo: runtime.state.loginInfo,
+  };
+}
+
+export interface SourceLoginV2ActionInput {
+  action: string;
+  stateJson?: string;
+  form?: Record<string, string>;
+  onToast?: (message: string) => void;
+  onOpenUrl?: (url: string, title?: string, html?: string) => void;
+  openBrowser?: LegadoBrowserHandler;
+}
+
+export interface SourceLoginV2ActionResult {
+  command: LoginUiV2ActionResult;
+  /** 返回了 state 并成功重新渲染时为新 rows；未要求重渲染时为 null */
+  rows: LoginUiV2Row[] | null;
+  fields: LoginUiField[] | null;
+  stateJson: string;
+  /** 动作要求重渲染但渲染失败时的原因；未要求重渲染或渲染成功时为 null */
+  renderError: string | null;
+  loginInfo: Record<string, string>;
+  state: LegadoSessionState;
+  /** 动作执行后的登录状态（口径与 readSourceLoginStatus 一致） */
+  loggedIn: boolean;
+  hint: string;
+  /** 动作执行期间书源给出的提示 */
+  message: string;
+}
+
+/** 登录 UI v2：执行 loginAction(action,state,form) 并落库 login 命令 */
+export async function submitSourceLoginV2Action(
+  sourceId: string,
+  input: SourceLoginV2ActionInput,
+): Promise<SourceLoginV2ActionResult> {
+  const runtime = await loadSourceRuntime(sourceId);
+  const loginScript = requireLoginUiV2Script(runtime);
+  const stateJson = input.stateJson?.trim() || '{}';
+  const form = input.form ?? {};
+  const code = `${loginScript}\n;(function(){ return loginAction(String(__loginAction), JSON.parse(String(__loginState)), JSON.parse(String(__loginForm))); })()`;
+  const messages: string[] = [];
+  const result = await runSourceScript(runtime, code, {
+    values: {
+      __loginAction: input.action,
+      __loginState: stateJson,
+      __loginForm: JSON.stringify(form),
+      result: {},
+      book: undefined,
+      chapter: undefined,
+    },
+    persist: false,
+    onToast: (message) => {
+      const trimmed = message.trim();
+
+      if (trimmed) {
+        messages.push(trimmed);
+      }
+
+      input.onToast?.(trimmed);
+    },
+    onLog: () => undefined,
+    onOpenUrl: input.onOpenUrl,
+    openBrowser: input.openBrowser,
+  });
+  const command = parseLoginUiV2ActionResult(scriptValueToText(result.value));
+
+  if (command.malformed) {
+    throw new AppError('RULE_UNSUPPORTED', '登录UI v2 动作返回了无效命令');
+  }
+
+  if (command.loginJson) {
+    runtime.state.loginInfo = toStringRecord(parseObjectText(command.loginJson));
+  }
+
+  await saveSourceSession(sourceId, runtime.state);
+
+  if (isJsSource(runtime.config)) {
+    try {
+      // JS 源写在 mainJs config 里的 loginCheckJs 需先投影到运行配置，与 readSourceLoginStatus 口径一致
+      await loadJsSourceMeta(runtime);
+    } catch {
+      // 元数据投影失败时退化为 Cookie 判断
+    }
+  }
+
+  const verdict = await resolveSessionLoginVerdict(runtime);
+
+  const nextStateJson = command.stateJson ?? stateJson;
+  let rows: LoginUiV2Row[] | null = null;
+  let renderError: string | null = null;
+
+  if (command.stateJson !== null) {
+    try {
+      rows = await renderLoginUiV2Rows(runtime, nextStateJson);
+    } catch (error) {
+      renderError = getErrorMessage(error);
+      rows = null;
+    }
+
+    if (!rows && !renderError) {
+      renderError = '登录UI v2 渲染结果格式错误';
+    }
+  }
+
+  return {
+    command,
+    rows,
+    fields: rows ? loginUiV2RowsToFields(rows, runtime.state.loginInfo, form) : null,
+    stateJson: nextStateJson,
+    renderError,
+    loginInfo: runtime.state.loginInfo,
+    state: runtime.state,
+    loggedIn: verdict.loggedIn,
+    hint: verdict.hint,
+    message: messages[messages.length - 1] ?? '',
+  };
 }
 
 /** 登录界面定义：JS 源以 mainJs 顶层 config.loginUi 为准，失败或为空时回落书源 loginUi 字段 */
@@ -420,11 +786,9 @@ async function resolveLoginUiText(runtime: SourceRuntime): Promise<string> {
   return runtime.config.loginUi;
 }
 
-export async function readSourceLoginStatus(sourceId: string): Promise<SourceLoginStatus> {
-  const runtime = await loadSourceRuntime(sourceId);
-  const loginUrl = resolveSourceLoginScript(runtime.config);
-  const loginUi = await resolveLoginUiText(runtime);
-  const fields = refineFieldScopes(parseLoginUi(loginUi), loginUrl, runtime.config.jsLib);
+async function resolveSessionLoginVerdict(
+  runtime: SourceRuntime,
+): Promise<{ loggedIn: boolean; hint: string }> {
   let loggedIn = hasCookie(runtime.state);
   let hint = loggedIn ? '已保存登录凭证' : '尚未登录';
 
@@ -454,17 +818,55 @@ export async function readSourceLoginStatus(sourceId: string): Promise<SourceLog
     }
   }
 
+  return { loggedIn, hint };
+}
+
+export async function readSourceLoginStatus(sourceId: string): Promise<SourceLoginStatus> {
+  const runtime = await loadSourceRuntime(sourceId);
+  const loginUrl = resolveSourceLoginScript(runtime.config);
+  const loginUiText = await resolveLoginUiText(runtime);
+  let fields: LoginUiField[] = [];
+  let loginUiV2: SourceLoginV2State | null = null;
+  let loginUiError: string | null = null;
+
+  if (isLoginUiV2(loginUiText)) {
+    try {
+      const rows = await renderLoginUiV2Rows(runtime, '{}');
+
+      if (rows) {
+        fields = loginUiV2RowsToFields(rows, runtime.state.loginInfo);
+        loginUiV2 = { rows, stateJson: '{}' };
+      } else {
+        loginUiError = '登录UI v2 渲染结果格式错误';
+      }
+    } catch (error) {
+      loginUiError = getErrorMessage(error);
+    }
+  } else {
+    try {
+      const loginUiJson = await evaluateLoginUiText(runtime, loginUiText);
+
+      fields = refineFieldScopes(parseLoginUi(loginUiJson), loginUrl, runtime.config.jsLib);
+    } catch (error) {
+      loginUiError = getErrorMessage(error);
+    }
+  }
+
+  const { loggedIn, hint } = await resolveSessionLoginVerdict(runtime);
+
   const hasLoginScript = canRunLoginScript(loginUrl, runtime.config.jsLib);
 
   return {
     // JS 源的 mainJs 充当登录脚本来源，不代表声明了登录界面；
     // 只有 loginUi 字段或可执行登录脚本才算有登录入口，其余情况保留空状态提示。
-    hasLoginUi: fields.length > 0 || hasLoginScript,
+    hasLoginUi: fields.length > 0 || loginUiV2 !== null || hasLoginScript,
     hasLoginScript,
     fields,
     loginInfo: runtime.state.loginInfo,
     loggedIn,
     hint,
+    loginUiV2,
+    loginUiError,
   };
 }
 

@@ -3,7 +3,7 @@ import { AppError } from '@/utils/errors';
 import { findUrlOptionsSeparator, readOptionJs, splitUrlOptions } from '../legado-js/urlOptions';
 import { resolveUrl } from '../network/url';
 import { parseScriptRule, scriptValueToText } from '../rule/script';
-import { readLegadoSourceConfig } from './legadoConfig';
+import { readLegadoSourceConfig, type LegadoBookSourceType } from './legadoConfig';
 import { replacePageRanges } from './pageRange';
 
 /**
@@ -15,6 +15,8 @@ import { replacePageRanges } from './pageRange';
 
 export interface LegadoExploreConfig {
   exploreUrl: string;
+  /** 书源类型 bookSourceType：发现页书籍结果携带对应的类型位掩码 */
+  bookSourceType: LegadoBookSourceType;
   header: Record<string, string>;
   /** 书源 header 原文，可能是 JSON 字符串或 @js: / <js> 脚本 */
   headerText: string;
@@ -46,6 +48,7 @@ export function readLegadoExploreConfig(rawConfig: string): LegadoExploreConfig 
 
   return {
     exploreUrl: config.exploreUrl,
+    bookSourceType: config.bookSourceType,
     header: config.header,
     headerText: config.headerText,
     charset: config.charset,
@@ -610,6 +613,11 @@ export function canExplorePagePaginate(entryUrl: string, pageParam: string): boo
   }
 
   if (applyExplorePageUrl(entryUrl, 1, pageParam) !== applyExplorePageUrl(entryUrl, 2, pageParam)) {
+    return true;
+  }
+
+  // 地址里的模板表达式引用 page 时页码由模板自身决定，不应再追加 pageParam
+  if (/\{\{[^}]*\bpage\b[^}]*\}\}/i.test(entryUrl)) {
     return true;
   }
 

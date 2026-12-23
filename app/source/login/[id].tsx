@@ -14,6 +14,7 @@ import { SourceDisclosureHeader } from '@/features/source/components/SourceDiscl
 import { SourceEmptyState } from '@/features/source/components/SourceEmptyState';
 import { SourceNavButton } from '@/features/source/components/SourceNavButton';
 import type { LegadoBrowserRequest, LegadoBrowserResult } from '@/engine/legado-js/types';
+import type { LoginUiV2Row } from '@/engine/source/loginUiV2';
 import { loadBookSource } from '@/services/bookSources';
 import {
   applySourceLoginField,
@@ -24,8 +25,10 @@ import {
   logoutSource,
   readSourceLoginStatus,
   runSourceAction,
+  submitSourceLoginV2Action,
   type LoginUiField,
   type SourceLoginStatus,
+  type SourceLoginV2ActionResult,
 } from '@/services/sourceLogin';
 import { useAppTheme } from '@/theme';
 import { getErrorMessage } from '@/utils/errors';
@@ -106,6 +109,11 @@ export default function SourceLoginScreen() {
     [status],
   );
 
+  const labelFields = useMemo<LoginUiField[]>(
+    () => (status?.fields ?? []).filter((field) => field.type === 'label'),
+    [status],
+  );
+
   const settingFields = useMemo<LoginUiField[]>(
     () => (status?.fields ?? []).filter(isLoginSettingField),
     [status],
@@ -114,6 +122,117 @@ export default function SourceLoginScreen() {
   const actionFields = useMemo<LoginUiField[]>(
     () => (status?.fields ?? []).filter((field) => field.type === 'button' && field.action),
     [status],
+  );
+
+  const v2Rows = status?.loginUiV2?.rows ?? null;
+
+  const fieldsByName = useMemo(() => {
+    const map = new Map<string, LoginUiField>();
+
+    (status?.fields ?? []).forEach((field) => {
+      map.set(field.name, field);
+    });
+
+    return map;
+  }, [status]);
+
+  /** v2 动作重渲染后同步表单：显式下发 row.value 的字段覆盖，其余字段保留用户当前输入 */
+  const applyV2ResultValues = useCallback(
+    (fields: LoginUiField[], rows: LoginUiV2Row[], loginInfo: Record<string, string>) => {
+      const explicit = new Set<string>();
+
+      rows.forEach((row) => {
+        if (row.type !== 'label' && row.type !== 'button' && row.value !== null) {
+          explicit.add(row.key ?? row.name);
+        }
+      });
+
+      setValues((previous) => {
+        const rendered = new Set(fields.map((field) => field.name));
+        const defaults = defaultLoginValues(fields);
+        const next: Record<string, string> = {};
+
+        Object.entries(previous).forEach(([key, value]) => {
+          if (!rendered.has(key)) {
+            next[key] = value;
+          }
+        });
+
+        fields.forEach((field) => {
+          if (field.type === 'label') {
+            return;
+          }
+
+          if (explicit.has(field.name)) {
+            next[field.name] = field.defaultValue;
+            return;
+          }
+
+          next[field.name] = Object.prototype.hasOwnProperty.call(previous, field.name)
+            ? (previous[field.name] ?? '')
+            : (defaults[field.name] ?? field.defaultValue);
+        });
+
+        Object.entries(loginInfo).forEach(([key, value]) => {
+          if (!Object.prototype.hasOwnProperty.call(next, key)) {
+            next[key] = value;
+          }
+        });
+
+        return next;
+      });
+    },
+    [],
+  );
+
+  /** v2 动作结果统一落地：rows 与 stateJson 分开更新，渲染失败也保存新 state 并提示 */
+  const handleV2ActionResult = useCallback(
+    (label: string, result: SourceLoginV2ActionResult, options: { handleClose?: boolean } = {}) => {
+      setStatus((previous) =>
+        previous
+          ? {
+              ...previous,
+              fields: result.fields ?? previous.fields,
+              loginUiV2: result.rows
+                ? { rows: result.rows, stateJson: result.stateJson }
+                : previous.loginUiV2
+                  ? { rows: previous.loginUiV2.rows, stateJson: result.stateJson }
+                  : previous.loginUiV2,
+              loginInfo: result.loginInfo,
+              loggedIn: result.loggedIn,
+              hint: result.hint,
+            }
+          : previous,
+      );
+
+      if (result.rows && result.fields) {
+        applyV2ResultValues(result.fields, result.rows, result.loginInfo);
+      }
+
+      const v2Message =
+        result.message ||
+        Object.values(result.command.error ?? {})
+          .filter((item) => item.length > 0)
+          .join('\n');
+
+      if (options.handleClose && result.command.close) {
+        setDialog({ title: label, message: v2Message || '已完成', tone: 'default' });
+        return;
+      }
+
+      const messages = [v2Message, result.renderError].filter((item): item is string =>
+        Boolean(item),
+      );
+
+      if (messages.length > 0 && !pageOpenedRef.current) {
+        setDialog({
+          title: label,
+          message: messages.join('\n'),
+          tone: result.command.error || result.renderError ? 'danger' : 'default',
+        });
+      }
+    },
+    [applyV2ResultValues],
   );
 
   const goBack = () => {
@@ -243,13 +362,35 @@ export default function SourceLoginScreen() {
       }
 
       const nextValues = { ...values, [field.name]: value };
+      const label = plainLabel(field.label ?? field.name);
 
       setValues(nextValues);
+      const v2State = status?.loginUiV2 ?? null;
+
+      // 登录 UI v2 的字段值直接作为表单，只有带 action 的开关才触发 loginAction
+      if (v2State && !field.action) {
+        return;
+      }
+
       setBusy(true);
       setError(null);
 
       try {
         pageOpenedRef.current = false;
+
+        if (v2State && field.action) {
+          const result = await submitSourceLoginV2Action(sourceId, {
+            action: field.action,
+            stateJson: v2State.stateJson,
+            form: nextValues,
+            onOpenUrl: openUrl,
+            openBrowser,
+          });
+
+          handleV2ActionResult(label, result);
+
+          return;
+        }
 
         const result = await applySourceLoginField(sourceId, field, value, nextValues, {
           onOpenUrl: openUrl,
@@ -261,11 +402,11 @@ export default function SourceLoginScreen() {
         );
 
         if (result.message && !pageOpenedRef.current) {
-          setDialog({ title: plainLabel(field.name), message: result.message, tone: 'default' });
+          setDialog({ title: label, message: result.message, tone: 'default' });
         }
       } catch (settingError) {
         setDialog({
-          title: `${plainLabel(field.name)} 设置失败`,
+          title: `${label} 设置失败`,
           message: getErrorMessage(settingError),
           tone: 'danger',
         });
@@ -273,7 +414,7 @@ export default function SourceLoginScreen() {
         setBusy(false);
       }
     },
-    [busy, openBrowser, openUrl, sourceId, values],
+    [busy, handleV2ActionResult, openBrowser, openUrl, sourceId, status?.loginUiV2, values],
   );
 
   const handleAction = useCallback(
@@ -287,6 +428,22 @@ export default function SourceLoginScreen() {
 
       try {
         pageOpenedRef.current = false;
+
+        const v2State = status?.loginUiV2 ?? null;
+
+        if (v2State) {
+          const result = await submitSourceLoginV2Action(sourceId, {
+            action,
+            stateJson: v2State.stateJson,
+            form: values,
+            onOpenUrl: openUrl,
+            openBrowser,
+          });
+
+          handleV2ActionResult(label, result, { handleClose: true });
+
+          return;
+        }
 
         const output = await runSourceAction(sourceId, action, {
           onOpenUrl: openUrl,
@@ -310,8 +467,120 @@ export default function SourceLoginScreen() {
         setBusy(false);
       }
     },
-    [busy, load, openBrowser, openUrl, sourceId, values],
+    [busy, handleV2ActionResult, load, openBrowser, openUrl, sourceId, status, values],
   );
+
+  const sessionActions = status ? (
+    <View style={{ gap: theme.spacing.sm }}>
+      {status.loggedIn ? (
+        <>
+          <SourceActionButton
+            fullWidth
+            label={busy ? '正在执行书源脚本' : '退出登录'}
+            variant="secondary"
+            symbol="rectangle.portrait.and.arrow.right"
+            busy={busy}
+            onPress={handleLogout}
+            disabled={busy}
+          />
+
+          <AppText variant="caption1" color="tertiaryLabel">
+            如需刷新登录凭证，请先退出登录再登录
+          </AppText>
+        </>
+      ) : status.hasLoginScript ? (
+        <SourceActionButton
+          fullWidth
+          label={busy ? '正在执行登录脚本' : '登录'}
+          busy={busy}
+          onPress={handleLogin}
+          disabled={busy}
+        />
+      ) : null}
+    </View>
+  ) : null;
+
+  const renderV2Row = (row: LoginUiV2Row, index: number) => {
+    const key = row.key ?? row.name;
+    const field = fieldsByName.get(key);
+
+    if (row.type === 'label') {
+      return (
+        <AppText key={`v2-label-${index}`} variant="footnote" color="secondaryLabel">
+          {plainLabel(row.name)}
+        </AppText>
+      );
+    }
+
+    if (row.type === 'button') {
+      const action = row.action ?? '';
+
+      return (
+        <SourceActionButton
+          key={`v2-button-${index}`}
+          fullWidth
+          variant="secondary"
+          label={actionLabel(row.name)}
+          disabled={busy}
+          onPress={() => {
+            if (action) {
+              void handleAction(plainLabel(row.name), action);
+            }
+          }}
+        />
+      );
+    }
+
+    if (row.type === 'select' || row.type === 'toggle') {
+      const options =
+        row.type === 'toggle'
+          ? ['false', 'true']
+          : (row.options ??
+            row.chars?.filter(
+              (item): item is string => typeof item === 'string' && item.length > 0,
+            ) ??
+            []);
+      const current = values[key] ?? field?.defaultValue ?? row.value ?? '';
+
+      return (
+        <View key={`v2-choice-${index}`}>
+          <AppText variant="footnote" color="secondaryLabel">
+            {plainLabel(row.name)}
+          </AppText>
+
+          <View style={[styles.chipRow, { gap: theme.spacing.sm, marginTop: theme.spacing.xs }]}>
+            {options.map((option) => (
+              <SourceChoiceChip
+                key={option}
+                label={option}
+                selected={current === option}
+                onPress={() => {
+                  if (field) {
+                    void handleSettingChange(field, option);
+                    return;
+                  }
+
+                  setValues((previous) => ({ ...previous, [key]: option }));
+                }}
+              />
+            ))}
+          </View>
+        </View>
+      );
+    }
+
+    return (
+      <FormField
+        key={`v2-input-${index}`}
+        label={plainLabel(row.name)}
+        value={values[key] ?? field?.defaultValue ?? row.value ?? row.default ?? ''}
+        onChangeText={(text) => setValues((previous) => ({ ...previous, [key]: text }))}
+        secureTextEntry={row.type === 'password'}
+        autoCapitalize="none"
+        placeholder={plainLabel(row.name)}
+      />
+    );
+  };
 
   if (!sourceId) {
     return (
@@ -351,7 +620,19 @@ export default function SourceLoginScreen() {
         </Card>
       ) : null}
 
-      {status && !status.hasLoginUi ? (
+      {status?.loginUiError && !error ? (
+        <Card style={{ marginTop: theme.spacing.md }}>
+          <AppText variant="subheadline" color="danger">
+            登录界面解析失败
+          </AppText>
+
+          <AppText variant="footnote" color="secondaryLabel" style={{ marginTop: 6 }}>
+            {status.loginUiError}
+          </AppText>
+        </Card>
+      ) : null}
+
+      {status && !status.hasLoginUi && !status.loginUiError ? (
         <View style={{ marginTop: theme.spacing.lg }}>
           <SourceEmptyState
             symbol="key"
@@ -361,21 +642,53 @@ export default function SourceLoginScreen() {
         </View>
       ) : null}
 
-      {status && (inputFields.length > 0 || status.hasLoginScript || status.loggedIn) ? (
+      {status && v2Rows ? (
         <Card style={{ marginTop: theme.spacing.lg }}>
+          <View style={{ gap: theme.spacing.md }}>
+            {v2Rows.map((row, index) => renderV2Row(row, index))}
+          </View>
+
+          {status.hasLoginScript || status.loggedIn ? (
+            <View style={{ marginTop: theme.spacing.lg }}>{sessionActions}</View>
+          ) : null}
+        </Card>
+      ) : null}
+
+      {status &&
+      !v2Rows &&
+      (labelFields.length > 0 ||
+        inputFields.length > 0 ||
+        status.hasLoginScript ||
+        status.loggedIn) ? (
+        <Card style={{ marginTop: theme.spacing.lg }}>
+          {labelFields.length > 0 ? (
+            <View
+              style={{
+                gap: theme.spacing.sm,
+                marginBottom: inputFields.length > 0 ? theme.spacing.md : 0,
+              }}
+            >
+              {labelFields.map((field) => (
+                <AppText key={field.name} variant="footnote" color="secondaryLabel">
+                  {plainLabel(field.label ?? field.name)}
+                </AppText>
+              ))}
+            </View>
+          ) : null}
+
           {inputFields.length > 0 ? (
             <View style={{ gap: theme.spacing.md }}>
               {inputFields.map((field) => (
                 <FormField
                   key={field.name}
-                  label={plainLabel(field.name)}
+                  label={plainLabel(field.label ?? field.name)}
                   value={values[field.name] ?? field.defaultValue}
                   onChangeText={(text) =>
                     setValues((previous) => ({ ...previous, [field.name]: text }))
                   }
                   secureTextEntry={field.type === 'secret'}
                   autoCapitalize="none"
-                  placeholder={plainLabel(field.name)}
+                  placeholder={plainLabel(field.label ?? field.name)}
                 />
               ))}
             </View>
@@ -387,36 +700,12 @@ export default function SourceLoginScreen() {
               gap: theme.spacing.sm,
             }}
           >
-            {status.loggedIn ? (
-              <>
-                <SourceActionButton
-                  fullWidth
-                  label={busy ? '正在执行书源脚本' : '退出登录'}
-                  variant="secondary"
-                  symbol="rectangle.portrait.and.arrow.right"
-                  busy={busy}
-                  onPress={handleLogout}
-                  disabled={busy}
-                />
-
-                <AppText variant="caption1" color="tertiaryLabel">
-                  如需刷新登录凭证，请先退出登录再登录
-                </AppText>
-              </>
-            ) : status.hasLoginScript ? (
-              <SourceActionButton
-                fullWidth
-                label={busy ? '正在执行登录脚本' : '登录'}
-                busy={busy}
-                onPress={handleLogin}
-                disabled={busy}
-              />
-            ) : null}
+            {sessionActions}
           </View>
         </Card>
       ) : null}
 
-      {settingFields.length > 0 ? (
+      {!v2Rows && settingFields.length > 0 ? (
         <Card style={{ marginTop: theme.spacing.lg }}>
           <SourceDisclosureHeader
             title="书源设置"
@@ -435,7 +724,7 @@ export default function SourceLoginScreen() {
                 field.type === 'select' && field.options.length > 0 ? (
                   <View key={field.name}>
                     <AppText variant="footnote" color="secondaryLabel">
-                      {plainLabel(field.name)}
+                      {plainLabel(field.label ?? field.name)}
                     </AppText>
 
                     <View
@@ -459,7 +748,7 @@ export default function SourceLoginScreen() {
                 ) : (
                   <FormField
                     key={field.name}
-                    label={plainLabel(field.name)}
+                    label={plainLabel(field.label ?? field.name)}
                     value={values[field.name] ?? field.defaultValue}
                     onChangeText={(text) =>
                       setValues((previous) => ({ ...previous, [field.name]: text }))
@@ -468,7 +757,7 @@ export default function SourceLoginScreen() {
                       void handleSettingChange(field, values[field.name] ?? field.defaultValue);
                     }}
                     autoCapitalize="none"
-                    placeholder={plainLabel(field.name)}
+                    placeholder={plainLabel(field.label ?? field.name)}
                   />
                 ),
               )}
@@ -477,7 +766,7 @@ export default function SourceLoginScreen() {
         </Card>
       ) : null}
 
-      {actionFields.length > 0 ? (
+      {!v2Rows && actionFields.length > 0 ? (
         <View style={{ marginTop: theme.spacing.lg }}>
           <SourceDisclosureHeader
             title="书源提供的操作"
@@ -494,11 +783,11 @@ export default function SourceLoginScreen() {
                 <View key={`${field.name}-${field.action ?? ''}`} style={styles.actionCell}>
                   <SourceActionButton
                     fullWidth
-                    label={actionLabel(field.name)}
+                    label={actionLabel(field.label ?? field.name)}
                     variant="secondary"
                     onPress={() => {
                       if (field.action) {
-                        void handleAction(plainLabel(field.name), field.action);
+                        void handleAction(plainLabel(field.label ?? field.name), field.action);
                       }
                     }}
                     disabled={busy}

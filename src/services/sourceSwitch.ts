@@ -355,6 +355,7 @@ export async function switchBookSource(
       intro: catalog.detail.intro ?? book.intro,
       sourceId: target.sourceId,
       originUrl,
+      sourceType: catalog.detail.type ?? null,
       totalChapters: chapterCount,
       latestChapterTitle,
       newChapterCount: 0,

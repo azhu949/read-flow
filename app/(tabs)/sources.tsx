@@ -250,8 +250,12 @@ export default function SourcesScreen() {
 
       const lowerName = asset.name.toLowerCase();
 
-      if (!lowerName.endsWith('.json') && !lowerName.endsWith('.txt')) {
-        Alert.alert('暂不支持该格式', '请选择 Legado 导出的 JSON 书源文件。');
+      if (
+        !lowerName.endsWith('.json') &&
+        !lowerName.endsWith('.txt') &&
+        !lowerName.endsWith('.js')
+      ) {
+        Alert.alert('暂不支持该格式', '请选择 Legado 导出的 JSON 书源文件或 JS 单文件书源。');
         return;
       }
 

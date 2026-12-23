@@ -29,7 +29,18 @@ import {
   selectItems,
   splitCleanRule,
   type HtmlNode,
+  type RuleItem,
 } from '@/engine/rule';
+import {
+  applyRuleTemplatesSyncScripts,
+  extractFieldSyncScripts,
+  extractValuesSyncScripts,
+  parsePutStrippedScriptRule,
+  ruleRequiresSyncScripts,
+  selectItemsSyncScripts,
+  toRuleItem,
+  type SyncRuleEvaluationContext,
+} from '@/engine/rule/script';
 import {
   attributeOf,
   innerHtmlOf,
@@ -53,6 +64,7 @@ import {
   type SourceWebViewRequest,
   type SourceWebViewResult,
 } from '@/engine/network/webView';
+import { extractLoginUiJs, isLoginUiV2, parseLoginUiRowDefaults } from '../source/loginUiV2';
 import { mergeSourceHeader, parseSourceHeaders } from '../source/legadoConfig';
 
 import {
@@ -60,6 +72,7 @@ import {
   getCryptoJs,
   isCryptoJsGraphNode,
   restoreCryptoJsState,
+  setCryptoJsRandomWordSource,
 } from './cryptoJs';
 import { digestBytes, hmacBytes, md5Hex, md5Hex16 } from './crypto';
 import { simplifiedToTraditional, traditionalToSimplified } from './chineseTransfer';
@@ -98,6 +111,7 @@ import {
 } from './javaBridge';
 import {
   BOOK_BIG_VARIABLE_MAX_BYTES,
+  clearBookBigVariables,
   readBookBigVariable,
   writeBookBigVariable,
 } from './ruleBigData';
@@ -152,8 +166,45 @@ import {
 
 const DEFAULT_MAX_ROUNDS = 24;
 
+/**
+ * 缺口 70：source.getLoginInfoMap() 从 loginUi 派生默认值时的重入保护。
+ * 动态 loginUi 脚本在派生过程中可能再次读取 getLoginInfoMap，此时返回空表避免递归。
+ */
+const loginInfoInitializingKeys = new Set<string>();
+
 /** 规则脚本默认超时时间（毫秒），与参考实现 READER_JS_TIMEOUT 默认值一致 */
 const DEFAULT_SCRIPT_TIMEOUT_MS = 120000;
+
+/**
+ * 宿主真实时钟与真实随机源（缺口 62）。
+ *
+ * 脚本执行窗口内会把 globalThis.Date / Math.random / crypto 换成单次 run 的
+ * 确定性版本；宿主自己的超时、Cookie 过期、缓存 deadline 与网络耗时必须继续
+ * 读这里的原始实现，不受脚本冻结时间影响。
+ */
+const hostDateNow = Date.now.bind(Date);
+const hostMathRandom = Math.random.bind(Math);
+
+/**
+ * 进入脚本窗口前抓取宿主 crypto.getRandomValues：首次生成确定性随机结果时使用，
+ * 保证脚本窗口内 globalThis.crypto 被替换后仍能取到真实随机源。
+ */
+const hostCryptoGetRandomValues = (() => {
+  try {
+    const hostCrypto = (
+      globalThis as unknown as {
+        crypto?: { getRandomValues?: (buffer: ArrayBufferView) => unknown };
+      }
+    ).crypto;
+    const getRandomValues = hostCrypto?.getRandomValues;
+
+    return hostCrypto && typeof getRandomValues === 'function'
+      ? getRandomValues.bind(hostCrypto)
+      : null;
+  } catch {
+    return null;
+  }
+})();
 
 /**
  * java.cacheFile 的下载缓存索引（md5 键 → 缓存记录 JSON）。
@@ -201,6 +252,10 @@ const HOST_GLOBAL_KEYS = [
   'saveKeys',
   'fromBookInfo',
   'isLongClick',
+  'event',
+  '__loginState',
+  '__loginAction',
+  '__loginForm',
   'GSON',
   'org',
   'CryptoJS',
@@ -290,7 +345,7 @@ function normalizeScriptTimeout(timeoutMs: number | undefined): number {
 
 function createScriptRuntimeGuard(options: LegadoScriptOptions): ScriptRuntimeGuard {
   const timeoutMs = normalizeScriptTimeout(options.timeoutMs);
-  let deadline = Date.now() + timeoutMs;
+  let deadline = hostDateNow() + timeoutMs;
   const checkCancel = () => {
     if (options.signal?.aborted) {
       throw new AppError('CANCELLED', '已停止测试');
@@ -305,7 +360,7 @@ function createScriptRuntimeGuard(options: LegadoScriptOptions): ScriptRuntimeGu
     check() {
       checkCancel();
 
-      if (Date.now() >= deadline) {
+      if (hostDateNow() >= deadline) {
         throw new ScriptTimeoutError(timeoutMs);
       }
     },
@@ -526,8 +581,9 @@ const LOCALS_PROTECTED_PREFIXES = ['loginHeader.'];
  *
  * cache.putMemory 这类缓存可按段写入，一本书就能产生数百个键；它们可随时重建，
  * 必须先于业务键淘汰，否则会把 java.put 写入的 token 一起挤掉。
+ * ruleData.* 是规则求值上下文的临时变量（流程结束即清空），同样先于业务键淘汰。
  */
-const LOCALS_TEMP_PREFIXES = ['cache.'];
+const LOCALS_TEMP_PREFIXES = ['cache.', 'ruleData.'];
 
 /**
  * 淘汰级别：0 最先淘汰（可再生临时数据），1 为普通业务键（含 java.put 的裸键），
@@ -744,19 +800,369 @@ function writeLocal(
   }
 }
 
+/** ruleData 变量层在会话 locals 里的键前缀：规则求值上下文的 @put / java.put 落点 */
+export const RULE_DATA_KEY_PREFIX = 'ruleData.';
+
+/** 章节 / 书籍大变量的字符阈值，与 Legado RuleDataInterface.putVariable 的 10000 字符一致 */
+const VARIABLE_BIG_TEXT_LIMIT = 10000;
+
 /**
- * 规则变量表视图：规则引擎的 @put 等写入统一转调 writeLocal，
- * 与 java.put 共用键数/单值/总量上限与淘汰记录；state.locals 本身仍是原始对象。
+ * 变量层级上下文（缺口 65）。
+ *
+ * 对齐 Legado AnalyzeRule.put / get 的四层优先级：
+ * - chapter：当前章节的 variableMap / bigVariableMap；
+ * - book：书籍分桶变量（state.locals 的 book.<bucket>.<key>）；
+ * - ruleData：规则求值上下文的临时变量（state.locals 的 ruleData.<key>）；
+ * - source：书源会话变量（state.locals 的裸键，source.put / source.get 只读写这一层）。
+ *
+ * 读取按 chapter → book → ruleData → source 逐层回落，空串视为未命中继续下一层；
+ * 写入落在第一个存在的层（只看层是否存在，不看键是否有值，对齐 Legado 的 `?:` 链）。
  */
-export function createRuleVariableView(
+export interface RuleVariableLayers {
+  /** 章节上下文：读写 chapter.variableMap / chapter.bigVariableMap */
+  chapter?: unknown;
+  /** 书籍上下文：book.bookUrl 决定分桶，book.variableMap 作为宿主快照兜底 */
+  book?: unknown;
+  /**
+   * 是否启用会话 ruleData 层，默认启用。
+   * 规则求值（@put / @get 与规则脚本里的 java.put / java.get）启用；
+   * 直接执行的来源脚本（登录等）关闭，写入回到来源层，对齐 Legado BaseSource.evalJs 的 java === source。
+   */
+  ruleData?: boolean;
+}
+
+/** 变量层级中的一层：读取返回候选值（空串由层级链判为未命中），写入 null 表示删除该键 */
+interface VariableLayer {
+  read(key: string): unknown;
+  write(key: string, value: unknown): void;
+}
+
+/** 变量层级链：读取按层回落，写入与删除落在第一个存在的层 */
+interface VariableChain {
+  read(key: string): unknown;
+  write(key: string, value: unknown): void;
+  delete(key: string): void;
+}
+
+/** 层级读取时把候选值折算成文本；null / undefined / 空串都算未命中 */
+function variableLayerText(value: unknown): string | null {
+  if (value === null || value === undefined) {
+    return null;
+  }
+
+  const text = localValueText(value);
+  return text ? text : null;
+}
+
+/** 写入章节 / 书籍变量层的文本：字符串原样，其余按会话变量口径折算（对象转 JSON） */
+function variableLayerValueText(value: unknown): string {
+  if (typeof value === 'string') {
+    return value;
+  }
+
+  return localValueText(value) ?? '';
+}
+
+function createVariableChain(
+  layers: {
+    chapter: VariableLayer | null;
+    book: VariableLayer | null;
+    ruleData: VariableLayer | null;
+    source: VariableLayer;
+  },
+  preferredWriteLayer?: VariableLayer | null,
+): VariableChain {
+  const readOrder = [layers.chapter, layers.book, layers.ruleData, layers.source].filter(
+    (layer): layer is VariableLayer => layer !== null,
+  );
+
+  const writeLayer = preferredWriteLayer ?? readOrder[0];
+
+  return {
+    read(key) {
+      for (const layer of readOrder) {
+        const value = layer.read(key);
+
+        if (variableLayerText(value) !== null) {
+          return value;
+        }
+      }
+
+      return undefined;
+    },
+    write(key, value) {
+      writeLayer?.write(key, value);
+    },
+    delete(key) {
+      writeLayer?.write(key, null);
+    },
+  };
+}
+
+/** 来源层：会话 locals 裸键，兼容旧版 source.put.<key> 前缀读取 */
+function createSourceVariableLayer(
   state: LegadoSessionState,
-  options: Pick<LegadoScriptOptions, 'onWarning'> = {},
+  options: Pick<LegadoScriptOptions, 'onWarning'>,
+): VariableLayer {
+  return {
+    read(key) {
+      if (Object.prototype.hasOwnProperty.call(state.locals, key)) {
+        return state.locals[key];
+      }
+
+      return readLegacySourcePut(state, key);
+    },
+    write(key, value) {
+      writeLocal(state, options, key, value);
+    },
+  };
+}
+
+/** ruleData 层：规则求值上下文的临时变量，键为 state.locals 的 ruleData.<key> */
+function createRuleDataVariableLayer(
+  state: LegadoSessionState,
+  options: Pick<LegadoScriptOptions, 'onWarning'>,
+): VariableLayer {
+  return {
+    read(key) {
+      const storageKey = `${RULE_DATA_KEY_PREFIX}${key}`;
+      return Object.prototype.hasOwnProperty.call(state.locals, storageKey)
+        ? state.locals[storageKey]
+        : undefined;
+    },
+    write(key, value) {
+      writeLocal(state, options, `${RULE_DATA_KEY_PREFIX}${key}`, value);
+    },
+  };
+}
+
+/** 取消规则求值临时变量（ruleData.*）：会话流程结束、落盘前调用，避免临时变量长期占用 locals 配额 */
+export function clearRuleDataVariables(state: LegadoSessionState): void {
+  Object.keys(state.locals).forEach((key) => {
+    if (key.startsWith(RULE_DATA_KEY_PREFIX)) {
+      deleteLocal(state, key);
+    }
+  });
+}
+
+/** 取章节 / 书籍对象上的变量表；缺失时挂一张新表（冻对象挂不上时退化为本次执行内的局部表） */
+function ensureVariableMapRecord(
+  record: Record<string, unknown>,
+  field: 'variableMap' | 'bigVariableMap',
+): Record<string, unknown> {
+  const current = record[field];
+
+  if (isRecord(current)) {
+    return current;
+  }
+
+  const created: Record<string, unknown> = {};
+
+  try {
+    record[field] = created;
+  } catch {
+    // 冻结的上下文对象无法挂载共享变量表，本次执行仍可用这张局部表
+  }
+
+  return created;
+}
+
+/** 章节层：chapter.variableMap（<10000 字符）与 chapter.bigVariableMap（超长） */
+function createChapterVariableLayer(chapter: unknown): VariableLayer | null {
+  if (!isRecord(chapter)) {
+    return null;
+  }
+
+  const variables = ensureVariableMapRecord(chapter, 'variableMap');
+  const bigVariables = ensureVariableMapRecord(chapter, 'bigVariableMap');
+
+  const syncVariableText = (): void => {
+    try {
+      chapter.variable = JSON.stringify(variables);
+    } catch {
+      // 冻结的章节上下文无法同步 variable 文本，变量表本身仍可读写
+    }
+  };
+
+  return {
+    read(key) {
+      if (Object.prototype.hasOwnProperty.call(variables, key)) {
+        return variables[key];
+      }
+
+      return Object.prototype.hasOwnProperty.call(bigVariables, key)
+        ? bigVariables[key]
+        : undefined;
+    },
+    write(key, value) {
+      if (value === null || value === undefined) {
+        delete variables[key];
+        delete bigVariables[key];
+        syncVariableText();
+        return;
+      }
+
+      const text = variableLayerValueText(value);
+
+      if (text.length < VARIABLE_BIG_TEXT_LIMIT) {
+        delete bigVariables[key];
+        variables[key] = text;
+      } else {
+        delete variables[key];
+        bigVariables[key] = text;
+      }
+
+      syncVariableText();
+    },
+  };
+}
+
+/** 书籍层：state.locals 的 book.<bucket>.<key>，book.variableMap 作为宿主快照兜底 */
+function createBookVariableLayer(
+  state: LegadoSessionState,
+  options: Pick<LegadoScriptOptions, 'onWarning'>,
+  book: unknown,
+): VariableLayer | null {
+  if (!isRecord(book)) {
+    return null;
+  }
+
+  const bookUrl = typeof book.bookUrl === 'string' ? book.bookUrl.trim() : '';
+  const bucket = bookVariableBucket(bookUrl);
+  const prefix = bookVariablePrefix(bookUrl);
+  const snapshot = isRecord(book.variableMap) ? book.variableMap : null;
+
+  return {
+    read(key) {
+      const storageKey = `${prefix}${key}`;
+
+      if (Object.prototype.hasOwnProperty.call(state.locals, storageKey)) {
+        return state.locals[storageKey];
+      }
+
+      if (snapshot && Object.prototype.hasOwnProperty.call(snapshot, key)) {
+        return snapshot[key];
+      }
+
+      // 搜索、发现等没有书籍地址的场景写入共享桶，详情 / 目录 / 正文要能读到
+      if (bucket !== 'shared') {
+        const sharedKey = `book.shared.${key}`;
+
+        if (Object.prototype.hasOwnProperty.call(state.locals, sharedKey)) {
+          return state.locals[sharedKey];
+        }
+      }
+
+      // 兼容升级前未分桶的 book.<key>：只读不迁移，迁移由脚本内 book.getVariable 负责
+      const legacyKey = `book.${key}`;
+
+      if (Object.prototype.hasOwnProperty.call(state.locals, legacyKey)) {
+        return state.locals[legacyKey];
+      }
+
+      const big = readBookBigVariable(bucket, key);
+      return big === null ? undefined : big;
+    },
+    write(key, value) {
+      const storageKey = `${prefix}${key}`;
+
+      if (value === null || value === undefined) {
+        if (snapshot) {
+          delete snapshot[key];
+        }
+
+        deleteLocal(state, storageKey);
+        writeBookBigVariable(bucket, key, null);
+        return;
+      }
+
+      const text = variableLayerValueText(value);
+
+      if (text.length < VARIABLE_BIG_TEXT_LIMIT && text.length <= LOCALS_VALUE_MAX_CHARS) {
+        if (snapshot) {
+          snapshot[key] = text;
+        }
+
+        writeLocal(state, options, storageKey, text);
+        writeBookBigVariable(bucket, key, null);
+        return;
+      }
+
+      // 超过 locals 单值上限的变量改存大变量文件，避免旧值残留
+      if (snapshot) {
+        delete snapshot[key];
+      }
+
+      deleteLocal(state, storageKey);
+
+      if (writeBookBigVariable(bucket, key, text)) {
+        return;
+      }
+
+      if (snapshot) {
+        snapshot[key] = text;
+      }
+
+      options.onWarning?.(
+        `book 变量 ${key} 写入文件失败或超过单值上限，本次仅在内存可用，后续执行会丢失`,
+      );
+    },
+  };
+}
+
+/** 按层级上下文构造规则变量链（chapter → book → ruleData → source） */
+function createRuleVariableChain(
+  state: LegadoSessionState,
+  options: Pick<LegadoScriptOptions, 'onWarning'>,
+  layers: RuleVariableLayers = {},
+): VariableChain {
+  return createVariableChain({
+    chapter: createChapterVariableLayer(layers.chapter),
+    book: createBookVariableLayer(state, options, layers.book),
+    ruleData: layers.ruleData === false ? null : createRuleDataVariableLayer(state, options),
+    source: createSourceVariableLayer(state, options),
+  });
+}
+
+/**
+ * 用变量链构造规则变量表视图：读取按层级回落（空串视为未命中），写入落在第一个存在的层。
+ * state.locals 本身仍是原始对象，写入统一经 writeLocal 受键数 / 单值 / 总量上限与淘汰记录保护。
+ */
+function createVariableViewProxy(
+  state: LegadoSessionState,
+  chain: VariableChain,
 ): Record<string, unknown> {
   return new Proxy(state.locals, {
+    get(target, property) {
+      if (typeof property !== 'string' || property === '__proto__') {
+        return Reflect.get(target, property);
+      }
+
+      const value = chain.read(property);
+      return value === undefined ? Reflect.get(target, property) : value;
+    },
+    has(target, property) {
+      if (typeof property !== 'string') {
+        return Reflect.has(target, property);
+      }
+
+      return chain.read(property) !== undefined || Reflect.has(target, property);
+    },
+    getOwnPropertyDescriptor(target, property) {
+      if (typeof property === 'string') {
+        const value = chain.read(property);
+
+        if (value !== undefined) {
+          return { value, writable: true, enumerable: true, configurable: true };
+        }
+      }
+
+      return Reflect.getOwnPropertyDescriptor(target, property);
+    },
     set(target, property, value) {
       if (typeof property === 'string') {
         if (property !== '__proto__') {
-          writeLocal(state, options, property, value);
+          chain.write(property, value);
         }
 
         return true;
@@ -766,13 +1172,27 @@ export function createRuleVariableView(
     },
     deleteProperty(target, property) {
       if (typeof property === 'string') {
-        deleteLocal(state, property);
+        chain.delete(property);
         return true;
       }
 
       return Reflect.deleteProperty(target, property);
     },
   });
+}
+
+/**
+ * 规则变量表视图（@put / @get 与规则脚本的 java.put / java.get 共用）。
+ *
+ * 按 chapter → book → ruleData → source 的层级解析，读取时空串视为未命中继续下一层；
+ * 不传 layers 时只有 ruleData 与 source 两层（规则引擎的 @put / @get 走这一路径）。
+ */
+export function createRuleVariableView(
+  state: LegadoSessionState,
+  options: Pick<LegadoScriptOptions, 'onWarning'> = {},
+  layers: RuleVariableLayers = {},
+): Record<string, unknown> {
+  return createVariableViewProxy(state, createRuleVariableChain(state, options, layers));
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -811,6 +1231,8 @@ interface RequestOverrides {
   maxBytes?: number;
   /** 跳过书源限速（ajaxAll / ajaxTestAll 的 skipRateLimit 参数） */
   skipRateLimit?: boolean;
+  /** 调用方默认的 followRedirects；URL 选项显式声明时以 URL 选项为准 */
+  followRedirects?: boolean;
 }
 
 function headersArgument(value: unknown): Record<string, string> {
@@ -1175,7 +1597,7 @@ function createJsUrl(urlValue: unknown, baseValue?: unknown): Record<string, unk
   };
 }
 
-function createUuidString(): string {
+function createUuidString(random: () => number = hostMathRandom): string {
   const hex = '0123456789abcdef';
   let value = '';
 
@@ -1185,13 +1607,285 @@ function createUuidString(): string {
     } else if (index === 14) {
       value += '4';
     } else if (index === 19) {
-      value += hex[((Math.random() * 4) | 0) + 8];
+      value += hex[((random() * 4) | 0) + 8];
     } else {
-      value += hex[(Math.random() * 16) | 0];
+      value += hex[(random() * 16) | 0];
     }
   }
 
   return value;
+}
+
+/**
+ * 单次 run 内脚本可见随机与时间窗口的确定性上下文（缺口 62）。
+ *
+ * 调用序号按随机来源分别计数，每轮重放从 1 重新开始；结果按「来源#序号」缓存在
+ * run 级，保证同一调用点在后续重放轮次拿到同一结果，随机/时间派生的签名能收敛。
+ */
+interface DeterministicScriptContext {
+  /** run 起点冻结的时间（毫秒） */
+  readonly frozenTime: number;
+  /** 每轮重放开始时重置调用序号；已缓存的结果跨重放轮次复用 */
+  beginRound(): void;
+  /** 0..1 随机数，按来源名与调用序号跨轮复用 */
+  nextUnit(source: string): number;
+  /** UUID 文本，按来源名与调用序号跨轮复用 */
+  nextUuid(source: string): string;
+  /** CryptoJS WordArray.random 的 32 位随机字，按调用序号跨轮复用 */
+  nextRandomWord(): number;
+  /** 用确定性随机字节填充 TypedArray（crypto.getRandomValues） */
+  fillRandomValues(target: ArrayBufferView): void;
+}
+
+const MATH_RANDOM_SOURCE = 'Math.random';
+const JAVA_RANDOM_UUID_SOURCE = 'java.randomUUID';
+const CRYPTO_GET_RANDOM_VALUES_SOURCE = 'crypto.getRandomValues';
+const CRYPTO_RANDOM_UUID_SOURCE = 'crypto.randomUUID';
+const CRYPTO_JS_RANDOM_WORD_SOURCE = 'cryptoJs.WordArray.random';
+
+function fillHostRandomBytes(bytes: Uint8Array): void {
+  if (hostCryptoGetRandomValues) {
+    try {
+      hostCryptoGetRandomValues(bytes);
+      return;
+    } catch {
+      // 宿主随机源不可用时退回宿主 Math.random
+    }
+  }
+
+  for (let index = 0; index < bytes.length; index += 1) {
+    bytes[index] = (hostMathRandom() * 256) | 0;
+  }
+}
+
+function createDeterministicScriptContext(frozenTime: number): DeterministicScriptContext {
+  /** 每轮重置的「来源名 → 调用序号」计数表 */
+  const ordinals = new Map<string, number>();
+  const unitCache = new Map<string, number>();
+  const uuidCache = new Map<string, string>();
+  const wordCache = new Map<string, number>();
+  const bytesCache = new Map<string, Uint8Array>();
+
+  const nextOrdinal = (source: string): number => {
+    const ordinal = (ordinals.get(source) ?? 0) + 1;
+
+    ordinals.set(source, ordinal);
+    return ordinal;
+  };
+
+  const readCached = <T>(cache: Map<string, T>, key: string, create: () => T): T => {
+    const cached = cache.get(key);
+
+    if (cached !== undefined) {
+      return cached;
+    }
+
+    const value = create();
+
+    cache.set(key, value);
+    return value;
+  };
+
+  return {
+    frozenTime,
+    beginRound() {
+      ordinals.clear();
+    },
+    nextUnit(source) {
+      const ordinal = nextOrdinal(source);
+
+      return readCached(unitCache, `${source}#${ordinal}`, hostMathRandom);
+    },
+    nextUuid(source) {
+      const ordinal = nextOrdinal(source);
+
+      return readCached(uuidCache, `${source}#${ordinal}`, () => createUuidString(hostMathRandom));
+    },
+    nextRandomWord() {
+      const ordinal = nextOrdinal(CRYPTO_JS_RANDOM_WORD_SOURCE);
+
+      return readCached(
+        wordCache,
+        `${CRYPTO_JS_RANDOM_WORD_SOURCE}#${ordinal}`,
+        () => (hostMathRandom() * 0x100000000) >>> 0,
+      );
+    },
+    fillRandomValues(target) {
+      if (!ArrayBuffer.isView(target) || target instanceof DataView) {
+        throw new TypeError('crypto.getRandomValues 需要 TypedArray 参数');
+      }
+
+      const view = target as { buffer: ArrayBuffer; byteOffset: number; byteLength: number };
+      const bytes = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
+      const ordinal = nextOrdinal(CRYPTO_GET_RANDOM_VALUES_SOURCE);
+      const key = `${CRYPTO_GET_RANDOM_VALUES_SOURCE}#${ordinal}`;
+      let cached = bytesCache.get(key);
+
+      if (!cached || cached.length < bytes.length) {
+        const seed = new Uint8Array(bytes.length);
+
+        if (cached) {
+          seed.set(cached);
+        }
+
+        fillHostRandomBytes(seed.subarray(cached ? cached.length : 0));
+        cached = seed;
+        bytesCache.set(key, seed);
+      }
+
+      bytes.set(cached.subarray(0, bytes.length));
+    },
+  };
+}
+
+/**
+ * 构造冻结时间的 Date 代理：无参 new Date() 与 Date.now() 固定为 run 起点，
+ * 带参构造与 Date.parse/Date.UTC 等静态方法继续委托原生 Date。
+ */
+function createFrozenDate(RealDate: DateConstructor, frozenTime: number): DateConstructor {
+  let frozenDate: DateConstructor;
+
+  frozenDate = new Proxy(RealDate, {
+    construct(target, args, newTarget) {
+      return Reflect.construct(
+        target,
+        args.length === 0 ? [frozenTime] : args,
+        newTarget === frozenDate ? target : newTarget,
+      );
+    },
+    apply(target) {
+      return (Reflect.construct(target, [frozenTime]) as Date).toString();
+    },
+    get(target, property, receiver) {
+      if (property === 'now') {
+        return () => frozenTime;
+      }
+
+      return Reflect.get(target, property, receiver);
+    },
+  }) as DateConstructor;
+
+  return frozenDate;
+}
+
+/** 脚本可见的确定性 crypto：getRandomValues 与 randomUUID 走调用序号缓存 */
+function createDeterministicCrypto(
+  deterministic: DeterministicScriptContext,
+): Record<string, unknown> {
+  const cryptoObject: Record<string, unknown> = {};
+
+  Object.defineProperty(cryptoObject, 'getRandomValues', {
+    value: (target: ArrayBufferView) => {
+      deterministic.fillRandomValues(target);
+      return target;
+    },
+    writable: true,
+    configurable: true,
+    enumerable: true,
+  });
+  Object.defineProperty(cryptoObject, 'randomUUID', {
+    value: () => deterministic.nextUuid(CRYPTO_RANDOM_UUID_SOURCE),
+    writable: true,
+    configurable: true,
+    enumerable: true,
+  });
+
+  return cryptoObject;
+}
+
+/**
+ * 在脚本执行窗口内安装确定性全局：Date 冻结、Math.random / crypto 确定、CryptoJS
+ * 随机字来源走上下文。返回的恢复函数在 finally 中调用，恢复宿主原始定义。
+ */
+function installDeterministicGlobals(deterministic: DeterministicScriptContext): () => void {
+  const globals = globalThis as unknown as Record<string, unknown>;
+  const undo: (() => void)[] = [];
+
+  const restoreProperty = (
+    target: object,
+    key: string,
+    descriptor: PropertyDescriptor | undefined,
+  ): void => {
+    try {
+      if (descriptor) {
+        Object.defineProperty(target, key, descriptor);
+      } else {
+        Reflect.deleteProperty(target, key);
+      }
+    } catch {
+      // 恢复失败时保持原状
+    }
+  };
+
+  // 1) 冻结脚本可见时间：无参 new Date() 与 Date.now() 固定为 run 起点
+  const dateDescriptor = Object.getOwnPropertyDescriptor(globals, 'Date');
+  const RealDate = globals.Date;
+
+  if (typeof RealDate === 'function') {
+    try {
+      Object.defineProperty(globals, 'Date', {
+        value: createFrozenDate(RealDate as DateConstructor, deterministic.frozenTime),
+        writable: true,
+        configurable: true,
+        enumerable: dateDescriptor?.enumerable ?? false,
+      });
+      undo.push(() => restoreProperty(globals, 'Date', dateDescriptor));
+    } catch {
+      // 宿主 Date 不可替换时保持真实时钟
+    }
+  }
+
+  // 2) Math.random 按调用序号确定：用继承自宿主 Math 的代理对象替换 globalThis.Math，
+  //    不改写宿主 Math 对象本身，避免被内建对象快照当作本轮脚本改动记入作用域。
+  const mathDescriptor = Object.getOwnPropertyDescriptor(globals, 'Math');
+  const mathTarget = globals.Math as Record<string, unknown> | undefined;
+
+  if (mathTarget) {
+    try {
+      const deterministicMath = Object.create(mathTarget) as Record<string, unknown>;
+
+      Object.defineProperty(deterministicMath, 'random', {
+        value: () => deterministic.nextUnit(MATH_RANDOM_SOURCE),
+        writable: true,
+        configurable: true,
+        enumerable: false,
+      });
+      Object.defineProperty(globals, 'Math', {
+        value: deterministicMath,
+        writable: true,
+        configurable: true,
+        enumerable: mathDescriptor?.enumerable ?? false,
+      });
+      undo.push(() => restoreProperty(globals, 'Math', mathDescriptor));
+    } catch {
+      // 宿主 Math 不可替换时保持真实随机
+    }
+  }
+
+  // 3) crypto.getRandomValues 确定，同时保持脚本可自由读写 crypto 变量
+  const cryptoDescriptor = Object.getOwnPropertyDescriptor(globals, 'crypto');
+
+  try {
+    Object.defineProperty(globals, 'crypto', {
+      value: createDeterministicCrypto(deterministic),
+      writable: true,
+      configurable: true,
+      enumerable: cryptoDescriptor?.enumerable ?? false,
+    });
+    undo.push(() => restoreProperty(globals, 'crypto', cryptoDescriptor));
+  } catch {
+    // 宿主 crypto 不可替换时保持原样
+  }
+
+  // 4) CryptoJS WordArray.random 的底层随机字走确定性上下文
+  setCryptoJsRandomWordSource(() => deterministic.nextRandomWord());
+  undo.push(() => setCryptoJsRandomWordSource(null));
+
+  return () => {
+    for (let index = undo.length - 1; index >= 0; index -= 1) {
+      undo[index]?.();
+    }
+  };
 }
 
 export function createEmptySessionState(): LegadoSessionState {
@@ -1262,6 +1956,69 @@ export function cloneSessionState(state: LegadoSessionState): LegadoSessionState
     infoMap: { ...(state.infoMap ?? {}) },
     deviceId: state.deviceId,
   };
+}
+
+/** 书籍级变量在会话 locals 中的分桶名：bookUrl 为空的场景回落到共享桶 */
+function bookVariableBucket(bookUrl: string): string {
+  const trimmed = bookUrl.trim();
+  return trimmed ? `b${md5Hex(trimmed).slice(0, 16)}` : 'shared';
+}
+
+/** 书籍级变量在会话 locals 中的分桶前缀，与脚本内 book.variableMap 的分桶规则一致 */
+export function bookVariablePrefix(bookUrl: string): string {
+  return `book.${bookVariableBucket(bookUrl)}.`;
+}
+
+/**
+ * 用新变量表整体替换某本书的会话分桶变量（clear + putAll）。
+ * 只清理该书的桶，其他书籍与共享桶保持不变；写入沿用会话 locals 的体积保护。
+ */
+export function replaceBookVariables(
+  state: LegadoSessionState,
+  bookUrl: string,
+  variables: Record<string, string>,
+  options: Pick<LegadoScriptOptions, 'onWarning'> = {},
+): void {
+  const prefix = bookVariablePrefix(bookUrl);
+  const bucket = bookVariableBucket(bookUrl);
+
+  // clear + putAll：先清空分桶内的大变量文件与会话 locals 键，避免旧值被 getVariable 读回
+  clearBookBigVariables(bucket);
+
+  Object.keys(state.locals).forEach((key) => {
+    if (key.startsWith(prefix)) {
+      deleteLocal(state, key);
+    }
+  });
+
+  Object.entries(variables).forEach(([name, value]) => {
+    if (!name) {
+      return;
+    }
+
+    const text = String(value ?? '');
+
+    if (text.length < VARIABLE_BIG_TEXT_LIMIT) {
+      if (text.length <= LOCALS_VALUE_MAX_CHARS) {
+        writeLocal(state, options, `${prefix}${name}`, text);
+        return;
+      }
+
+      if (!writeBookBigVariable(bucket, name, text)) {
+        options.onWarning?.(
+          `book 变量 ${name} 写入文件失败或超过单值上限 ${Math.round(BOOK_BIG_VARIABLE_MAX_BYTES / (1024 * 1024))}MB，本次写入被丢弃`,
+        );
+      }
+
+      return;
+    }
+
+    if (!writeBookBigVariable(bucket, name, text)) {
+      options.onWarning?.(
+        `book 变量 ${name} 写入文件失败或超过单值上限 ${Math.round(BOOK_BIG_VARIABLE_MAX_BYTES / (1024 * 1024))}MB，本次写入被丢弃`,
+      );
+    }
+  });
 }
 
 function isIdentifierChar(char: string): boolean {
@@ -1841,7 +2598,7 @@ function mergeCookieValues(...texts: string[]): string {
         if (currentName && value) {
           const time = Date.parse(value);
 
-          if (!Number.isNaN(time) && time <= Date.now()) {
+          if (!Number.isNaN(time) && time <= hostDateNow()) {
             merged.delete(currentName);
             currentName = '';
           }
@@ -1966,7 +2723,7 @@ export function applyResponseCookies(
       } else if (key === 'expires' && attrValue) {
         const time = Date.parse(attrValue);
 
-        if (!Number.isNaN(time) && time <= Date.now()) {
+        if (!Number.isNaN(time) && time <= hostDateNow()) {
           expired = true;
         }
       }
@@ -2141,7 +2898,8 @@ function buildRequest(
 
   const webViewEnabled = isWebViewEnabled(options.webView);
   const rawWebJs = typeof options.webJs === 'string' ? options.webJs.trim() : '';
-  const followRedirects = readOptionFollowRedirects(options);
+  // URL 选项 followRedirects 优先；缺省时用调用方默认值（java.get/head/post/connect 默认 false）
+  const followRedirects = readOptionFollowRedirects(options) ?? overrides.followRedirects;
   const rawSourceRegex = typeof options.sourceRegex === 'string' ? options.sourceRegex.trim() : '';
 
   return {
@@ -2200,13 +2958,31 @@ function signatureOf(request: LegadoHttpRequest): string {
   ]);
 }
 
-/** 取缓存响应；失败过的地址在调用点抛错，等价于 java.ajax 抛异常 */
+/** 取缓存响应；失败过的地址在调用点抛出，由 java.ajax / java.connect 捕获后降级为错误文本 */
 function resolveHit(response: LegadoHttpResponse): LegadoHttpResponse {
   if (response.error) {
-    throw new Error(response.error);
+    const error = new Error(response.error) as Error & { legadoResponse?: LegadoHttpResponse };
+    error.legadoResponse = response;
+    throw error;
   }
 
   return response;
+}
+
+/**
+ * java.ajax / java.connect 的失败文本：优先取 LegadoHttpResponse.error，
+ * 不暴露宿主异常堆栈（对齐 Legado 返回 stackTraceStr 的「脚本可嗅探失败」语义）。
+ */
+function requestFailureText(error: unknown): string {
+  if (typeof error === 'object' && error !== null) {
+    const failed = (error as { legadoResponse?: LegadoHttpResponse }).legadoResponse;
+
+    if (failed?.error) {
+      return failed.error;
+    }
+  }
+
+  return getErrorMessage(error);
 }
 
 function formatTime(value: unknown): string {
@@ -2268,6 +3044,8 @@ interface ExecutionContext {
   pendingVerifications: PendingVerificationError[];
   /** 跨重放轮次复用的 java.tick 结果：键为并发键 + 调用序号 */
   tickCache: Map<string, number>;
+  /** 单次 run 的确定性随机/时间上下文（缺口 62）；关闭确定性时为 null */
+  deterministic: DeterministicScriptContext | null;
 }
 
 /** RSS 文章字段，与 Legado 的 RssArticle / BaseRssArticle 对应 */
@@ -2423,6 +3201,7 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
     verificationCounters,
     pendingVerifications,
     tickCache,
+    deterministic,
   } = context;
 
   interface LocatedRequest {
@@ -2879,7 +3658,18 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
     }
 
     const node = contentNodeOf(content);
-    const ruleVariables = createRuleVariableView(state, options);
+
+    // 缺口 66：规则含脚本段 / JS 模板 / @webjs 时改走同步脚本管线（与异步规则管线同构）
+    if (ruleRequiresSyncScripts(trimmed)) {
+      const text = contentTextOf(content);
+      const item: RuleItem = node ? { kind: 'html', node } : toRuleItem(text);
+      const working = node ? trimmed : normalizeRuleForContent(trimmed, text);
+      const value = extractFieldSyncScripts(item, working, createSyncRuleContext());
+
+      return value === null || value === '' ? [] : [value];
+    }
+
+    const ruleVariables = scriptVariableView;
 
     if (node) {
       return extractAllFromItem({ kind: 'html', node }, trimmed, ruleBase(), {
@@ -2891,6 +3681,22 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
     const normalized = normalizeRuleForContent(trimmed, text);
 
     return extractAll(text, normalized, ruleBase(), { variables: ruleVariables });
+  };
+
+  /** 缺口 66：getStringList 的同步脚本多值求值（脚本数组逐项展开、字符串按行拆分） */
+  const extractScriptRuleValues = (rule: string, content?: unknown): string[] => {
+    const trimmed = rule.trim();
+
+    if (!trimmed) {
+      return [];
+    }
+
+    const node = contentNodeOf(content);
+    const text = contentTextOf(content);
+    const item: RuleItem = node ? { kind: 'html', node } : toRuleItem(text);
+    const working = node ? trimmed : normalizeRuleForContent(trimmed, text);
+
+    return extractValuesSyncScripts(item, working, createSyncRuleContext());
   };
 
   const resolveRuleUrlValue = (value: string): string => {
@@ -2939,7 +3745,7 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
     const text = contentTextOf(content);
     const normalized = normalizeRuleForContent(trimmed, text);
     const items = selectItems(text, normalized, {
-      variables: createRuleVariableView(state, options),
+      variables: scriptVariableView,
     });
 
     return items
@@ -3037,6 +3843,9 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
       method,
       headers: headersArgument(headersValue),
       timeoutMs: timeoutArgument(timeoutValue),
+      // 对齐 Legado java.get/head/post/connect：Jsoup 侧 followRedirects(false)，3xx 原样返回；
+      // URL 选项显式 followRedirects:true 可覆盖（见 buildRequest）
+      followRedirects: false,
     };
 
     if (method === 'POST') {
@@ -3077,7 +3886,7 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
   const readJavaValue = (key: unknown): unknown => {
     const name = String(key ?? '');
     // 对齐 Legado AnalyzeRule.get(key)：先查局部绑定（chapters/paraIndex/paraData/page），
-    // 再回落到 bookName/title 与书源会话变量
+    // 再回落到 bookName/title，最后按 chapter → book → ruleData → source 逐层取第一个非空值
     const localBinding = readLocalBinding(name);
 
     if (localBinding.found) {
@@ -3100,7 +3909,7 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
       }
     }
 
-    const value = state.locals[name];
+    const value = readScriptVariable(name);
     return value === undefined || value === null ? '' : value;
   };
 
@@ -3165,6 +3974,61 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
     runScriptSource(code, guard);
   };
 
+  /**
+   * 缺口 70：getLoginInfoMap 里执行动态 <js> loginUi。
+   * 对齐 BaseSource.configureScriptBindings：临时绑定 result={} / book=null / chapter=null，
+   * 执行结束（含异常）恢复原全局属性；返回值按 normalizeJsResult 语义转文本。
+   */
+  const evaluateLoginUiInline = (code: string): string => {
+    const globals = globalThis as unknown as Record<string, unknown>;
+    const bindings: Record<string, unknown> = {
+      result: {},
+      book: null,
+      chapter: null,
+    };
+    const saved = new Map<string, PropertyDescriptor | undefined>();
+
+    Object.entries(bindings).forEach(([key, value]) => {
+      saved.set(key, Object.getOwnPropertyDescriptor(globals, key));
+
+      try {
+        globals[key] = value;
+      } catch {
+        // 忽略宿主锁定全局属性时的绑定失败
+      }
+    });
+
+    try {
+      const value = runScriptSource(code, guard);
+
+      if (typeof value === 'string') {
+        return value;
+      }
+
+      if (value === null || value === undefined) {
+        return '';
+      }
+
+      try {
+        return JSON.stringify(value);
+      } catch {
+        return String(value);
+      }
+    } finally {
+      saved.forEach((descriptor, key) => {
+        try {
+          if (descriptor) {
+            Object.defineProperty(globals, key, descriptor);
+          } else {
+            Reflect.deleteProperty(globals, key);
+          }
+        } catch {
+          // 忽略无法恢复的全局绑定
+        }
+      });
+    }
+  };
+
   const sourceUrlText = input.sourceUrl ?? '';
   const sourceNameText = input.sourceName ?? '';
   const sourceBookSourceType = input.bookSourceType ?? 0;
@@ -3198,11 +4062,21 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
 
   const java: Record<string, unknown> = {
     ...(Packages.java as unknown as Record<string, unknown>),
-    ajax: (raw: unknown, timeout?: unknown) =>
-      requestOnce(
-        firstUrlString(raw),
-        timeout === undefined ? undefined : { timeoutMs: timeoutArgument(timeout) },
-      ).text,
+    ajax: (raw: unknown, timeout?: unknown) => {
+      try {
+        return requestOnce(
+          firstUrlString(raw),
+          timeout === undefined ? undefined : { timeoutMs: timeoutArgument(timeout) },
+        ).text;
+      } catch (error) {
+        // 对齐 Legado：网络失败返回错误文本，脚本可自行嗅探后换线
+        if (isScriptControlFlowError(error)) {
+          throw error;
+        }
+
+        return requestFailureText(error);
+      }
+    },
     ajaxAll: (urls: unknown, skipRateLimit?: unknown) =>
       requestAll(urls, {
         skipRateLimit: skipRateLimitArgument(skipRateLimit) || undefined,
@@ -3219,8 +4093,24 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
         true,
       ).map((response) => createResponseObject(response));
     },
-    connect: (url: unknown, header?: unknown, timeout?: unknown) =>
-      requestDirect('GET', url, header, undefined, timeout),
+    connect: (url: unknown, header?: unknown, timeout?: unknown) => {
+      const raw = firstUrlString(url);
+
+      try {
+        return requestDirect('GET', raw, header, undefined, timeout);
+      } catch (error) {
+        // 对齐 Legado：connect 失败返回 status=0、body 为错误文本的响应对象
+        if (isScriptControlFlowError(error)) {
+          throw error;
+        }
+
+        return createResponseObject({
+          url: splitUrlOptions(raw).url || raw,
+          status: 0,
+          text: requestFailureText(error),
+        });
+      }
+    },
     get: (keyOrUrl: unknown, ...rest: unknown[]) => {
       if (rest.length > 0 || isHttpUrlTarget(keyOrUrl)) {
         return requestDirect('GET', keyOrUrl, rest[0], undefined, rest[1]);
@@ -3292,7 +4182,10 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
     },
     createSymmetricCrypto: (transformation: unknown, key: unknown, iv?: unknown) =>
       createSymmetricCryptoApi(transformation, key, iv),
-    randomUUID: () => createUuidString(),
+    randomUUID: () =>
+      deterministic
+        ? deterministic.nextUuid(JAVA_RANDOM_UUID_SOURCE)
+        : createUuidString(hostMathRandom),
     encodeURI: (value: unknown, charset?: unknown) =>
       javaUrlEncode(
         String(value ?? ''),
@@ -3431,8 +4324,10 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
         filter === true || filter === 'true',
       ),
     getReadBookConfig: () => buildReadBookConfig(),
+    // 缺口 65：java.put 按 chapter → book → ruleData → source 的优先级落点，
+    // 与规则 @put / 脚本 java.get 共用同一层级链
     put: (key: unknown, value: unknown) => {
-      writeLocal(state, options, String(key), value);
+      writeScriptVariable(String(key), value);
       return value;
     },
     getTag: () => sourceNameText,
@@ -3522,7 +4417,9 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
           values = [valueTextOf(direct.value)];
         }
       } else {
-        values = extractRuleValues(ruleText, actualContent);
+        values = ruleRequiresSyncScripts(ruleText)
+          ? extractScriptRuleValues(ruleText, actualContent)
+          : extractRuleValues(ruleText, actualContent);
 
         // 模板规则在 Legado 中产出单个字符串结果，getStringList 结尾按换行拆行
         if (isTemplateRule(ruleText)) {
@@ -3560,9 +4457,24 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
         return null;
       }
 
-      const resolved = applyRuleTemplatesToRuleText(contentTextOf(content), ruleText, ruleBase(), {
-        variables: createRuleVariableView(state, options),
-      });
+      const text = contentTextOf(content);
+      const syncScripts = ruleRequiresSyncScripts(ruleText);
+
+      // 缺口 66：脚本规则在同步管线内联求值，再按 HTML 取首个元素节点
+      if (syncScripts && parsePutStrippedScriptRule(ruleText)) {
+        const items = selectItemsSyncScripts(text, ruleText, createSyncRuleContext());
+        const firstItem = items.find(
+          (item): item is { kind: 'html'; node: HtmlNode } => item.kind === 'html',
+        );
+
+        return firstItem ? wrapElement(firstItem.node) : null;
+      }
+
+      const resolved = syncScripts
+        ? applyRuleTemplatesSyncScripts(text, ruleText, createSyncRuleContext())
+        : applyRuleTemplatesToRuleText(text, ruleText, ruleBase(), {
+            variables: scriptVariableView,
+          });
 
       if (!resolved.trim()) {
         return null;
@@ -3594,9 +4506,25 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
         return wrapElements([]);
       }
 
-      const resolved = applyRuleTemplatesToRuleText(contentTextOf(content), ruleText, ruleBase(), {
-        variables: createRuleVariableView(state, options),
-      });
+      const text = contentTextOf(content);
+      const syncScripts = ruleRequiresSyncScripts(ruleText);
+
+      // 缺口 66：脚本规则在同步管线内联求值，结果按 HTML 顶层元素节点返回
+      if (syncScripts && parsePutStrippedScriptRule(ruleText)) {
+        const items = selectItemsSyncScripts(text, ruleText, createSyncRuleContext());
+
+        return wrapElements(
+          items
+            .filter((item): item is { kind: 'html'; node: HtmlNode } => item.kind === 'html')
+            .map((item) => item.node),
+        );
+      }
+
+      const resolved = syncScripts
+        ? applyRuleTemplatesSyncScripts(text, ruleText, createSyncRuleContext())
+        : applyRuleTemplatesToRuleText(text, ruleText, ruleBase(), {
+            variables: scriptVariableView,
+          });
 
       if (!resolved.trim()) {
         return wrapElements([]);
@@ -3857,7 +4785,8 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
     },
     setVariable: assignSourceVariables,
     putVariable: assignSourceVariables,
-    // 对齐 BaseSource.put/get：与 java.put / @put 共用同一个变量表，无值时 get 返回空串
+    // 对齐 BaseSource.put/get：只读写来源层（state.locals 裸键，兼容旧版 source.put.<key>）；
+    // 完整的 chapter → book → ruleData → source 层级只对 java.put / java.get 与规则 @put / @get 生效
     put: (key: unknown, value: unknown) => {
       const text = String(value ?? '');
       writeLocal(state, options, String(key ?? ''), text);
@@ -3898,7 +4827,51 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
       invalidateLibScope(input.lib);
     },
     getLoginInfo: () => JSON.stringify(state.loginInfo),
-    getLoginInfoMap: () => ({ ...state.loginInfo }),
+    // 缺口 70：对齐 BaseSource.getLoginInfoMap，已保存信息优先；否则从 loginUi 解析 RowUi 默认值
+    // 回写 state.loginInfo；v2 协议直接返回空表；动态 <js> loginUi 先抽脚本内联求值
+    getLoginInfoMap: () => {
+      if (Object.keys(state.loginInfo).length > 0) {
+        return { ...state.loginInfo };
+      }
+
+      const loginUiText = (input.loginUi ?? '').trim();
+
+      if (!loginUiText || isLoginUiV2(loginUiText)) {
+        return {};
+      }
+
+      const sourceKey = input.sourceUrl || input.sourceName || 'source';
+
+      if (loginInfoInitializingKeys.has(sourceKey)) {
+        return {};
+      }
+
+      loginInfoInitializingKeys.add(sourceKey);
+
+      try {
+        const loginUiJs = extractLoginUiJs(loginUiText);
+        const loginUiJson =
+          loginUiJs === null
+            ? loginUiText
+            : evaluateLoginUiInline(`${sourceLoginJs ?? ''}\n${loginUiJs}`);
+        const derived = parseLoginUiRowDefaults(loginUiJson);
+
+        if (Object.keys(derived).length > 0) {
+          state.loginInfo = { ...derived };
+          return { ...derived };
+        }
+
+        return {};
+      } catch (error) {
+        if (isScriptControlFlowError(error)) {
+          throw error;
+        }
+
+        return {};
+      } finally {
+        loginInfoInitializingKeys.delete(sourceKey);
+      }
+    },
     putLoginInfo: (value: unknown) => {
       try {
         const parsed: unknown = JSON.parse(String(value ?? '{}'));
@@ -4003,17 +4976,98 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
     }
   });
 
+  /**
+   * 脚本缓存（对齐 Legado CacheManager），与重放请求缓存（context.cache）彻底分离。
+   *
+   * 存储按书源会话落在 state.locals，键格式：
+   * - `cache.<key>`：内存缓存，putMemory / getFromMemory 与不设 deadline 的 put；
+   * - `cache.entry.<key>`：put 写入的缓存项，值为 `{"v":文本,"d":绝对到期毫秒}`，d=0 表示不过期。
+   *
+   * get 对齐参考 CacheManager.get：先命中内存中的字符串，再查带过期时间的缓存项；
+   * 过期返回 null。值统一按字符串读写（参考返回 String?）。
+   */
+  const memoryCacheKey = (name: string): string => `cache.${name}`;
+  const timedCacheKey = (name: string): string => `cache.entry.${name}`;
+
+  const readTimedCacheEntry = (name: string): { value: string; deadline: number } | null => {
+    const raw = state.locals[timedCacheKey(name)];
+
+    if (typeof raw !== 'string' || !raw) {
+      return null;
+    }
+
+    try {
+      const parsed: unknown = JSON.parse(raw);
+
+      if (!isRecord(parsed) || typeof parsed.v !== 'string') {
+        return null;
+      }
+
+      return {
+        value: parsed.v,
+        deadline: typeof parsed.d === 'number' && Number.isFinite(parsed.d) ? parsed.d : 0,
+      };
+    } catch {
+      return null;
+    }
+  };
+
   const cacheApi = {
-    get: (key: unknown) => cache.get(String(key)),
-    put: (key: unknown, value: unknown) => {
-      cache.set(String(key), value as LegadoHttpResponse);
+    get: (key: unknown) => {
+      const name = String(key);
+      const memory = state.locals[memoryCacheKey(name)];
+
+      if (typeof memory === 'string') {
+        return memory;
+      }
+
+      const entry = readTimedCacheEntry(name);
+
+      if (!entry) {
+        return null;
+      }
+
+      if (entry.deadline > 0 && entry.deadline <= hostDateNow()) {
+        // 过期项顺手清理，避免占用会话 locals 配额
+        deleteLocal(state, timedCacheKey(name));
+        return null;
+      }
+
+      return entry.value;
+    },
+    put: (key: unknown, value: unknown, saveTime?: unknown) => {
+      const name = String(key);
+      const seconds = Number(saveTime);
+      const deadline = Number.isFinite(seconds) && seconds > 0 ? hostDateNow() + seconds * 1000 : 0;
+      let text = '';
+
+      if (value !== null && value !== undefined) {
+        try {
+          text = String(value);
+        } catch {
+          text = '';
+        }
+      }
+
+      if (deadline > 0) {
+        // 对照参考：带过期时间的项不进内存缓存
+        deleteLocal(state, memoryCacheKey(name));
+      }
+
+      writeLocal(state, options, timedCacheKey(name), JSON.stringify({ v: text, d: deadline }));
+
+      if (deadline === 0) {
+        // saveTime<=0 不设 deadline，对照参考同时写内存缓存（put 后 getFromMemory 可读）
+        writeLocal(state, options, memoryCacheKey(name), text);
+      }
     },
     delete: (key: unknown) => {
       const name = String(key);
       // 先取路径再删记录：记录删掉后就找不到对应缓存文件了
       const cachedPath = readCacheRecordPath(fileCacheRecords.get(name));
 
-      cache.delete(name);
+      deleteLocal(state, memoryCacheKey(name));
+      deleteLocal(state, timedCacheKey(name));
       // cache.delete(java.md5Encode16(url)) 同时让 java.cacheFile 的缓存记录失效
       fileCacheRecords.delete(name);
       deleteLocal(state, `java.cacheFile.${name}`);
@@ -4030,11 +5084,11 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
      * 整段正文脚本失败。
      */
     putMemory: (key: unknown, value: unknown) => {
-      writeLocal(state, options, `cache.${String(key)}`, value);
+      writeLocal(state, options, memoryCacheKey(String(key)), value);
     },
-    getFromMemory: (key: unknown) => state.locals[`cache.${String(key)}`],
+    getFromMemory: (key: unknown) => state.locals[memoryCacheKey(String(key))],
     deleteMemory: (key: unknown) => {
-      deleteLocal(state, `cache.${String(key)}`);
+      deleteLocal(state, memoryCacheKey(String(key)));
     },
   };
 
@@ -4280,6 +5334,22 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
     }
   });
 
+  // 对齐 Legado Book 的类型扩展属性（BookExtensions）：按 book.type 位掩码实时判断
+  const defineBookTypeFlag = (name: string, mask: number) => {
+    Object.defineProperty(book, name, {
+      enumerable: false,
+      configurable: true,
+      get: () => {
+        const type = typeof book.type === 'number' ? book.type : Number(book.type) || 0;
+        return (type & mask) > 0;
+      },
+    });
+  };
+
+  defineBookTypeFlag('isAudio', 32);
+  defineBookTypeFlag('isVideo', 4);
+  defineBookTypeFlag('isImage', 64);
+
   book.variableMap = bookVariableMap;
   book.variable = JSON.stringify(bookVariableMap);
   book.getVariable = (key: unknown) => {
@@ -4486,6 +5556,190 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
   };
   chapter.putVariable = (key: unknown, value: unknown) => putChapterVariable(key, value);
   chapter.putBigVariable = (key: unknown, value: unknown) => putChapterBigVariable(key, value);
+
+  /** book.getVariable / book.putVariable 的原始引用：层级链内部直接调用，不再被 guardHostFunctions 包装一次 */
+  const bookVariableReader = book.getVariable as (key: unknown) => unknown;
+  const bookVariableWriter = book.putVariable as (key: unknown, value: unknown) => unknown;
+
+  /**
+   * 缺口 65：脚本内 java.put / java.get 与规则 @put / @get 共用 chapter → book → ruleData → source 层级。
+   *
+   * 章节层与书籍层复用 chapter.putVariable / book.putVariable（保留大变量、分桶与迁移语义）；
+   * 写入落点只看层级是否存在：values.chapter / values.book 缺失时直接落到下一层；
+   * ruleData 层只在规则求值上下文（values.ruleContext）启用，直接执行的来源脚本写回来源层，
+   * 对齐 Legado BaseSource.evalJs 里 java === source 的绑定（登录脚本 java.put 后 source.get 可读）。
+   */
+  const sourceVariableLayer = createSourceVariableLayer(state, options);
+  const scriptVariableChain = createVariableChain(
+    {
+      chapter: chapterInput
+        ? {
+            read: (key: string) => chapterVariable(key),
+            write: (key: string, value: unknown) => {
+              putChapterVariable(key, value);
+            },
+          }
+        : null,
+      book: isRecord(values.book)
+        ? {
+            read: (key: string) => bookVariableReader(key),
+            write: (key: string, value: unknown) => {
+              bookVariableWriter(key, value);
+            },
+          }
+        : null,
+      ruleData: values.ruleContext === true ? createRuleDataVariableLayer(state, options) : null,
+      source: sourceVariableLayer,
+    },
+    // 直接执行的来源脚本（登录、事件回调等）java.put 写回来源层，对齐 Legado BaseSource.evalJs 的 java === source
+    values.ruleContext === true ? undefined : sourceVariableLayer,
+  );
+
+  const readScriptVariable = (key: string): unknown => scriptVariableChain.read(key);
+
+  const writeScriptVariable = (key: string, value: unknown): void => {
+    scriptVariableChain.write(key, value);
+  };
+
+  // 脚本内 java.getString / getElement / getElements 与 java.get 读取同一层级视图
+  const scriptVariableView = createVariableViewProxy(state, scriptVariableChain);
+
+  /**
+   * 缺口 66：同步脚本桥的规则脚本内联求值。
+   *
+   * java.getString 等桥接方法运行在解释器的同步执行轮次里，不能 await 规则层的异步
+   * runner；规则里的 @js: / <js> / JS 型 {{}} 于是在当前轮次内联执行：临时绑定
+   * result/src/baseUrl 全局后调用 runScriptSource，结束（含异常）立即还原。
+   * 嵌套脚本发出的请求仍走 runRequest 的常量缓存与 PendingHttpError 挂起机制，
+   * 由外层重放轮次补齐后按相同调用序号命中缓存，不改动确定性上下文与请求缓存。
+   */
+  const MAX_INLINE_RULE_SCRIPT_DEPTH = 16;
+  let inlineRuleScriptDepth = 0;
+
+  const runInlinedRuleScript = (
+    code: string,
+    resultValue: unknown,
+    srcText: string,
+    baseUrl: string,
+  ): unknown => {
+    if (inlineRuleScriptDepth >= MAX_INLINE_RULE_SCRIPT_DEPTH) {
+      throw new AppError('RULE_UNSUPPORTED', '规则脚本嵌套求值层数过深，已中止');
+    }
+
+    guard.check();
+    const globals = globalThis as unknown as Record<string, unknown>;
+    const bindings: Record<string, unknown> = {
+      result: resultValue,
+      src: srcText,
+      baseUrl,
+    };
+    const saved = new Map<string, PropertyDescriptor | undefined>();
+
+    Object.entries(bindings).forEach(([key, value]) => {
+      saved.set(key, Object.getOwnPropertyDescriptor(globals, key));
+
+      try {
+        globals[key] = value;
+      } catch {
+        // 忽略宿主锁定全局属性时的绑定失败
+      }
+    });
+
+    inlineRuleScriptDepth += 1;
+
+    try {
+      return runScriptSource(code, guard);
+    } finally {
+      inlineRuleScriptDepth -= 1;
+      saved.forEach((descriptor, key) => {
+        try {
+          if (descriptor) {
+            Object.defineProperty(globals, key, descriptor);
+          } else {
+            Reflect.deleteProperty(globals, key);
+          }
+        } catch {
+          // 忽略无法恢复的全局绑定
+        }
+      });
+    }
+  };
+
+  /** JSONPath 脚本索引表达式禁用语句与循环关键字，只允许纯表达式求值 */
+  const JSONPATH_SCRIPT_FORBIDDEN =
+    /[;{}]|\b(?:while|for|do|if|else|switch|try|catch|function|class|return|throw|new|eval)\b/;
+
+  /** JSONPath 脚本索引的同步求值：绑定 current/root 后在当前轮次内联执行，受 guard 超时/取消约束 */
+  const runInlinedJsonPathScript = (
+    expression: string,
+    scope: { current: unknown; root: unknown },
+  ): unknown => {
+    if (!expression.trim() || JSONPATH_SCRIPT_FORBIDDEN.test(expression)) {
+      return undefined;
+    }
+
+    if (inlineRuleScriptDepth >= MAX_INLINE_RULE_SCRIPT_DEPTH) {
+      throw new AppError('RULE_UNSUPPORTED', '规则脚本嵌套求值层数过深，已中止');
+    }
+
+    guard.check();
+    const globals = globalThis as unknown as Record<string, unknown>;
+    const bindings: Record<string, unknown> = {
+      current: scope.current,
+      root: scope.root,
+    };
+    const saved = new Map<string, PropertyDescriptor | undefined>();
+
+    Object.entries(bindings).forEach(([key, value]) => {
+      saved.set(key, Object.getOwnPropertyDescriptor(globals, key));
+
+      try {
+        globals[key] = value;
+      } catch {
+        // 忽略宿主锁定全局属性时的绑定失败
+      }
+    });
+
+    inlineRuleScriptDepth += 1;
+
+    try {
+      return runScriptSource(expression, guard);
+    } finally {
+      inlineRuleScriptDepth -= 1;
+      saved.forEach((descriptor, key) => {
+        try {
+          if (descriptor) {
+            Object.defineProperty(globals, key, descriptor);
+          } else {
+            Reflect.deleteProperty(globals, key);
+          }
+        } catch {
+          // 忽略无法恢复的全局绑定
+        }
+      });
+    }
+  };
+
+  const createSyncRuleContext = (): SyncRuleEvaluationContext => ({
+    runner: (code, values) =>
+      runInlinedRuleScript(
+        code,
+        values.result,
+        String(values.src ?? ''),
+        values.baseUrl ?? ruleBase(),
+      ),
+    jsonPathRunner: runInlinedJsonPathScript,
+    values: input.values,
+    baseUrl: ruleBase(),
+    ruleVariables: scriptVariableView,
+    onUnsupported: (message) => {
+      if (options.onWarning) {
+        options.onWarning(message);
+      } else {
+        options.onLog?.(message);
+      }
+    },
+  });
 
   /** 歌词与弹幕作为章节文本单独落列，始终存进 variableMap 以便 getVariable 读取 */
   const putChapterTextVariable = (name: 'lyric' | 'danmaku', value: unknown): void => {
@@ -5757,8 +7011,11 @@ function executeOnce(
   context: ExecutionContext,
   includeLib: boolean,
 ): { value: unknown; gInt: unknown } {
-  const { input, guard } = context;
+  const { input, guard, deterministic } = context;
   const host = createHostObjects(context);
+
+  // 每轮重放从 1 重新编号随机调用序号；已缓存结果在 run 级复用（缺口 62）
+  deterministic?.beginRound();
 
   const globals = globalThis as unknown as Record<string, unknown>;
   const chapterTitle = input.values.chapter?.title;
@@ -5792,6 +7049,10 @@ function executeOnce(
     nextChapterUrl: input.values.nextChapterUrl ?? '',
     fromBookInfo: input.values.fromBookInfo === true,
     isLongClick: input.values.isLongClick === true,
+    event: input.values.event ?? '',
+    __loginState: input.values.__loginState ?? '',
+    __loginAction: input.values.__loginAction ?? '',
+    __loginForm: input.values.__loginForm ?? '',
   };
 
   // 预抓宿主安全随机源：按需初始化 CryptoJS 时脚本窗口内 globalThis.crypto 已被隐藏
@@ -5865,6 +7126,7 @@ function executeOnce(
   let overrideCrypto = false;
 
   if (
+    !deterministic &&
     cryptoDescriptor &&
     cryptoDescriptor.configurable &&
     typeof cryptoDescriptor.get === 'function' &&
@@ -5880,9 +7142,16 @@ function executeOnce(
   }
 
   let restoreStringMethods: (() => void) | null = null;
+  let restoreDeterministicGlobals: (() => void) | null = null;
   let sourceScope: ScriptGlobalScope | null = null;
   let activeLibScope: ScriptGlobalScope | null = null;
   let preDescriptors: Map<string, PropertyDescriptor> | null = null;
+
+  if (deterministic) {
+    // 缺口 62：脚本窗口内注入确定性 Date / Math.random / crypto 与 CryptoJS 随机字来源，
+    // 使随机与时间派生的签名在重放轮次间一致；finally 中恢复宿主原始定义。
+    restoreDeterministicGlobals = installDeterministicGlobals(deterministic);
+  }
 
   try {
     // 字符串的 Java 风格方法只在脚本执行窗口内可用，结束后立即还原，
@@ -5921,7 +7190,10 @@ function executeOnce(
     // 否则后续章节编号会从上一章成功时的旧值继续累加而整体偏移。
     throw attachScriptGInt(error, globals.gInt);
   } finally {
-    // 先恢复内置原型：下面的宿主全局恢复在脚本锁死属性时可能抛错。
+    // 先恢复确定性注入的宿主全局：必须在采集作用域改动前还原 Date/Math.random/crypto，
+    // 否则会被当作本轮脚本写入的改动记入作用域快照。
+    restoreDeterministicGlobals?.();
+    // 再恢复内置原型：下面的宿主全局恢复在脚本锁死属性时可能抛错。
     restoreStringMethods?.();
 
     // 脚本对内置原型与内置对象的修改不在 globalThis 自有属性快照里：
@@ -6388,12 +7660,12 @@ async function sendPending(
       for (let attempt = 0; attempt < attempts; attempt += 1) {
         try {
           // 同一次逻辑请求的重试不再重复占用书源限速额度
-          const startedAt = Date.now();
+          const startedAt = hostDateNow();
           const response = await send(
             attempt === 0 ? item.request : { ...item.request, skipRateLimit: true },
             { signal },
           );
-          const callTimeMs = response.callTimeMs ?? Date.now() - startedAt;
+          const callTimeMs = response.callTimeMs ?? hostDateNow() - startedAt;
           cache.set(item.key, { ...response, callTimeMs });
 
           if (enabledCookieJar && response.setCookie && response.setCookie.length > 0) {
@@ -6443,6 +7715,10 @@ async function sendPending(
 async function runWithReplay(options: LegadoScriptOptions): Promise<LegadoScriptResult> {
   const maxRounds = options.maxRounds ?? DEFAULT_MAX_ROUNDS;
   const guard = createScriptRuntimeGuard(options);
+  // 缺口 62：单次 run 起点冻结时间并建立随机/时间确定性上下文；
+  // 传 deterministic: false 关闭，保持每次调用真实随机与真实时间。
+  const deterministic =
+    options.deterministic === false ? null : createDeterministicScriptContext(hostDateNow());
   // 所有挂起等待（网络、网页、WebView、验证码）前后都检查超时与取消信号
   const awaitWithGuard = async <T>(task: () => Promise<T>): Promise<T> => {
     guard.check();
@@ -6453,15 +7729,15 @@ async function runWithReplay(options: LegadoScriptOptions): Promise<LegadoScript
   // 用户交互等待（网页登录、验证码输入）只检查取消信号，等待耗时不计入脚本总超时预算
   const awaitInteractionWithGuard = async <T>(task: () => Promise<T>): Promise<T> => {
     guard.checkCancel();
-    const startedAt = Date.now();
+    const startedAt = hostDateNow();
 
     try {
       const result = await task();
-      guard.extend(Date.now() - startedAt);
+      guard.extend(hostDateNow() - startedAt);
       guard.checkCancel();
       return result;
     } catch (error) {
-      guard.extend(Date.now() - startedAt);
+      guard.extend(hostDateNow() - startedAt);
       throw error;
     }
   };
@@ -6536,6 +7812,7 @@ async function runWithReplay(options: LegadoScriptOptions): Promise<LegadoScript
             verificationCounters,
             pendingVerifications,
             tickCache,
+            deterministic,
           },
           // jsLib 按书源缓存：同一书源只在首次执行时加载，
           // 重放轮与后续章节脚本直接复用全局函数。

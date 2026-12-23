@@ -24,7 +24,7 @@ import { getErrorMessage } from '@/utils/errors';
 import { isLegadoDeepLink, readLegadoDeepLinkSource } from '@/utils/legadoDeepLink';
 
 const EMPTY_HINT =
-  '支持 Legado 书源数组、单个书源对象或 { bookSources: [...] }；剪贴板中的 http(s) 地址或 legado:// 链接会填入下方「从地址导入」。';
+  '支持 Legado 书源数组、单个书源对象、{ bookSources: [...] } 与 JS 单文件书源；剪贴板中的 http(s) 地址或 legado:// 链接会填入下方「从地址导入」。';
 
 /** 从剪贴板内容里识别可直接下载的书源地址 */
 function readClipboardSourceUrl(value: string): string | null {

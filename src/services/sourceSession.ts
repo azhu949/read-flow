@@ -53,7 +53,11 @@ function dropStaleLocals(value: unknown): Record<string, unknown> {
   const result: Record<string, unknown> = {};
 
   Object.keys(value).forEach((key) => {
-    if (!key.startsWith('java.cacheFile.') && !key.startsWith('chapter.')) {
+    if (
+      !key.startsWith('java.cacheFile.') &&
+      !key.startsWith('chapter.') &&
+      !key.startsWith('ruleData.')
+    ) {
       result[key] = value[key];
     }
   });

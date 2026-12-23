@@ -51,6 +51,8 @@ export interface BookRepository {
   /** 联查阅读进度，供书架展示进度条 */
   listWithProgress(query?: BookQuery): Promise<BookWithProgress[]>;
   getById(id: string): Promise<Book | null>;
+  /** 按 id 批量读取书籍；ids 数量大时分批查询 */
+  getByIds(ids: string[]): Promise<Book[]>;
   /** 按来源与详情页地址查找在线书籍，用于加入书架去重 */
   getByOrigin(sourceId: string, originUrl: string): Promise<Book | null>;
   /** 按来源地址查 RSS 转书籍（sourceId 为空） */
@@ -216,6 +218,8 @@ export interface BookCatalogInfo {
   author?: string | null;
   coverUrl?: string | null;
   intro?: string | null;
+  /** 书籍类型位掩码（来源书源或 JS 源详情返回），传 null/不传时保留原值 */
+  sourceType?: number | null;
 }
 
 /** 替换本地书文件后更新的技术字段，保留书名、作者、封面、分组与状态 */

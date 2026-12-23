@@ -1,7 +1,7 @@
 import type { LegadoBrowserHandler } from '@/engine/legado-js/types';
-import { splitUrlOptions } from '@/engine/legado-js/urlOptions';
+import { readOptionCharset, splitUrlOptions } from '@/engine/legado-js/urlOptions';
 import { resolveSourceHeaders } from '@/engine/source/legadoHeader';
-import { isJsSource } from '@/engine/source/legadoConfig';
+import { isJsSource, legadoBookTypeOf } from '@/engine/source/legadoConfig';
 import {
   applyExplorePageUrl,
   canExplorePagePaginate,
@@ -11,6 +11,7 @@ import {
   type ExploreEntry,
 } from '@/engine/source/legadoExplore';
 import { parseBookList, type SourceSearchBook } from '@/engine/source/legadoSearch';
+import { hasUrlTemplate, renderUrlTemplate } from '@/engine/source/urlTemplate';
 import { AppError, getErrorMessage } from '@/utils/errors';
 
 import { loadJsSourceMeta, runJsSourceExplore } from './jsSource';
@@ -103,7 +104,26 @@ export async function loadExploreBooks(
 
   try {
     const rawEntryUrl = applyExplorePageUrl(entryUrl, safePage, config.pageParam);
-    const { url } = splitUrlOptions(rawEntryUrl);
+    let requestEntryUrl = rawEntryUrl;
+
+    // 分类地址里的 {{...}} 模板在请求入口求值；页码参数判定（supportsExplorePageParam）已基于原地址完成
+    if (hasUrlTemplate(rawEntryUrl)) {
+      const inlineCharset = readOptionCharset(splitUrlOptions(rawEntryUrl).options) ?? '';
+      const rendered = await renderUrlTemplate(rawEntryUrl, {
+        runner,
+        page: safePage,
+        url: rawEntryUrl,
+        baseUrl: runtime.source.url,
+        charset: inlineCharset || config.charset || null,
+        missingRunner: 'keep',
+      });
+
+      if (rendered.text !== '') {
+        requestEntryUrl = rendered.text;
+      }
+    }
+
+    const { url } = splitUrlOptions(requestEntryUrl);
 
     // 纯 JS 单文件书源：执行 mainJs 的 explore(url, page)
     if (isJsSource(runtime.config)) {
@@ -123,7 +143,7 @@ export async function loadExploreBooks(
       baseUrl: runtime.source.url,
       page: safePage,
     });
-    const response = await requestRuntimeSourceContent(runtime, rawEntryUrl, {
+    const response = await requestRuntimeSourceContent(runtime, requestEntryUrl, {
       headers: sourceHeaders,
       charset: config.charset ?? undefined,
       runScript: runner,
@@ -131,10 +151,19 @@ export async function loadExploreBooks(
       sourceUrl: runtime.source.url,
       concurrentRate: runtime.config.concurrentRate,
       signal,
+      urlTemplateEvaluated: true,
     });
     // 对齐 Legado BookList.analyzeBookList：发现规则没有 bookList 时回退搜索规则
     const { rules, scope } = resolveExploreBookRules(config);
-    const books = await parseBookList(response.text, rules, response.url, runner, scope);
+    const books = await parseBookList(
+      response.text,
+      rules,
+      response.url,
+      runner,
+      scope,
+      undefined,
+      legadoBookTypeOf(config.bookSourceType),
+    );
 
     await appendSourceDebugLog({
       sourceId,

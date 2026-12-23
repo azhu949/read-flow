@@ -182,7 +182,8 @@ async function createRssRunner(source: RssSource): Promise<RssRunner> {
     }
   };
 
-  const run: RuleScriptRunner = async (code, values) => execute(code, values);
+  const run: RuleScriptRunner = async (code, values) =>
+    execute(code, { ...values, ruleContext: true });
   const runWebJs: RuleWebJsRunner = async (request) => {
     const value = await execute(buildWebJsRuleScript(request), {
       ...(request.values ?? {}),
@@ -217,7 +218,8 @@ async function createRssRunner(source: RssSource): Promise<RssRunner> {
     webJs: runWebJs,
     flush,
     getVariables: () => ({ ...state.variables }),
-    ruleVariables: () => createRuleVariableView(state),
+    ruleVariables: (values?: LegadoScriptValues) =>
+      createRuleVariableView(state, {}, { chapter: values?.chapter, book: values?.book }),
   });
 }
 
@@ -590,7 +592,9 @@ async function parseRuleArticles(
 
     articleState.title = title;
 
-    const linkValue = await extractFieldAsync(item, source.ruleLink, context);
+    const linkValue = await extractFieldAsync(item, source.ruleLink, context, {
+      mergeHtmlValues: false,
+    });
     const link = linkValue ? resolveRuleUrl(baseUrl, linkValue) : '';
 
     if (!link) {
@@ -601,7 +605,9 @@ async function parseRuleArticles(
 
     const pubDate = ((await extractFieldAsync(item, source.rulePubDate, context)) ?? '').trim();
     const description = (await extractFieldAsync(item, source.ruleDescription, context)) ?? '';
-    const imageValue = await extractFieldAsync(item, source.ruleImage, context);
+    const imageValue = await extractFieldAsync(item, source.ruleImage, context, {
+      mergeHtmlValues: false,
+    });
     const image = imageValue ? resolveRuleUrl(baseUrl, imageValue) : null;
 
     articleState.pubDate = pubDate;
@@ -668,8 +674,8 @@ async function resolveNextPage(
     });
     const value = extracted.trim();
 
-    // 规则没命中时 evaluateContentAsync 会返回原文，不能当成下一页地址
-    if (!value || value === content || value.length > 2000) {
+    // evaluateContentAsync 在规则未命中时返回空串，不能当成下一页地址
+    if (!value || value.length > 2000) {
       return { nextPage: null, nextUrl: null };
     }
 
@@ -935,9 +941,8 @@ export async function resolveRssArticleBody(
           articleState.variables,
         );
 
-        // 纯选择器未命中时 evaluateContentAsync 会返回原文，
-        // 整页 HTML 不能当成正文（否则导航、页脚会被缓存成章节内容）。
-        if (extracted.trim() && extracted.trim() !== response.text.trim()) {
+        // 纯选择器未命中时 evaluateContentAsync 返回空串，不会把整页 HTML 当成正文
+        if (extracted.trim()) {
           const text = cleanText(extracted);
 
           if (text) {

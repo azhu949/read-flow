@@ -1,4 +1,4 @@
-import { resetSourceScriptScope } from '@/engine/legado-js/interpreter';
+import { replaceBookVariables, resetSourceScriptScope } from '@/engine/legado-js/interpreter';
 import type { LegadoScriptValues } from '@/engine/legado-js/types';
 import {
   createLegadoBookContext,
@@ -13,8 +13,14 @@ import {
   resolveContentBatchChapter,
   type ContentBatchChapter,
 } from '@/engine/source/legadoContentBatch';
-import { getLegadoBookKind, isJsSource, type LegadoBookKind } from '@/engine/source/legadoConfig';
 import {
+  getLegadoBookKind,
+  isJsSource,
+  type LegadoBookKind,
+  type LegadoBookSourceType,
+} from '@/engine/source/legadoConfig';
+import {
+  applyJsSourceConfigMeta,
   buildJsSourceCallScript,
   buildJsSourceConfigScript,
   mergeJsBookInfo,
@@ -75,6 +81,13 @@ function rememberMeta(key: string, meta: JsSourceMeta): void {
   metaCache.set(key, meta);
 }
 
+/** 实际的 JS 源类型：mainJs config 未声明时沿用 rawConfig 的 bookSourceType */
+function resolveBookSourceType(runtime: SourceRuntime, meta: JsSourceMeta): LegadoBookSourceType {
+  return meta.config.bookSourceTypeDeclared
+    ? meta.config.bookSourceType
+    : (runtime.config.bookSourceType ?? 0);
+}
+
 function requireMainJs(runtime: SourceRuntime): string {
   if (!isJsSource(runtime.config)) {
     throw new AppError('RULE_UNSUPPORTED', '书源没有配置 mainJs，不是纯 JS 书源');
@@ -107,6 +120,9 @@ export async function loadJsSourceMeta(
   const cached = metaCache.get(key);
 
   if (cached) {
+    // 缺口 61：每次加载都把 mainJs config 里的书源级字段投影到运行配置，
+    // 覆盖 rawConfig 顶层缺省的 header/jsLib/coverDecodeJs/concurrentRate 等
+    applyJsSourceConfigMeta(runtime.config, cached.config);
     return cached;
   }
 
@@ -119,6 +135,7 @@ export async function loadJsSourceMeta(
   });
 
   const meta = parseJsSourceMeta(result.value);
+  applyJsSourceConfigMeta(runtime.config, meta.config);
 
   rememberMeta(key, meta);
 
@@ -178,7 +195,7 @@ export async function runJsSourceSearch(
     hooks,
   );
 
-  return parseJsSearchBooks(value);
+  return parseJsSearchBooks(value, { bookSourceType: resolveBookSourceType(runtime, meta) });
 }
 
 /** JS 源发现：调用 explore(url, page) 并编组书籍列表 */
@@ -200,7 +217,7 @@ export async function runJsSourceExplore(
     hooks,
   );
 
-  return parseJsSearchBooks(value);
+  return parseJsSearchBooks(value, { bookSourceType: resolveBookSourceType(runtime, meta) });
 }
 
 export interface JsSourceBookInfoResult {
@@ -218,7 +235,8 @@ export async function runJsSourceBookInfo(
   options: { canReName?: boolean; hooks?: JsSourceHooks } = {},
 ): Promise<JsSourceBookInfoResult> {
   const meta = await loadJsSourceMeta(runtime, options.hooks);
-  const bookKind = getLegadoBookKind(meta.config.bookSourceType);
+  const bookSourceType = resolveBookSourceType(runtime, meta);
+  const bookKind = getLegadoBookKind(bookSourceType);
   let info: Record<string, unknown> | null = null;
 
   if (meta.functions.getBookInfo) {
@@ -235,15 +253,24 @@ export async function runJsSourceBookInfo(
   const detail = mergeJsBookInfo(baseBook, info, {
     canReName: options.canReName,
     bookKind,
+    bookSourceType,
   });
 
   if (bookKind === 'file' && detail.downloadUrls.length === 0) {
     throw new AppError('VALIDATION_FAILED', '下载链接为空');
   }
 
+  const bookUrl = typeof baseBook.bookUrl === 'string' ? baseBook.bookUrl : '';
+
+  // getBookInfo 返回的 variable 按 clear + putAll 语义写回当前书的会话分桶，
+  // 后续 getChapters / getContent 通过 book.variableMap / book.getVariable 读取
+  if (detail.variableMap !== undefined) {
+    replaceBookVariables(runtime.state, bookUrl, detail.variableMap);
+  }
+
   const book = createLegadoBookContext(
     {
-      bookUrl: typeof baseBook.bookUrl === 'string' ? baseBook.bookUrl : '',
+      bookUrl,
       tocUrl: detail.tocUrl,
       name: detail.name,
       author: detail.author,
@@ -254,9 +281,15 @@ export async function runJsSourceBookInfo(
       updateTime: detail.updateTime,
       wordCount: detail.wordCount,
       downloadUrls: detail.downloadUrls,
+      type: detail.type,
     },
     baseBook,
   );
+
+  if (detail.variableMap !== undefined) {
+    book.variableMap = { ...detail.variableMap };
+    book.variable = JSON.stringify(book.variableMap);
+  }
 
   return { detail, book, bookKind, meta };
 }

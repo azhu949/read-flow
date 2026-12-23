@@ -1,4 +1,10 @@
-import { createRepositories, getDatabase, type Repositories } from '@/database';
+import {
+  createRepositories,
+  getDatabase,
+  type ChapterExtrasPatch,
+  type Repositories,
+} from '@/database';
+import type { LegadoChapterUpdate, LegadoJsAction } from '@/engine/legado-js/types';
 import {
   normalizeScrollRatio,
   type Book,
@@ -7,7 +13,11 @@ import {
   type ReadingProgress,
 } from '@/domain';
 import { scheduleChapterCacheLimitCleanup } from '@/services/chapterCacheLimit';
-import { readChapterExtras, writeBackChapterExtras } from '@/services/chapterExtras';
+import {
+  parseChapterVariables,
+  readChapterExtras,
+  writeBackChapterExtras,
+} from '@/services/chapterExtras';
 import { fetchOnlineChapter } from '@/services/onlineBook';
 import { resolveRssChapterBody } from '@/services/rss';
 import { findRssSourceByUrl } from '@/services/rssSources';
@@ -89,6 +99,8 @@ export interface LoadChapterInput {
   onChapterTitle?: (title: string) => void;
   /** 正文规则 ruleContent.title 拆出章节图标地址后回调（数据库已同步） */
   onChapterImgUrl?: (imgUrl: string) => void;
+  /** 缺口 72：正文脚本触发的宿主动作（updateChapter / refresh* / openVideoPlayer） */
+  onSourceAction?: (action: LegadoJsAction) => void;
 }
 
 export async function loadChapterContent(input: LoadChapterInput): Promise<string | null> {
@@ -139,10 +151,12 @@ export async function loadChapterContent(input: LoadChapterInput): Promise<strin
     const fetched = await fetchOnlineChapter(input.book.sourceId, input.chapter.url, {
       book: input.book,
       chapter: input.chapter,
+      onSourceAction: input.onSourceAction,
     });
 
-    // 文本书源未配置正文规则时回落的是章节地址，不写入正文缓存，避免把 URL 当成正文缓存
-    if (!fetched.contentFromEmptyRule) {
+    // 文本书源未配置正文规则时回落的是章节地址，不写入正文缓存，避免把 URL 当成正文缓存；
+    // 空正文同样不落缓存，避免章节永久显示空白
+    if (!fetched.contentFromEmptyRule && fetched.content.trim()) {
       // 先写正文缓存再修正标题：标题回调会更新会话并可能触发布局重算，
       // 提前落缓存保证重入时直接命中，不再重复请求书源
       await withRepositories((repositories) =>
@@ -182,6 +196,91 @@ export async function loadChapterContent(input: LoadChapterInput): Promise<strin
     return fetched.content;
   } catch (error) {
     throw toAppError(error, 'UNKNOWN', `读取章节内容失败：${getErrorMessage(error)}`);
+  }
+}
+
+/** 章节更新动作实际落库的字段，供阅读页同步内存会话 */
+export interface AppliedSourceChapterUpdate {
+  title?: string;
+  imgUrl?: string | null;
+  variables?: string | null;
+  lyric?: string | null;
+  danmaku?: string | null;
+}
+
+/**
+ * 缺口 72：把正文/目录脚本 produce 的 updateChapter 快照写入章节表。
+ *
+ * 对齐 Legado chapter.update() / putImgUrl()：空值不覆盖旧值；
+ * 章节变量表里单独成列的 lyric / danmaku 会拆出来写入对应列。
+ */
+export async function applySourceChapterUpdate(
+  chapterId: string,
+  update: LegadoChapterUpdate,
+): Promise<AppliedSourceChapterUpdate> {
+  if (!chapterId) {
+    return {};
+  }
+
+  try {
+    return await withRepositories(async (repositories) => {
+      const applied: AppliedSourceChapterUpdate = {};
+      const title = update.title.trim();
+
+      if (title) {
+        await repositories.chapters.updateTitle(chapterId, title);
+        applied.title = title;
+      }
+
+      const imgUrl = update.imgUrl?.trim() ?? '';
+
+      if (imgUrl) {
+        await repositories.chapters.updateImgUrl(chapterId, imgUrl);
+        applied.imgUrl = imgUrl;
+      }
+
+      const parsedVariables = parseChapterVariables(update.variables);
+      const lyricFromVariables =
+        typeof parsedVariables.lyric === 'string' ? parsedVariables.lyric.trim() : '';
+      const danmakuFromVariables =
+        typeof parsedVariables.danmaku === 'string' ? parsedVariables.danmaku.trim() : '';
+
+      delete parsedVariables.lyric;
+      delete parsedVariables.danmaku;
+
+      const variables =
+        Object.keys(parsedVariables).length > 0 ? JSON.stringify(parsedVariables) : null;
+      const lyric = update.lyric?.trim() || lyricFromVariables || null;
+      const danmaku = update.danmaku?.trim() || danmakuFromVariables || null;
+      const patch: ChapterExtrasPatch = {};
+
+      if (variables) {
+        patch.variables = variables;
+        applied.variables = variables;
+      }
+
+      if (lyric) {
+        patch.lyric = lyric;
+        applied.lyric = lyric;
+      }
+
+      if (danmaku) {
+        patch.danmaku = danmaku;
+        applied.danmaku = danmaku;
+      }
+
+      if (Object.keys(patch).length > 0) {
+        await repositories.chapters.updateChapterExtras(chapterId, patch);
+      }
+
+      return applied;
+    });
+  } catch (error) {
+    logger.warn('[reader] 章节更新动作落库失败', {
+      chapterId,
+      error: getErrorMessage(error),
+    });
+    return {};
   }
 }
 

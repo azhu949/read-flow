@@ -1,4 +1,5 @@
 import { bookmarkStyleMigration } from './bookmark-style';
+import { bookSourceTypeMigration } from './book-source-type';
 import { chapterByteSizeMigration } from './data-byte-size';
 import { chapterContentEditMigration } from './chapter-content-edit';
 import { chapterExtrasMigration } from './chapter-extras';
@@ -27,6 +28,7 @@ export const MIGRATIONS: readonly Migration[] = [
   chapterContentEditMigration,
   chapterImgUrlMigration,
   chapterExtrasMigration,
+  bookSourceTypeMigration,
 ];
 
 export function getLatestSchemaVersion(migrations: readonly Migration[] = MIGRATIONS): number {

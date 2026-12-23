@@ -58,6 +58,12 @@ export interface LegadoSourceConfig {
   loginCheckJs: string;
   /** 发现页地址，可能同样包含脚本 */
   exploreUrl: string;
+  /** 发现筛选定义原文 exploreScreen（BookSource.exploreScreen） */
+  exploreScreen: string;
+  /** 是否监听事件并派发 ruleContent.callBackJs（BookSource.eventListener） */
+  eventListener: boolean;
+  /** 是否由书源控制自定义按钮（BookSource.customButton，按钮 UI 见第 82 条） */
+  customButton: boolean;
   /** 是否启用书源自己的 Cookie 管理 */
   enabledCookieJar: boolean;
   /**
@@ -72,6 +78,14 @@ export interface LegadoSourceConfig {
    * Rust 版 book_source.rs 只解析存储（RSS 订阅源另有消费），这里只读取承载，不改变请求行为。
    */
   singleUrl: boolean;
+}
+
+export function getLegadoCallBackJs(config: Pick<LegadoSourceConfig, 'ruleContent'>): string {
+  return (config.ruleContent.callBackJs ?? '').trim();
+}
+
+export function getLegadoPayAction(config: Pick<LegadoSourceConfig, 'ruleContent'>): string {
+  return (config.ruleContent.payAction ?? '').trim();
 }
 
 export function isJsSource(config: Pick<LegadoSourceConfig, 'mainJs'>): boolean {
@@ -97,6 +111,26 @@ export function getLegadoBookKind(type: LegadoBookSourceType): LegadoBookKind {
       return 'video';
     default:
       return 'text';
+  }
+}
+
+/**
+ * 书源类型 bookSourceType 对应的书籍类型位掩码（对齐 Legado BookSource.getBookType）。
+ *
+ * 位掩码含义：video 4 | text 8 | audio 32 | image 64 | webFile 128。
+ */
+export function legadoBookTypeOf(type: LegadoBookSourceType): number {
+  switch (type) {
+    case 1:
+      return 32;
+    case 2:
+      return 64;
+    case 3:
+      return 8 | 128;
+    case 4:
+      return 4;
+    default:
+      return 8;
   }
 }
 
@@ -321,6 +355,9 @@ export function readLegadoSourceConfig(rawConfig: string): LegadoSourceConfig {
     loginUi: readLoginUi(config.loginUi),
     loginCheckJs: typeof config.loginCheckJs === 'string' ? config.loginCheckJs : '',
     exploreUrl: typeof config.exploreUrl === 'string' ? config.exploreUrl : '',
+    exploreScreen: typeof config.exploreScreen === 'string' ? config.exploreScreen : '',
+    eventListener: readLegadoBoolean(config.eventListener),
+    customButton: readLegadoBoolean(config.customButton),
     enabledCookieJar: config.enabledCookieJar !== false,
     loadWithBaseUrl: readLegadoBoolean(config.loadWithBaseUrl),
     singleUrl: readLegadoBoolean(config.singleUrl),

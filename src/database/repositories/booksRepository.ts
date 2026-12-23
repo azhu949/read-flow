@@ -115,6 +115,29 @@ export function createBookRepository(db: SqlDatabase): BookRepository {
       return row ? mapBookRow(row) : null;
     },
 
+    async getByIds(ids: string[]): Promise<Book[]> {
+      const uniqueIds = Array.from(new Set(ids));
+
+      if (uniqueIds.length === 0) {
+        return [];
+      }
+
+      const books: Book[] = [];
+
+      for (let index = 0; index < uniqueIds.length; index += 200) {
+        const chunk = uniqueIds.slice(index, index + 200);
+        const placeholders = chunk.map(() => '?').join(', ');
+        const rows = await db.getAllAsync<BookRow>(
+          `SELECT ${BOOK_COLUMNS_ALIASED} FROM books b WHERE b.id IN (${placeholders})`,
+          chunk,
+        );
+
+        books.push(...rows.map(mapBookRow));
+      }
+
+      return books;
+    },
+
     async getByOrigin(sourceId: string, originUrl: string): Promise<Book | null> {
       const row = await db.getFirstAsync<BookRow>(
         `SELECT ${BOOK_COLUMNS_ALIASED} FROM books b
@@ -157,10 +180,10 @@ export function createBookRepository(db: SqlDatabase): BookRepository {
     async save(book: Book): Promise<void> {
       await db.runAsync(
         `INSERT INTO books (
-          id, title, author, cover_url, intro, source_id, group_id, local_path, origin_url,
+          id, title, author, cover_url, intro, source_id, group_id, local_path, origin_url, source_type,
           format, status, total_chapters, latest_chapter_title, new_chapter_count, word_count,
           is_favorite, created_at, updated_at, last_read_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           title = excluded.title,
           author = excluded.author,
@@ -170,6 +193,7 @@ export function createBookRepository(db: SqlDatabase): BookRepository {
           group_id = excluded.group_id,
           local_path = excluded.local_path,
           origin_url = excluded.origin_url,
+          source_type = excluded.source_type,
           format = excluded.format,
           status = excluded.status,
           total_chapters = excluded.total_chapters,
@@ -194,6 +218,7 @@ export function createBookRepository(db: SqlDatabase): BookRepository {
              author = COALESCE(?, author),
              cover_url = COALESCE(?, cover_url),
              intro = COALESCE(?, intro),
+             source_type = COALESCE(?, source_type),
              updated_at = ?
          WHERE id = ?`,
         [
@@ -205,6 +230,7 @@ export function createBookRepository(db: SqlDatabase): BookRepository {
           info.author ?? null,
           info.coverUrl ?? null,
           info.intro ?? null,
+          info.sourceType ?? null,
           Date.now(),
           bookId,
         ],

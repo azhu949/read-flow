@@ -58,6 +58,7 @@ CREATE TABLE IF NOT EXISTS books (
   group_id TEXT REFERENCES book_groups(id) ON DELETE SET NULL,
   local_path TEXT,
   origin_url TEXT,
+  source_type INTEGER,
   format TEXT NOT NULL DEFAULT 'online',
   status TEXT NOT NULL DEFAULT 'unread',
   total_chapters INTEGER NOT NULL DEFAULT 0,

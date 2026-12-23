@@ -24,7 +24,7 @@ import {
   splitUrlOptions,
 } from '@/engine/legado-js/urlOptions';
 import { resolveRuleUrl, resolveUrl } from '@/engine/network/url';
-import type { RuleItem } from '@/engine/rule';
+import type { RuleFieldOptions, RuleItem } from '@/engine/rule';
 import {
   evaluateUrlScriptSegments,
   extractFieldAsync,
@@ -799,12 +799,13 @@ async function readOptionalField(
   item: RuleItem,
   rule: string,
   context: RuleEvaluationContext,
+  fieldOptions?: RuleFieldOptions,
 ): Promise<string | null> {
   if (!rule.trim()) {
     return null;
   }
 
-  const value = await extractFieldAsync(item, rule, context);
+  const value = await extractFieldAsync(item, rule, context, fieldOptions);
   const trimmed = value?.trim() ?? '';
 
   return trimmed || null;
@@ -851,7 +852,9 @@ async function parseReviewResponse(params: {
       continue;
     }
 
-    const idRaw = idRule ? await extractFieldAsync(row, idRule, context) : null;
+    const idRaw = idRule
+      ? await extractFieldAsync(row, idRule, context, { mergeHtmlValues: false })
+      : null;
     const trimId = idRaw?.trim() ?? '';
     const id = trimId ? `source:${trimId}` : `row:${requestedUrl}:${comments.length}`;
 
@@ -863,7 +866,9 @@ async function parseReviewResponse(params: {
 
     const author = await readOptionalField(row, authorRule, context);
     const postedAt = await readOptionalField(row, rule.postTimeRule, context);
-    const avatarRaw = await readOptionalField(row, avatarRule, context);
+    const avatarRaw = await readOptionalField(row, avatarRule, context, {
+      mergeHtmlValues: false,
+    });
     const avatarUrl = avatarRaw ? normalizeHttpUrl(resolveRuleUrl(response.url, avatarRaw)) : null;
 
     comments.push({ id, content, author, avatarUrl, postedAt });
@@ -876,7 +881,7 @@ async function parseReviewResponse(params: {
   let nextPageUrl: string | null = null;
 
   if (nextRule) {
-    const raw = await readOptionalField(pageItem, nextRule, context);
+    const raw = await readOptionalField(pageItem, nextRule, context, { mergeHtmlValues: false });
 
     if (raw) {
       const { url: rawUrlPart, suffix } = splitReviewUrlOptions(raw);

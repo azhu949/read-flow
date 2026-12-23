@@ -5,16 +5,20 @@
  * 这里按书籍分桶落盘到应用文档目录，保证超长值在后续脚本执行中仍可通过
  * book.getVariable / book.getBigVariable 读回。
  */
-import { File, Paths } from 'expo-file-system';
+import { Directory, File, Paths } from 'expo-file-system';
+
 import { md5Hex } from './crypto';
 
+function safeBucketName(bucket: string): string {
+  return /^[a-zA-Z0-9_-]+$/.test(bucket) ? bucket : md5Hex(bucket);
+}
+
 function bigDataFile(bucket: string, key: string): File {
-  const safeBucket = /^[a-zA-Z0-9_-]+$/.test(bucket) ? bucket : md5Hex(bucket);
+  const safeBucket = safeBucketName(bucket);
   const safeKey = md5Hex(key);
 
   return new File(Paths.document, 'ruleData', 'book', safeBucket, `${safeKey}.txt`);
 }
-
 /** 单个 book 大变量的 UTF-8 字节上限 */
 export const BOOK_BIG_VARIABLE_MAX_BYTES = 1024 * 1024;
 
@@ -86,5 +90,26 @@ export function writeBookBigVariable(bucket: string, key: string, value: string 
     return true;
   } catch {
     return false;
+  }
+}
+
+/** 清空某本书分桶下的全部大变量文件（clear + putAll 写入新变量表前调用） */
+export function clearBookBigVariables(bucket: string): void {
+  try {
+    const directory = new Directory(Paths.document, 'ruleData', 'book', safeBucketName(bucket));
+
+    if (!directory.exists) {
+      return;
+    }
+
+    for (const entry of directory.list()) {
+      try {
+        entry.delete();
+      } catch {
+        // 单个文件删不掉时继续清理其余文件
+      }
+    }
+  } catch {
+    // 目录不可用时忽略，后续读取仍会按空表处理
   }
 }

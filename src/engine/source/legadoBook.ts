@@ -19,6 +19,7 @@ import {
   extractAllFromItem,
   parseReplaceRegexRule,
   parseRuleJson,
+  type RuleFieldOptions,
   type RuleItem,
 } from '../rule';
 import {
@@ -37,7 +38,12 @@ import {
   type RuleEvaluationContext,
 } from '../rule/script';
 import { protectSpecialContent } from '../rule/specialContent';
-import { getLegadoBookKind, type LegadoBookKind, type LegadoSourceConfig } from './legadoConfig';
+import {
+  getLegadoBookKind,
+  legadoBookTypeOf,
+  type LegadoBookKind,
+  type LegadoSourceConfig,
+} from './legadoConfig';
 import { isScriptHeader, resolveSourceHeaders, withSessionCookies } from './legadoHeader';
 import { splitLegadoImageSrc } from './legadoImageParams';
 import {
@@ -73,6 +79,10 @@ export interface SourceBookDetail {
   tocHtml?: string | null;
   /** ruleBookInfo.downloadUrls 解析出的文件下载地址（去重、已绝对化） */
   downloadUrls: string[];
+  /** 书籍类型位掩码（Legado BookType，JS 源 getBookInfo 覆盖或来源书源类型） */
+  type?: number;
+  /** JS 源 getBookInfo 返回的书籍变量表（clear + putAll 语义；undefined 表示未提供） */
+  variableMap?: Record<string, string>;
 }
 
 export interface SourceChapter {
@@ -584,7 +594,8 @@ export async function parseBookDetail(
       baseUrl,
     });
 
-    // init 输出非空才替换后续字段的解析对象；失败或空输出保留原响应
+    // 整段规则无匹配时 evaluateContentAsync 返回空串；init 语义保留原响应，
+    // 因此仅在输出非空时替换后续字段的解析对象
     if (initOutput.trim()) {
       pageContent = initOutput;
     }
@@ -592,8 +603,8 @@ export async function parseBookDetail(
 
   const item = createPageItem(pageContent);
   const itemContext: RuleEvaluationContext = { ...context, baseUrl };
-  const field = (name: string, rule: string) =>
-    tracedExtractField(item, rule, `ruleBookInfo.${name}`, itemContext);
+  const field = (name: string, rule: string, fieldOptions?: RuleFieldOptions) =>
+    tracedExtractField(item, rule, `ruleBookInfo.${name}`, itemContext, undefined, fieldOptions);
   const updateBook = (patch: LegadoBookContext) => {
     itemContext.values = {
       ...(itemContext.values ?? {}),
@@ -645,7 +656,7 @@ export async function parseBookDetail(
   }
 
   updateBook({ intro });
-  const coverRaw = await field('coverUrl', rules.coverUrl ?? '');
+  const coverRaw = await field('coverUrl', rules.coverUrl ?? '', { mergeHtmlValues: false });
   const coverUrl = coverRaw ? resolveRuleUrl(baseUrl, coverRaw) || null : null;
   updateBook({ coverUrl });
 
@@ -655,7 +666,7 @@ export async function parseBookDetail(
   let tocHtml: string | null = null;
 
   if (!webFile) {
-    const tocRaw = await field('tocUrl', rules.tocUrl ?? '');
+    const tocRaw = await field('tocUrl', rules.tocUrl ?? '', { mergeHtmlValues: false });
     tocUrl = tocRaw ? resolveRuleUrl(baseUrl, tocRaw) || null : null;
 
     if (!tocUrl) {
@@ -730,6 +741,7 @@ export async function parseBookDetail(
     tocUrl,
     tocHtml,
     downloadUrls,
+    type: legadoBookTypeOf(config.bookSourceType ?? 0),
   };
 }
 
@@ -955,8 +967,12 @@ export async function parseCatalog(
       const fieldContext: RuleEvaluationContext = shouldTrace
         ? itemContext
         : { ...itemContext, trace: undefined };
-      const extract = (field: string, rule: string): Promise<string | null> =>
-        tracedExtractField(item, rule, `ruleToc.${field}`, fieldContext, itemIndex);
+      const extract = (
+        field: string,
+        rule: string,
+        fieldOptions?: RuleFieldOptions,
+      ): Promise<string | null> =>
+        tracedExtractField(item, rule, `ruleToc.${field}`, fieldContext, itemIndex, fieldOptions);
 
       const name = await extract('chapterName', rules.chapterName ?? '');
 
@@ -968,7 +984,9 @@ export async function parseCatalog(
       const volumeRaw = rules.isVolume ? await extract('isVolume', rules.isVolume) : null;
       const isVolume = rules.isVolume ? isLegadoTrue(volumeRaw) : isVolumeItem(item);
       const urlRule = rules.chapterUrl ?? '';
-      const urlRaw = urlRule.trim() ? await extract('chapterUrl', urlRule) : null;
+      const urlRaw = urlRule.trim()
+        ? await extract('chapterUrl', urlRule, { mergeHtmlValues: false })
+        : null;
       const trimmedUrlRaw = urlRaw?.trim() ?? '';
       /** 未取到地址的非卷章节：URL 只能回落目录页，不能作为去重身份 */
       const isUrlFallback = !trimmedUrlRaw && !isVolume;
@@ -1507,14 +1525,16 @@ async function applySourceReplaceRegex(
     const protectedContent = protectSpecialContent(text);
     const output = await evaluateContentAsync(protectedContent.text, trimmed, context);
 
-    return protectedContent.restore(output);
+    // 脚本执行失败会被容错为空串；空输出回退原文，避免把整章正文替换为空
+    return protectedContent.restore(output.trim() ? output : text);
   }
 
   if (trimmed.includes('{{')) {
     const protectedContent = protectSpecialContent(text);
     const output = await evaluateContentAsync(protectedContent.text, trimmed, context);
 
-    return protectedContent.restore(output);
+    // 模板未命中时求值为空串，同样回退原文
+    return protectedContent.restore(output.trim() ? output : text);
   }
 
   return text;

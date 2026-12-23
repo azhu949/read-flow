@@ -10,7 +10,12 @@ import {
   splitCleanRule,
   type RuleItem,
 } from './index';
-import { formatJsonPathError, jsonValueToText, type JsonPathErrorDetail } from './jsonpath';
+import {
+  formatJsonPathError,
+  jsonValueToText,
+  type JsonPathErrorDetail,
+  type JsonPathScriptRunner,
+} from './jsonpath';
 import {
   containsEvalDirective,
   EVAL_TOKEN_PATTERN,
@@ -23,6 +28,7 @@ import {
   templateTriggersRegexMode,
   writeRuleVariable,
   type RuleEvalOptions,
+  type RuleFieldOptions,
 } from './ruleSyntax';
 import { MAX_LIST_ITEMS } from './regex';
 
@@ -56,10 +62,11 @@ export interface RuleScriptRunner {
   /** 取出并清空自上次读取以来被容错吞掉的脚本错误，供调试轨迹标注失败原因 */
   takeErrors?: () => string[];
   /**
-   * 规则变量共享存储（@put 写入 / @get 读取），例如书源会话的 state.locals。
-   * 用函数动态读取，跟随运行时会话状态被替换。
+   * 规则变量共享存储（@put 写入 / @get 读取），例如书源会话 state.locals。
+   * 用函数动态读取，跟随运行时会话状态被替换；传入本次规则上下文 values，
+   * 供视图按 chapter → book → ruleData → source 的层级解析（缺口 65）。
    */
-  ruleVariables?: () => Record<string, unknown>;
+  ruleVariables?: (values?: LegadoScriptValues) => Record<string, unknown>;
   /** 最近一次脚本执行结束时全局 gInt 的终值（formatJs 循环内跨章节传递） */
   lastGInt?: () => number | undefined;
 }
@@ -100,6 +107,8 @@ export interface RuleEvaluationContext {
   paragraphText?: boolean;
   /** 本次规则执行期间收集的 JSONPath 错误（供调试轨迹区分路径不存在与表达式错误，不参与结果计算） */
   jsonPathErrors?: JsonPathErrorDetail[];
+  /** JSONPath 脚本索引同步执行器（宿主注入；未提供时 `[(@.length-1)]` 按空结果处理） */
+  jsonPathScriptRunner?: JsonPathScriptRunner;
 }
 
 export interface ParsedScriptRule {
@@ -416,7 +425,7 @@ function itemValue(item: RuleItem): unknown {
   return item.kind === 'json' ? item.value : textOf(item.node);
 }
 
-function toRuleItem(content: string): RuleItem {
+export function toRuleItem(content: string): RuleItem {
   const trimmed = content.trim();
 
   if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
@@ -436,7 +445,7 @@ export function ensureRuleVariables(context: RuleEvaluationContext): Record<stri
     return context.ruleVariables;
   }
 
-  const shared = context.runner.ruleVariables?.();
+  const shared = context.runner.ruleVariables?.(context.values);
 
   if (shared) {
     return shared;
@@ -448,10 +457,15 @@ export function ensureRuleVariables(context: RuleEvaluationContext): Record<stri
 }
 
 /** 把规则求值上下文中的选项转成同步引擎的 RuleEvalOptions */
-function ruleEvalOptions(context: RuleEvaluationContext): RuleEvalOptions {
+function ruleEvalOptions(
+  context: RuleEvaluationContext,
+  fieldOptions?: RuleFieldOptions,
+): RuleEvalOptions {
   return {
     variables: ensureRuleVariables(context),
     paragraphText: context.paragraphText,
+    mergeHtmlValues: fieldOptions?.mergeHtmlValues,
+    jsonPathRunner: context.jsonPathScriptRunner,
     // 只有开启调试轨迹时才收集 JSONPath 错误，未开启时保持原有求值路径零开销
     jsonPathError: context.trace
       ? (detail) => {
@@ -553,6 +567,7 @@ async function evaluateTemplate(
   template: string,
   item: RuleItem,
   context: RuleEvaluationContext,
+  fieldOptions?: RuleFieldOptions,
 ): Promise<string> {
   const source = itemValue(item);
   let output = '';
@@ -576,7 +591,9 @@ async function evaluateTemplate(
       if (expression) {
         if (isRuleExpression(expression) && !expression.includes('{{')) {
           const normalized = normalizeTemplateRuleExpression(expression);
-          value = normalized ? ((await extractFieldAsync(item, normalized, context)) ?? '') : '';
+          value = normalized
+            ? ((await extractFieldAsync(item, normalized, context, fieldOptions)) ?? '')
+            : '';
         } else {
           const result = await context.runner(expression, {
             ...(context.values ?? {}),
@@ -603,6 +620,7 @@ export async function extractFieldAsync(
   item: RuleItem,
   rule: string,
   context: RuleEvaluationContext,
+  fieldOptions?: RuleFieldOptions,
 ): Promise<string | null> {
   const trimmed = rule.trim();
 
@@ -628,7 +646,12 @@ export async function extractFieldAsync(
   if (webJs) {
     const html = htmlOfItem(item);
     const prefixResult = webJs.prefix
-      ? (extractField(item, webJs.prefix, context.baseUrl, ruleEvalOptions(context)) ?? '')
+      ? (extractField(
+          item,
+          webJs.prefix,
+          context.baseUrl,
+          ruleEvalOptions(context, fieldOptions),
+        ) ?? '')
       : html;
     const body = await runWebJsRule(webJs, html, prefixResult, context);
     const output =
@@ -643,7 +666,7 @@ export async function extractFieldAsync(
 
   if (script) {
     const input = script.prefix
-      ? ((await extractFieldAsync(item, script.prefix, context)) ?? '')
+      ? ((await extractFieldAsync(item, script.prefix, context, fieldOptions)) ?? '')
       : itemValue(item);
     const result = await context.runner(script.code, {
       ...(context.values ?? {}),
@@ -662,7 +685,7 @@ export async function extractFieldAsync(
         output = restClean.cleans.length > 0 ? applyCleanRules(output, restClean.cleans) : output;
       } else {
         try {
-          output = (await extractFieldAsync(toRuleItem(output), rest, context)) ?? '';
+          output = (await extractFieldAsync(toRuleItem(output), rest, context, fieldOptions)) ?? '';
         } catch (error) {
           if (isScriptAbortError(error)) {
             throw error;
@@ -679,7 +702,7 @@ export async function extractFieldAsync(
   }
 
   if (containsEvalDirective(withoutPut)) {
-    const composed = await evaluateTemplate(withoutPut, item, context);
+    const composed = await evaluateTemplate(withoutPut, item, context, fieldOptions);
 
     if (templateTriggersRegexMode(withoutPut)) {
       const templateCleaned = splitCleanRule(composed, item.kind === 'regex');
@@ -696,7 +719,7 @@ export async function extractFieldAsync(
       item,
       composedCleaned.rule,
       context.baseUrl,
-      ruleEvalOptions(context),
+      ruleEvalOptions(context, fieldOptions),
     );
 
     if (value === null) {
@@ -709,7 +732,7 @@ export async function extractFieldAsync(
     return output || null;
   }
 
-  return extractField(item, withoutPut, context.baseUrl, ruleEvalOptions(context));
+  return extractField(item, withoutPut, context.baseUrl, ruleEvalOptions(context, fieldOptions));
 }
 
 /**
@@ -997,6 +1020,603 @@ export async function selectItemsAsync(
   return [parsed];
 }
 
+/**
+ * 同步脚本桥的规则求值（缺口 66）。
+ *
+ * java.getString / getStringList / getElement / getElements 运行在解释器的同步
+ * 执行轮次里，不能 await 规则层的异步 runner。这里提供与异步管线
+ * （extractFieldAsync / extractFieldValuesAsync / selectItemsAsync）同构的同步版本：
+ * @put/@get、{{}} 模板、<js>/@js: 脚本段与 ## 净化走同一套拆分逻辑，脚本片段交给
+ * 宿主提供的同步 runner 在当前轮次内联执行；@webjs: 需要异步 WebView，同步桥直接
+ * 报错并记录。
+ */
+export interface SyncRuleEvaluationContext {
+  /** 同步执行一段规则脚本：由解释器在宿主全局作用域内联求值（已绑定 result/src/baseUrl） */
+  runner: (code: string, values: LegadoScriptValues) => unknown;
+  values?: LegadoScriptValues;
+  baseUrl?: string;
+  /** 规则变量表（chapter → book → ruleData → source 层级视图） */
+  ruleVariables?: Record<string, unknown>;
+  /** JSONPath 脚本索引同步执行器（宿主注入；未提供时脚本索引按空结果处理） */
+  jsonPathRunner?: JsonPathScriptRunner;
+  /** 同步桥无法支持的能力（目前仅 @webjs:）在抛错前记录，供调用方写告警/日志 */
+  onUnsupported?: (message: string) => void;
+}
+
+/** 同步规则求值复用的变量表：调用方未提供时用本次求值的临时表 */
+function ensureSyncRuleVariables(context: SyncRuleEvaluationContext): Record<string, unknown> {
+  if (!context.ruleVariables) {
+    context.ruleVariables = {};
+  }
+
+  return context.ruleVariables;
+}
+
+function syncRuleEvalOptions(
+  context: SyncRuleEvaluationContext,
+  fieldOptions?: RuleFieldOptions,
+): RuleEvalOptions {
+  return {
+    variables: ensureSyncRuleVariables(context),
+    mergeHtmlValues: fieldOptions?.mergeHtmlValues,
+    jsonPathRunner: context.jsonPathRunner,
+  };
+}
+
+/** 读取 @get 变量：与异步版一致，先处理 bookName / title，再查规则变量表 */
+function readVariableFromSyncContext(context: SyncRuleEvaluationContext, key: string): string {
+  if (key === 'bookName') {
+    const name = context.values?.book?.name;
+
+    if (typeof name === 'string') {
+      return name;
+    }
+  }
+
+  if (key === 'title') {
+    const chapterTitle = context.values?.chapter?.title;
+
+    if (typeof chapterTitle === 'string') {
+      return chapterTitle;
+    }
+
+    if (typeof context.values?.title === 'string') {
+      return context.values.title;
+    }
+  }
+
+  return readRuleVariable(ensureSyncRuleVariables(context), key);
+}
+
+function buildSyncScriptValues(context: SyncRuleEvaluationContext): LegadoScriptValues {
+  return {
+    ...(context.values ?? {}),
+    baseUrl: context.baseUrl ?? context.values?.baseUrl ?? '',
+    nextChapterUrl: context.values?.nextChapterUrl ?? '',
+  };
+}
+
+function unsupportedWebJsError(context: SyncRuleEvaluationContext): AppError {
+  const message = '同步脚本桥不支持 @webjs: 规则：需要异步 WebView 执行页面脚本';
+
+  context.onUnsupported?.(message);
+  return new AppError('RULE_UNSUPPORTED', message);
+}
+
+/** 重放挂起、取消与超时属于控制流，不能被字段级容错吞掉 */
+function isSyncScriptControlFlowError(error: unknown): boolean {
+  if (isScriptAbortError(error)) {
+    return true;
+  }
+
+  if (
+    error instanceof AppError &&
+    (error.code === 'CANCELLED' || error.code === 'SCRIPT_TIMEOUT')
+  ) {
+    return true;
+  }
+
+  return error instanceof Error && /^LEGADO_\w+_PENDING$/.test(error.message);
+}
+
+/**
+ * 规则是否需要同步脚本管线：含顶层 `<js>`/`@js:`、`@webjs:`、JS 型 `{{}}`
+ * （含模板规范化后仍是脚本的 `{{@js:...}}`），或 `@put` 的值规则需要脚本。
+ */
+export function ruleRequiresSyncScripts(rule: string): boolean {
+  const trimmed = rule.trim();
+
+  if (!trimmed) {
+    return false;
+  }
+
+  const put = extractPutRules(trimmed);
+
+  if (Object.values(put.putMap).some((value) => ruleRequiresSyncScripts(value))) {
+    return true;
+  }
+
+  const working = put.rule.trim();
+
+  if (!working) {
+    return false;
+  }
+
+  if (parseScriptRule(working) !== null || parseWebJsRule(working) !== null) {
+    return true;
+  }
+
+  if (!working.includes('{{')) {
+    return false;
+  }
+
+  const tokens = working.match(EVAL_TOKEN_PATTERN) ?? [];
+
+  return tokens.some((token) => {
+    if (!token.startsWith('{{')) {
+      return false;
+    }
+
+    const inner = token.slice(2, -2).trim();
+
+    if (!inner || inner.includes('{{')) {
+      return false;
+    }
+
+    if (!isRuleExpression(inner)) {
+      return true;
+    }
+
+    const normalized = normalizeTemplateRuleExpression(inner);
+
+    return parseScriptRule(normalized) !== null || parseWebJsRule(normalized) !== null;
+  });
+}
+
+/** 去掉 @put 后规则是否为脚本规则（@js:/<js>），供只返回 HTML 节点的 getElement/getElements 分流 */
+export function parsePutStrippedScriptRule(rule: string): ParsedScriptRule | null {
+  const put = extractPutRules(rule);
+
+  return parseScriptRule(put.rule.trim());
+}
+
+/** 同步版 evaluateTemplate：规则型 {{}} 走同步规则提取，JS 型 {{}} 交给同步 runner */
+function evaluateTemplateSync(
+  template: string,
+  item: RuleItem,
+  context: SyncRuleEvaluationContext,
+  fieldOptions?: RuleFieldOptions,
+): string {
+  const source = itemValue(item);
+  let output = '';
+  let cursor = 0;
+  const appendText = (text: string) => {
+    output += item.kind === 'regex' ? replaceGroupReferences(text, item.groups) : text;
+  };
+
+  for (const token of template.matchAll(EVAL_TOKEN_PATTERN)) {
+    const index = token.index ?? 0;
+    const text = token[0];
+    appendText(template.slice(cursor, index));
+    let value = '';
+    const variableKey = getRuleVariableKey(text);
+
+    if (variableKey !== null) {
+      value = readVariableFromSyncContext(context, variableKey);
+    } else {
+      const expression = text.slice(2, -2).trim();
+
+      if (expression) {
+        if (isRuleExpression(expression) && !expression.includes('{{')) {
+          const normalized = normalizeTemplateRuleExpression(expression);
+          value = normalized
+            ? (extractFieldSyncScripts(item, normalized, context, fieldOptions) ?? '')
+            : '';
+        } else {
+          const result = context.runner(expression, {
+            ...buildSyncScriptValues(context),
+            result: source,
+            src: sourceOfItem(item),
+          });
+          value = scriptValueToText(result);
+        }
+      }
+    }
+
+    output += value;
+    cursor = index + text.length;
+  }
+
+  appendText(template.slice(cursor));
+  return output;
+}
+
+/** 求值并写入一条规则上的 `@put` 变量（同步版，值规则可含脚本/模板） */
+function applyPutRulesSyncScripts(
+  putMap: Record<string, string>,
+  item: RuleItem,
+  context: SyncRuleEvaluationContext,
+  fieldOptions?: RuleFieldOptions,
+): void {
+  const entries = Object.entries(putMap);
+
+  if (entries.length === 0) {
+    return;
+  }
+
+  for (const [key, valueRule] of entries) {
+    const value = extractFieldSyncScripts(item, valueRule, context, fieldOptions) ?? '';
+    writeRuleVariable(ensureSyncRuleVariables(context), key, value);
+  }
+}
+
+/** 同步版 extractFieldAsync：支持 @put/@get、{{}} 模板、<js>/@js: 脚本与 ## 净化 */
+export function extractFieldSyncScripts(
+  item: RuleItem,
+  rule: string,
+  context: SyncRuleEvaluationContext,
+  fieldOptions?: RuleFieldOptions,
+): string | null {
+  const trimmed = rule.trim();
+
+  if (!trimmed) {
+    return null;
+  }
+
+  const put = extractPutRules(trimmed);
+
+  if (Object.keys(put.putMap).length > 0) {
+    applyPutRulesSyncScripts(put.putMap, item, context, fieldOptions);
+  }
+
+  const withoutPut = put.rule.trim();
+
+  if (!withoutPut) {
+    return null;
+  }
+
+  const webJsCleaned = splitCleanRule(withoutPut, item.kind === 'regex');
+
+  if (parseWebJsRule(webJsCleaned.rule)) {
+    throw unsupportedWebJsError(context);
+  }
+
+  const script = parseScriptRule(withoutPut);
+
+  if (script) {
+    const input = script.prefix
+      ? (extractFieldSyncScripts(item, script.prefix, context, fieldOptions) ?? '')
+      : itemValue(item);
+    const result = context.runner(script.code, {
+      ...buildSyncScriptValues(context),
+      result: input,
+      src: sourceOfItem(item),
+    });
+    let output = scriptValueToText(result);
+    const rest = script.rest.trim();
+
+    if (rest) {
+      const restClean = rest.startsWith('##') ? splitCleanRule(rest, item.kind === 'regex') : null;
+
+      if (restClean) {
+        output = restClean.cleans.length > 0 ? applyCleanRules(output, restClean.cleans) : output;
+      } else {
+        try {
+          output = extractFieldSyncScripts(toRuleItem(output), rest, context, fieldOptions) ?? '';
+        } catch (error) {
+          if (isSyncScriptControlFlowError(error)) {
+            throw error;
+          }
+
+          output = '';
+        }
+      }
+    }
+
+    return output || null;
+  }
+
+  if (containsEvalDirective(withoutPut)) {
+    const composed = evaluateTemplateSync(withoutPut, item, context, fieldOptions);
+
+    if (templateTriggersRegexMode(withoutPut)) {
+      const templateCleaned = splitCleanRule(composed, item.kind === 'regex');
+      const output =
+        templateCleaned.cleans.length > 0
+          ? applyCleanRules(templateCleaned.rule, templateCleaned.cleans)
+          : templateCleaned.rule;
+
+      return output || null;
+    }
+
+    const composedCleaned = splitCleanRule(composed, item.kind === 'regex');
+    const value = extractField(
+      item,
+      composedCleaned.rule,
+      context.baseUrl,
+      syncRuleEvalOptions(context, fieldOptions),
+    );
+
+    if (value === null) {
+      return null;
+    }
+
+    const output =
+      composedCleaned.cleans.length > 0 ? applyCleanRules(value, composedCleaned.cleans) : value;
+
+    return output || null;
+  }
+
+  return extractField(
+    item,
+    withoutPut,
+    context.baseUrl,
+    syncRuleEvalOptions(context, fieldOptions),
+  );
+}
+
+/** 同步版 extractFieldValuesAsync：支持 @put/@get、模板与脚本多值展开 */
+export function extractValuesSyncScripts(
+  item: RuleItem,
+  rule: string,
+  context: SyncRuleEvaluationContext,
+): string[] {
+  const trimmed = rule.trim();
+
+  if (!trimmed) {
+    return [];
+  }
+
+  const put = extractPutRules(trimmed);
+
+  if (Object.keys(put.putMap).length > 0) {
+    applyPutRulesSyncScripts(put.putMap, item, context);
+  }
+
+  const withoutPut = put.rule.trim();
+
+  if (!withoutPut) {
+    return [];
+  }
+
+  const webJsCleaned = splitCleanRule(withoutPut, item.kind === 'regex');
+
+  if (parseWebJsRule(webJsCleaned.rule)) {
+    throw unsupportedWebJsError(context);
+  }
+
+  const script = parseScriptRule(withoutPut);
+
+  if (script) {
+    const input = script.prefix
+      ? (extractFieldSyncScripts(item, script.prefix, context) ?? '')
+      : itemValue(item);
+    const result = context.runner(script.code, {
+      ...buildSyncScriptValues(context),
+      result: input,
+      src: sourceOfItem(item),
+    });
+    let values: string[];
+
+    if (Array.isArray(result)) {
+      values = result.map((value) =>
+        value === null || value === undefined
+          ? ''
+          : typeof value === 'string'
+            ? value
+            : scriptValueToText(value),
+      );
+    } else {
+      const text = scriptValueToText(result);
+      values = text ? text.split('\n') : [];
+    }
+
+    const rest = script.rest.trim();
+
+    if (rest) {
+      const restClean = rest.startsWith('##') ? splitCleanRule(rest, item.kind === 'regex') : null;
+
+      if (restClean) {
+        const joined = values.join('\n');
+        const cleaned =
+          restClean.cleans.length > 0 ? applyCleanRules(joined, restClean.cleans) : joined;
+
+        values = cleaned ? [cleaned] : [];
+      } else {
+        try {
+          values = extractAllFromItem(
+            toRuleItem(values.join('\n')),
+            rest,
+            context.baseUrl,
+            syncRuleEvalOptions(context),
+          );
+        } catch (error) {
+          if (isSyncScriptControlFlowError(error)) {
+            throw error;
+          }
+
+          values = [];
+        }
+      }
+    }
+
+    return values;
+  }
+
+  if (containsEvalDirective(withoutPut)) {
+    const composed = evaluateTemplateSync(withoutPut, item, context);
+
+    if (templateTriggersRegexMode(withoutPut)) {
+      const templateCleaned = splitCleanRule(composed, item.kind === 'regex');
+      const output =
+        templateCleaned.cleans.length > 0
+          ? applyCleanRules(templateCleaned.rule, templateCleaned.cleans)
+          : templateCleaned.rule;
+
+      return output ? [output] : [];
+    }
+
+    const composedCleaned = splitCleanRule(composed, item.kind === 'regex');
+    const values = extractAllFromItem(
+      item,
+      composedCleaned.rule,
+      context.baseUrl,
+      syncRuleEvalOptions(context),
+    );
+
+    return composedCleaned.cleans.length > 0
+      ? values.map((value) => applyCleanRules(value, composedCleaned.cleans))
+      : values;
+  }
+
+  return extractAllFromItem(item, withoutPut, context.baseUrl, syncRuleEvalOptions(context));
+}
+
+/** 脚本结果文本转条目：JSON 展开为多个条目，HTML 取顶层元素节点（无元素时保留文档根） */
+function scriptTextItems(text: string): RuleItem[] {
+  const parsed = toRuleItem(text);
+
+  if (parsed.kind === 'json') {
+    return (Array.isArray(parsed.value) ? parsed.value : [parsed.value]).map((value) => ({
+      kind: 'json' as const,
+      value,
+    }));
+  }
+
+  if (parsed.kind !== 'html') {
+    return [parsed];
+  }
+
+  const children = parsed.node.children;
+
+  if (children.length > 0) {
+    return children.map((node) => ({ kind: 'html' as const, node }));
+  }
+
+  return [parsed];
+}
+
+/** 同步版 selectItemsAsync：列表规则里的脚本段在当前轮次内联求值 */
+export function selectItemsSyncScripts(
+  content: string,
+  rule: string,
+  context: SyncRuleEvaluationContext,
+): RuleItem[] {
+  const trimmed = rule.trim();
+
+  if (!trimmed) {
+    return [];
+  }
+
+  const put = extractPutRules(trimmed);
+
+  if (Object.keys(put.putMap).length > 0) {
+    applyPutRulesSyncScripts(put.putMap, toRuleItem(content), context);
+  }
+
+  const withoutPut = put.rule.trim();
+
+  if (!withoutPut) {
+    return [];
+  }
+
+  const webJs = parseWebJsRule(withoutPut);
+
+  if (webJs) {
+    throw unsupportedWebJsError(context);
+  }
+
+  const script = parseScriptRule(withoutPut);
+
+  if (!script) {
+    if (ruleRequiresSyncScripts(withoutPut)) {
+      const composed = evaluateTemplateSync(withoutPut, toRuleItem(content), context);
+
+      if (!composed.trim()) {
+        return [];
+      }
+
+      return selectItems(content, composed, syncRuleEvalOptions(context));
+    }
+
+    if (withoutPut.includes('{{')) {
+      throw new AppError('RULE_UNSUPPORTED', '列表规则暂不支持模板语法');
+    }
+
+    return selectItems(content, withoutPut, syncRuleEvalOptions(context));
+  }
+
+  let input: unknown = content;
+
+  if (script.prefix) {
+    const prefixItems = selectItemsSyncScripts(content, script.prefix, context);
+    input = prefixItems.map((item) =>
+      item.kind === 'html' ? outerHtmlOf(item.node) : itemValue(item),
+    );
+  }
+
+  const result = context.runner(script.code, {
+    ...buildSyncScriptValues(context),
+    result: input,
+    src: content,
+  });
+  const text = scriptValueToText(result).trim();
+
+  if (script.rest) {
+    try {
+      return selectItemsSyncScripts(text, script.rest, context);
+    } catch (error) {
+      if (isSyncScriptControlFlowError(error)) {
+        throw error;
+      }
+
+      return [];
+    }
+  }
+
+  if (!text) {
+    return [];
+  }
+
+  return scriptTextItems(text);
+}
+
+/** 同步版 applyRuleTemplatesToRuleText：解析 @put 与模板（含 JS 型 {{}}） */
+export function applyRuleTemplatesSyncScripts(
+  content: string,
+  rule: string,
+  context: SyncRuleEvaluationContext,
+): string {
+  const effectiveItem = toRuleItem(content);
+  const put = extractPutRules(rule);
+
+  if (Object.keys(put.putMap).length > 0) {
+    applyPutRulesSyncScripts(put.putMap, effectiveItem, context);
+  }
+
+  const working = put.rule.trim();
+
+  if (!working) {
+    return '';
+  }
+
+  const webJsCleaned = splitCleanRule(working, false);
+
+  if (parseWebJsRule(webJsCleaned.rule)) {
+    throw unsupportedWebJsError(context);
+  }
+
+  if (parseScriptRule(working)) {
+    return working;
+  }
+
+  if (containsEvalDirective(working)) {
+    return evaluateTemplateSync(working, effectiveItem, context);
+  }
+
+  return working;
+}
+
 function errorMessageOf(error: unknown): string {
   if (error instanceof Error) {
     return error.message;
@@ -1020,9 +1640,10 @@ export async function tracedExtractField(
   field: string,
   context: RuleEvaluationContext,
   itemIndex?: number,
+  fieldOptions?: RuleFieldOptions,
 ): Promise<string | null> {
   if (!rule.trim()) {
-    return extractFieldAsync(item, rule, context);
+    return extractFieldAsync(item, rule, context, fieldOptions);
   }
 
   const startedAt = Date.now();
@@ -1030,7 +1651,7 @@ export async function tracedExtractField(
   resetJsonPathErrors(context);
 
   try {
-    const value = await extractFieldAsync(item, rule, context);
+    const value = await extractFieldAsync(item, rule, context, fieldOptions);
     const scriptErrors = consumeRunnerErrors(context.runner);
     const jsonPath = summarizeJsonPathErrors(consumeJsonPathErrors(context), Boolean(value));
     const errors = jsonPath.error ? [...scriptErrors, jsonPath.error] : scriptErrors;
@@ -1218,6 +1839,9 @@ export async function evaluateUrlScriptSegments(
   return { text: result, matched: true };
 }
 
+/** 正文规则入口的字段选项：与 Legado getString 一致，HTML 多节点结果按 '\n' 合并 */
+const CONTENT_FIELD_OPTIONS: RuleFieldOptions = { mergeHtmlValues: true };
+
 /**
  * 对整段响应执行规则。
  *
@@ -1255,7 +1879,7 @@ export async function evaluateContentAsync(
           toRuleItem(content),
           webJs.prefix,
           context.baseUrl,
-          ruleEvalOptions(context),
+          ruleEvalOptions(context, CONTENT_FIELD_OPTIONS),
         ) ?? '')
       : content;
 
@@ -1265,16 +1889,27 @@ export async function evaluateContentAsync(
   const script = parseScriptRule(withoutPut);
 
   if (!script) {
-    const value = await extractFieldAsync(toRuleItem(content), withoutPut, context);
+    const value = await extractFieldAsync(
+      toRuleItem(content),
+      withoutPut,
+      context,
+      CONTENT_FIELD_OPTIONS,
+    );
 
-    return value ?? content;
+    // 整段规则无匹配时返回空串（不回落原始内容），由调用方判断解析失败或保留原页面
+    return value ?? '';
   }
 
   const result = await context.runner(script.code, {
     ...(context.values ?? {}),
     baseUrl: context.baseUrl ?? context.values?.baseUrl ?? '',
     result: script.prefix
-      ? ((await extractFieldAsync(toRuleItem(content), script.prefix, context)) ?? '')
+      ? ((await extractFieldAsync(
+          toRuleItem(content),
+          script.prefix,
+          context,
+          CONTENT_FIELD_OPTIONS,
+        )) ?? '')
       : content,
     src: content,
     nextChapterUrl: context.values?.nextChapterUrl ?? '',
@@ -1286,7 +1921,12 @@ export async function evaluateContentAsync(
   }
 
   try {
-    const extracted = await extractFieldAsync(toRuleItem(text), script.rest, context);
+    const extracted = await extractFieldAsync(
+      toRuleItem(text),
+      script.rest,
+      context,
+      CONTENT_FIELD_OPTIONS,
+    );
 
     return extracted ?? text;
   } catch (error) {

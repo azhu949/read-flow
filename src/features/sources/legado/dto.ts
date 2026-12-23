@@ -14,5 +14,7 @@ export interface LegadoSourceDTO {
   enabled?: unknown;
   enabledSearch?: unknown;
   enabledExplore?: unknown;
+  /** JS 单文件书源主脚本；存在时书源按 mainJs 流程执行 */
+  mainJs?: unknown;
   [key: string]: unknown;
 }

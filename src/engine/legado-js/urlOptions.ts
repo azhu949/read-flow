@@ -353,51 +353,76 @@ export function parseLooseJson(text: string): unknown {
   }
 }
 
-function findCommaBefore(raw: string, from: number, end: number): number {
-  for (let index = from; index < end; index += 1) {
-    if (raw[index] !== ',') {
+/**
+ * 找到地址与选项 JSON 的分隔 `,{`（允许 `, {`）。
+ *
+ * 只有逗号位于顶层（不在括号、模板表达式以及括号内部的引号串里）且后随选项对象时才算
+ * 分隔符：POST body 或查询串里的 `[{...},{...}]` 不会被误判成选项。顶层地址部分的引号
+ * 不参与状态扫描（查询串可能出现 `?q=it's` 这类未配对引号）。
+ */
+export function findUrlOptionsSeparator(raw: string, skipTemplates = true): number {
+  let depth = 0;
+  let quote: string | null = null;
+  let escaped = false;
+
+  for (let index = 0; index < raw.length; index += 1) {
+    const ch = raw[index] ?? '';
+
+    if (quote) {
+      if (escaped) {
+        escaped = false;
+        continue;
+      }
+
+      if (ch === '\\') {
+        escaped = true;
+        continue;
+      }
+
+      if (ch === quote) {
+        quote = null;
+      }
+
       continue;
     }
 
-    let lookahead = index + 1;
+    if (skipTemplates && ch === '{' && raw[index + 1] === '{') {
+      const close = findTemplateEnd(raw, index);
 
-    while (lookahead < raw.length && /\s/.test(raw[lookahead] ?? '')) {
-      lookahead += 1;
-    }
-
-    if (raw[lookahead] === '{' && raw[lookahead + 1] !== '{') {
-      return index;
-    }
-  }
-
-  return -1;
-}
-
-/** 找到地址与选项 JSON 的分隔 `,{`（允许 `, {`），跳过 `{{...}}` 模板表达式内部 */
-export function findUrlOptionsSeparator(raw: string, skipTemplates = true): number {
-  let cursor = 0;
-
-  while (cursor < raw.length) {
-    if (skipTemplates) {
-      const open = raw.indexOf('{{', cursor);
-
-      if (open >= 0) {
-        const before = findCommaBefore(raw, cursor, open);
-
-        if (before >= 0) {
-          return before;
-        }
-
-        const close = findTemplateEnd(raw, open);
-
-        if (close > open) {
-          cursor = close + 2;
-          continue;
-        }
+      if (close > index) {
+        index = close + 1;
+        continue;
       }
     }
 
-    return findCommaBefore(raw, cursor, raw.length);
+    if (depth === 0 && ch === ',') {
+      let lookahead = index + 1;
+
+      while (lookahead < raw.length && /\s/.test(raw[lookahead] ?? '')) {
+        lookahead += 1;
+      }
+
+      // 顶层 `,{` 即选项分隔符：选项 JSON 解析失败由 splitUrlOptions 丢弃选项，
+      // 不能把选项文本留在地址里发出请求
+      if (raw[lookahead] === '{' && raw[lookahead + 1] !== '{') {
+        return index;
+      }
+
+      continue;
+    }
+
+    // 引号只在括号/选项段内部生效：顶层地址部分可能出现未配对的查询引号（如 ?q=it's）
+    if (depth > 0 && (ch === '"' || ch === "'" || ch === '`')) {
+      quote = ch;
+      escaped = false;
+      continue;
+    }
+
+    if (ch === '(' || ch === '[' || ch === '{') {
+      depth += 1;
+    } else if (ch === ')' || ch === ']' || ch === '}') {
+      depth = Math.max(0, depth - 1);
+    }
   }
 
   return -1;

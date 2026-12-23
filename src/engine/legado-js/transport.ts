@@ -19,6 +19,7 @@ import type {
   LegadoHttpSender,
   LegadoScriptValues,
 } from './types';
+import { hasUrlTemplate, renderUrlTemplate } from '../source/urlTemplate';
 import {
   MAX_OPTION_RETRY,
   derivedCallTimeoutMillis,
@@ -613,6 +614,8 @@ export interface SourceContentRequestOptions {
   runScript?: LegadoOptionScriptRunner;
   /** 传给 js / bodyJs 的脚本上下文（book/chapter/nextChapterUrl 等） */
   scriptValues?: LegadoScriptValues;
+  /** 调用方已经求值过地址模板（{{...}}）：请求入口跳过模板求值，避免重复渲染 */
+  urlTemplateEvaluated?: boolean;
   /** 书源级并发限速的共享键（书源地址） */
   sourceUrl?: string;
   /** 书源级并发限速（concurrentRate 原文）；为空时不限速 */
@@ -684,6 +687,7 @@ export async function requestSourceContent(
   }
 
   const { url: parsedUrl, options: inline } = splitUrlOptions(url);
+  const inlineCharset = readOptionCharset(inline);
   const waitSourceAccess = () =>
     waitForSourceRateLimit(options.sourceUrl, options.concurrentRate, options.signal);
   const scriptValues = options.scriptValues ?? {};
@@ -694,6 +698,25 @@ export async function requestSourceContent(
     result: resultValue,
   });
   let targetUrl = parsedUrl;
+
+  if (!options.urlTemplateEvaluated && hasUrlTemplate(parsedUrl)) {
+    const rendered = await renderUrlTemplate(parsedUrl, {
+      runner: options.runScript,
+      key: scriptValues.key,
+      page: scriptValues.page,
+      url: parsedUrl,
+      baseUrl: scriptValues.baseUrl ?? parsedUrl,
+      book: scriptValues.book,
+      chapter: scriptValues.chapter,
+      infoMap: scriptValues.infoMap,
+      charset: inlineCharset ?? options.encodeCharset ?? options.charset ?? null,
+      missingRunner: 'keep',
+    });
+
+    // 模板整体求值为空时保留原地址（Legado replaceKeyPageJs 的 if (url) 语义）
+    targetUrl = rendered.text !== '' ? rendered.text : parsedUrl;
+  }
+
   const inlineJs = readOptionJs(inline);
 
   if (inlineJs && options.runScript) {
@@ -711,7 +734,6 @@ export async function requestSourceContent(
 
   const inlineMethod = readOptionMethod(inline);
   const method: 'GET' | 'POST' | 'HEAD' = options.method ?? inlineMethod ?? 'GET';
-  const inlineCharset = readOptionCharset(inline);
   // escape 只用于查询串/表单编码，响应解码沿用显式声明的真实字符集
   const encodeCharset = inlineCharset ?? options.encodeCharset ?? options.charset;
   const decodeCharset = isEscapeCharset(inlineCharset)

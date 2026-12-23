@@ -28,9 +28,10 @@ import type {
   LegadoSessionState,
 } from '@/engine/legado-js/types';
 import { isLegadoStrResponse } from '@/engine/legado-js/javaBridge';
-import { splitUrlOptions } from '@/engine/legado-js/urlOptions';
+import { readOptionCharset, splitUrlOptions } from '@/engine/legado-js/urlOptions';
 import {
   applyResponseCookies,
+  clearRuleDataVariables,
   cloneSessionState,
   createResponseObject,
   createRuleVariableView,
@@ -56,6 +57,7 @@ import {
   withSessionCookies,
 } from '@/engine/source/legadoHeader';
 import type { BookSource } from '@/domain';
+import { hasUrlTemplate, renderUrlTemplate } from '@/engine/source/urlTemplate';
 import { logger } from '@/utils/logger';
 
 import {
@@ -166,7 +168,8 @@ export function createRuleRunner(
     // 一次搜索会连续执行多条规则，过程中只更新内存状态，由调用方在流程结束时统一写回。
     try {
       const result = await runSourceScript(runtime, code, {
-        values,
+        // 规则脚本里的 java.put / java.get 参与 ruleData 层（缺口 65）
+        values: { ...values, ruleContext: true },
         persist: false,
         onHttpExchange: hooks?.onHttpExchange,
         signal: hooks?.signal,
@@ -208,12 +211,14 @@ export function createRuleRunner(
 
   // 规则按顺序串行求值，这里按调用边界缓存错误，由调试轨迹在 traced* 中消费。
   runner.takeErrors = () => pendingErrors.splice(0, pendingErrors.length);
-  // 规则级 @put/@get 与脚本 java.put/get 共用书源会话的 locals，跨规则保留；
-  // 通过视图写入，保证 @put 同样受会话变量上限与淘汰记录保护
-  runner.ruleVariables = () =>
-    createRuleVariableView(runtime.state, {
-      onWarning: (message) => logger.warn('[legado-session]', message),
-    });
+  // 规则级 @put/@get 与脚本 java.put/get 共用 chapter → book → ruleData → source 层级（缺口 65）：
+  // 传入本次规则上下文 values，视图据此读写章节变量表与书籍分桶；写入仍经会话变量上限与淘汰记录保护
+  runner.ruleVariables = (values) =>
+    createRuleVariableView(
+      runtime.state,
+      { onWarning: (message) => logger.warn('[legado-session]', message) },
+      { chapter: values?.chapter, book: values?.book },
+    );
   runner.lastGInt = () => lastGInt;
   runner.webJs = async (request) => {
     throwIfCancelled(hooks?.signal);
@@ -241,6 +246,9 @@ export function createRuleRunner(
 
 /** 把运行时状态按基线差异合并回数据库，供规则流程结束后调用 */
 export async function flushSourceRuntime(runtime: SourceRuntime): Promise<void> {
+  // 规则求值临时变量只在本次流程内有效，落盘前清理，避免占用 locals 配额并残留到下次抓取
+  clearRuleDataVariables(runtime.state);
+
   // 会话相对基线没有改动时跳过写库，避免无故开启独占事务读写整条会话
   if (isSameSessionState(runtime.initialSession, runtime.state)) {
     return;
@@ -548,6 +556,39 @@ async function resolveRuntimeSourceHeaders(
   }
 }
 
+/** 动作去重签名：无负载类型按 type 折叠；searchBook / openVideoPlayer / updateChapter 按负载区分 */
+function legadoActionSignature(action: LegadoJsAction): string {
+  switch (action.type) {
+    case 'searchBook':
+      return `searchBook\u0000${action.key}\u0000${action.searchScope}`;
+    case 'openVideoPlayer':
+      return `openVideoPlayer\u0000${action.url}\u0000${action.title}\u0000${action.isFloat ? '1' : '0'}`;
+    case 'updateChapter': {
+      const chapter = action.chapter;
+      return [
+        'updateChapter',
+        chapter.url,
+        chapter.title,
+        chapter.imgUrl ?? '',
+        chapter.lyric ?? '',
+        chapter.danmaku ?? '',
+        chapter.variables ?? '',
+      ].join('\u0000');
+    }
+    default:
+      return action.type;
+  }
+}
+
+/** 相同签名的动作只保留首次（跨重放轮次折叠）；负载不同的同类动作各自保留 */
+export function isDuplicateLegadoAction(
+  actions: readonly LegadoJsAction[],
+  action: LegadoJsAction,
+): boolean {
+  const signature = legadoActionSignature(action);
+  return actions.some((item) => legadoActionSignature(item) === signature);
+}
+
 export async function runSourceScript(
   runtime: SourceRuntime,
   code: string,
@@ -601,16 +642,7 @@ export async function runSourceScript(
     onWarning: (message) => logger.warn('[legado-session]', message),
     onOpenUrl: options.onOpenUrl ?? openSourceBrowserPage,
     onSourceAction: (action) => {
-      const duplicate = actions.some(
-        (item) =>
-          item.type === action.type &&
-          (item.type !== 'searchBook' ||
-            (action.type === 'searchBook' &&
-              item.key === action.key &&
-              item.searchScope === action.searchScope)),
-      );
-
-      if (!duplicate) {
+      if (!isDuplicateLegadoAction(actions, action)) {
         actions.push(action);
       }
 
@@ -719,6 +751,36 @@ async function evaluateLoginCheck(
   return outcome.value;
 }
 
+/** 请求入口统一求值地址里的 {{...}} 模板；无模板时原样返回 */
+async function resolveRuntimeRequestUrl(
+  runtime: SourceRuntime,
+  url: string,
+  options: SourceContentRequestOptions,
+): Promise<string> {
+  const scriptValues = options.scriptValues ?? {};
+  const runner = options.runScript ?? createRuleRunner(runtime, { signal: options.signal });
+  const parsedUrl = splitUrlOptions(url);
+  const inlineCharset = readOptionCharset(parsedUrl.options) ?? '';
+  const charset =
+    inlineCharset || options.encodeCharset || options.charset || runtime.config.charset || null;
+  const rendered = await renderUrlTemplate(url, {
+    runner,
+    key: scriptValues.key,
+    page: scriptValues.page,
+    url: parsedUrl.url || url,
+    baseUrl: scriptValues.baseUrl ?? runtime.source.url,
+    book: scriptValues.book,
+    chapter: scriptValues.chapter,
+    // infoMap 由脚本执行器按会话状态绑定；显式传入时沿用调用方给定值
+    infoMap: scriptValues.infoMap,
+    charset,
+    missingRunner: 'keep',
+  });
+
+  // 模板整体求值为空时保留原地址（Legado replaceKeyPageJs 的 if (url) 语义）
+  return rendered.text !== '' ? rendered.text : url;
+}
+
 /**
  * 书源规则请求入口：CookieJar 合并与保存、loginCheckJs 包装。
  *
@@ -731,10 +793,17 @@ export async function requestRuntimeSourceContent(
   options: SourceContentRequestOptions = {},
   hooks: RuntimeRequestHooks = {},
 ): Promise<SourceContentResponse> {
+  // 规则地址里的 {{...}} 模板统一在请求入口求值（发现、详情、目录、正文分页等）；
+  // infoMap 由脚本执行器从其会话状态绑定，这里不覆盖调用方显式传入的 scriptValues。
+  const needsTemplate = !options.urlTemplateEvaluated && hasUrlTemplate(url);
+  const requestUrl = needsTemplate ? await resolveRuntimeRequestUrl(runtime, url, options) : url;
+  const activeOptions: SourceContentRequestOptions = needsTemplate
+    ? { ...options, urlTemplateEvaluated: true }
+    : options;
   const enabledCookieJar = runtime.config.enabledCookieJar !== false;
   const checkScript = runtime.config.loginCheckJs.trim();
   const requestOptions: SourceContentRequestOptions = {
-    ...options,
+    ...activeOptions,
     // loginCheckJs 需要看到真实非 2xx 状态与响应正文，仅在配置了检查脚本时开启
     ...(checkScript ? { allowNon2xxResponse: true } : {}),
     applyCookies: (headers, targetUrl) =>
@@ -743,12 +812,13 @@ export async function requestRuntimeSourceContent(
       ? (targetUrl, setCookie) => applyResponseCookies(runtime.state, targetUrl, setCookie)
       : undefined,
   };
+  const requestTarget = requestUrl;
 
   if (!checkScript) {
-    return requestSourceContent(url, requestOptions);
+    return requestSourceContent(requestTarget, requestOptions);
   }
 
-  const baseRequestUrl = splitUrlOptions(url).url || url;
+  const baseRequestUrl = splitUrlOptions(requestTarget).url || requestTarget;
 
   const runCheck = async (
     resultResponse: Record<string, unknown>,
@@ -809,7 +879,7 @@ export async function requestRuntimeSourceContent(
   let response: SourceContentResponse;
 
   try {
-    response = await requestSourceContent(url, requestOptions);
+    response = await requestSourceContent(requestTarget, requestOptions);
   } catch (error) {
     return handleFailure(error);
   }

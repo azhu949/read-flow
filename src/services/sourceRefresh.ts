@@ -49,6 +49,7 @@ export async function searchBookUrlForRefresh(
       sourceUrl: runtime.source.url,
       concurrentRate: runtime.config.concurrentRate,
       signal,
+      urlTemplateEvaluated: true,
     });
     const books = await parseSearchResults(response.text, searchConfig, response.url, runner);
     const authorText = author.trim();

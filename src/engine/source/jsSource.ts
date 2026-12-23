@@ -2,7 +2,12 @@ import { AppError } from '@/utils/errors';
 
 import { resolveRuleUrl } from '../network/url';
 import type { SourceBookDetail, SourceChapter } from './legadoBook';
-import type { LegadoBookSourceType } from './legadoConfig';
+import {
+  parseSourceHeaders,
+  type LegadoBookSourceType,
+  type LegadoSourceConfig,
+} from './legadoConfig';
+import { LOGIN_UI_V2_MARKER } from './loginUiV2';
 import type { SourceSearchBook } from './legadoSearch';
 
 /**
@@ -27,20 +32,38 @@ export const JS_SOURCE_FUNCTION_NAMES = [
   'getReviewSummary',
   'getReviewDetail',
   'getReviewReplies',
+  // 登录相关函数：目前只做静态协议配对校验；登录 UI v2 的求值由后续节点接入
+  'login',
+  'loginUi',
+  'loginAction',
 ] as const;
 
 export type JsSourceFunctionName = (typeof JS_SOURCE_FUNCTION_NAMES)[number];
 
-/** JS 源 config 对象里与执行流程相关的字段（完整 config 其余字段只保留在 mainJs 中） */
+/** JS 源 config 对象投影出的书源级运行配置（对齐 JsSourceConfig 把 config 视作完整 BookSource） */
 export interface JsSourceConfigMeta {
   bookSourceUrl: string;
   bookSourceName: string;
   bookSourceType: LegadoBookSourceType;
+  /** config 是否显式声明了 bookSourceType，未声明时运行层不覆盖 rawConfig 类型 */
+  bookSourceTypeDeclared: boolean;
   /** 发现页分类定义文本（数组会序列化为 JSON 字符串，空数组为空串） */
   exploreUrl: string;
   loginUi: string;
   /** config.maxBatchSize，未声明时为 null */
   maxBatchSize: number | null;
+  bookSourceGroup: string;
+  /** 请求头原文（对象会序列化为 JSON 字符串）与解析结果 */
+  headerText: string;
+  header: Record<string, string>;
+  jsLib: string;
+  coverDecodeJs: string;
+  concurrentRate: string;
+  bookUrlPattern: string;
+  loginCheckJs: string;
+  loginUrl: string;
+  charset: string | null;
+  enabledCookieJar: boolean;
 }
 
 export interface JsSourceMeta {
@@ -50,6 +73,38 @@ export interface JsSourceMeta {
 
 /** JS 源批量正文每批上限（对齐 BookSource.MAX_CONTENT_BATCH_SIZE） */
 export const JS_SOURCE_MAX_BATCH_SIZE = 50;
+
+/** 书籍类型位掩码（Legado BookType：video 4 | text 8 | audio 32 | image 64 | webFile 128） */
+export const JS_BOOK_TYPE_ALL = 4 | 8 | 32 | 64 | 128;
+
+/** 书源类型 bookSourceType 对应的 BookType 位掩码（对齐 BookSource.getBookType） */
+export function jsSourceBookTypeOf(type: LegadoBookSourceType): number {
+  switch (type) {
+    case 1:
+      return 32;
+    case 2:
+      return 64;
+    case 3:
+      return 8 | 128;
+    case 4:
+      return 4;
+    default:
+      return 8;
+  }
+}
+
+/** 校验 JS 源返回的 type 位掩码：0 或包含未知位时无效（对齐 JsSourceMarshaller.validateBookType） */
+export function validateJsBookType(value: unknown): number | null {
+  if (typeof value !== 'number' || !Number.isInteger(value)) {
+    return null;
+  }
+
+  if (value === 0 || (value & ~JS_BOOK_TYPE_ALL) !== 0) {
+    return null;
+  }
+
+  return value;
+}
 
 /** JS 源批量正文每批上限：取自已校验的 config.maxBatchSize，未声明或缺少 getContentBatch 时为 1 */
 export function jsSourceBatchSize(meta: Pick<JsSourceMeta, 'config' | 'functions'>): number {
@@ -110,8 +165,14 @@ export function buildJsSourceConfigScript(mainJs: string): string {
     ';',
     '(function(){',
     '  var __rfConfig = null;',
-    "  if (typeof config !== 'undefined') { __rfConfig = config; }",
-    "  else if (typeof source === 'object' && source !== null && typeof source.getKey !== 'function') { __rfConfig = source; }",
+    '  var __rfHasCompleteConfig = false;',
+    "  if (typeof config !== 'undefined' && config !== null) {",
+    '    __rfConfig = config;',
+    '    try {',
+    "      __rfHasCompleteConfig = !!(config && typeof config.bookSourceUrl === 'string' && config.bookSourceUrl.replace(/\\s+/g, '') && typeof config.bookSourceName === 'string' && config.bookSourceName.replace(/\\s+/g, ''));",
+    '    } catch (e) { __rfHasCompleteConfig = false; }',
+    '  }',
+    "  if (!__rfHasCompleteConfig && typeof source === 'object' && source !== null && typeof source.getKey !== 'function') { __rfConfig = source; }",
     '  var __rfFunctions = {};',
     ...JS_SOURCE_FUNCTION_NAMES.map(
       (name) => `  __rfFunctions[${JSON.stringify(name)}] = (typeof ${name} === 'function');`,
@@ -151,14 +212,13 @@ function readResponseValue(value: unknown): unknown {
   }
 }
 
-/** 校验并解析 mainJs 顶层收集到的 config 与函数声明信息 */
-export function parseJsSourceMeta(value: unknown): JsSourceMeta {
+/** 读取并复制 mainJs 收集到的 config 对象（对齐 GSON 序列化，丢弃函数等不可序列化属性） */
+export function readJsSourceConfigRecord(value: unknown): Record<string, unknown> {
   if (!isRecord(value)) {
     throw new AppError('RULE_UNSUPPORTED', 'JS源配置读取结果格式错误');
   }
 
   const rawConfig = value.config;
-  const rawFunctions = value.functions;
 
   if (rawConfig === null || rawConfig === undefined) {
     throw new AppError('RULE_UNSUPPORTED', 'JS源缺少顶层 config 配置对象（兼容旧版 source）');
@@ -176,6 +236,14 @@ export function parseJsSourceMeta(value: unknown): JsSourceMeta {
   if (!isRecord(plainConfig)) {
     throw new AppError('RULE_UNSUPPORTED', 'config 配置对象不是合法对象');
   }
+
+  return plainConfig;
+}
+
+/** 校验并解析 mainJs 顶层收集到的 config 与函数声明信息 */
+export function parseJsSourceMeta(value: unknown): JsSourceMeta {
+  const plainConfig = readJsSourceConfigRecord(value);
+  const rawFunctions = isRecord(value) ? value.functions : undefined;
 
   const functions = {} as Record<JsSourceFunctionName, boolean>;
 
@@ -210,7 +278,24 @@ export function parseJsSourceMeta(value: unknown): JsSourceMeta {
     throw new AppError('RULE_UNSUPPORTED', 'JS源声明了 exploreUrl,缺少配对的 explore 函数');
   }
 
-  const loginUi = readLoginUiText(plainConfig.loginUi);
+  const loginUiData = readLoginUiText(plainConfig.loginUi);
+
+  // 登录协议静态校验（对齐 JsSourceConfig 的 login/loginUi/loginAction 配对）：
+  // loginUi 函数启用登录 UI v2，与 config.loginUi 数据只能二选一，且必须成对声明 loginAction
+  if (functions.loginUi) {
+    if (loginUiData) {
+      throw new AppError('RULE_UNSUPPORTED', 'loginUi 函数与 config.loginUi 数据只能二选一');
+    }
+
+    if (!functions.loginAction) {
+      throw new AppError('RULE_UNSUPPORTED', 'JS源声明了 loginUi 函数,缺少配对的 loginAction 函数');
+    }
+  } else if (loginUiData && !functions.login) {
+    throw new AppError('RULE_UNSUPPORTED', 'JS源声明了 loginUi,缺少配对的 login 函数');
+  }
+
+  // 对齐 JsSourceConfig：动态 loginUi 函数把书源 loginUi 标记为 v2 协议
+  const loginUi = functions.loginUi ? LOGIN_UI_V2_MARKER : loginUiData;
 
   // 段评函数配对校验（对齐 JsSourceConfig.declaresReviewFunctions 系列检查）
   const declaresSummary = functions.getReviewSummary;
@@ -249,17 +334,122 @@ export function parseJsSourceMeta(value: unknown): JsSourceMeta {
     );
   }
 
+  const rawTypeValue = plainConfig.bookSourceType;
+  const bookSourceTypeDeclared =
+    rawTypeValue !== undefined && rawTypeValue !== null && rawTypeValue !== '';
+  const headerText = readJsHeaderText(plainConfig.header);
+  const charsetText = readTrimmedText(plainConfig.charset);
+
   return {
     config: {
       bookSourceUrl,
       bookSourceName,
       bookSourceType,
+      bookSourceTypeDeclared,
       exploreUrl,
       loginUi,
       maxBatchSize,
+      bookSourceGroup: readTrimmedText(plainConfig.bookSourceGroup),
+      headerText,
+      header: parseSourceHeaders(plainConfig.header),
+      jsLib: typeof plainConfig.jsLib === 'string' ? plainConfig.jsLib : '',
+      coverDecodeJs: typeof plainConfig.coverDecodeJs === 'string' ? plainConfig.coverDecodeJs : '',
+      concurrentRate: readJsConcurrentRate(plainConfig.concurrentRate),
+      bookUrlPattern: readTrimmedText(plainConfig.bookUrlPattern),
+      loginCheckJs: typeof plainConfig.loginCheckJs === 'string' ? plainConfig.loginCheckJs : '',
+      loginUrl: typeof plainConfig.loginUrl === 'string' ? plainConfig.loginUrl : '',
+      charset: charsetText || null,
+      enabledCookieJar: plainConfig.enabledCookieJar !== false,
     },
     functions,
   };
+}
+
+/** 把 JS 源 config 里声明的书源级字段投影到运行配置（缺省字段不覆盖 rawConfig 已有值） */
+export function applyJsSourceConfigMeta(
+  config: LegadoSourceConfig,
+  meta: JsSourceConfigMeta,
+): void {
+  if (meta.headerText) {
+    config.headerText = meta.headerText;
+    config.header = meta.header;
+  }
+
+  if (meta.jsLib) {
+    config.jsLib = meta.jsLib;
+  }
+
+  if (meta.coverDecodeJs) {
+    config.coverDecodeJs = meta.coverDecodeJs;
+  }
+
+  if (meta.concurrentRate) {
+    config.concurrentRate = meta.concurrentRate;
+  }
+
+  if (meta.bookUrlPattern) {
+    config.bookUrlPattern = meta.bookUrlPattern;
+  }
+
+  if (meta.loginCheckJs) {
+    config.loginCheckJs = meta.loginCheckJs;
+  }
+
+  if (meta.loginUrl) {
+    config.loginUrl = meta.loginUrl;
+  }
+
+  if (meta.loginUi) {
+    config.loginUi = meta.loginUi;
+  }
+
+  if (meta.exploreUrl) {
+    config.exploreUrl = meta.exploreUrl;
+  }
+
+  if (meta.charset) {
+    config.charset = meta.charset;
+  }
+
+  if (meta.enabledCookieJar === false) {
+    config.enabledCookieJar = false;
+  }
+
+  if (meta.bookSourceTypeDeclared) {
+    config.bookSourceType = meta.bookSourceType;
+  }
+
+  if (meta.maxBatchSize !== null) {
+    config.maxBatchSize = meta.maxBatchSize;
+  }
+}
+
+function readJsHeaderText(value: unknown): string {
+  if (typeof value === 'string') {
+    return value.trim();
+  }
+
+  if (isRecord(value)) {
+    try {
+      return JSON.stringify(value);
+    } catch {
+      return '';
+    }
+  }
+
+  return '';
+}
+
+function readJsConcurrentRate(value: unknown): string {
+  if (typeof value === 'string') {
+    return value.trim();
+  }
+
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return String(value);
+  }
+
+  return '';
 }
 
 function readJsSourceBookType(value: unknown): LegadoBookSourceType {
@@ -312,7 +502,10 @@ function readJsMaxBatchSize(value: unknown): number | null {
 }
 
 /** 解析 search / explore 返回值（对齐 JsSourceMarshaller.parseSearchBooks） */
-export function parseJsSearchBooks(value: unknown): SourceSearchBook[] {
+export function parseJsSearchBooks(
+  value: unknown,
+  options: { bookSourceType?: LegadoBookSourceType } = {},
+): SourceSearchBook[] {
   const parsed = readResponseValue(value);
 
   if (parsed === null || parsed === undefined) {
@@ -338,6 +531,13 @@ export function parseJsSearchBooks(value: unknown): SourceSearchBook[] {
       return;
     }
 
+    const parsedType = validateJsBookType(entry.type);
+    const type =
+      parsedType ??
+      (options.bookSourceType === undefined
+        ? undefined
+        : jsSourceBookTypeOf(options.bookSourceType));
+
     books.push({
       name,
       author: readTrimmedText(entry.author) || null,
@@ -350,6 +550,7 @@ export function parseJsSearchBooks(value: unknown): SourceSearchBook[] {
       latestChapter: readTrimmedText(entry.latestChapterTitle ?? entry.latestChapter) || null,
       updateTime: readTrimmedText(entry.updateTime) || null,
       wordCount: readTrimmedText(entry.wordCount) || null,
+      ...(type !== undefined ? { type } : {}),
     });
   });
 
@@ -415,16 +616,52 @@ function resolveBookInfoDownloadUrls(value: unknown, bookUrl: string): string[] 
 }
 
 /**
+ * 解析 getBookInfo 返回的 variable 字段（对象或 JSON 字符串）。
+ * 对齐 JsSourceMarshaller.mergeVariable：Gson 映射到 Map<String,String>，
+ * 含非标量值或非法 JSON 时整体忽略；空对象返回空映射，表示清空书籍变量。
+ */
+export function parseJsBookVariables(value: unknown): Record<string, string> | null {
+  let source: unknown = value;
+
+  if (typeof source === 'string') {
+    try {
+      source = JSON.parse(source);
+    } catch {
+      return null;
+    }
+  }
+
+  if (!isRecord(source)) {
+    return null;
+  }
+
+  const variables: Record<string, string> = {};
+
+  for (const [key, item] of Object.entries(source)) {
+    if (typeof item === 'string') {
+      variables[key] = item;
+    } else if (typeof item === 'number' || typeof item === 'boolean') {
+      variables[key] = String(item);
+    } else {
+      return null;
+    }
+  }
+
+  return variables;
+}
+
+/**
  * 合并 getBookInfo 结果与搜索/详情阶段已有的书籍字段，产出 SourceBookDetail。
  *
  * 对齐 JsSourceMarshaller.mergeBookInfo 的字段覆盖规则：
  * name 仅在 canReName 时覆盖；author 在 canReName 或本地为空时覆盖；
- * 其余字段有非 null 值即覆盖；下载地址过滤 javascript: 并相对 bookUrl 绝对化。
+ * 其余字段有非 null 值即覆盖；下载地址过滤 javascript: 并相对 bookUrl 绝对化；
+ * variable 按 clear + putAll 语义整体替换变量表，type 校验位掩码后覆盖。
  */
 export function mergeJsBookInfo(
   base: Record<string, unknown>,
   info: Record<string, unknown> | null,
-  options: { canReName?: boolean; bookKind: string },
+  options: { canReName?: boolean; bookKind: string; bookSourceType?: LegadoBookSourceType },
 ): SourceBookDetail {
   const canReName = options.canReName !== false;
   const bookUrl = readTrimmedText(base.bookUrl);
@@ -455,6 +692,20 @@ export function mergeJsBookInfo(
   const parsedDownloads =
     downloadField === undefined ? null : resolveBookInfoDownloadUrls(downloadField, bookUrl);
   const downloadUrls = parsedDownloads ?? baseDownloads;
+  const returnedType =
+    info && 'type' in info && info.type !== null && info.type !== undefined
+      ? validateJsBookType(info.type)
+      : null;
+  const baseType = validateJsBookType(base.type) ?? undefined;
+  const type =
+    returnedType ??
+    baseType ??
+    (options.bookSourceType === undefined ? undefined : jsSourceBookTypeOf(options.bookSourceType));
+  const variableField = info && 'variable' in info ? info.variable : undefined;
+  const variableMap =
+    variableField === undefined || variableField === null
+      ? undefined
+      : (parseJsBookVariables(variableField) ?? undefined);
 
   // 对齐 JsSourceBook.getBookInfoAwait：非文件书源 tocUrl 为空时回落书籍地址
   if (options.bookKind !== 'file' && !tocUrl) {
@@ -475,6 +726,8 @@ export function mergeJsBookInfo(
     tocUrl: tocUrl || null,
     tocHtml: null,
     downloadUrls,
+    ...(type !== undefined ? { type } : {}),
+    ...(variableMap !== undefined ? { variableMap } : {}),
   };
 }
 

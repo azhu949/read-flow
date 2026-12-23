@@ -406,6 +406,7 @@ async function debugJsSourceRuntime(
           latestChapterTitle: matchedBook.latestChapter,
           updateTime: matchedBook.updateTime,
           wordCount: matchedBook.wordCount,
+          type: matchedBook.type,
         });
         const detailStart = Date.now();
         const info = await runJsSourceBookInfo(runtime, baseBook, { canReName: true, hooks });
@@ -639,6 +640,7 @@ export async function debugSource(
           followRedirects: request.followRedirects,
           runScript: runner,
           scriptValues: { key: trimmed, page: 1, baseUrl: source.url },
+          urlTemplateEvaluated: true,
         },
         exchanges,
         rateLimit,

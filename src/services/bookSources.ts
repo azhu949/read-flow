@@ -8,8 +8,9 @@ import {
 } from '@/database';
 import type { BookSource, BookSourceGroup } from '@/domain';
 import { migrateLegadoSourceConfig } from '@/engine/source/legadoLegacy';
-import { parseLegadoSources } from '@/features/sources/legado/importer';
+import { isJsSourceText, parseLegadoSources } from '@/features/sources/legado/importer';
 import { enqueueBookSourceWrite } from '@/services/bookSourceWriteQueue';
+import { importJsSourceText } from '@/services/jsSourceImport';
 import {
   clearSourceHealth,
   readSourceHealth,
@@ -159,6 +160,11 @@ async function importLegadoSourcesText(
   enforceTextSizeLimit: boolean,
   signal?: AbortSignal,
 ): Promise<SourceImportResult> {
+  // JS 单文件书源：交给 JS 源导入服务执行 mainJs 读取 config 并归一保存
+  if (isJsSourceText(text)) {
+    return importJsSourceText(text, options, { signal });
+  }
+
   return enqueueBookSourceWrite(async () => {
     if (signal?.aborted) {
       throw new AppError('CANCELLED', '请求已取消');
