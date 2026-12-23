@@ -17,7 +17,11 @@ import { tryCompileJavaRegex } from './javaRegex';
 export type HtmlNode = HTMLElement;
 
 export function parseHtml(html: string): HtmlNode {
-  // 注释节点保留下来供空规则回退 element.data() 使用，textOf 会跳过注释与脚本样式内容
+  // 注释节点保留下来供空规则回退 element.data() 使用，textOf 会跳过注释与脚本样式内容。
+  // node-html-parser 9.0.17 已把非 void 标签的 `<a/>`、`<div/>` 按自闭合空元素解析
+  // （已用临时样本核对：`<div><a/>text<span>s</span></div>`、`<div>before<div/>after</div>`、
+  // `<ul><li/><li>b</li></ul>` 等与 Jsoup TagSet.Html().onNewTag { tag.set(Tag.SelfClose) } 一致，
+  // 属性值、注释、script/style 文本保持原样），因此无需额外预处理；CSS 与 XPath 继续共用这一份 DOM。
   return parse(html, { comment: true });
 }
 

@@ -39,8 +39,13 @@ function renderBubble(bubble: ChapterBubble): string {
 
   // 本章说是书源标记为 FULL 的横幅，独占整行；段评跟在段落末尾
   const className = bubble.kind === 'chapter' ? 'bubble bubble-full' : 'bubble';
+  const paraIndexAttr =
+    bubble.paraIndex !== undefined ? ` data-para-index="${bubble.paraIndex}"` : '';
+  const paraDataAttr = bubble.paraData
+    ? ` data-para-data="${escapeAttribute(bubble.paraData)}"`
+    : '';
 
-  return `<span class="${className}" data-url="${escapeAttribute(bubble.url)}" data-kind="${bubble.kind}">${inner}</span>`;
+  return `<span class="${className}" data-url="${escapeAttribute(bubble.url)}" data-kind="${bubble.kind}"${paraIndexAttr}${paraDataAttr}>${inner}</span>`;
 }
 
 function inlineStyleCss(style: EpubInlineStyle): string {

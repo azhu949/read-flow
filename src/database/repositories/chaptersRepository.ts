@@ -3,6 +3,7 @@ import type { SqlDatabase } from '../sqlite';
 import type {
   ChapterCatalogMeta,
   ChapterContentState,
+  ChapterExtrasPatch,
   ChapterInput,
   ChapterRepository,
 } from './types';
@@ -14,6 +15,9 @@ interface ChapterRow {
   title: string;
   url: string | null;
   img_url: string | null;
+  variables: string | null;
+  lyric: string | null;
+  danmaku: string | null;
   volume: string | null;
   chapter_updated_at: string | null;
   is_cached: number;
@@ -33,6 +37,9 @@ function mapChapterRow(row: ChapterRow): Chapter {
     title: row.title,
     url: row.url,
     imgUrl: row.img_url ?? null,
+    variables: row.variables ?? null,
+    lyric: row.lyric ?? null,
+    danmaku: row.danmaku ?? null,
     volume: row.volume,
     chapterUpdatedAt: row.chapter_updated_at,
     isCached: row.is_cached === 1,
@@ -332,6 +339,38 @@ export function createChapterRepository(db: SqlDatabase): ChapterRepository {
         Date.now(),
         chapterId,
       ]);
+    },
+
+    async updateChapterExtras(chapterId: string, patch: ChapterExtrasPatch): Promise<void> {
+      const assignments: string[] = [];
+      const values: (string | number | null)[] = [];
+      const assign = (
+        column: 'variables' | 'lyric' | 'danmaku' | 'img_url',
+        value: string | null | undefined,
+      ): void => {
+        if (value === undefined) {
+          return;
+        }
+
+        // 空串按无值写入；是否覆盖旧值由调用方按「空值不覆盖」决定
+        const normalized = value?.trim() ?? '';
+        assignments.push(`${column} = ?`);
+        values.push(normalized || null);
+      };
+
+      assign('variables', patch.variables);
+      assign('lyric', patch.lyric);
+      assign('danmaku', patch.danmaku);
+      assign('img_url', patch.imgUrl);
+
+      if (assignments.length === 0) {
+        return;
+      }
+
+      await db.runAsync(
+        `UPDATE chapters SET ${assignments.join(', ')}, updated_at = ? WHERE id = ?`,
+        [...values, Date.now(), chapterId],
+      );
     },
 
     async clearContents(bookId: string): Promise<number> {

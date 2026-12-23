@@ -20,6 +20,7 @@ import {
   parseContent,
 } from '@/engine/source/legadoBook';
 import { resolveSourceHeaders } from '@/engine/source/legadoHeader';
+import { isJsSource } from '@/engine/source/legadoConfig';
 import {
   buildSearchRequest,
   hasRuleBookUrl,
@@ -30,6 +31,13 @@ import {
 } from '@/engine/source/legadoSearch';
 import { loadBookSource, recordSourceError } from '@/services/bookSources';
 import { appendSourceDebugLog } from '@/services/sourceDebugLogs';
+import {
+  loadJsSourceMeta,
+  runJsSourceBookInfo,
+  runJsSourceChapters,
+  runJsSourceContent,
+  runJsSourceSearch,
+} from '@/services/jsSource';
 import {
   createRuleRunner,
   createSourceRuntime,
@@ -300,6 +308,260 @@ function createTraceCollector(
   };
 }
 
+/** 纯 JS 单文件书源的调试链路：按 search → getBookInfo/getChapters → getContent 记录步骤与 HTTP 交换 */
+async function debugJsSourceRuntime(
+  runtime: SourceRuntime,
+  keyword: string,
+  depth: SourceDebugDepth,
+): Promise<SourceDebugResult> {
+  const source = runtime.source;
+  const startedAt = Date.now();
+  const exchanges: SourceDebugExchange[] = [];
+  const steps: SourceDebugStep[] = [];
+  let status: SourceDebugResult['status'] = 'success';
+  let errorMessage: string | null = null;
+  let total = 0;
+  let books: SourceSearchBook[] = [];
+  let chapterCount = 0;
+  let contentLength = 0;
+  let currentStage: SourceDebugStage = 'search';
+  const searchRequestUrl = maskSensitiveUrl(source.url);
+  let requestUrl = searchRequestUrl;
+
+  const hooks = {
+    onHttpExchange: (exchange: SourceScriptHttpExchange) => {
+      exchanges.push(buildScriptExchange(currentStage, exchange));
+    },
+  };
+  const recordStep = (
+    field: string,
+    rule: string,
+    outcome: SourceDebugStep['status'],
+    options: {
+      output?: string | null;
+      itemCount?: number | null;
+      error?: string | null;
+      elapsedMs?: number;
+    } = {},
+  ) => {
+    steps.push({
+      stage: currentStage,
+      field,
+      rule,
+      status: outcome,
+      output: options.output ?? null,
+      itemCount: options.itemCount ?? null,
+      itemIndex: null,
+      error: options.error ?? null,
+      note: null,
+      elapsedMs: options.elapsedMs ?? 0,
+    });
+  };
+
+  try {
+    const metaStart = Date.now();
+    await loadJsSourceMeta(runtime, hooks);
+    recordStep('mainJs', 'mainJs 配置与函数校验', 'success', {
+      output: 'JS 源配置与必备函数校验通过',
+      elapsedMs: Date.now() - metaStart,
+    });
+
+    const searchStart = Date.now();
+    books = await runJsSourceSearch(runtime, keyword, 1, hooks);
+    total = books.length;
+    recordStep('mainJs.search', 'search(key, page)', total > 0 ? 'success' : 'empty', {
+      output:
+        total > 0
+          ? books
+              .slice(0, 2)
+              .map((book) => book.name)
+              .join('\n')
+          : null,
+      itemCount: total,
+      elapsedMs: Date.now() - searchStart,
+    });
+
+    if (total === 0) {
+      status = 'empty';
+      errorMessage = 'JS 源搜索没有返回结果';
+    }
+
+    if (status === 'success' && depth !== 'search') {
+      const matchedBook = books.find(hasRuleBookUrl);
+
+      if (!matchedBook) {
+        status = 'empty';
+        errorMessage = '搜索结果缺少可用的书籍地址';
+      } else {
+        currentStage = 'detail';
+        const bookUrl = matchedBook.bookUrl?.trim() ?? '';
+        requestUrl = maskSensitiveUrl(bookUrl);
+        const baseBook = createLegadoBookContext({
+          bookUrl,
+          name: matchedBook.name,
+          author: matchedBook.author,
+          kind: matchedBook.kind,
+          coverUrl: matchedBook.coverUrl,
+          intro: matchedBook.intro,
+          latestChapterTitle: matchedBook.latestChapter,
+          updateTime: matchedBook.updateTime,
+          wordCount: matchedBook.wordCount,
+        });
+        const detailStart = Date.now();
+        const info = await runJsSourceBookInfo(runtime, baseBook, { canReName: true, hooks });
+
+        recordStep('mainJs.getBookInfo', 'getBookInfo(book)', 'success', {
+          output: info.detail.name,
+          elapsedMs: Date.now() - detailStart,
+        });
+
+        if (info.bookKind === 'file') {
+          if (info.detail.downloadUrls.length === 0) {
+            status = 'failed';
+            errorMessage = '下载链接为空';
+          } else {
+            recordStep('mainJs.getBookInfo', 'downloadUrls', 'success', {
+              itemCount: info.detail.downloadUrls.length,
+            });
+          }
+        } else {
+          currentStage = 'toc';
+          const tocStart = Date.now();
+          const chapters = await runJsSourceChapters(runtime, info.book, hooks);
+
+          chapterCount = chapters.filter((chapter) => !chapter.isVolume).length;
+          recordStep(
+            'mainJs.getChapters',
+            'getChapters(book)',
+            chapterCount > 0 ? 'success' : 'empty',
+            {
+              output:
+                chapterCount > 0
+                  ? chapters
+                      .slice(0, 2)
+                      .map((chapter) => chapter.name)
+                      .join('\n')
+                  : null,
+              itemCount: chapterCount,
+              elapsedMs: Date.now() - tocStart,
+            },
+          );
+
+          if (chapterCount === 0) {
+            status = 'empty';
+            errorMessage = 'JS 源目录为空';
+          }
+
+          if (status === 'success' && depth === 'content') {
+            const readable = chapters.filter(
+              (chapter) => !chapter.isVolume && Boolean(chapter.url.trim()),
+            );
+            const firstChapter = readable[0];
+
+            if (!firstChapter) {
+              status = 'empty';
+              errorMessage = '目录中没有可用的章节地址';
+            } else {
+              currentStage = 'content';
+              requestUrl = maskSensitiveUrl(firstChapter.url);
+              const nextChapter = readable[1] ?? readable[0];
+              const chapterContext = createLegadoChapterContext({
+                url: firstChapter.url,
+                title: firstChapter.name,
+                baseUrl: bookUrl,
+                bookUrl,
+                index: firstChapter.index ?? 0,
+                tag: firstChapter.updateTime ?? firstChapter.tag ?? null,
+              });
+              const contentStart = Date.now();
+              const parsed = await runJsSourceContent(
+                runtime,
+                {
+                  book: info.book,
+                  chapter: chapterContext,
+                  nextChapterUrl: nextChapter?.url ?? '',
+                  baseUrl: firstChapter.url,
+                },
+                hooks,
+              );
+
+              contentLength = parsed.content.length;
+              recordStep(
+                'mainJs.getContent',
+                'getContent(chapter, book, nextChapterUrl)',
+                contentLength > 0 ? 'success' : 'empty',
+                {
+                  output: contentLength > 0 ? parsed.content.slice(0, RULE_OUTPUT_LIMIT) : null,
+                  itemCount: contentLength,
+                  elapsedMs: Date.now() - contentStart,
+                },
+              );
+
+              if (contentLength === 0) {
+                status = 'empty';
+                errorMessage = 'JS 源正文为空';
+              }
+            }
+          }
+        }
+      }
+    }
+  } catch (error) {
+    status = 'failed';
+    errorMessage = getErrorMessage(error);
+    recordStep('mainJs', 'JS 源执行', 'error', { error: errorMessage });
+  }
+
+  try {
+    if (status === 'success') {
+      await recordSourceError(source.id, null);
+    } else if (status === 'failed') {
+      await recordSourceError(source.id, errorMessage ?? '调试未通过');
+    }
+  } catch {
+    // 记录书源最近错误失败不影响调试结果
+  }
+
+  const progress = [
+    `搜索 ${total} 条`,
+    depth !== 'search' ? `目录 ${chapterCount} 章` : null,
+    depth === 'content' ? `正文 ${contentLength} 字` : null,
+  ]
+    .filter((item): item is string => Boolean(item))
+    .join('，');
+
+  await appendSourceDebugLog({
+    sourceId: source.id,
+    level: status === 'failed' ? 'error' : status === 'empty' ? 'warn' : 'info',
+    message:
+      status === 'failed'
+        ? `调试「${keyword}」失败：${errorMessage ?? '未知错误'}`
+        : `调试「${keyword}」${status === 'empty' ? '未得到完整结果' : '完成'}：${progress}`,
+    detail:
+      requestUrl && requestUrl !== searchRequestUrl
+        ? `${searchRequestUrl}\n最终请求：${requestUrl}`
+        : searchRequestUrl || null,
+  }).catch(() => undefined);
+
+  return {
+    sourceId: source.id,
+    sourceName: source.name,
+    keyword,
+    depth,
+    status,
+    error: errorMessage,
+    elapsedMs: Date.now() - startedAt,
+    searchRequestUrl,
+    requestUrl,
+    total,
+    books,
+    chapterCount,
+    contentLength,
+    exchanges,
+    steps,
+  };
+}
+
 export async function debugSource(
   sourceId: string,
   keyword: string,
@@ -326,6 +588,13 @@ export async function debugSource(
     const { source } = await loadBookSource(sourceId);
     sourceName = source.name;
     runtime = await createSourceRuntime(source);
+
+    // 纯 JS 单文件书源：按 mainJs 顶层函数走独立调试链路
+    if (isJsSource(runtime.config)) {
+      const jsKeyword = trimmed || resolveCheckKeyWord(runtime.config.ruleSearch.checkKeyWord);
+      return await debugJsSourceRuntime(runtime, jsKeyword, depth);
+    }
+
     const activeRuntime = runtime;
     const searchConfig = readLegadoSearchConfig(source.rawConfig);
     const fullConfig = runtime.config;
@@ -483,6 +752,7 @@ export async function debugSource(
                   book: bookContext,
                   baseUrl: tocUrl,
                   preUpdateJs: true,
+                  fromBookInfo: true,
                   src: preUpdateInput,
                   result: preUpdateInput,
                 },
@@ -577,6 +847,7 @@ export async function debugSource(
             },
             {
               firstPageUrl: tocPageUrl,
+              fromBookInfo: true,
               ...(preUpdateJsResult ? { preUpdateJsResult } : {}),
               fetchPage: async (url) => {
                 const pageResponse = await captureExchange(

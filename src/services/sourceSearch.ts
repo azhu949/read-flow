@@ -1,4 +1,5 @@
 import type { BookSource } from '@/domain';
+import { isJsSource } from '@/engine/source/legadoConfig';
 import {
   buildSearchRequest,
   parseSearchResults,
@@ -6,6 +7,7 @@ import {
   type SourceSearchBook,
 } from '@/engine/source/legadoSearch';
 import { loadBookSource, loadSources } from '@/services/bookSources';
+import { runJsSourceSearch } from '@/services/jsSource';
 import { loadNetworkSettings } from '@/services/networkSettings';
 import {
   createRuleRunner,
@@ -120,42 +122,54 @@ export async function searchAcrossSources(
       try {
         runtime = await createSourceRuntime(source);
         const activeRuntime = runtime;
-        const runner = createRuleRunner(activeRuntime);
-        const config = readLegadoSearchConfig(source.rawConfig);
-        const request = await buildSearchRequest(source.url, config, trimmed, runner);
+        let books: SourceSearchBook[];
+
+        if (isJsSource(activeRuntime.config)) {
+          // 纯 JS 单文件书源：执行 mainJs 的 search(key, page)
+          books = await runJsSourceSearch(activeRuntime, trimmed, 1, { signal: options.signal });
+        } else {
+          const runner = createRuleRunner(activeRuntime);
+          const config = readLegadoSearchConfig(source.rawConfig);
+          const request = await buildSearchRequest(source.url, config, trimmed, runner);
+
+          if (canceled || isCanceled()) {
+            canceled = true;
+            break;
+          }
+
+          const response = await requestRuntimeSourceContent(activeRuntime, request.url, {
+            method: request.method,
+            headers: request.headers,
+            body: request.body,
+            charset: request.charset ?? undefined,
+            encodeCharset: request.encodeCharset,
+            webView: request.webView,
+            webViewDelayMs: request.webViewDelayMs,
+            webViewJs: request.webViewJs,
+            retry: request.retry,
+            responseType: request.responseType,
+            bodyJs: request.bodyJs,
+            timeoutMs: request.timeoutMs,
+            followRedirects: request.followRedirects,
+            runScript: runner,
+            scriptValues: { key: trimmed, page: 1, baseUrl: source.url },
+            sourceUrl: source.url,
+            concurrentRate: runtime.config.concurrentRate,
+            signal: options.signal,
+          });
+
+          if (canceled || isCanceled()) {
+            canceled = true;
+            break;
+          }
+
+          books = await parseSearchResults(response.text, config, response.url, runner);
+        }
 
         if (canceled || isCanceled()) {
           canceled = true;
           break;
         }
-
-        const response = await requestRuntimeSourceContent(activeRuntime, request.url, {
-          method: request.method,
-          headers: request.headers,
-          body: request.body,
-          charset: request.charset ?? undefined,
-          encodeCharset: request.encodeCharset,
-          webView: request.webView,
-          webViewDelayMs: request.webViewDelayMs,
-          webViewJs: request.webViewJs,
-          retry: request.retry,
-          responseType: request.responseType,
-          bodyJs: request.bodyJs,
-          timeoutMs: request.timeoutMs,
-          followRedirects: request.followRedirects,
-          runScript: runner,
-          scriptValues: { key: trimmed, page: 1, baseUrl: source.url },
-          sourceUrl: source.url,
-          concurrentRate: runtime.config.concurrentRate,
-          signal: options.signal,
-        });
-
-        if (canceled || isCanceled()) {
-          canceled = true;
-          break;
-        }
-
-        const books = await parseSearchResults(response.text, config, response.url, runner);
 
         groups[index] = {
           sourceId: source.id,
@@ -235,29 +249,35 @@ export async function searchSourcePage(
   try {
     runtime = await createSourceRuntime(source);
     const activeRuntime = runtime;
-    const runner = createRuleRunner(activeRuntime);
-    const config = readLegadoSearchConfig(source.rawConfig);
-    const request = await buildSearchRequest(source.url, config, trimmed, runner, safePage);
-    const response = await requestRuntimeSourceContent(activeRuntime, request.url, {
-      method: request.method,
-      headers: request.headers,
-      body: request.body,
-      charset: request.charset ?? undefined,
-      encodeCharset: request.encodeCharset,
-      webView: request.webView,
-      webViewDelayMs: request.webViewDelayMs,
-      webViewJs: request.webViewJs,
-      retry: request.retry,
-      responseType: request.responseType,
-      bodyJs: request.bodyJs,
-      timeoutMs: request.timeoutMs,
-      followRedirects: request.followRedirects,
-      runScript: runner,
-      scriptValues: { key: trimmed, page: safePage, baseUrl: source.url },
-      sourceUrl: source.url,
-      concurrentRate: runtime.config.concurrentRate,
-    });
-    const books = await parseSearchResults(response.text, config, response.url, runner);
+    let books: SourceSearchBook[];
+
+    if (isJsSource(activeRuntime.config)) {
+      books = await runJsSourceSearch(activeRuntime, trimmed, safePage);
+    } else {
+      const runner = createRuleRunner(activeRuntime);
+      const config = readLegadoSearchConfig(source.rawConfig);
+      const request = await buildSearchRequest(source.url, config, trimmed, runner, safePage);
+      const response = await requestRuntimeSourceContent(activeRuntime, request.url, {
+        method: request.method,
+        headers: request.headers,
+        body: request.body,
+        charset: request.charset ?? undefined,
+        encodeCharset: request.encodeCharset,
+        webView: request.webView,
+        webViewDelayMs: request.webViewDelayMs,
+        webViewJs: request.webViewJs,
+        retry: request.retry,
+        responseType: request.responseType,
+        bodyJs: request.bodyJs,
+        timeoutMs: request.timeoutMs,
+        followRedirects: request.followRedirects,
+        runScript: runner,
+        scriptValues: { key: trimmed, page: safePage, baseUrl: source.url },
+        sourceUrl: source.url,
+        concurrentRate: runtime.config.concurrentRate,
+      });
+      books = await parseSearchResults(response.text, config, response.url, runner);
+    }
 
     return {
       sourceId: source.id,

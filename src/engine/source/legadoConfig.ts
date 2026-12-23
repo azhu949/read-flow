@@ -38,10 +38,18 @@ export interface LegadoSourceConfig {
   ruleBookInfo: Record<string, string>;
   ruleToc: Record<string, string>;
   ruleContent: Record<string, string>;
+  /** ruleToc.tocCountWords：是否从目录 updateTime 剥离字数（Legado 默认 true） */
+  tocCountWords: boolean;
+  /** ruleContent.contentBatch 批量正文规则原文（支持 JS） */
+  contentBatch: string;
+  /** ruleContent.maxBatchSize 最大批量数量（0 表示未配置，上限 50） */
+  maxBatchSize: number;
   /** 段评/本章说评论规则，字段与 Legado 的 ruleReview 对齐 */
   ruleReview: Record<string, string>;
   /** 书源公共函数库，脚本规则会先加载它 */
   jsLib: string;
+  /** 纯 JS 单文件书源主脚本（mainJs），非空时书源按 JS 源流程执行 */
+  mainJs: string;
   /** 登录 JS 或登录说明，存在时说明书源支持登录 */
   loginUrl: string;
   /** 登录界面定义，JSON 字符串或数组 */
@@ -64,6 +72,17 @@ export interface LegadoSourceConfig {
    * Rust 版 book_source.rs 只解析存储（RSS 订阅源另有消费），这里只读取承载，不改变请求行为。
    */
   singleUrl: boolean;
+}
+
+export function isJsSource(config: Pick<LegadoSourceConfig, 'mainJs'>): boolean {
+  return typeof config.mainJs === 'string' && config.mainJs.trim().length > 0;
+}
+
+/** 书源登录脚本：对齐 BookSource.getLoginJs()，纯 JS 源的登录函数写在 mainJs 中 */
+export function resolveSourceLoginScript(
+  config: Pick<LegadoSourceConfig, 'mainJs' | 'loginUrl'>,
+): string {
+  return isJsSource(config) ? config.mainJs : config.loginUrl;
 }
 
 export function getLegadoBookKind(type: LegadoBookSourceType): LegadoBookKind {
@@ -217,10 +236,34 @@ function readRuleSet(value: unknown): Record<string, string> {
     } else if (typeof item === 'boolean') {
       // Legado 导出中 ruleBookInfo.canReName 等开关字段可能是布尔值，按文本保留
       rules[key] = String(item);
+    } else if (typeof item === 'number' && Number.isFinite(item)) {
+      // ruleContent.maxBatchSize 等数字字段按文本保留，避免被静默丢弃
+      rules[key] = String(item);
     }
   });
 
   return rules;
+}
+
+/** ruleContent.maxBatchSize：保留数字形态并限制在 0..50（BookSource.MAX_CONTENT_BATCH_SIZE） */
+function readContentBatchSize(value: unknown): number {
+  const parsed =
+    typeof value === 'number'
+      ? value
+      : typeof value === 'string' && value.trim().length > 0
+        ? Number(value.trim())
+        : NaN;
+
+  if (!Number.isFinite(parsed)) {
+    return 0;
+  }
+
+  return Math.min(50, Math.max(0, Math.floor(parsed)));
+}
+
+/** ruleToc.tocCountWords：Legado 默认 true，缺省时保持开启 */
+function readTocCountWords(value: unknown): boolean {
+  return value === undefined || value === null ? true : readLegadoBoolean(value);
 }
 
 export function readLegadoSourceConfig(rawConfig: string): LegadoSourceConfig {
@@ -238,6 +281,14 @@ export function readLegadoSourceConfig(rawConfig: string): LegadoSourceConfig {
 
   // 旧版书源字段、旧 URL 语法与 Gson 宽松类型在这里统一迁移，下游只读新字段
   const config = migrateLegadoSourceConfig(parsed);
+  const rawRuleToc = isRecord(config.ruleToc) ? config.ruleToc : {};
+  const rawRuleContent = isRecord(config.ruleContent) ? config.ruleContent : {};
+  const contentBatchRaw = rawRuleContent.contentBatch;
+  const mainJs = typeof config.mainJs === 'string' ? config.mainJs : '';
+  // JS 源的批量大小写在 config.maxBatchSize（被导出到顶层或 ruleContent），缺省回落 ruleContent.maxBatchSize
+  const maxBatchSize =
+    readContentBatchSize(rawRuleContent.maxBatchSize) ||
+    (mainJs.trim().length > 0 ? readContentBatchSize(config.maxBatchSize) : 0);
 
   return {
     bookSourceType: readBookSourceType(config.bookSourceType),
@@ -257,8 +308,15 @@ export function readLegadoSourceConfig(rawConfig: string): LegadoSourceConfig {
     ruleBookInfo: readRuleSet(config.ruleBookInfo),
     ruleToc: readRuleSet(config.ruleToc),
     ruleContent: readRuleSet(config.ruleContent),
+    tocCountWords: readTocCountWords(rawRuleToc.tocCountWords),
+    contentBatch:
+      typeof contentBatchRaw === 'string' && contentBatchRaw.trim().length > 0
+        ? contentBatchRaw
+        : '',
+    maxBatchSize,
     ruleReview: readRuleSet(config.ruleReview),
     jsLib: typeof config.jsLib === 'string' ? config.jsLib : '',
+    mainJs,
     loginUrl: typeof config.loginUrl === 'string' ? config.loginUrl : '',
     loginUi: readLoginUi(config.loginUi),
     loginCheckJs: typeof config.loginCheckJs === 'string' ? config.loginCheckJs : '',

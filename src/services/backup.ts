@@ -183,6 +183,10 @@ interface ChapterRow {
   chapter_index: number;
   title: string;
   url: string | null;
+  img_url: string | null;
+  variables: string | null;
+  lyric: string | null;
+  danmaku: string | null;
   volume: string | null;
   chapter_updated_at: string | null;
   is_cached: number;
@@ -1355,15 +1359,19 @@ async function restoreShelf(
     for (const row of preservedRssChapters) {
       await db.runAsync(
         `INSERT OR IGNORE INTO chapters (
-          id, book_id, chapter_index, title, url, volume, chapter_updated_at,
-          is_cached, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          id, book_id, chapter_index, title, url, img_url, variables, lyric, danmaku,
+          volume, chapter_updated_at, is_cached, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           row.id,
           row.book_id,
           row.chapter_index,
           row.title,
           row.url,
+          row.img_url ?? null,
+          row.variables ?? null,
+          row.lyric ?? null,
+          row.danmaku ?? null,
           row.volume,
           row.chapter_updated_at,
           row.is_cached,
@@ -1385,15 +1393,19 @@ async function restoreShelf(
     for (const row of preservedOnlineChapters) {
       await db.runAsync(
         `INSERT OR IGNORE INTO chapters (
-          id, book_id, chapter_index, title, url, volume, chapter_updated_at,
-          is_cached, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          id, book_id, chapter_index, title, url, img_url, variables, lyric, danmaku,
+          volume, chapter_updated_at, is_cached, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           row.id,
           row.book_id,
           row.chapter_index,
           row.title,
           row.url,
+          row.img_url ?? null,
+          row.variables ?? null,
+          row.lyric ?? null,
+          row.danmaku ?? null,
           row.volume,
           row.chapter_updated_at,
           row.is_cached,

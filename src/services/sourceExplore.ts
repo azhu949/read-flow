@@ -1,6 +1,7 @@
 import type { LegadoBrowserHandler } from '@/engine/legado-js/types';
 import { splitUrlOptions } from '@/engine/legado-js/urlOptions';
 import { resolveSourceHeaders } from '@/engine/source/legadoHeader';
+import { isJsSource } from '@/engine/source/legadoConfig';
 import {
   applyExplorePageUrl,
   canExplorePagePaginate,
@@ -11,6 +12,8 @@ import {
 } from '@/engine/source/legadoExplore';
 import { parseBookList, type SourceSearchBook } from '@/engine/source/legadoSearch';
 import { AppError, getErrorMessage } from '@/utils/errors';
+
+import { loadJsSourceMeta, runJsSourceExplore } from './jsSource';
 
 import {
   createRuleRunner,
@@ -31,8 +34,20 @@ import { appendSourceDebugLog } from './sourceDebugLogs';
 export async function loadExploreEntries(sourceId: string): Promise<ExploreEntry[]> {
   const runtime = await loadSourceRuntime(sourceId);
   const config = readLegadoExploreConfig(runtime.source.rawConfig);
+  let exploreUrlText = config.exploreUrl;
 
-  if (!config.exploreUrl.trim()) {
+  // 纯 JS 单文件书源的 exploreUrl 通常写在 mainJs 的 config 对象里，原始配置缺失时从元数据补齐
+  if (isJsSource(runtime.config) && !exploreUrlText.trim()) {
+    try {
+      const meta = await loadJsSourceMeta(runtime);
+
+      exploreUrlText = meta.config.exploreUrl;
+    } catch {
+      exploreUrlText = '';
+    }
+  }
+
+  if (!exploreUrlText.trim()) {
     return [];
   }
 
@@ -46,14 +61,14 @@ export async function loadExploreEntries(sourceId: string): Promise<ExploreEntry
   });
 
   try {
-    const entries = await resolveExploreUrl(config.exploreUrl, runtime.source.url, runner);
+    const entries = await resolveExploreUrl(exploreUrlText, runtime.source.url, runner);
 
     if (!refreshRequest.requested) {
       return entries;
     }
 
     // 脚本调用 java.refreshExplore()：忽略首次结果，重新拉取一次分类
-    return await resolveExploreUrl(config.exploreUrl, runtime.source.url, runner);
+    return await resolveExploreUrl(exploreUrlText, runtime.source.url, runner);
   } catch (error) {
     await appendSourceDebugLog({
       sourceId,
@@ -89,6 +104,21 @@ export async function loadExploreBooks(
   try {
     const rawEntryUrl = applyExplorePageUrl(entryUrl, safePage, config.pageParam);
     const { url } = splitUrlOptions(rawEntryUrl);
+
+    // 纯 JS 单文件书源：执行 mainJs 的 explore(url, page)
+    if (isJsSource(runtime.config)) {
+      const books = await runJsSourceExplore(runtime, url, safePage, { signal });
+
+      await appendSourceDebugLog({
+        sourceId,
+        level: 'info',
+        message: `JS 源发现页解析成功：${books.length} 条结果`,
+        detail: url,
+      }).catch(() => undefined);
+
+      return { books, canPaginate };
+    }
+
     const sourceHeaders = await resolveSourceHeaders(config.headerText, config.header, runner, {
       baseUrl: runtime.source.url,
       page: safePage,

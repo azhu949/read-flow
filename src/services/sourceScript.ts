@@ -45,7 +45,11 @@ import {
   type RuleScriptRunner,
   type RuleWebJsRequest,
 } from '@/engine/rule/script';
-import { readLegadoSourceConfig, type LegadoSourceConfig } from '@/engine/source/legadoConfig';
+import {
+  readLegadoSourceConfig,
+  resolveSourceLoginScript,
+  type LegadoSourceConfig,
+} from '@/engine/source/legadoConfig';
 import {
   isScriptHeader,
   resolveSourceHeaders,
@@ -123,6 +127,8 @@ export interface RuleRunnerHooks {
   requestVerificationCode?: (imageUrl: string) => Promise<string>;
   /** 书源脚本触发的宿主动作（refreshExplore / searchBook / reLoginView 等） */
   onSourceAction?: (action: LegadoJsAction) => void;
+  /** 批量正文规则里 java.cacheContent(chapter, content) 的回传 */
+  onCacheContent?: (chapter: unknown, content: string) => boolean | void;
   /** 单次脚本执行超时（毫秒），未传时走解释器默认值 */
   timeoutMs?: number;
 }
@@ -169,6 +175,7 @@ export function createRuleRunner(
         onOpenUrl: hooks?.onOpenUrl,
         requestVerificationCode: hooks?.requestVerificationCode,
         onSourceAction: hooks?.onSourceAction,
+        onCacheContent: hooks?.onCacheContent,
       });
 
       throwIfCancelled(hooks?.signal);
@@ -474,6 +481,8 @@ export interface RunSourceScriptOptions {
   requestVerificationCode?: (imageUrl: string) => Promise<string>;
   /** 书源脚本触发的宿主动作（refreshExplore / searchBook / reLoginView 等） */
   onSourceAction?: (action: LegadoJsAction) => void;
+  /** 批量正文规则里 java.cacheContent(chapter, content) 的回传 */
+  onCacheContent?: (chapter: unknown, content: string) => boolean | void;
   /** 调试用：记录脚本内部发出的每次 HTTP 请求与响应 */
   onHttpExchange?: (exchange: SourceScriptHttpExchange) => void;
   /** 外部取消信号，用于批量测源停止时中止脚本内部请求 */
@@ -570,7 +579,8 @@ export async function runSourceScript(
       sourceUrl: runtime.source.url,
       bookSourceType: runtime.config.bookSourceType,
       loginUi: runtime.config.loginUi,
-      loginUrl: runtime.config.loginUrl,
+      // 对齐 BookSource.getLoginJs()：JS 源的登录函数写在 mainJs 中
+      loginUrl: resolveSourceLoginScript(runtime.config),
       sourceHeaders,
     },
     state: baseState,
@@ -612,6 +622,7 @@ export async function runSourceScript(
         runtime.config.concurrentRate = String(value ?? '').trim();
       }
     },
+    onCacheContent: options.onCacheContent,
     requestVerificationCode:
       options.requestVerificationCode ??
       ((imageUrl) => requestSourceVerification(imageUrl, options.signal)),

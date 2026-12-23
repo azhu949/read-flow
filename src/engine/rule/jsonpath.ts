@@ -34,6 +34,26 @@ const MAX_RECURSIVE_DEPTH = 100;
 
 const COMPARISON_OPERATORS = ['==', '!=', '>=', '<=', '=~', '>', '<'];
 
+/** JSONPath 错误分类：路径不存在（正常空结果）与表达式解析/求值错误 */
+export type JsonPathErrorKind = 'pathNotFound' | 'expressionError';
+
+export interface JsonPathErrorDetail {
+  kind: JsonPathErrorKind;
+  /** 原始 JSONPath 表达式 */
+  path: string;
+  /** 人类可读的原因说明 */
+  message: string;
+}
+
+export type JsonPathErrorHandler = (error: JsonPathErrorDetail) => void;
+
+/** 调试轨迹展示用的错误文案，区分路径不存在与表达式错误 */
+export function formatJsonPathError(error: JsonPathErrorDetail): string {
+  return error.kind === 'pathNotFound'
+    ? `JSONPath 路径不存在：${error.path}`
+    : `JSONPath 表达式错误：${error.message}（${error.path}）`;
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -223,13 +243,19 @@ function tryParseSlice(content: string): Step | null {
   return { type: 'slice', start, end, step };
 }
 
-function parseBracketContent(content: string): Step {
+function parseBracketContent(content: string, report?: (message: string) => void): Step {
   if (!content) {
     return { type: 'selector', selector: { type: 'key', key: '' } };
   }
 
   if (content.startsWith('?(') && content.endsWith(')')) {
-    return { type: 'filter', predicate: content.slice(2, -1).trim() };
+    const predicate = content.slice(2, -1).trim();
+    reportFilterErrors(content, predicate, report);
+    return { type: 'filter', predicate };
+  }
+
+  if (content.startsWith('?')) {
+    report?.(`JSONPath 过滤器缺少右侧括号：${content}`);
   }
 
   if (content === '*') {
@@ -248,12 +274,96 @@ function parseBracketContent(content: string): Step {
     if (slice) {
       return slice;
     }
+
+    if (content.includes(':') && !content.startsWith('?')) {
+      report?.(`JSONPath 切片语法无效：${content}`);
+    }
   }
 
   return { type: 'selector', selector: parseSelector(content) };
 }
 
-function parseBracket(rule: string, open: number): { step: Step; next: number } | null {
+/** 过滤器静态检查：只上报错误，不改变原有求值结果 */
+function reportFilterErrors(
+  content: string,
+  predicate: string,
+  report?: (message: string) => void,
+): void {
+  if (!report) {
+    return;
+  }
+
+  if (!predicate) {
+    report('JSONPath 过滤器为空');
+    return;
+  }
+
+  let quote: string | null = null;
+  let escaped = false;
+  let round = 0;
+  let square = 0;
+
+  for (let index = 0; index < predicate.length; index += 1) {
+    const ch = predicate[index] ?? '';
+
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+
+    if (ch === '\\') {
+      escaped = true;
+      continue;
+    }
+
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+
+    if (ch === '(') {
+      round += 1;
+    } else if (ch === ')') {
+      round -= 1;
+    } else if (ch === '[') {
+      square += 1;
+    } else if (ch === ']') {
+      square -= 1;
+    }
+  }
+
+  if (quote) {
+    report(`JSONPath 过滤器引号未闭合：${content}`);
+  } else if (round !== 0 || square !== 0) {
+    report(`JSONPath 过滤器括号未平衡：${content}`);
+  }
+
+  const comparison = findComparison(predicate);
+
+  if (comparison) {
+    const left = predicate.slice(0, comparison.index).trim();
+    const right = predicate.slice(comparison.index + comparison.operator.length).trim();
+
+    if (!left || !right) {
+      report(`JSONPath 过滤器比较表达式不完整：${predicate}`);
+    } else if (isRegexLiteral(right) && !toRegExp(right)) {
+      report(`JSONPath 正则表达式非法：${right}`);
+    }
+  }
+}
+
+function parseBracket(
+  rule: string,
+  open: number,
+  report?: (message: string) => void,
+): { step: Step; next: number } | null {
   let index = open + 1;
   let quote: string | null = null;
   let escaped = false;
@@ -280,13 +390,14 @@ function parseBracket(rule: string, open: number): { step: Step; next: number } 
       if (depth === 0) {
         const content = rule.slice(open + 1, index).trim();
 
-        return { step: parseBracketContent(content), next: index + 1 };
+        return { step: parseBracketContent(content, report), next: index + 1 };
       }
     }
 
     index += 1;
   }
 
+  report?.(`JSONPath 方括号未闭合：${rule.slice(open)}`);
   return null;
 }
 
@@ -328,7 +439,7 @@ function readDotKey(rule: string, start: number): { key: string; next: number } 
   return { key: rule.slice(start, end).trim(), next: end };
 }
 
-function parsePath(expression: string): Segment[] {
+function parsePath(expression: string, report?: (message: string) => void): Segment[] {
   const rule = normalizeExpression(expression);
   const segments: Segment[] = [];
   let index = rule.startsWith('$') || rule.startsWith('@') ? 1 : 0;
@@ -345,7 +456,7 @@ function parsePath(expression: string): Segment[] {
         const current = rule[index];
 
         if (current === '[') {
-          const parsed = parseBracket(rule, index);
+          const parsed = parseBracket(rule, index, report);
 
           if (!parsed) {
             break;
@@ -378,7 +489,7 @@ function parsePath(expression: string): Segment[] {
       if (next === '[') {
         index += 1;
 
-        const parsed = parseBracket(rule, index);
+        const parsed = parseBracket(rule, index, report);
 
         if (!parsed) {
           break;
@@ -418,7 +529,7 @@ function parsePath(expression: string): Segment[] {
     }
 
     if (ch === '[') {
-      const parsed = parseBracket(rule, index);
+      const parsed = parseBracket(rule, index, report);
 
       if (!parsed) {
         break;
@@ -1264,7 +1375,11 @@ function renderEmbeddedPaths(root: unknown, expression: string): string | null {
   return output;
 }
 
-export function queryJsonPath(value: unknown, path: string): unknown[] {
+export function queryJsonPath(
+  value: unknown,
+  path: string,
+  onError?: JsonPathErrorHandler,
+): unknown[] {
   const expression = path.trim();
 
   if (!expression || expression === '$') {
@@ -1277,7 +1392,16 @@ export function queryJsonPath(value: unknown, path: string): unknown[] {
     return [rendered];
   }
 
-  const segments = parsePath(expression);
+  const parseErrors: string[] = [];
+  const segments = parsePath(expression, (message) => {
+    if (!parseErrors.includes(message)) {
+      parseErrors.push(message);
+    }
+  });
+
+  parseErrors.forEach((message) => {
+    onError?.({ kind: 'expressionError', path: expression, message });
+  });
 
   if (segments.length === 0) {
     return [value];
@@ -1285,12 +1409,26 @@ export function queryJsonPath(value: unknown, path: string): unknown[] {
 
   let current: unknown[] = [value];
 
-  segments.forEach((segment) => {
-    current =
-      segment.type === 'child'
-        ? applyStep(current, segment.step, value)
-        : applyRecursive(current, segment.step, value);
-  });
+  try {
+    segments.forEach((segment) => {
+      current =
+        segment.type === 'child'
+          ? applyStep(current, segment.step, value)
+          : applyRecursive(current, segment.step, value);
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+
+    if (parseErrors.length === 0) {
+      onError?.({ kind: 'expressionError', path: expression, message });
+    }
+
+    return [];
+  }
+
+  if (current.length === 0 && parseErrors.length === 0) {
+    onError?.({ kind: 'pathNotFound', path: expression, message: '路径不存在' });
+  }
 
   return current;
 }

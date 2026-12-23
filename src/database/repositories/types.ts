@@ -255,6 +255,18 @@ export interface ChapterContentState {
   editedByUser: boolean;
 }
 
+/** 章节级扩展字段补丁：只写入显式传入的字段，空串按无值（null）处理 */
+export interface ChapterExtrasPatch {
+  /** 章节变量表 JSON（不含单独的 lyric / danmaku 键） */
+  variables?: string | null;
+  /** 音频章节歌词文本 */
+  lyric?: string | null;
+  /** 视频章节弹幕文本 */
+  danmaku?: string | null;
+  /** 章节图标地址 */
+  imgUrl?: string | null;
+}
+
 export interface ChapterRepository {
   listByBook(bookId: string): Promise<Chapter[]>;
   countByBook(bookId: string): Promise<number>;
@@ -276,6 +288,8 @@ export interface ChapterRepository {
   updateTitle(chapterId: string, title: string): Promise<void>;
   /** 更新单章图标地址（正文规则 ruleContent.title 拆出 imgUrl 时使用；null 表示清空） */
   updateImgUrl(chapterId: string, imgUrl: string | null): Promise<void>;
+  /** 按需更新章节级扩展字段（变量表、歌词、弹幕、图标），未传的字段保持原值 */
+  updateChapterExtras(chapterId: string, patch: ChapterExtrasPatch): Promise<void>;
   /** 清除一本书的正文缓存（保留手动编辑的章节），返回清除的章节数 */
   clearContents(bookId: string): Promise<number>;
   /** 统计一本书中手动编辑过的正文条数 */

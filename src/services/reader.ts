@@ -7,6 +7,7 @@ import {
   type ReadingProgress,
 } from '@/domain';
 import { scheduleChapterCacheLimitCleanup } from '@/services/chapterCacheLimit';
+import { readChapterExtras, writeBackChapterExtras } from '@/services/chapterExtras';
 import { fetchOnlineChapter } from '@/services/onlineBook';
 import { resolveRssChapterBody } from '@/services/rss';
 import { findRssSourceByUrl } from '@/services/rssSources';
@@ -167,6 +168,16 @@ export async function loadChapterContent(input: LoadChapterInput): Promise<strin
       );
       input.onChapterImgUrl?.(nextImgUrl);
     }
+
+    // 章节变量、歌词与弹幕只在非空且与旧值不同时写回，空值不覆盖旧值
+    await withRepositories((repositories) =>
+      writeBackChapterExtras(
+        repositories.chapters,
+        input.chapter.id,
+        readChapterExtras(input.chapter),
+        fetched,
+      ),
+    );
 
     return fetched.content;
   } catch (error) {

@@ -6,6 +6,7 @@
  */
 
 import { parseLooseJson } from '../legado-js/urlOptions';
+import type { JsonPathErrorHandler } from './jsonpath';
 
 export type RuleVariables = Record<string, unknown>;
 
@@ -14,6 +15,8 @@ export interface RuleEvalOptions {
   variables?: RuleVariables;
   /** 正文规则：`@text`/默认 text 按块级标签保留段落换行（默认按 Element.text 折叠空白） */
   paragraphText?: boolean;
+  /** JSONPath 错误回调（调试轨迹据此区分路径不存在与表达式错误） */
+  jsonPathError?: JsonPathErrorHandler;
 }
 
 /** 对应 Legado 的 PUT_PATTERN：大小写不敏感，只支持到第一个 `}` 的简单 JSON */

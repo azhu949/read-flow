@@ -133,6 +133,12 @@ export interface LegadoChapterContext {
   isPay?: boolean;
   tag?: string | null;
   wordCount?: string | null;
+  /** 章节图标地址（chapter.putImgUrl 写入） */
+  imgUrl?: string | null;
+  /** 音频章节歌词（chapter.putLyric / ruleContent.subContent 写入） */
+  lyric?: string | null;
+  /** 视频章节弹幕（chapter.putDanmaku / ruleContent.subContent 写入） */
+  danmaku?: string | null;
   /** 章内变量表（chapter.putVariable / putLyric / putDanmaku），同一次正文解析内共享 */
   variableMap?: Record<string, unknown>;
   /** 章内大变量表（超过 10000 字符的变量），与 variableMap 同一次正文解析内共享 */
@@ -236,6 +242,9 @@ export function createLegadoChapterContext(
     isPay: contextBoolean(input.isPay, base.isPay),
     tag: contextText(input.tag, base.tag),
     wordCount: contextText(input.wordCount, base.wordCount),
+    imgUrl: contextText(input.imgUrl, base.imgUrl),
+    lyric: contextText(input.lyric, base.lyric),
+    danmaku: contextText(input.danmaku, base.danmaku),
     // chapter.putVariable / putLyric / putDanmaku 写入章内变量表；同一次正文解析的
     // 多次脚本执行共用同一个 map，超长值写入 bigVariableMap
     variableMap: asPlainRecord(input.variableMap) ?? asPlainRecord(base.variableMap) ?? {},
@@ -463,6 +472,11 @@ export interface ParseCatalogOptions {
    * body 为 null 表示调用方已执行但忽略返回值，保留原目录页内容。
    */
   preUpdateJsResult?: { body?: string | null };
+  /**
+   * 本次目录抓取是否来自书籍详情页语境（Legado BookChapterList 的 isFromBookInfo）。
+   * 为 true 时目录规则、preUpdateJs 与分页解析脚本的 fromBookInfo 绑定为 true。
+   */
+  fromBookInfo?: boolean;
 }
 
 function parseDownloadUrlText(text: string | null): string[] {
@@ -737,6 +751,12 @@ export async function parseCatalog(
   options: ParseCatalogOptions = {},
 ): Promise<SourceChapter[]> {
   const rules = config.ruleToc;
+  // 详情页语境（BookInfo -> 目录）：目录规则、preUpdateJs 与分页解析脚本的 fromBookInfo 绑定为 true
+  const catalogContext: RuleEvaluationContext =
+    options.fromBookInfo === true
+      ? { ...context, values: { ...(context.values ?? {}), fromBookInfo: true } }
+      : context;
+  const tocCountWords = config.tocCountWords !== false;
   let listRule = (rules.chapterList ?? '').trim();
   /** 前导 `-` 表示目录本身是倒序：按原序去重后反转；前导 `+` 仅去掉前缀 */
   let reverse = false;
@@ -784,8 +804,8 @@ export async function parseCatalog(
         const script = parseScriptRule(preUpdateScript);
         const code = script?.code ?? preUpdateScript;
         const output = scriptValueToText(
-          await context.runner(code, {
-            ...(context.values ?? {}),
+          await catalogContext.runner(code, {
+            ...(catalogContext.values ?? {}),
             baseUrl,
             preUpdateJs: true,
             src: tocContent,
@@ -830,7 +850,7 @@ export async function parseCatalog(
   if (initRule) {
     try {
       const initOutput = await tracedEvaluateContent(tocContent, initRule, 'ruleToc.init', {
-        ...context,
+        ...catalogContext,
         baseUrl,
       });
 
@@ -851,10 +871,15 @@ export async function parseCatalog(
   const fetchPage: ContentPageFetcher =
     options.fetchPage ??
     (async (url: string) => {
-      const headers = await resolveSourceHeaders(config.headerText, config.header, context.runner, {
-        ...(context.values ?? {}),
-        baseUrl: url,
-      });
+      const headers = await resolveSourceHeaders(
+        config.headerText,
+        config.header,
+        catalogContext.runner,
+        {
+          ...(catalogContext.values ?? {}),
+          baseUrl: url,
+        },
+      );
 
       return requestContent(url, {
         headers,
@@ -862,8 +887,8 @@ export async function parseCatalog(
         sourceUrl: config.sourceUrl || undefined,
         concurrentRate: config.concurrentRate,
         signal: options.signal,
-        runScript: context.runner,
-        scriptValues: { ...(context.values ?? {}), baseUrl: url },
+        runScript: catalogContext.runner,
+        scriptValues: { ...(catalogContext.values ?? {}), baseUrl: url },
       });
     });
   const firstPageUrl = (options.firstPageUrl ?? baseUrl).trim();
@@ -875,7 +900,9 @@ export async function parseCatalog(
   /** 未取到章节地址、URL 回落目录页的章节：共享同一回落地址，不能参与按 URL 去重 */
   const fallbackChapters = new Set<SourceChapter>();
   const bookUrl =
-    typeof context.values?.book?.bookUrl === 'string' ? context.values.book.bookUrl : '';
+    typeof catalogContext.values?.book?.bookUrl === 'string'
+      ? catalogContext.values.book.bookUrl
+      : '';
   let pageIndex = 0;
   let itemOffset = 0;
 
@@ -891,8 +918,8 @@ export async function parseCatalog(
     }
 
     const pageBaseUrl = page.pageUrl || page.baseUrl;
-    const pageContext: RuleEvaluationContext = { ...context, baseUrl: pageBaseUrl };
-    const items = context.trace
+    const pageContext: RuleEvaluationContext = { ...catalogContext, baseUrl: pageBaseUrl };
+    const items = catalogContext.trace
       ? await tracedSelectItems(page.content, listRule, 'ruleToc.chapterList', pageContext)
       : await selectItemsAsync(page.content, listRule, pageContext);
     const pageItemOffset = itemOffset;
@@ -923,7 +950,7 @@ export async function parseCatalog(
           chapter: createLegadoChapterContext(patch, itemContext.values?.chapter ?? {}),
         };
       };
-      const shouldTrace = Boolean(context.trace) && index < TRACE_ITEM_LIMIT;
+      const shouldTrace = Boolean(catalogContext.trace) && index < TRACE_ITEM_LIMIT;
       // 非 trace 条目同样经 traced 提取：单个字段的规则语法错误按空值降级，不中断整次目录解析
       const fieldContext: RuleEvaluationContext = shouldTrace
         ? itemContext
@@ -963,13 +990,13 @@ export async function parseCatalog(
       let updateTime = meta.updateTime;
       let wordCount: string | null = null;
 
-      if (!isVolume && updateTime) {
+      if (!isVolume && updateTime && tocCountWords) {
         const counted = splitChapterWordCount(updateTime);
         updateTime = counted.text || null;
         wordCount = counted.wordCount;
       }
 
-      // 分卷的 tag 是 updateTime 规则原文；非卷的 tag 与 updateTime 一致（已剥离字数）
+      // 分卷的 tag 是 updateTime 规则原文；非卷的 tag 与 updateTime 一致（剥离字数或开关关闭时的原文）
       const tagText = isVolume ? updateRaw?.trim() || meta.updateTime || '' : (updateTime ?? '');
       updateChapter({ tag: tagText });
       const isVip = rules.isVip ? isLegadoTrue(await extract('isVip', rules.isVip)) : false;
@@ -1003,7 +1030,7 @@ export async function parseCatalog(
 
     let nextValues: string[] = [];
     const nextContext: RuleEvaluationContext = {
-      ...context,
+      ...catalogContext,
       baseUrl: pageBaseUrl,
     };
 
@@ -1233,13 +1260,13 @@ export async function parseCatalog(
           tag: chapter.tag ?? chapter.updateTime ?? '',
           wordCount: chapter.wordCount ?? null,
         },
-        context.values?.chapter ?? {},
+        catalogContext.values?.chapter ?? {},
       );
 
       try {
         const output = scriptValueToText(
-          await context.runner(code, {
-            ...(context.values ?? {}),
+          await catalogContext.runner(code, {
+            ...(catalogContext.values ?? {}),
             baseUrl,
             gInt,
             index: index + 1,
@@ -1247,7 +1274,7 @@ export async function parseCatalog(
             title: chapter.name,
           }),
         );
-        const nextGInt = context.runner.lastGInt?.();
+        const nextGInt = catalogContext.runner.lastGInt?.();
 
         if (typeof nextGInt === 'number' && Number.isFinite(nextGInt)) {
           gInt = nextGInt;
@@ -1503,6 +1530,49 @@ export interface ParsedSourceContent {
   imgUrl: string | null;
   /** ruleContent.imageStyle 规范化后的图片样式；默认样式时为 null */
   imageStyle: ContentImageStyle | null;
+  /** 章节变量表 JSON（chapter.putVariable 写入），歌词与弹幕单独成列不重复存；未写入时为 null */
+  variables: string | null;
+  /** 音频章歌词（chapter.putLyric 或音频书源 ruleContent.subContent）；未写入时为 null */
+  lyric: string | null;
+  /** 视频章弹幕（chapter.putDanmaku 或视频书源 ruleContent.subContent）；未写入时为 null */
+  danmaku: string | null;
+}
+
+/** 单独成列的章节文本变量键：写入 variables 列时剔除，读取时再由章节列补回变量表 */
+const CHAPTER_TEXT_VARIABLE_KEYS = new Set(['lyric', 'danmaku']);
+
+/** 把脚本写入的章内变量表序列化为数据库列；没有可持久化的键时返回 null */
+export function serializeChapterVariables(chapter: Record<string, unknown> | null): string | null {
+  const map = asPlainRecord(chapter?.variableMap);
+
+  if (!map) {
+    return null;
+  }
+
+  const entries = Object.entries(map).filter(
+    ([key, value]) => !CHAPTER_TEXT_VARIABLE_KEYS.has(key) && value !== undefined,
+  );
+
+  return entries.length > 0 ? JSON.stringify(Object.fromEntries(entries)) : null;
+}
+
+/** 读取脚本写回章节上下文的文本字段，空白按 null 处理 */
+function readChapterContextText(
+  chapter: Record<string, unknown> | null,
+  key: 'imgUrl' | 'lyric' | 'danmaku',
+): string | null {
+  const value = chapter?.[key];
+
+  return typeof value === 'string' ? value.trim() || null : null;
+}
+
+/** 读取脚本 chapter.putImgUrl 写入的图标并按标题图标协议白名单校验 */
+function resolveChapterContextImgUrl(
+  chapter: Record<string, unknown> | null,
+  baseUrl: string,
+): string | null {
+  const raw = readChapterContextText(chapter, 'imgUrl');
+  return raw ? resolveTitleImageUrl(raw, baseUrl) : null;
 }
 
 export interface ContentWebViewRequestOptions {
@@ -2843,6 +2913,76 @@ async function applyContentImageDecode(
   return replaced;
 }
 
+/**
+ * 批量正文 java.cacheContent 回存的正文后处理。
+ *
+ * 对齐 Legado BatchContentContext.applyContentReplace：配置 replaceRegex 时逐行 trim 后执行替换规则
+ * （脚本替换经 runner 异步求值），再与单章正文一致地清理零宽字符、统一换行并丢弃空行。
+ * 结果空白时返回 null，表示该章未成功回存，调用方按单章流程兜底。
+ */
+export async function finalizeBatchSourceContent(
+  content: string,
+  config: Pick<LegadoSourceConfig, 'ruleContent'>,
+  baseUrl: string,
+  context: RuleEvaluationContext,
+): Promise<ParsedSourceContent | null> {
+  const replaceRule = (config.ruleContent.replaceRegex ?? '').trim();
+  let text = content;
+
+  if (replaceRule) {
+    text = text
+      .replace(/\r\n?/g, '\n')
+      .split('\n')
+      .map((line) => line.trim())
+      .join('\n');
+
+    try {
+      text = await applySourceReplaceRegex(text, replaceRule, {
+        ...context,
+        baseUrl: context.baseUrl ?? baseUrl,
+      });
+    } catch (error) {
+      if (isScriptAbortError(error)) {
+        throw error;
+      }
+
+      // 与单章正文路径一致：替换脚本失败时保留原文
+    }
+  }
+
+  const normalized = text
+    .replace(/\r\n?/g, '\n')
+    .replace(/[\u200b-\u200d\u2060\ufeff]/g, '')
+    .replace(/\u00a0/g, ' ')
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)
+    .join('\n');
+
+  if (!normalized) {
+    return null;
+  }
+
+  const chapterContext = asPlainRecord(context.values?.chapter);
+  const { title, imgUrl } = await resolveContentTitle(
+    content,
+    config.ruleContent.title ?? '',
+    context,
+    baseUrl,
+  );
+  const chapterImgUrl = resolveChapterContextImgUrl(chapterContext, baseUrl);
+
+  return {
+    content: normalized,
+    title,
+    imgUrl: imgUrl ?? chapterImgUrl,
+    imageStyle: null,
+    variables: serializeChapterVariables(chapterContext),
+    lyric: readChapterContextText(chapterContext, 'lyric'),
+    danmaku: readChapterContextText(chapterContext, 'danmaku'),
+  };
+}
+
 export async function parseContentResult(
   content: string,
   config: LegadoSourceConfig,
@@ -2860,6 +3000,7 @@ export async function parseContentResult(
   const chapterUrl = typeof contextChapter?.url === 'string' ? contextChapter.url.trim() : '';
   const chapterTitle = typeof contextChapter?.title === 'string' ? contextChapter.title.trim() : '';
   const chapterIsVolume = contextChapter?.isVolume === true;
+  const contextImgUrl = resolveChapterContextImgUrl(contextChapter, baseUrl);
   const rule = config.ruleContent.content ?? '';
 
   if (!rule.trim()) {
@@ -2879,8 +3020,11 @@ export async function parseContentResult(
     return {
       content: fallbackContent,
       title: null,
-      imgUrl: null,
+      imgUrl: contextImgUrl,
       imageStyle: null,
+      variables: null,
+      lyric: null,
+      danmaku: null,
     };
   }
 
@@ -2890,8 +3034,11 @@ export async function parseContentResult(
     return {
       content: tag,
       title: null,
-      imgUrl: null,
+      imgUrl: contextImgUrl,
       imageStyle: null,
+      variables: null,
+      lyric: null,
+      danmaku: null,
     };
   }
 
@@ -3106,10 +3253,12 @@ export async function parseContentResult(
   }
 
   const subContentRule = (config.ruleContent.subContent ?? '').trim();
+  let lyricFromSubContent: string | null = null;
+  let danmakuFromSubContent: string | null = null;
 
-  // 音频/视频书源的 subContent 分别是歌词与弹幕，阅读侧没有消费方，
-  // 这里在求值前就跳过，避免每次抓正文都多打一次无谓的请求。
-  if (subContentRule && bookKind !== 'audio' && bookKind !== 'video') {
+  // 音频/视频书源的 subContent 分别是歌词与弹幕（Legado BookContent.putLyric / putDanmaku），
+  // 不再拼进正文，随解析结果交给调用方持久化
+  if (subContentRule) {
     try {
       const subContent = await resolveSubContentText(
         content,
@@ -3122,11 +3271,17 @@ export async function parseContentResult(
       );
 
       if (subContent) {
-        pageTexts.push(
-          subContent.includes('<')
-            ? renderSourcePage(subContent, baseUrl, imageStyle, bookKind)
-            : subContent,
-        );
+        if (bookKind === 'audio') {
+          lyricFromSubContent = subContent;
+        } else if (bookKind === 'video') {
+          danmakuFromSubContent = subContent;
+        } else {
+          pageTexts.push(
+            subContent.includes('<')
+              ? renderSourcePage(subContent, baseUrl, imageStyle, bookKind)
+              : subContent,
+          );
+        }
       }
     } catch (error) {
       if (isScriptAbortError(error)) {
@@ -3208,12 +3363,19 @@ export async function parseContentResult(
     context,
     baseUrl,
   );
+  const finalChapter = asPlainRecord(context.values?.chapter);
+  // 脚本 chapter.putImgUrl 写入的图标作为 ruleContent.title 未拆出图标时的回落，
+  // 与 JS 源路径保持一致，并沿用标题图标的协议白名单校验
+  const chapterImgUrl = resolveChapterContextImgUrl(finalChapter, baseUrl);
 
   return {
     content: normalized,
     title,
-    imgUrl,
+    imgUrl: imgUrl ?? chapterImgUrl,
     imageStyle,
+    variables: serializeChapterVariables(finalChapter),
+    lyric: lyricFromSubContent ?? readChapterContextText(finalChapter, 'lyric'),
+    danmaku: danmakuFromSubContent ?? readChapterContextText(finalChapter, 'danmaku'),
   };
 }
 

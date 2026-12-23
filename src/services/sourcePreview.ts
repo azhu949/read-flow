@@ -13,7 +13,7 @@ import {
   type SourceBookDetail,
   type SourceChapter,
 } from '@/engine/source/legadoBook';
-import { getLegadoBookKind, type LegadoBookKind } from '@/engine/source/legadoConfig';
+import { getLegadoBookKind, isJsSource, type LegadoBookKind } from '@/engine/source/legadoConfig';
 import { resolveSourceHeaders } from '@/engine/source/legadoHeader';
 import { stripReaderImageMarkers } from '@/features/reader/utils/formatChapter';
 import { stripTagMarks } from '@/features/reader/utils/tagMarks';
@@ -26,6 +26,7 @@ import {
   type SourceRuntime,
 } from '@/services/sourceScript';
 import { appendSourceDebugLog } from '@/services/sourceDebugLogs';
+import { runJsSourceBookInfo, runJsSourceChapters, runJsSourceContent } from '@/services/jsSource';
 import { searchBookUrlForRefresh } from '@/services/sourceRefresh';
 import { AppError, getErrorMessage } from '@/utils/errors';
 
@@ -108,6 +109,65 @@ export async function loadSourceCatalog(
     // 封面解密与正文图片走独立下载通道，需要会话 Cookie 才能访问需要登录的图床
     const cookieFor = (url: string) => jarCookieFor(runtime.state, hostOfUrl(url));
     throwIfCancelled(options);
+
+    // 纯 JS 单文件书源：执行 mainJs 的 getBookInfo / getChapters，不走详情页与目录规则
+    if (isJsSource(config)) {
+      const jsBaseBook = createLegadoBookContext({ bookUrl }, options.book ?? {});
+      const info = await runJsSourceBookInfo(runtime, jsBaseBook, {
+        canReName: options.canReName,
+        hooks: { signal: options.signal },
+      });
+
+      throwIfCancelled(options);
+
+      if (info.bookKind === 'file') {
+        if (info.detail.downloadUrls.length === 0) {
+          throw new AppError('VALIDATION_FAILED', '文件书源没有解析到下载链接');
+        }
+
+        await appendSourceDebugLog({
+          sourceId,
+          level: 'info',
+          message: `JS 源详情解析成功：${info.detail.name ?? '未命名'}（文件书源）`,
+          detail: bookUrl,
+        }).catch(() => undefined);
+
+        return {
+          detail: info.detail,
+          chapters: [],
+          requestUrl: bookUrl,
+          finalBookUrl: bookUrl,
+          bookKind: info.bookKind,
+        };
+      }
+
+      const chapters = await runJsSourceChapters(runtime, info.book, {
+        signal: options.signal,
+      });
+
+      throwIfCancelled(options);
+
+      const chapterCount = chapters.filter((chapter) => !chapter.isVolume).length;
+
+      await appendSourceDebugLog({
+        sourceId,
+        level: chapterCount > 0 ? 'info' : 'warn',
+        message:
+          chapterCount > 0
+            ? `JS 源详情与目录解析成功：${info.detail.name ?? '未命名'}，共 ${chapterCount} 章`
+            : `JS 源详情解析成功，目录为空：${info.detail.name ?? '未命名'}`,
+        detail: bookUrl,
+      }).catch(() => undefined);
+
+      return {
+        detail: info.detail,
+        chapters,
+        requestUrl: bookUrl,
+        finalBookUrl: bookUrl,
+        bookKind: info.bookKind,
+      };
+    }
+
     // 同一次目录加载内 preUpdateJs 可能触发重抓详情：书址与原始封面未变时复用首次封面解密结果
     let coverDecodeCache: {
       bookUrl: string;
@@ -263,6 +323,7 @@ export async function loadSourceCatalog(
             book: bookContext,
             baseUrl: tocUrl,
             preUpdateJs: true,
+            fromBookInfo: true,
             src: tocInput,
             result: tocInput,
           },
@@ -362,6 +423,7 @@ export async function loadSourceCatalog(
         : null;
     const chapters = await parseCatalog(tocHtml, config, tocUrl, tocContext, {
       firstPageUrl: tocPageUrl,
+      fromBookInfo: true,
       signal: options.signal,
       ...(preUpdateJsResult ? { preUpdateJsResult } : {}),
       requestContent: (url, requestOptions) =>
@@ -419,6 +481,46 @@ export async function loadSourceContent(
   try {
     preview = await loadPreviewRuntime(sourceId, options);
     throwIfCancelled(options);
+
+    // 纯 JS 单文件书源：执行 mainJs 的 getContent
+    if (isJsSource(preview.runtime.config)) {
+      const chapterOption = options.chapter ?? {};
+      const optionTitle = typeof chapterOption.title === 'string' ? chapterOption.title : '';
+
+      if (chapterOption.isVolume === true && optionTitle && chapterUrl.startsWith(optionTitle)) {
+        const tag = typeof chapterOption.tag === 'string' ? chapterOption.tag : '';
+        return { text: tag, requestUrl: chapterUrl };
+      }
+
+      const bookContext = createLegadoBookContext({}, options.book ?? {});
+      const chapterBase = { bookUrl: bookContext.bookUrl, ...(options.chapter ?? {}) };
+      const chapterContext = createLegadoChapterContext({ url: chapterUrl }, chapterBase);
+      const parsed = await runJsSourceContent(
+        preview.runtime,
+        {
+          book: bookContext,
+          chapter: chapterContext,
+          nextChapterUrl: options.nextChapterUrl ?? '',
+          baseUrl: chapterUrl,
+        },
+        { signal: options.signal },
+      );
+
+      throwIfCancelled(options);
+
+      // 正文里的内联标签标记只服务于阅读页着色，图片占位符也只用于阅读页渲染
+      const text = stripReaderImageMarkers(stripTagMarks(parsed.content));
+
+      await appendSourceDebugLog({
+        sourceId,
+        level: 'info',
+        message: `JS 源正文解析成功：${text.length} 字`,
+        detail: chapterUrl,
+      }).catch(() => undefined);
+
+      return { text, requestUrl: chapterUrl };
+    }
+
     const contentRule = (preview.runtime.config.ruleContent.content ?? '').trim();
 
     if (!contentRule) {

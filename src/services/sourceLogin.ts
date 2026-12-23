@@ -1,8 +1,10 @@
 import type { LegadoBrowserHandler, LegadoSessionState } from '@/engine/legado-js/types';
 import { scriptValueToText } from '@/engine/rule/script';
+import { isJsSource, resolveSourceLoginScript } from '@/engine/source/legadoConfig';
 import { AppError, getErrorMessage } from '@/utils/errors';
 
-import { loadSourceRuntime, runSourceScript } from './sourceScript';
+import { loadJsSourceMeta } from './jsSource';
+import { loadSourceRuntime, runSourceScript, type SourceRuntime } from './sourceScript';
 import { resetSourceSession, saveSourceSession } from './sourceSession';
 
 /**
@@ -398,13 +400,31 @@ function hasCookie(state: LegadoSessionState): boolean {
   return Object.values(state.cookies).some((value) => value.trim().length > 0);
 }
 
+/** 登录界面定义：JS 源以 mainJs 顶层 config.loginUi 为准，失败或为空时回落书源 loginUi 字段 */
+async function resolveLoginUiText(runtime: SourceRuntime): Promise<string> {
+  if (!isJsSource(runtime.config)) {
+    return runtime.config.loginUi;
+  }
+
+  try {
+    const meta = await loadJsSourceMeta(runtime);
+    const metaUi = meta.config.loginUi.trim();
+
+    if (metaUi) {
+      return metaUi;
+    }
+  } catch {
+    // mainJs 元数据执行失败时回落书源 loginUi 字段，不阻断登录页加载
+  }
+
+  return runtime.config.loginUi;
+}
+
 export async function readSourceLoginStatus(sourceId: string): Promise<SourceLoginStatus> {
   const runtime = await loadSourceRuntime(sourceId);
-  const fields = refineFieldScopes(
-    parseLoginUi(runtime.config.loginUi),
-    runtime.config.loginUrl,
-    runtime.config.jsLib,
-  );
+  const loginUrl = resolveSourceLoginScript(runtime.config);
+  const loginUi = await resolveLoginUiText(runtime);
+  const fields = refineFieldScopes(parseLoginUi(loginUi), loginUrl, runtime.config.jsLib);
   let loggedIn = hasCookie(runtime.state);
   let hint = loggedIn ? '已保存登录凭证' : '尚未登录';
 
@@ -434,9 +454,13 @@ export async function readSourceLoginStatus(sourceId: string): Promise<SourceLog
     }
   }
 
+  const hasLoginScript = canRunLoginScript(loginUrl, runtime.config.jsLib);
+
   return {
-    hasLoginUi: fields.length > 0 || Boolean(runtime.config.loginUrl.trim()),
-    hasLoginScript: canRunLoginScript(runtime.config.loginUrl, runtime.config.jsLib),
+    // JS 源的 mainJs 充当登录脚本来源，不代表声明了登录界面；
+    // 只有 loginUi 字段或可执行登录脚本才算有登录入口，其余情况保留空状态提示。
+    hasLoginUi: fields.length > 0 || hasLoginScript,
+    hasLoginScript,
     fields,
     loginInfo: runtime.state.loginInfo,
     loggedIn,
@@ -466,13 +490,17 @@ export async function loginSource(
 
   runtime.state.loginInfo = { ...runtime.state.loginInfo, ...input.values };
 
-  const code = buildLoginCode(runtime.config.loginUrl, runtime.config.jsLib);
+  const code = buildLoginCode(resolveSourceLoginScript(runtime.config), runtime.config.jsLib);
 
   try {
     const result = await runSourceScript(runtime, code, {
       // 书源的 login(true) 会直接读取脚本里的 result.邮箱 / result.密码，
       // 所以这里必须把登录表单内容作为 result 传进去。
-      values: { result: runtime.state.loginInfo, infoMap: runtime.state.loginInfo },
+      values: {
+        result: runtime.state.loginInfo,
+        infoMap: runtime.state.loginInfo,
+        isLongClick: false,
+      },
       onToast: (message) => {
         const trimmed = message.trim();
 
@@ -511,7 +539,7 @@ export async function loginSource(
 export async function logoutSource(sourceId: string): Promise<void> {
   const runtime = await loadSourceRuntime(sourceId);
   const messages: string[] = [];
-  const code = buildLogoutCode(runtime.config.loginUrl, runtime.config.jsLib);
+  const code = buildLogoutCode(resolveSourceLoginScript(runtime.config), runtime.config.jsLib);
 
   if (!code) {
     const cleared = await resetSourceSession(sourceId);
@@ -531,6 +559,8 @@ export interface SourceActionOptions {
   openBrowser?: LegadoBrowserHandler;
   /** 界面上已填写但尚未保存的 loginUi 取值，按钮脚本通过 result 读取 */
   values?: Record<string, string>;
+  /** 是否由长按触发，对应 Legado SourceLoginDialog 的 isLongClick；普通点击为 false */
+  isLongClick?: boolean;
 }
 
 /** 执行 loginUi 中按钮声明的脚本，例如注册、查看账号信息 */
@@ -545,20 +575,24 @@ export async function runSourceAction(
 
   runtime.state.loginInfo = loginInfo;
 
-  const result = await runSourceScript(runtime, buildActionCode(runtime.config.loginUrl, action), {
-    values: { result: loginInfo, infoMap: loginInfo },
-    onToast: (message) => {
-      const trimmed = message.trim();
+  const result = await runSourceScript(
+    runtime,
+    buildActionCode(resolveSourceLoginScript(runtime.config), action),
+    {
+      values: { result: loginInfo, infoMap: loginInfo, isLongClick: options.isLongClick === true },
+      onToast: (message) => {
+        const trimmed = message.trim();
 
-      if (trimmed) {
-        messages.push(trimmed);
-      }
+        if (trimmed) {
+          messages.push(trimmed);
+        }
 
-      options.onToast?.(trimmed);
+        options.onToast?.(trimmed);
+      },
+      onOpenUrl: options.onOpenUrl,
+      openBrowser: options.openBrowser,
     },
-    onOpenUrl: options.onOpenUrl,
-    openBrowser: options.openBrowser,
-  });
+  );
 
   const text = scriptValueToText(result.value).trim();
 
@@ -603,9 +637,9 @@ export async function applySourceLoginField(
   try {
     const result = await runSourceScript(
       runtime,
-      buildActionCode(runtime.config.loginUrl, field.action),
+      buildActionCode(resolveSourceLoginScript(runtime.config), field.action),
       {
-        values: { result: infoMap, infoMap },
+        values: { result: infoMap, infoMap, isLongClick: false },
         onToast: (message) => {
           const trimmed = message.trim();
 

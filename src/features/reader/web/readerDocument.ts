@@ -2902,10 +2902,14 @@ body {
         if (node.getAttribute && node.getAttribute('data-url')) {
           event.preventDefault();
           event.stopPropagation();
+          var paraIndexAttr = node.getAttribute('data-para-index');
+          var paraIndex = paraIndexAttr === null ? NaN : parseInt(paraIndexAttr, 10);
           post({
             type: 'review',
             url: node.getAttribute('data-url'),
             kind: node.getAttribute('data-kind') === 'chapter' ? 'chapter' : 'para',
+            paraIndex: isNaN(paraIndex) ? null : paraIndex,
+            paraData: node.getAttribute('data-para-data') || '',
           });
           return;
         }

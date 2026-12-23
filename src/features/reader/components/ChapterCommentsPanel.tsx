@@ -35,7 +35,75 @@ export interface ChapterCommentsPanelProps {
   chapterTitle: string | null;
   chapterUrl: string | null;
   chapterIndex: number | null;
+  /** 段评所在正文段落序号（新版段评协议 paraIndex），缺省时尝试从气泡地址解析 */
+  paraIndex?: number | string | null;
+  /** 段评所在段落文本（新版段评协议 paraData），缺省时回落段落序号 */
+  paraData?: unknown;
   onClose: () => void;
+}
+
+/** 从气泡地址的查询参数里解析段落序号与段落数据，供新版段评详情协议使用 */
+function parseReviewUriParagraph(uri: string): {
+  paraIndex: string | null;
+  paraData: string | null;
+} {
+  const queryStart = uri.indexOf('?');
+
+  if (queryStart < 0) {
+    return { paraIndex: null, paraData: null };
+  }
+
+  const query = uri.slice(queryStart + 1).split('#')[0] ?? '';
+  const params = new Map<string, string>();
+
+  query.split('&').forEach((pair) => {
+    const separator = pair.indexOf('=');
+
+    if (separator <= 0) {
+      return;
+    }
+
+    const rawKey = pair.slice(0, separator);
+    const rawValue = pair.slice(separator + 1);
+    let key = rawKey;
+    let value = rawValue;
+
+    try {
+      key = decodeURIComponent(rawKey);
+    } catch {
+      key = rawKey;
+    }
+
+    try {
+      value = decodeURIComponent(rawValue.replace(/\+/g, ' '));
+    } catch {
+      value = rawValue;
+    }
+
+    const normalizedKey = key.trim().toLowerCase();
+    const normalizedValue = value.trim();
+
+    if (normalizedKey && normalizedValue && !params.has(normalizedKey)) {
+      params.set(normalizedKey, normalizedValue);
+    }
+  });
+
+  const read = (...keys: string[]): string | null => {
+    for (const key of keys) {
+      const value = params.get(key);
+
+      if (value) {
+        return value;
+      }
+    }
+
+    return null;
+  };
+
+  return {
+    paraIndex: read('paraindex', 'para_index', 'para', 'paragraphindex', 'paragraph'),
+    paraData: read('paradata', 'para_data'),
+  };
 }
 
 type PanelMode = 'loading' | 'list' | 'web' | 'error';
@@ -104,6 +172,8 @@ export function ChapterCommentsPanel({
   chapterTitle,
   chapterUrl,
   chapterIndex,
+  paraIndex,
+  paraData,
   onClose,
 }: ChapterCommentsPanelProps) {
   const theme = useAppTheme();
@@ -118,8 +188,12 @@ export function ChapterCommentsPanel({
   const [moreStatus, setMoreStatus] = useState<MoreStatus>('idle');
   const [moreError, setMoreError] = useState<string | null>(null);
   const [listAvailable, setListAvailable] = useState(false);
+  const [loadedPage, setLoadedPage] = useState(0);
   const loadIdRef = useRef(0);
   const fallbackUri = /^https?:\/\//i.test(uri.trim()) ? uri.trim() : null;
+  const uriParagraph = parseReviewUriParagraph(uri);
+  const resolvedParaIndex = uriParagraph.paraIndex ?? paraIndex ?? null;
+  const resolvedParaData = uriParagraph.paraData ?? paraData ?? null;
   const title = kind === 'chapter' ? '本章说' : '段评';
 
   useEffect(() => {
@@ -130,6 +204,8 @@ export function ChapterCommentsPanel({
     void loadChapterCommentBootstrap({
       sourceId,
       uri,
+      paraIndex: resolvedParaIndex,
+      paraData: resolvedParaData,
       book: sourceId ? { title: bookTitle, author: bookAuthor, url: bookUrl } : null,
       chapter: sourceId ? { title: chapterTitle, url: chapterUrl, index: chapterIndex } : null,
     })
@@ -144,8 +220,11 @@ export function ChapterCommentsPanel({
           setPageUrl(bootstrap.pageUrl);
           setListAvailable(true);
           setMode('list');
+          setLoadedPage(1);
           return;
         }
+
+        setLoadedPage(0);
 
         if (!bootstrap.pageUrl) {
           setErrorMessage('没有可用的评论地址');
@@ -163,6 +242,7 @@ export function ChapterCommentsPanel({
 
         setErrorMessage(getErrorMessage(error));
         setMode('error');
+        setLoadedPage(0);
       });
 
     return () => {
@@ -178,6 +258,8 @@ export function ChapterCommentsPanel({
     chapterUrl,
     sourceId,
     uri,
+    resolvedParaIndex,
+    resolvedParaData,
   ]);
 
   const handleRetry = () => {
@@ -189,6 +271,7 @@ export function ChapterCommentsPanel({
     setMoreStatus('idle');
     setMoreError(null);
     setListAvailable(false);
+    setLoadedPage(0);
     setAttempt((value) => value + 1);
   };
 
@@ -205,7 +288,10 @@ export function ChapterCommentsPanel({
       sourceId,
       book: { title: bookTitle, author: bookAuthor, url: bookUrl },
       chapter: { title: chapterTitle, url: chapterUrl, index: chapterIndex },
+      paraIndex: resolvedParaIndex,
+      paraData: resolvedParaData,
       pageUrl: nextPageUrl,
+      page: loadedPage + 1,
     })
       .then((page) => {
         if (loadIdRef.current !== loadId) {
@@ -218,6 +304,7 @@ export function ChapterCommentsPanel({
           return additions.length > 0 ? [...current, ...additions] : current;
         });
         setNextPageUrl(page.nextPageUrl);
+        setLoadedPage((value) => value + 1);
         setMoreStatus('idle');
       })
       .catch((error: unknown) => {

@@ -21,6 +21,7 @@ import type {
 } from './types';
 import {
   MAX_OPTION_RETRY,
+  derivedCallTimeoutMillis,
   encodeEscapeQuery,
   isEscapeCharset,
   looksLikeUrl,
@@ -396,6 +397,10 @@ async function sendHttpRequest(
   request: LegadoHttpRequest,
   options?: { signal?: AbortSignal },
 ): Promise<LegadoHttpResponse> {
+  // URL 选项或脚本传入 timeout 时派生整体调用超时，未配置时由网络层沿用默认值
+  const callTimeoutMs =
+    request.timeoutMs === undefined ? undefined : derivedCallTimeoutMillis(request.timeoutMs);
+
   // type 选项对齐 Legado 的 getByteArray 分支：跳过 WebView，直接按原始字节转十六进制
   if (request.responseType) {
     const response = await requestBytes(request.url, {
@@ -403,6 +408,7 @@ async function sendHttpRequest(
       headers: request.headers,
       body: request.body,
       timeoutMs: request.timeoutMs,
+      callTimeoutMs,
       charset: isEscapeCharset(request.charset) ? undefined : request.charset,
       throwOnHttpError: false,
       followRedirects: request.followRedirects,
@@ -432,6 +438,7 @@ async function sendHttpRequest(
         headers: request.headers,
         body: request.body,
         timeoutMs: request.timeoutMs,
+        callTimeoutMs,
         charset: isEscapeCharset(request.charset) ? undefined : request.charset,
         throwOnHttpError: false,
         followRedirects: request.followRedirects,
@@ -526,6 +533,7 @@ async function sendHttpRequest(
     headers: request.headers,
     body: request.body,
     timeoutMs: request.timeoutMs,
+    callTimeoutMs,
     charset: isEscapeCharset(request.charset) ? undefined : request.charset,
     throwOnHttpError: false,
     followRedirects: request.followRedirects,
@@ -759,6 +767,8 @@ export async function requestSourceContent(
   const sourceRegex = options.sourceRegex?.trim() || undefined;
   const followRedirects = options.followRedirects ?? readOptionFollowRedirects(inline) ?? undefined;
   const timeoutMs = options.timeoutMs ?? readOptionTimeout(inline) ?? undefined;
+  // URL 选项 timeout 同时派生出整体调用超时（max(60000, 2 × readTimeout)）
+  const callTimeoutMs = timeoutMs === undefined ? undefined : derivedCallTimeoutMillis(timeoutMs);
   // 剩余 URL 选项：dnsIp（别名 resolveIp）/proxy/serverID/origin 只解析校验与携带。
   // RN 的 fetch 无法指定 DNS 与出站代理，这些字段不改变实际网络行为；显式传入优先于 URL 选项。
   const dnsIp = options.dnsIp ?? readOptionDnsIp(inline) ?? undefined;
@@ -790,6 +800,7 @@ export async function requestSourceContent(
       headers,
       body,
       timeoutMs,
+      callTimeoutMs,
       charset,
       throwOnHttpError: false,
       followRedirects,
@@ -941,6 +952,7 @@ export async function requestSourceContent(
           headers,
           body,
           timeoutMs,
+          callTimeoutMs,
           charset,
           throwOnHttpError: false,
           followRedirects,
@@ -982,6 +994,7 @@ export async function requestSourceContent(
         headers,
         body,
         timeoutMs,
+        callTimeoutMs,
         charset,
         throwOnHttpError: false,
         followRedirects,

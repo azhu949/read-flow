@@ -77,6 +77,7 @@ import { TtsPanel } from '@/features/reader/components/TtsPanel';
 import {
   WebReaderView,
   type ReaderLayoutInfo,
+  type ReaderReviewContext,
   type ReaderReviewKind,
   type ReaderSearchInfo,
   type ReaderSelectionInfo,
@@ -426,6 +427,8 @@ export default function ReaderScreen() {
   const [reviewState, setReviewState] = useState<{
     uri: string;
     kind: ReaderReviewKind;
+    paraIndex: number | null;
+    paraData: string | null;
   } | null>(null);
   const [viewerImage, setViewerImage] = useState<{
     uri: string;
@@ -3856,7 +3859,9 @@ export default function ReaderScreen() {
               onBoundary={handleWebBoundary}
               onToggleChrome={toggleChrome}
               onTapAction={handleTapAction}
-              onOpenReview={(url, kind) => setReviewState({ uri: url, kind })}
+              onOpenReview={(url, kind, context: ReaderReviewContext) =>
+                setReviewState({ uri: url, kind, ...context })
+              }
               onOpenImage={(info) => {
                 const block = info.block >= 0 ? displayFormatted?.blocks[info.block] : undefined;
                 const uri = block?.imageSrc ?? info.src;
@@ -4267,9 +4272,11 @@ export default function ReaderScreen() {
 
       {reviewState ? (
         <ChapterCommentsPanel
-          key={`${reviewState.kind}:${reviewState.uri}:${currentChapter?.id ?? ''}`}
+          key={`${reviewState.kind}:${reviewState.uri}:${reviewState.paraIndex ?? ''}:${currentChapter?.id ?? ''}`}
           uri={reviewState.uri}
           kind={reviewState.kind}
+          paraIndex={reviewState.paraIndex}
+          paraData={reviewState.paraData}
           sourceId={session?.book.format === 'online' ? session.book.sourceId : null}
           bookTitle={session?.book.title ?? null}
           bookAuthor={session?.book.author ?? null}

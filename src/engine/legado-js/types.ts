@@ -127,8 +127,16 @@ export interface LegadoScriptValues {
   baseUrl?: string;
   /** 搜索关键字，对应 key */
   key?: string;
-  /** 页码，对应 page */
+  /** JS 源 explore 函数的入口地址，对应 url（Legado JsSourceEngine 的绑定） */
+  url?: string;
+  /** 页码，对应 page；脚本全局注入时按整数处理（Legado evalJS 的 toIntOrNull） */
   page?: number;
+  /** 批量正文规则上下文里的章节列表，对应 chapters（Legado batchContext.chapters） */
+  chapters?: unknown[];
+  /** 段评段落序号，对应 paraIndex（Legado localBindings.paraIndex） */
+  paraIndex?: unknown;
+  /** 段评段落数据，对应 paraData（Legado localBindings.paraData） */
+  paraData?: unknown;
   /** 书籍信息，对应 book */
   book?: Record<string, unknown>;
   /** 章节信息，对应 chapter */
@@ -149,6 +157,8 @@ export interface LegadoScriptValues {
   gInt?: number;
   /** 登录界面取值或发现页 InfoMap，对应脚本里的 infoMap */
   infoMap?: Record<string, string>;
+  /** 登录按钮是否为长按触发，对应 Legado SourceLoginDialog 的 isLongClick */
+  isLongClick?: boolean;
   /** RSS 文章上下文，对应脚本里的 rssArticle；书源脚本不传 */
   rssArticle?: LegadoRssArticleState;
 }
@@ -207,13 +217,32 @@ export type LegadoBrowserHandler = (
   request: LegadoBrowserRequest,
 ) => Promise<string | LegadoBrowserResult>;
 
+/** chapter.update() 透出的章节快照，对应 Legado BookChapter 持久化字段 */
+export interface LegadoChapterUpdate {
+  url: string;
+  title: string;
+  /** 章节图标地址；未设置时为 null */
+  imgUrl: string | null;
+  /** 音频章节歌词；未设置时为 null */
+  lyric: string | null;
+  /** 视频章节弹幕；未设置时为 null */
+  danmaku: string | null;
+  /** 章节变量表 JSON；变量表为空时为 null */
+  variables: string | null;
+}
+
 /** 书源脚本请求宿主执行的动作，对应 Legado 的 JavascriptInterface 副作用 */
 export type LegadoJsAction =
   | { type: 'refreshTocUrl' }
   | { type: 'reGetBook' }
   | { type: 'refreshExplore' }
   | { type: 'reLoginView' }
-  | { type: 'searchBook'; key: string; searchScope: string };
+  | { type: 'searchBook'; key: string; searchScope: string }
+  | { type: 'refreshBookInfo' }
+  | { type: 'refreshBookToc' }
+  | { type: 'refreshContent' }
+  | { type: 'openVideoPlayer'; url: string; title: string; isFloat: boolean }
+  | { type: 'updateChapter'; chapter: LegadoChapterUpdate };
 
 export interface LegadoScriptOptions {
   input: LegadoScriptInput;
@@ -236,10 +265,16 @@ export interface LegadoScriptOptions {
   openBrowser?: LegadoBrowserHandler;
   /** 打开网页浏览（不等待结果），对应 java.startBrowser */
   onOpenUrl?: (url: string, title?: string, html?: string) => void;
-  /** 书源脚本触发宿主动作（java.refreshExplore / searchBook / reLoginView / refreshTocUrl / reGetBook） */
+  /** 书源脚本触发宿主动作（java.refreshExplore / searchBook / reLoginView / refreshTocUrl / reGetBook / refreshBookInfo / refreshBookToc / refreshContent / openVideoPlayer / chapter.update） */
   onSourceAction?: (action: LegadoJsAction) => void;
   /** source.putConcurrent(value)：书源脚本运行时修改并发限速 */
   onPutConcurrent?: (value: string) => void;
+  /**
+   * 批量正文规则里 java.cacheContent(chapter, content) 的回传。
+   * 未提供时调用 java.cacheContent 会抛错（对齐 Legado：只能在 contentBatch 中调用）；
+   * 返回 false 表示正文被丢弃，脚本可据此判断；缺省按 true 处理。
+   */
+  onCacheContent?: (chapter: unknown, content: string) => boolean | void;
   /** 后台 WebView 执行器，未传时使用应用注册的全局执行器 */
   runWebView?: (request: SourceWebViewRequest) => Promise<SourceWebViewResult>;
   /** 图片验证码输入，对应 java.getVerificationCode */

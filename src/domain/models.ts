@@ -59,6 +59,12 @@ export const chapterSchema = z.object({
   url: z.string().nullable(),
   /** 正文规则 ruleContent.title 拆出的章节图标地址；无或旧数据为 null */
   imgUrl: z.string().nullable(),
+  /** 章节变量表 JSON（脚本 chapter.putVariable 写入），不含单独的 lyric / danmaku 键；旧数据或未写入时为 null */
+  variables: z.string().nullable().optional(),
+  /** 音频章节歌词文本（脚本 chapter.putLyric / ruleContent.subContent）；无则为 null */
+  lyric: z.string().nullable().optional(),
+  /** 视频章节弹幕文本（脚本 chapter.putDanmaku / ruleContent.subContent）；无则为 null */
+  danmaku: z.string().nullable().optional(),
   /** 书源目录里的分卷名，只用于目录分组 */
   volume: z.string().nullable(),
   /** 书源目录给出的更新时间文本，保留原始格式 */

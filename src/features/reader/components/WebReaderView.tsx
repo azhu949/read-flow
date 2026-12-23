@@ -45,6 +45,12 @@ export type WebPageTurnMode = 'slide' | 'cover' | 'simulation' | 'scroll';
 /** 正文里可点击的评论气泡类型：段评或本章说 */
 export type ReaderReviewKind = 'para' | 'chapter';
 
+/** 评论气泡所在段落上下文，供新版段评详情协议定位段落 */
+export interface ReaderReviewContext {
+  paraIndex: number | null;
+  paraData: string | null;
+}
+
 /** 正文图片点击信息；data URL 不跨 WebView 桥传递，改由 block 下标在 RN 侧回查 */
 export interface ReaderImageInfo {
   src: string;
@@ -271,7 +277,7 @@ interface WebReaderViewProps {
   /** 滚动模式下用户主动翻屏成功（非边界），携带翻屏后的视口顶部段落 */
   onUserTurn?: (info: WebUserTurnInfo) => void;
   onToggleChrome: () => void;
-  onOpenReview: (url: string, kind: ReaderReviewKind) => void;
+  onOpenReview: (url: string, kind: ReaderReviewKind, context: ReaderReviewContext) => void;
   onOpenImage?: (info: ReaderImageInfo) => void;
   /** 点击区域配置为非翻页/菜单动作时的回调 */
   onTapAction?: (action: ReaderClickAction) => void;
@@ -936,7 +942,11 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
 
       if (type === 'review' && typeof payload.url === 'string') {
         const kind: ReaderReviewKind = payload.kind === 'chapter' ? 'chapter' : 'para';
-        onOpenReview(payload.url, kind);
+        const paraIndex =
+          typeof payload.paraIndex === 'number' && payload.paraIndex > 0 ? payload.paraIndex : null;
+        const paraData =
+          typeof payload.paraData === 'string' && payload.paraData.trim() ? payload.paraData : null;
+        onOpenReview(payload.url, kind, { paraIndex, paraData });
         return;
       }
 

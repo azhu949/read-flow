@@ -15,7 +15,10 @@ export interface SourceRequestOptions {
   method?: 'GET' | 'POST' | 'HEAD';
   headers?: Record<string, string>;
   body?: string | null;
+  /** 单次读取超时（毫秒）：请求头与响应体读取各自计时，沿用既有 timeoutMs 语义 */
   timeoutMs?: number;
+  /** 整体调用超时（毫秒）：AbortController + 定时器覆盖请求与读取全过程 */
+  callTimeoutMs?: number;
   /**
    * 非 2xx 响应是否当作错误抛出。
    *
@@ -119,6 +122,8 @@ async function requestSource(
 
   // 书源规则或调用方显式给出的超时优先，其余走「网络设置」里的全局值
   const timeoutMs = options.timeoutMs ?? settings.requestTimeoutSeconds * 1000;
+  // 未显式提供整体调用超时时沿用读取超时，保持既有调用方行为不变
+  const callTimeoutMs = options.callTimeoutMs ?? timeoutMs;
 
   // 全局 UA 只作默认值：书源自己写的 User-Agent 仍然生效（部分站点按 UA 区分客户端平台）
   const headers: Record<string, string> = {
@@ -134,7 +139,28 @@ async function requestSource(
   }
 
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let timeoutReason: 'read' | 'call' | null = null;
+  let readTimer: ReturnType<typeof setTimeout> | null = null;
+  const clearReadTimer = () => {
+    if (readTimer !== null) {
+      clearTimeout(readTimer);
+      readTimer = null;
+    }
+  };
+  // 单次读取超时：发起请求与读取响应体各自重新计时（对应 OkHttp readTimeout）
+  const armReadTimer = () => {
+    clearReadTimer();
+    readTimer = setTimeout(() => {
+      timeoutReason = timeoutReason ?? 'read';
+      controller.abort();
+    }, timeoutMs);
+  };
+  // 整体调用超时：覆盖建连、等待响应与读取响应体全过程（对应 OkHttp callTimeout）
+  const callTimer = setTimeout(() => {
+    timeoutReason = timeoutReason ?? 'call';
+    controller.abort();
+  }, callTimeoutMs);
+  armReadTimer();
   const externalSignal = options.signal;
   let cancelled = false;
   const abortFromExternal = () => {
@@ -178,6 +204,8 @@ async function requestSource(
       }
     }
 
+    // 响应头到达后为响应体读取重新开始一次读取计时
+    armReadTimer();
     const buffer = await response.arrayBuffer();
 
     if (options.maxBytes && buffer.byteLength > options.maxBytes) {
@@ -207,9 +235,20 @@ async function requestSource(
       throw error;
     }
 
-    if (error instanceof Error && error.name === 'AbortError') {
+    if (
+      timeoutReason !== null ||
+      cancelled ||
+      (error instanceof Error && error.name === 'AbortError')
+    ) {
       if (cancelled) {
         throw new AppError('CANCELLED', '请求已取消', error);
+      }
+
+      if (timeoutReason === 'call') {
+        throw new AppError(
+          'NETWORK_ERROR',
+          `请求超时（整体超过 ${Math.round(callTimeoutMs / 1000)} 秒）`,
+        );
       }
 
       throw new AppError('NETWORK_ERROR', `请求超时（${Math.round(timeoutMs / 1000)} 秒）`);
@@ -217,7 +256,8 @@ async function requestSource(
 
     throw new AppError('NETWORK_ERROR', `请求失败：${getErrorMessage(error)}`, error);
   } finally {
-    clearTimeout(timer);
+    clearTimeout(callTimer);
+    clearReadTimer();
     externalSignal?.removeEventListener('abort', abortFromExternal);
   }
 }

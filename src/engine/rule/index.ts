@@ -598,7 +598,7 @@ function jsonValueTexts(value: unknown): string[] {
   return text.length > 0 ? [text] : [];
 }
 
-function evaluateJsonField(data: unknown, rule: string): string | null {
+function evaluateJsonField(data: unknown, rule: string, options?: RuleEvalOptions): string | null {
   const value = rule.trim();
 
   if (!value) {
@@ -609,12 +609,14 @@ function evaluateJsonField(data: unknown, rule: string): string | null {
 
   if (combined.operator) {
     return combineFieldValues(
-      combined.parts.map((part) => evaluateJsonField(data, stripPrefix(JSON_PREFIX, part))),
+      combined.parts.map((part) =>
+        evaluateJsonField(data, stripPrefix(JSON_PREFIX, part), options),
+      ),
       combined.operator,
     );
   }
 
-  const results = queryJsonPath(data, stripPrefix(JSON_PREFIX, value));
+  const results = queryJsonPath(data, stripPrefix(JSON_PREFIX, value), options?.jsonPathError);
   const first = results[0];
 
   if (first === undefined) {
@@ -631,7 +633,7 @@ function evaluateJsonField(data: unknown, rule: string): string | null {
   return text || null;
 }
 
-function evaluateJsonAll(data: unknown, rule: string): string[] {
+function evaluateJsonAll(data: unknown, rule: string, options?: RuleEvalOptions): string[] {
   const value = rule.trim();
 
   if (!value) {
@@ -642,18 +644,18 @@ function evaluateJsonAll(data: unknown, rule: string): string[] {
 
   if (combined.operator) {
     return combineStringLists(
-      combined.parts.map((part) => evaluateJsonAll(data, stripPrefix(JSON_PREFIX, part))),
+      combined.parts.map((part) => evaluateJsonAll(data, stripPrefix(JSON_PREFIX, part), options)),
       combined.operator,
     );
   }
 
-  return queryJsonPath(data, stripPrefix(JSON_PREFIX, value)).flatMap((item) =>
-    jsonValueTexts(item),
+  return queryJsonPath(data, stripPrefix(JSON_PREFIX, value), options?.jsonPathError).flatMap(
+    (item) => jsonValueTexts(item),
   );
 }
 
-function jsonItemsFromPath(data: unknown, rule: string): RuleItem[] {
-  const values = queryJsonPath(data, stripPrefix(JSON_PREFIX, rule.trim()));
+function jsonItemsFromPath(data: unknown, rule: string, options?: RuleEvalOptions): RuleItem[] {
+  const values = queryJsonPath(data, stripPrefix(JSON_PREFIX, rule.trim()), options?.jsonPathError);
   const items = values.length === 1 && Array.isArray(values[0]) ? values[0] : values;
 
   return items.map((item) => ({ kind: 'json', value: item }));
@@ -689,7 +691,7 @@ function regexPatternOf(rule: string, allowColon = false): string | null {
   return pattern && pattern.trim().length > 0 ? pattern : null;
 }
 
-function selectJsonItems(data: unknown, rule: string): RuleItem[] {
+function selectJsonItems(data: unknown, rule: string, options?: RuleEvalOptions): RuleItem[] {
   const value = rule.trim();
 
   if (!value) {
@@ -700,12 +702,12 @@ function selectJsonItems(data: unknown, rule: string): RuleItem[] {
 
   if (combined.operator) {
     return combineItemLists(
-      combined.parts.map((part) => selectJsonItems(data, stripPrefix(JSON_PREFIX, part))),
+      combined.parts.map((part) => selectJsonItems(data, stripPrefix(JSON_PREFIX, part), options)),
       combined.operator,
     );
   }
 
-  return jsonItemsFromPath(data, value);
+  return jsonItemsFromPath(data, value, options);
 }
 
 /** 按 bookList 规则把响应拆成条目 */
@@ -741,7 +743,7 @@ export function selectItems(content: string, rule: string, options?: RuleEvalOpt
   if (startsWithPrefix(value, JSON_PREFIX)) {
     const data = parseRuleJson(content);
 
-    return selectJsonItems(data, value.slice(JSON_PREFIX.length));
+    return selectJsonItems(data, value.slice(JSON_PREFIX.length), effective);
   }
 
   const combined = splitCombinedRule(value);
@@ -782,7 +784,7 @@ export function selectItems(content: string, rule: string, options?: RuleEvalOpt
   if (isJsonPrefixedRule(value) || isJsonContent(content)) {
     const data = tryParseRuleJson(content);
 
-    return data === undefined ? [] : selectJsonItems(data, value);
+    return data === undefined ? [] : selectJsonItems(data, value, effective);
   }
 
   const stages = parseSelectorStages(value);
@@ -845,10 +847,10 @@ function extractFieldRaw(
     const body = value.slice(JSON_PREFIX.length);
 
     if (item.kind === 'json') {
-      return evaluateJsonField(item.value, body);
+      return evaluateJsonField(item.value, body, options);
     }
 
-    return evaluateJsonField(parseRuleJson(textOf(item.node)), body);
+    return evaluateJsonField(parseRuleJson(textOf(item.node)), body, options);
   }
 
   const combined = splitCombinedRule(value);
@@ -913,13 +915,13 @@ function extractFieldRaw(
 
   // 条目为 JSON 时字段规则默认按 JSONPath 求值（Legado 的 JSON 模式推断）
   if (item.kind === 'json') {
-    return evaluateJsonField(item.value, value);
+    return evaluateJsonField(item.value, value, options);
   }
 
   if (isJsonPrefixedRule(value)) {
     const data = tryParseRuleJson(textOf(item.node));
 
-    return data === undefined ? null : evaluateJsonField(data, value);
+    return data === undefined ? null : evaluateJsonField(data, value, options);
   }
 
   if (looksLikeJsonText(item.node)) {
@@ -928,7 +930,7 @@ function extractFieldRaw(
     if (isJsonContent(itemText)) {
       const data = tryParseRuleJson(itemText);
 
-      return data === undefined ? null : evaluateJsonField(data, value);
+      return data === undefined ? null : evaluateJsonField(data, value, options);
     }
   }
 
@@ -994,10 +996,10 @@ function extractAllRawFromItem(
     const body = value.slice(JSON_PREFIX.length);
 
     if (item.kind === 'json') {
-      return evaluateJsonAll(item.value, body);
+      return evaluateJsonAll(item.value, body, options);
     }
 
-    return evaluateJsonAll(parseRuleJson(textOf(item.node)), body);
+    return evaluateJsonAll(parseRuleJson(textOf(item.node)), body, options);
   }
 
   const combined = splitCombinedRule(value);
@@ -1065,13 +1067,13 @@ function extractAllRawFromItem(
 
   // 条目为 JSON 时字段规则默认按 JSONPath 求值（Legado 的 JSON 模式推断）
   if (item.kind === 'json') {
-    return evaluateJsonAll(item.value, value);
+    return evaluateJsonAll(item.value, value, options);
   }
 
   if (isJsonPrefixedRule(value)) {
     const data = tryParseRuleJson(textOf(item.node));
 
-    return data === undefined ? [] : evaluateJsonAll(data, value);
+    return data === undefined ? [] : evaluateJsonAll(data, value, options);
   }
 
   if (looksLikeJsonText(item.node)) {
@@ -1080,7 +1082,7 @@ function extractAllRawFromItem(
     if (isJsonContent(itemText)) {
       const data = tryParseRuleJson(itemText);
 
-      return data === undefined ? [] : evaluateJsonAll(data, value);
+      return data === undefined ? [] : evaluateJsonAll(data, value, options);
     }
   }
 
@@ -1180,7 +1182,7 @@ function extractAllRaw(
   }
 
   if (startsWithPrefix(value, JSON_PREFIX)) {
-    return evaluateJsonAll(parseRuleJson(content), value.slice(JSON_PREFIX.length));
+    return evaluateJsonAll(parseRuleJson(content), value.slice(JSON_PREFIX.length), options);
   }
 
   const combined = splitCombinedRule(value);
@@ -1240,7 +1242,7 @@ function extractAllRaw(
   if (isJsonPrefixedRule(value) || isJsonContent(content)) {
     const data = tryParseRuleJson(content);
 
-    return data === undefined ? [] : evaluateJsonAll(data, value);
+    return data === undefined ? [] : evaluateJsonAll(data, value, options);
   }
 
   const root = parseHtml(content);

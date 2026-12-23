@@ -33,6 +33,10 @@ export interface ChapterBubble {
   image: string | null;
   /** 拿不到 SVG 时的回退文字 */
   label: string;
+  /** 段评所在正文段落序号（从 1 开始，对应新版段评协议的 paraIndex） */
+  paraIndex?: number;
+  /** 段评所在段落文本（对应新版段评协议的 paraData） */
+  paraData?: string | null;
 }
 
 /** 正文块类型；纯文本章节只有 text，[newpage] 解析为 pagebreak */
@@ -206,7 +210,7 @@ function decodeSvg(payload: string): string | null {
   }
 }
 
-function splitBubbles(line: string): ChapterBlock {
+function splitBubbles(line: string, paraIndex?: number): ChapterBlock {
   const bubbles: ChapterBubble[] = [];
   const text = line
     .replace(BUBBLE_MARKER, (_match, kind: string, url: string, extra: string) => {
@@ -231,6 +235,23 @@ function splitBubbles(line: string): ChapterBlock {
       return '';
     })
     .trim();
+  const paraData = text.length > 0 ? text : null;
+
+  if (paraIndex !== undefined || paraData) {
+    bubbles.forEach((bubble) => {
+      if (bubble.kind !== 'para') {
+        return;
+      }
+
+      if (paraIndex !== undefined) {
+        bubble.paraIndex = paraIndex;
+      }
+
+      if (paraData) {
+        bubble.paraData = paraData;
+      }
+    });
+  }
 
   return {
     text: text.length > 0 ? `${PARAGRAPH_INDENT}${text}` : '',
@@ -561,11 +582,13 @@ export function formatChapterContent(
     .filter((mark) => mark.end > 0 && mark.start < content.length);
 
   const blocks: ChapterBlock[] = [];
+  /** 正文段落序号（从 1 开始，与新版段评协议 paraIndex 一致） */
+  let paragraphIndex = 0;
 
   const pushPlainBlocks = (text: string, baseOffset: number): void => {
     let lineStart = 0;
 
-    const pushTextLine = (rawLine: string, lineOffset: number): void => {
+    const pushTextLine = (rawLine: string, lineOffset: number, paraIndex: number): void => {
       const trimmedLine = rawLine.trim();
 
       if (trimmedLine.length === 0) {
@@ -573,7 +596,7 @@ export function formatChapterContent(
       }
 
       const leading = rawLine.length - rawLine.trimStart().length;
-      const block = splitBubbles(trimmedLine);
+      const block = splitBubbles(trimmedLine, paraIndex);
 
       if (block.text.length === 0 && block.bubbles.length === 0) {
         return;
@@ -605,8 +628,11 @@ export function formatChapterContent(
         continue;
       }
 
+      paragraphIndex += 1;
+      const currentParaIndex = paragraphIndex;
+
       if (!trimmed.includes('{{IMG|')) {
-        pushTextLine(line, lineOffset);
+        pushTextLine(line, lineOffset, currentParaIndex);
         continue;
       }
 
@@ -618,7 +644,7 @@ export function formatChapterContent(
         const before = trimmed.slice(cursor, match.index);
 
         if (before.trim().length > 0) {
-          pushTextLine(before, trimmedStart + cursor);
+          pushTextLine(before, trimmedStart + cursor, currentParaIndex);
         }
 
         const rawImageSrc = decodeMarkerPart(match[1] ?? '');
@@ -678,7 +704,7 @@ export function formatChapterContent(
       const after = trimmed.slice(cursor);
 
       if (after.trim().length > 0) {
-        pushTextLine(after, trimmedStart + cursor);
+        pushTextLine(after, trimmedStart + cursor, currentParaIndex);
       }
     }
   };

@@ -25,17 +25,36 @@ import {
 } from '@/engine/legado-js/urlOptions';
 import { resolveRuleUrl, resolveUrl } from '@/engine/network/url';
 import type { RuleItem } from '@/engine/rule';
-import { queryJsonPath } from '@/engine/rule/jsonpath';
 import {
   evaluateUrlScriptSegments,
   extractFieldAsync,
   scriptValueToText,
-  selectItemsAsync,
   type RuleEvaluationContext,
   type RuleScriptRunner,
 } from '@/engine/rule/script';
 import { createPageItem } from '@/engine/source/legadoBook';
 import { resolveSourceHeaders } from '@/engine/source/legadoHeader';
+import {
+  effectiveReviewAuthorRule,
+  effectiveReviewAvatarRule,
+  effectiveReviewGenericContentRule,
+  effectiveReviewIdRule,
+  effectiveReviewListRule,
+  effectiveReviewNextPageRule,
+  hasReviewDetailRule,
+  hasReviewReplyRule,
+  hasReviewSummaryRule,
+  mapReviewItemToComment,
+  parseReviewDetailPage,
+  parseReviewReplyPage,
+  parseReviewSummary,
+  readLegadoReviewRule,
+  selectReviewItems,
+  splitReviewUrlOptions,
+  type LegadoReviewRule,
+  type ReviewCommentRecord,
+  type ReviewSummaryResult,
+} from '@/engine/source/legadoReview';
 import type { BookSource } from '@/domain';
 import {
   createRuleRunner,
@@ -70,6 +89,14 @@ export interface ChapterCommentRequest {
   sourceId: string;
   book?: ChapterCommentBookInfo | null;
   chapter?: ChapterCommentChapterInfo | null;
+  /** 段评段落序号；用于 URL 模板 {{paraIndex}} 与脚本局部绑定 paraIndex */
+  paraIndex?: number | string | null;
+  /** 段评段落数据；缺省回落 paraIndex 字符串 */
+  paraData?: unknown;
+  /** 评论页码，缺省 1 */
+  page?: number | null;
+  /** 回复列表对应的段评 ID（reviewQuoteUrl 模板变量 {{reviewId}}） */
+  reviewId?: string | null;
 }
 
 export interface ChapterCommentItem {
@@ -78,7 +105,22 @@ export interface ChapterCommentItem {
   author: string | null;
   avatarUrl: string | null;
   postedAt: string | null;
+  /** 新版协议附加字段：被回复者名称（ContentProtocol.replyToName） */
+  replyToName?: string | null;
+  /** 新版协议附加字段：徽章/称号（detailBadgeRule / replyBadgeRule） */
+  badges?: string[];
+  /** 新版协议附加字段：内容图片与音频地址（ContentProtocol.img / audio） */
+  imageUrl?: string | null;
+  audioUrl?: string | null;
+  /** 新版协议附加字段：点赞数、回复数（ContentProtocol.likeCount / replyCount） */
+  likeCount?: number | null;
+  replyCount?: number | null;
+  /** 新版协议附加字段：内嵌回复（reviewQuoteUrl 为空时由 replyListRule 解析） */
+  replies?: ChapterCommentItem[];
 }
+
+/** 段评段落统计（summary 协议）：段落序号到评论数与段落标识数据 */
+export type ChapterCommentSummary = ReviewSummaryResult;
 
 export interface ChapterCommentPage {
   comments: ChapterCommentItem[];
@@ -89,6 +131,12 @@ export interface ChapterCommentBootstrapInput {
   sourceId: string | null;
   book?: ChapterCommentBookInfo | null;
   chapter?: ChapterCommentChapterInfo | null;
+  /** 段评段落序号；新版详情协议需要 */
+  paraIndex?: number | string | null;
+  /** 段评段落数据；缺省回落 paraIndex 字符串 */
+  paraData?: unknown;
+  /** 评论页码，缺省 1 */
+  page?: number | null;
   /** 正文段评/本章说气泡给出的评论地址，没有书源规则时直接打开它 */
   uri: string | null;
 }
@@ -105,15 +153,9 @@ export interface LoadChapterCommentPageInput extends ChapterCommentRequest {
   pageUrl?: string | null;
 }
 
-interface ChapterReviewRule {
-  reviewUrl: string;
-  reviewList: string;
-  nextReviewUrl: string;
-  idRule: string;
-  authorRule: string;
-  avatarRule: string;
-  contentRule: string;
-  postTimeRule: string;
+export interface ChapterCommentRepliesInput extends ChapterCommentRequest {
+  /** 要加载回复的段评 ID */
+  reviewId: string;
 }
 
 interface ReviewRequest {
@@ -135,20 +177,8 @@ interface ReviewRequest {
   followRedirects?: boolean;
 }
 
-function readChapterReviewRule(config: SourceRuntime['config']): ChapterReviewRule {
-  const rules = config.ruleReview;
-  const read = (key: string): string => (rules[key] ?? '').trim();
-
-  return {
-    reviewUrl: read('reviewUrl'),
-    reviewList: read('reviewList'),
-    nextReviewUrl: read('nextReviewUrl'),
-    idRule: read('idRule'),
-    authorRule: read('authorRule'),
-    avatarRule: read('avatarRule'),
-    contentRule: read('contentRule'),
-    postTimeRule: read('postTimeRule'),
-  };
+function readChapterReviewRule(config: SourceRuntime['config']): LegadoReviewRule {
+  return readLegadoReviewRule(config.ruleReview);
 }
 
 function originKey(url: string): string {
@@ -264,9 +294,42 @@ function resolveOfficialCommentIds(
   return null;
 }
 
+function readParaIndex(input: ChapterCommentRequest): string {
+  if (input.paraIndex === null || input.paraIndex === undefined) {
+    return '';
+  }
+
+  return String(input.paraIndex);
+}
+
+/** 段落数据缺省回落段落序号字符串（对齐 ReviewController.getDetail） */
+function readParaData(input: ChapterCommentRequest): string {
+  if (input.paraData === null || input.paraData === undefined) {
+    return readParaIndex(input);
+  }
+
+  return String(input.paraData);
+}
+
+function readReviewId(input: ChapterCommentRequest): string {
+  return (input.reviewId ?? '').trim();
+}
+
+function resolveCommentPage(input: ChapterCommentRequest, fallback: number): number {
+  const raw = input.page;
+
+  if (raw === null || raw === undefined) {
+    return fallback;
+  }
+
+  const numeric = typeof raw === 'number' ? raw : Number(String(raw).trim());
+  return Number.isFinite(numeric) && numeric > 0 ? Math.trunc(numeric) : fallback;
+}
+
 function buildUrlVariables(
   source: BookSource,
   input: ChapterCommentRequest,
+  options: { page?: number; paragraph?: boolean } = {},
 ): Record<string, string> {
   const chapterUrl = input.chapter?.url ?? '';
   const chapterTitle = input.chapter?.title ?? '';
@@ -278,6 +341,9 @@ function buildUrlVariables(
       ? ''
       : String(input.chapter.index);
   const official = resolveOfficialCommentIds(bookUrl, chapterUrl);
+  const paraIndex = options.paragraph || input.paraIndex !== undefined ? readParaIndex(input) : '';
+  const paraData = options.paragraph || input.paraData !== undefined ? readParaData(input) : '';
+  const page = resolveCommentPage(input, options.page ?? 1);
 
   return {
     'chapter.url': chapterUrl,
@@ -299,7 +365,10 @@ function buildUrlVariables(
     sourceName: source.name,
     reviewChapterId: official?.chapterId ?? '',
     reviewBookId: official?.bookId ?? '',
-    page: '1',
+    paraIndex,
+    paraData,
+    page: String(page),
+    reviewId: readReviewId(input),
   };
 }
 
@@ -310,8 +379,11 @@ function replaceUrlVariables(template: string, variables: Record<string, string>
   });
 }
 
-function buildScriptValues(input: ChapterCommentRequest): LegadoScriptValues {
-  return {
+function buildScriptValues(
+  input: ChapterCommentRequest,
+  options: { page?: number; paragraph?: boolean } = {},
+): LegadoScriptValues {
+  const values: LegadoScriptValues = {
     book: {
       name: input.book?.title ?? '',
       author: input.book?.author ?? '',
@@ -324,6 +396,18 @@ function buildScriptValues(input: ChapterCommentRequest): LegadoScriptValues {
       index: input.chapter?.index ?? 0,
     },
   };
+
+  if (options.page !== undefined) {
+    values.page = options.page;
+  }
+
+  // 新版详情/回复规则依赖局部绑定 paraIndex / paraData（第 48 项已注入脚本全局）
+  if (options.paragraph) {
+    values.paraIndex = readParaIndex(input);
+    values.paraData = readParaData(input);
+  }
+
+  return values;
 }
 
 async function renderUrlTemplate(
@@ -374,17 +458,18 @@ function attachSessionCookies(
 async function buildReviewRequest(
   runtime: SourceRuntime,
   input: ChapterCommentRequest,
-  rule: ChapterReviewRule,
   runner: RuleScriptRunner,
+  templateText: string,
+  options: { page?: number; paragraph?: boolean } = {},
 ): Promise<ReviewRequest> {
-  const scriptValues = buildScriptValues(input);
+  const scriptValues = buildScriptValues(input, options);
   const context: RuleEvaluationContext = {
     runner,
     values: scriptValues,
     baseUrl: runtime.source.url,
   };
-  const variables = buildUrlVariables(runtime.source, input);
-  const { url: template, options } = splitUrlOptions(rule.reviewUrl);
+  const variables = buildUrlVariables(runtime.source, input, options);
+  const { url: template, options: urlOptions } = splitUrlOptions(templateText);
   const rendered = await renderUrlTemplate(template, variables, runner, context);
   let url = normalizeHttpUrl(resolveRuleUrl(runtime.source.url, rendered));
 
@@ -392,7 +477,7 @@ async function buildReviewRequest(
     throw new AppError('VALIDATION_FAILED', '书源评论地址不是有效的 HTTP 或 HTTPS 网址');
   }
 
-  const jsOption = readOptionJs(options);
+  const jsOption = readOptionJs(urlOptions);
 
   if (jsOption) {
     try {
@@ -415,8 +500,8 @@ async function buildReviewRequest(
     }
   }
 
-  const method = readOptionMethod(options) === 'POST' ? 'POST' : 'GET';
-  const optionBody = readOptionBody(options);
+  const method = readOptionMethod(urlOptions) === 'POST' ? 'POST' : 'GET';
+  const optionBody = readOptionBody(urlOptions);
   const body =
     method === 'POST' && optionBody !== null ? replaceUrlVariables(optionBody, variables) : null;
   const sourceHeaders = await resolveSourceHeaders(
@@ -426,11 +511,11 @@ async function buildReviewRequest(
     { ...scriptValues, baseUrl: url },
   );
   const headers = attachSessionCookies(
-    { ...sourceHeaders, ...readOptionHeaders(options) },
+    { ...sourceHeaders, ...readOptionHeaders(urlOptions) },
     runtime.state,
     url,
   );
-  const optionCharset = readOptionCharset(options) ?? '';
+  const optionCharset = readOptionCharset(urlOptions) ?? '';
   // charset=escape 只用于请求参数编码；响应解码使用真实的显式字符集或书源配置
   const encodeCharset = optionCharset || runtime.config.charset || null;
   const charset = isEscapeCharset(encodeCharset)
@@ -446,32 +531,57 @@ async function buildReviewRequest(
     body,
     charset,
     encodeCharset: isEscapeCharset(encodeCharset) ? (encodeCharset ?? undefined) : undefined,
-    retry: readOptionRetry(options, method),
-    retryExplicit: hasOptionRetry(options),
-    responseType: readOptionType(options) ?? undefined,
-    bodyJs: readOptionBodyJs(options) ?? undefined,
-    timeoutMs: readOptionTimeout(options) ?? undefined,
-    followRedirects: readOptionFollowRedirects(options) ?? undefined,
+    retry: readOptionRetry(urlOptions, method),
+    retryExplicit: hasOptionRetry(urlOptions),
+    responseType: readOptionType(urlOptions) ?? undefined,
+    bodyJs: readOptionBodyJs(urlOptions) ?? undefined,
+    timeoutMs: readOptionTimeout(urlOptions) ?? undefined,
+    followRedirects: readOptionFollowRedirects(urlOptions) ?? undefined,
   };
+}
+
+async function sendReviewRequest(
+  runtime: SourceRuntime,
+  input: ChapterCommentRequest,
+  request: ReviewRequest,
+  runner: RuleScriptRunner,
+  options: { page?: number; paragraph?: boolean } = {},
+): Promise<SourceContentResponse> {
+  return requestRuntimeSourceContent(runtime, request.url, {
+    method: request.method,
+    headers: request.headers,
+    body: request.body,
+    charset: request.charset ?? undefined,
+    encodeCharset: request.encodeCharset,
+    retry: request.retry,
+    responseType: request.responseType,
+    bodyJs: request.bodyJs,
+    timeoutMs: request.timeoutMs,
+    followRedirects: request.followRedirects,
+    runScript: runner,
+    scriptValues: buildScriptValues(input, options),
+    sourceUrl: runtime.source.url,
+    concurrentRate: runtime.config.concurrentRate,
+  });
 }
 
 async function loadCommentPage(
   runtime: SourceRuntime,
   input: ChapterCommentRequest,
-  rule: ChapterReviewRule,
+  rule: LegadoReviewRule,
   nextPageUrl: string | null,
 ): Promise<{ page: ChapterCommentPage; pageUrl: string }> {
   const runner = createRuleRunner(runtime);
   const values = buildScriptValues(input);
-  const firstRequest = await buildReviewRequest(runtime, input, rule, runner);
+  const firstRequest = await buildReviewRequest(runtime, input, runner, rule.reviewUrl);
   let request = firstRequest;
 
   if (nextPageUrl) {
-    if (!rule.nextReviewUrl) {
+    if (!effectiveReviewNextPageRule(rule)) {
       throw new AppError('RULE_UNSUPPORTED', '书源没有配置评论分页规则 nextReviewUrl');
     }
 
-    const url = normalizeHttpUrl(nextPageUrl);
+    const url = normalizeHttpUrl(splitReviewUrlOptions(nextPageUrl).url);
 
     if (!url) {
       throw new AppError('VALIDATION_FAILED', '评论分页地址无效');
@@ -507,22 +617,7 @@ async function loadCommentPage(
     };
   }
 
-  const response = await requestRuntimeSourceContent(runtime, request.url, {
-    method: request.method,
-    headers: request.headers,
-    body: request.body,
-    charset: request.charset ?? undefined,
-    encodeCharset: request.encodeCharset,
-    retry: request.retry,
-    responseType: request.responseType,
-    bodyJs: request.bodyJs,
-    timeoutMs: request.timeoutMs,
-    followRedirects: request.followRedirects,
-    runScript: runner,
-    scriptValues: buildScriptValues(input),
-    sourceUrl: runtime.source.url,
-    concurrentRate: runtime.config.concurrentRate,
-  });
+  const response = await sendReviewRequest(runtime, input, request, runner);
 
   if (response.status === 202) {
     throw new AppError('VALIDATION_FAILED', '评论服务仍在处理请求，请稍后重试');
@@ -548,37 +643,156 @@ async function loadCommentPage(
   return { page, pageUrl: firstRequest.url };
 }
 
-async function selectReviewRows(
-  text: string,
-  pageItem: RuleItem,
-  ruleText: string,
-  context: RuleEvaluationContext,
-): Promise<RuleItem[]> {
-  const rule = ruleText.trim();
+function toChapterCommentItem(record: ReviewCommentRecord): ChapterCommentItem {
+  return {
+    id: record.id,
+    content: record.content,
+    author: record.author,
+    avatarUrl: record.avatarUrl,
+    postedAt: record.postedAt,
+    replyToName: record.replyToName,
+    badges: record.badges,
+    imageUrl: record.imageUrl,
+    audioUrl: record.audioUrl,
+    likeCount: record.likeCount,
+    replyCount: record.replyCount,
+    replies: record.replies.map(toChapterCommentItem),
+  };
+}
 
-  if (pageItem.kind === 'json' && rule.startsWith('$')) {
-    const simplePath = /^\$(?:\.[\w-]+)*(?:\[\*\])?$/.test(rule);
+/** 校验下一页地址：必须是 HTTP(S)、与首屏/最终地址同源，且不是已请求过的地址 */
+function resolveValidatedNextPageUrl(params: {
+  raw: string;
+  firstUrl: string;
+  finalUrl: string;
+  requestedUrl: string;
+}): string | null {
+  const { url: nextUrlPart, suffix } = splitReviewUrlOptions(params.raw);
+  const candidate = normalizeHttpUrl(nextUrlPart);
+  const first = normalizeHttpUrl(params.firstUrl);
+  const finalUrl = normalizeHttpUrl(params.finalUrl);
+  const requested = normalizeHttpUrl(params.requestedUrl);
 
-    if (simplePath) {
-      const values = queryJsonPath(pageItem.value, rule);
-
-      if (rule.endsWith('[*]')) {
-        return values.map((value) => ({ kind: 'json' as const, value }));
-      }
-
-      const first = values[0];
-
-      if (values.length === 1 && Array.isArray(first)) {
-        return first.map((value) => ({ kind: 'json' as const, value }));
-      }
-
-      throw new AppError('VALIDATION_FAILED', '评论列表与书源规则不匹配，未返回数组');
-    }
-
-    return selectItemsAsync(text, `@json:${rule}`, context);
+  if (!candidate || !first || !finalUrl) {
+    return null;
   }
 
-  return selectItemsAsync(text, rule, context);
+  if (!isSameOrigin(candidate, first) || !isSameOrigin(candidate, finalUrl)) {
+    return null;
+  }
+
+  if (candidate === first || candidate === finalUrl || candidate === requested) {
+    return null;
+  }
+
+  return `${candidate}${suffix}`.trim();
+}
+
+async function loadDetailCommentPage(
+  runtime: SourceRuntime,
+  input: ChapterCommentRequest,
+  rule: LegadoReviewRule,
+  nextPageUrl: string | null,
+): Promise<{ page: ChapterCommentPage; pageUrl: string }> {
+  // 新版详情协议依赖段落序号定位段落，缺少时不能继续发出空段落请求
+  if (!readParaIndex(input).trim()) {
+    throw new AppError('VALIDATION_FAILED', '段评详情缺少段落序号 paraIndex');
+  }
+
+  const runner = createRuleRunner(runtime);
+  const firstPage = resolveCommentPage(input, 1);
+  const firstRequest = await buildReviewRequest(runtime, input, runner, rule.reviewDetailUrl, {
+    page: firstPage,
+    paragraph: true,
+  });
+  let request = firstRequest;
+  let pageNumber = firstPage;
+
+  if (nextPageUrl) {
+    if (!effectiveReviewNextPageRule(rule)) {
+      throw new AppError(
+        'RULE_UNSUPPORTED',
+        '书源没有配置段评详情分页规则 reviewDetailNextPageUrl',
+      );
+    }
+
+    // input.page 为本次分页请求的页码（1 基）；调用方未传时仅按兼容口径回落第 2 页
+    pageNumber = resolveCommentPage(input, 2);
+    const candidateUrl = splitReviewUrlOptions(nextPageUrl).url;
+    const candidate = normalizeHttpUrl(candidateUrl);
+
+    if (!candidate) {
+      throw new AppError('VALIDATION_FAILED', '评论分页地址无效');
+    }
+
+    if (!isSameOrigin(candidate, firstRequest.url)) {
+      throw new AppError('VALIDATION_FAILED', '评论分页地址与书源不匹配');
+    }
+
+    request = await buildReviewRequest(runtime, input, runner, nextPageUrl, {
+      page: pageNumber,
+      paragraph: true,
+    });
+
+    if (!isSameOrigin(request.url, firstRequest.url)) {
+      throw new AppError('VALIDATION_FAILED', '评论分页地址与书源不匹配');
+    }
+  }
+
+  const requestOptions = { page: pageNumber, paragraph: true };
+  const response = await sendReviewRequest(runtime, input, request, runner, requestOptions);
+
+  if (response.status === 202) {
+    throw new AppError('VALIDATION_FAILED', '评论服务仍在处理请求，请稍后重试');
+  }
+
+  if (response.status === 204) {
+    return { page: { comments: [], nextPageUrl: null }, pageUrl: firstRequest.url };
+  }
+
+  const values = buildScriptValues(input, requestOptions);
+  const result = await parseReviewDetailPage(response.text, {
+    rule,
+    runner,
+    values,
+    baseUrl: response.url,
+    paraIndex: readParaIndex(input),
+    paraData: readParaData(input),
+    page: String(pageNumber),
+  });
+
+  const comments: ChapterCommentItem[] = [];
+  const knownIds = new Set<string>();
+
+  result.items.forEach((item, index) => {
+    const record = mapReviewItemToComment(item, {
+      baseUrl: response.url,
+      index,
+    });
+    const comment = toChapterCommentItem(record);
+
+    if (knownIds.has(comment.id)) {
+      return;
+    }
+
+    knownIds.add(comment.id);
+    comments.push(comment);
+  });
+
+  const resolvedNextPageUrl =
+    result.items.length > 0 && result.nextPageUrl
+      ? resolveValidatedNextPageUrl({
+          raw: result.nextPageUrl,
+          firstUrl: firstRequest.url,
+          finalUrl: response.url,
+          requestedUrl: request.url,
+        })
+      : null;
+
+  return {
+    page: { comments, nextPageUrl: resolvedNextPageUrl },
+    pageUrl: firstRequest.url,
+  };
 }
 
 async function readOptionalField(
@@ -598,7 +812,7 @@ async function readOptionalField(
 
 async function parseReviewResponse(params: {
   response: SourceContentResponse;
-  rule: ChapterReviewRule;
+  rule: LegadoReviewRule;
   runner: RuleScriptRunner;
   values: LegadoScriptValues;
   firstUrl: string;
@@ -610,11 +824,17 @@ async function parseReviewResponse(params: {
     values,
     baseUrl: response.url,
   };
+  const listRule = effectiveReviewListRule(rule);
+  const contentRule = effectiveReviewGenericContentRule(rule);
+  const idRule = effectiveReviewIdRule(rule);
+  const authorRule = effectiveReviewAuthorRule(rule);
+  const avatarRule = effectiveReviewAvatarRule(rule);
+  const nextRule = effectiveReviewNextPageRule(rule);
   const pageItem = createPageItem(response.text);
   let rows: RuleItem[];
 
-  if (rule.reviewList) {
-    rows = await selectReviewRows(response.text, pageItem, rule.reviewList, context);
+  if (listRule) {
+    rows = await selectReviewItems(response.text, listRule, context);
   } else if (pageItem.kind === 'json' && Array.isArray(pageItem.value)) {
     rows = pageItem.value.map((value) => ({ kind: 'json' as const, value }));
   } else {
@@ -625,13 +845,13 @@ async function parseReviewResponse(params: {
   const knownIds = new Set<string>();
 
   for (const row of rows) {
-    const content = (await extractFieldAsync(row, rule.contentRule, context))?.trim() ?? '';
+    const content = (await extractFieldAsync(row, contentRule, context))?.trim() ?? '';
 
     if (!content) {
       continue;
     }
 
-    const idRaw = rule.idRule ? await extractFieldAsync(row, rule.idRule, context) : null;
+    const idRaw = idRule ? await extractFieldAsync(row, idRule, context) : null;
     const trimId = idRaw?.trim() ?? '';
     const id = trimId ? `source:${trimId}` : `row:${requestedUrl}:${comments.length}`;
 
@@ -641,9 +861,9 @@ async function parseReviewResponse(params: {
 
     knownIds.add(id);
 
-    const author = await readOptionalField(row, rule.authorRule, context);
+    const author = await readOptionalField(row, authorRule, context);
     const postedAt = await readOptionalField(row, rule.postTimeRule, context);
-    const avatarRaw = await readOptionalField(row, rule.avatarRule, context);
+    const avatarRaw = await readOptionalField(row, avatarRule, context);
     const avatarUrl = avatarRaw ? normalizeHttpUrl(resolveRuleUrl(response.url, avatarRaw)) : null;
 
     comments.push({ id, content, author, avatarUrl, postedAt });
@@ -655,27 +875,18 @@ async function parseReviewResponse(params: {
 
   let nextPageUrl: string | null = null;
 
-  if (rule.nextReviewUrl) {
-    const raw = await readOptionalField(pageItem, rule.nextReviewUrl, context);
+  if (nextRule) {
+    const raw = await readOptionalField(pageItem, nextRule, context);
 
     if (raw) {
-      const candidate = normalizeHttpUrl(resolveRuleUrl(response.url, raw));
-      const first = normalizeHttpUrl(firstUrl);
-      const finalUrl = normalizeHttpUrl(response.url);
-      const requested = normalizeHttpUrl(requestedUrl);
-
-      if (
-        candidate &&
-        first &&
-        finalUrl &&
-        isSameOrigin(candidate, first) &&
-        isSameOrigin(candidate, finalUrl) &&
-        candidate !== first &&
-        candidate !== finalUrl &&
-        candidate !== requested
-      ) {
-        nextPageUrl = candidate;
-      }
+      const { url: rawUrlPart, suffix } = splitReviewUrlOptions(raw);
+      const candidateRaw = `${resolveRuleUrl(response.url, rawUrlPart)}${suffix}`;
+      nextPageUrl = resolveValidatedNextPageUrl({
+        raw: candidateRaw,
+        firstUrl,
+        finalUrl: response.url,
+        requestedUrl,
+      });
     }
   }
 
@@ -700,6 +911,9 @@ export async function loadChapterCommentBootstrap(
     sourceId: input.sourceId,
     book: input.book,
     chapter: input.chapter,
+    paraIndex: input.paraIndex,
+    paraData: input.paraData,
+    page: input.page,
   };
   let runtime: SourceRuntime;
 
@@ -715,7 +929,25 @@ export async function loadChapterCommentBootstrap(
 
   const rule = readChapterReviewRule(runtime.config);
 
-  if (rule.reviewUrl && rule.contentRule) {
+  if (hasReviewDetailRule(rule)) {
+    if (!readParaIndex(request).trim()) {
+      if (fallbackUrl) {
+        return { mode: 'web', pageUrl: fallbackUrl, page: null };
+      }
+
+      throw new AppError('VALIDATION_FAILED', '段评详情缺少段落序号 paraIndex');
+    }
+
+    const loaded = await loadDetailCommentPage(runtime, request, rule, null);
+
+    return {
+      mode: 'list',
+      pageUrl: fallbackUrl,
+      page: loaded.page,
+    };
+  }
+
+  if (rule.reviewUrl && effectiveReviewGenericContentRule(rule)) {
     const loaded = await loadCommentPage(runtime, request, rule, null);
 
     return {
@@ -728,7 +960,7 @@ export async function loadChapterCommentBootstrap(
   if (rule.reviewUrl) {
     try {
       const runner = createRuleRunner(runtime);
-      const built = await buildReviewRequest(runtime, request, rule, runner);
+      const built = await buildReviewRequest(runtime, request, runner, rule.reviewUrl);
 
       return { mode: 'page', pageUrl: built.url, page: null };
     } catch (error) {
@@ -754,11 +986,97 @@ export async function loadChapterCommentPage(
   const runtime = await loadSourceRuntime(input.sourceId);
   const rule = readChapterReviewRule(runtime.config);
 
-  if (!rule.reviewUrl || !rule.contentRule) {
+  if (hasReviewDetailRule(rule)) {
+    const loaded = await loadDetailCommentPage(runtime, input, rule, input.pageUrl ?? null);
+
+    return loaded.page;
+  }
+
+  if (!rule.reviewUrl || !effectiveReviewGenericContentRule(rule)) {
     throw new AppError('RULE_UNSUPPORTED', '书源缺少评论地址或内容规则');
   }
 
   const loaded = await loadCommentPage(runtime, input, rule, input.pageUrl ?? null);
 
   return loaded.page;
+}
+
+/** 加载段评段落统计（summary 协议）；规则不完整或响应为空返回 null */
+export async function loadChapterCommentSummary(
+  input: ChapterCommentRequest,
+): Promise<ChapterCommentSummary | null> {
+  const runtime = await loadSourceRuntime(input.sourceId);
+  const rule = readChapterReviewRule(runtime.config);
+
+  if (!hasReviewSummaryRule(rule)) {
+    return null;
+  }
+
+  const runner = createRuleRunner(runtime);
+  const request = await buildReviewRequest(runtime, input, runner, rule.reviewSummaryUrl);
+  const response = await sendReviewRequest(runtime, input, request, runner);
+
+  if (response.status === 202) {
+    throw new AppError('VALIDATION_FAILED', '评论服务仍在处理请求，请稍后重试');
+  }
+
+  if (response.status === 204 || !response.text.trim()) {
+    return null;
+  }
+
+  return parseReviewSummary(response.text, {
+    rule,
+    runner,
+    values: buildScriptValues(input),
+    baseUrl: response.url,
+  });
+}
+
+/** 加载某条段评的回复列表（reply 协议）；按 input.page 加载对应页，不自动跟随下一页 */
+export async function loadChapterCommentReplies(
+  input: ChapterCommentRepliesInput,
+): Promise<ChapterCommentItem[]> {
+  const reviewId = (input.reviewId ?? '').trim();
+
+  if (!reviewId) {
+    throw new AppError('VALIDATION_FAILED', '参数 reviewId 不能为空');
+  }
+
+  const runtime = await loadSourceRuntime(input.sourceId);
+  const rule = readChapterReviewRule(runtime.config);
+
+  if (!hasReviewReplyRule(rule)) {
+    throw new AppError('RULE_UNSUPPORTED', '书源缺少段评回复地址或回复规则');
+  }
+
+  const runner = createRuleRunner(runtime);
+  const page = resolveCommentPage(input, 1);
+  const options = { page, paragraph: true };
+  const request = await buildReviewRequest(runtime, input, runner, rule.reviewQuoteUrl, options);
+  const response = await sendReviewRequest(runtime, input, request, runner, options);
+
+  if (response.status === 202) {
+    throw new AppError('VALIDATION_FAILED', '评论服务仍在处理请求，请稍后重试');
+  }
+
+  // 空 body（含 204）由 parseReviewReplyPage 抛出「段评回复内容为空」，与参考实现一致
+  const items = await parseReviewReplyPage(response.text, {
+    rule,
+    runner,
+    values: buildScriptValues(input, options),
+    baseUrl: response.url,
+    paraIndex: readParaIndex(input),
+    paraData: readParaData(input),
+    page: String(page),
+  });
+
+  return items.map((item, index) =>
+    toChapterCommentItem(
+      mapReviewItemToComment(item, {
+        baseUrl: response.url,
+        index,
+        parentId: `review:${reviewId}`,
+      }),
+    ),
+  );
 }

@@ -686,6 +686,29 @@ export function readOptionDnsIp(options: Record<string, unknown>): string | null
   return readOptionString(pickOption(options, ['dnsIp', 'resolveIp']));
 }
 
+/** 派生调用超时下限，对齐 Legado AnalyzeUrlNetworkOptions.MIN_DERIVED_CALL_TIMEOUT_MILLIS */
+export const MIN_DERIVED_CALL_TIMEOUT_MS = 60_000;
+
+/**
+ * 从单次读取超时派生整体调用超时。
+ *
+ * 对齐 Legado derivedCallTimeoutMillis：取 max(60000, 2 × readTimeout)，
+ * 乘 2 溢出 Int.MAX_VALUE 时按 MAX_OPTION_TIMEOUT_MS 截断。
+ */
+export function derivedCallTimeoutMillis(readTimeoutMillis: number): number {
+  const doubled =
+    readTimeoutMillis > Math.floor(MAX_OPTION_TIMEOUT_MS / 2)
+      ? MAX_OPTION_TIMEOUT_MS
+      : readTimeoutMillis * 2;
+  return Math.max(MIN_DERIVED_CALL_TIMEOUT_MS, doubled);
+}
+
+/** 读取 URL 选项 timeout 并派生整体调用超时；未配置或非法 timeout 返回 null */
+export function readDerivedCallTimeout(options: Record<string, unknown>): number | null {
+  const timeout = readOptionTimeout(options);
+  return timeout === null ? null : derivedCallTimeoutMillis(timeout);
+}
+
 /** URL 选项 serverID：按 Java parseInt 语义取整数，空白或非法值返回 null */
 export function readOptionServerId(options: Record<string, unknown>): number | null {
   const value = options.serverID;

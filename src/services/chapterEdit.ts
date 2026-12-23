@@ -5,6 +5,7 @@ import type { Book, Chapter } from '@/domain';
 import { decodeTextFile } from '@/features/local-books/txt/decoding';
 import { parseTxtChapters } from '@/features/local-books/txt/parser';
 import { scheduleChapterCacheLimitCleanup } from '@/services/chapterCacheLimit';
+import { readChapterExtras, writeBackChapterExtras } from '@/services/chapterExtras';
 import { fetchOnlineChapter } from '@/services/onlineBook';
 import { loadTxtTocRules } from '@/services/txtTocRules';
 import { AppError, getErrorMessage, toAppError } from '@/utils/errors';
@@ -108,6 +109,16 @@ export async function restoreChapterContent(input: RestoreChapterInput): Promise
           repositories.chapters.updateImgUrl(chapter.id, nextImgUrl),
         );
       }
+
+      // 章节变量、歌词与弹幕只在非空且与旧值不同时写回，空值不覆盖旧值
+      await withRepositories((repositories) =>
+        writeBackChapterExtras(
+          repositories.chapters,
+          chapter.id,
+          readChapterExtras(chapter),
+          fetched,
+        ),
+      );
 
       if (fetched.content.trim().length === 0) {
         throw new AppError('VALIDATION_FAILED', '书源没有返回本章正文');

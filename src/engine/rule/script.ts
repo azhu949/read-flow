@@ -10,7 +10,7 @@ import {
   splitCleanRule,
   type RuleItem,
 } from './index';
-import { jsonValueToText } from './jsonpath';
+import { formatJsonPathError, jsonValueToText, type JsonPathErrorDetail } from './jsonpath';
 import {
   containsEvalDirective,
   EVAL_TOKEN_PATTERN,
@@ -98,6 +98,8 @@ export interface RuleEvaluationContext {
   cookieFor?: (url: string) => string;
   /** 正文规则：`@text`/默认 text 按块级标签保留段落换行 */
   paragraphText?: boolean;
+  /** 本次规则执行期间收集的 JSONPath 错误（供调试轨迹区分路径不存在与表达式错误，不参与结果计算） */
+  jsonPathErrors?: JsonPathErrorDetail[];
 }
 
 export interface ParsedScriptRule {
@@ -450,6 +452,51 @@ function ruleEvalOptions(context: RuleEvaluationContext): RuleEvalOptions {
   return {
     variables: ensureRuleVariables(context),
     paragraphText: context.paragraphText,
+    // 只有开启调试轨迹时才收集 JSONPath 错误，未开启时保持原有求值路径零开销
+    jsonPathError: context.trace
+      ? (detail) => {
+          const list = context.jsonPathErrors ?? (context.jsonPathErrors = []);
+          list.push(detail);
+        }
+      : undefined,
+  };
+}
+
+/** 每次带轨迹的规则求值前清空 JSONPath 错误收集器 */
+function resetJsonPathErrors(context: RuleEvaluationContext): void {
+  context.jsonPathErrors = [];
+}
+
+/** 取出本次求值期间收集的 JSONPath 错误并清空 */
+function consumeJsonPathErrors(context: RuleEvaluationContext): JsonPathErrorDetail[] {
+  const errors = context.jsonPathErrors ?? [];
+  context.jsonPathErrors = [];
+  return errors;
+}
+
+/** 把 JSONPath 错误归类为调试轨迹的 error 与 note 字段 */
+function summarizeJsonPathErrors(
+  errors: JsonPathErrorDetail[],
+  hasOutput: boolean,
+): { error: string | null; note: string | null } {
+  const expressionErrors = Array.from(
+    new Set(
+      errors
+        .filter((item) => item.kind === 'expressionError')
+        .map((item) => formatJsonPathError(item)),
+    ),
+  );
+  const notFound = Array.from(
+    new Set(
+      errors
+        .filter((item) => item.kind === 'pathNotFound')
+        .map((item) => formatJsonPathError(item)),
+    ),
+  );
+
+  return {
+    error: expressionErrors.length > 0 ? expressionErrors.join('；') : null,
+    note: !hasOutput && notFound.length > 0 ? notFound.join('；') : null,
   };
 }
 
@@ -813,11 +860,14 @@ export async function tracedExtractFieldValues(
 
   const startedAt = Date.now();
   consumeRunnerErrors(context.runner);
+  resetJsonPathErrors(context);
 
   try {
     const values = await extractFieldValuesAsync(item, rule, context);
     const scriptErrors = consumeRunnerErrors(context.runner);
-    const failed = scriptErrors.length > 0;
+    const jsonPath = summarizeJsonPathErrors(consumeJsonPathErrors(context), values.length > 0);
+    const errors = jsonPath.error ? [...scriptErrors, jsonPath.error] : scriptErrors;
+    const failed = errors.length > 0;
 
     context.trace?.({
       field,
@@ -826,12 +876,14 @@ export async function tracedExtractFieldValues(
       output: values.length > 0 ? values.join('\n') : null,
       itemCount: values.length,
       itemIndex,
-      error: failed ? scriptErrors.join('；') : null,
+      error: failed ? errors.join('；') : null,
+      note: jsonPath.note,
       elapsedMs: Date.now() - startedAt,
     });
     return values;
   } catch (error) {
     consumeRunnerErrors(context.runner);
+    consumeJsonPathErrors(context);
     context.trace?.({
       field,
       rule,
@@ -975,11 +1027,14 @@ export async function tracedExtractField(
 
   const startedAt = Date.now();
   consumeRunnerErrors(context.runner);
+  resetJsonPathErrors(context);
 
   try {
     const value = await extractFieldAsync(item, rule, context);
     const scriptErrors = consumeRunnerErrors(context.runner);
-    const failed = scriptErrors.length > 0;
+    const jsonPath = summarizeJsonPathErrors(consumeJsonPathErrors(context), Boolean(value));
+    const errors = jsonPath.error ? [...scriptErrors, jsonPath.error] : scriptErrors;
+    const failed = errors.length > 0;
 
     context.trace?.({
       field,
@@ -987,12 +1042,14 @@ export async function tracedExtractField(
       status: failed ? 'error' : value ? 'success' : 'empty',
       output: value,
       itemIndex,
-      error: failed ? scriptErrors.join('；') : null,
+      error: failed ? errors.join('；') : null,
+      note: jsonPath.note,
       elapsedMs: Date.now() - startedAt,
     });
     return value;
   } catch (error) {
     consumeRunnerErrors(context.runner);
+    consumeJsonPathErrors(context);
     context.trace?.({
       field,
       rule,
@@ -1018,27 +1075,36 @@ export async function tracedSelectItems(
 ): Promise<RuleItem[]> {
   const startedAt = Date.now();
   consumeRunnerErrors(context.runner);
+  resetJsonPathErrors(context);
 
   try {
     const items = await selectItemsAsync(content, rule, context);
     const scriptErrors = consumeRunnerErrors(context.runner);
-    const failed = scriptErrors.length > 0;
+    const jsonPath = summarizeJsonPathErrors(consumeJsonPathErrors(context), items.length > 0);
+    const errors = jsonPath.error ? [...scriptErrors, jsonPath.error] : scriptErrors;
+    const failed = errors.length > 0;
 
     context.trace?.({
       field,
       rule,
       status: failed ? 'error' : items.length > 0 ? 'success' : 'empty',
       itemCount: items.length,
-      error: failed ? scriptErrors.join('；') : null,
+      error: failed ? errors.join('；') : null,
       note:
-        items.length >= MAX_LIST_ITEMS
-          ? `条目数已达上限 ${MAX_LIST_ITEMS}，后续内容被截断，请收紧列表规则`
-          : null,
+        [
+          items.length >= MAX_LIST_ITEMS
+            ? `条目数已达上限 ${MAX_LIST_ITEMS}，后续内容被截断，请收紧列表规则`
+            : null,
+          jsonPath.note,
+        ]
+          .filter(Boolean)
+          .join('；') || null,
       elapsedMs: Date.now() - startedAt,
     });
     return items;
   } catch (error) {
     consumeRunnerErrors(context.runner);
+    consumeJsonPathErrors(context);
     context.trace?.({
       field,
       rule,
@@ -1059,23 +1125,31 @@ export async function tracedEvaluateContent(
 ): Promise<string> {
   const startedAt = Date.now();
   consumeRunnerErrors(context.runner);
+  resetJsonPathErrors(context);
 
   try {
     const output = await evaluateContentAsync(content, rule, context);
     const scriptErrors = consumeRunnerErrors(context.runner);
-    const failed = scriptErrors.length > 0;
+    const jsonPath = summarizeJsonPathErrors(
+      consumeJsonPathErrors(context),
+      Boolean(output.trim()),
+    );
+    const errors = jsonPath.error ? [...scriptErrors, jsonPath.error] : scriptErrors;
+    const failed = errors.length > 0;
 
     context.trace?.({
       field,
       rule,
       status: failed ? 'error' : output.trim() ? 'success' : 'empty',
       output,
-      error: failed ? scriptErrors.join('；') : null,
+      error: failed ? errors.join('；') : null,
+      note: jsonPath.note,
       elapsedMs: Date.now() - startedAt,
     });
     return output;
   } catch (error) {
     consumeRunnerErrors(context.runner);
+    consumeJsonPathErrors(context);
     context.trace?.({
       field,
       rule,
@@ -1379,11 +1453,14 @@ export async function tracedEvaluateContentValues(
 ): Promise<string[]> {
   const startedAt = Date.now();
   consumeRunnerErrors(context.runner);
+  resetJsonPathErrors(context);
 
   try {
     const values = await evaluateContentValuesAsync(content, rule, context);
     const scriptErrors = consumeRunnerErrors(context.runner);
-    const failed = scriptErrors.length > 0;
+    const jsonPath = summarizeJsonPathErrors(consumeJsonPathErrors(context), values.length > 0);
+    const errors = jsonPath.error ? [...scriptErrors, jsonPath.error] : scriptErrors;
+    const failed = errors.length > 0;
 
     context.trace?.({
       field,
@@ -1391,12 +1468,14 @@ export async function tracedEvaluateContentValues(
       status: failed ? 'error' : values.length > 0 ? 'success' : 'empty',
       output: values.length > 0 ? values.join('\n') : null,
       itemCount: values.length,
-      error: failed ? scriptErrors.join('；') : null,
+      error: failed ? errors.join('；') : null,
+      note: jsonPath.note,
       elapsedMs: Date.now() - startedAt,
     });
     return values;
   } catch (error) {
     consumeRunnerErrors(context.runner);
+    consumeJsonPathErrors(context);
     context.trace?.({
       field,
       rule,

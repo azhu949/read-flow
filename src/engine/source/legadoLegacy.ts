@@ -44,6 +44,7 @@ const GSON_STRING_FIELDS = [
   'ruleSearchUrl',
   'ruleFindUrl',
   'httpUserAgent',
+  'mainJs',
 ] as const;
 
 /** 旧版书源规则对象字段 → 新版字段 */
