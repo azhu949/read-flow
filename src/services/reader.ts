@@ -86,6 +86,8 @@ export interface LoadChapterInput {
   forceRefresh?: boolean;
   /** 正文规则 ruleContent.title 修正章节标题后回调（数据库已同步） */
   onChapterTitle?: (title: string) => void;
+  /** 正文规则 ruleContent.title 拆出章节图标地址后回调（数据库已同步） */
+  onChapterImgUrl?: (imgUrl: string) => void;
 }
 
 export async function loadChapterContent(input: LoadChapterInput): Promise<string | null> {
@@ -154,6 +156,16 @@ export async function loadChapterContent(input: LoadChapterInput): Promise<strin
         repositories.chapters.updateTitle(input.chapter.id, fetched.title ?? ''),
       );
       input.onChapterTitle?.(fetched.title);
+    }
+
+    // 图标地址只在解析到非空值时写回，未命中时保留章节原有图标
+    const nextImgUrl = fetched.imgUrl?.trim() ?? '';
+
+    if (nextImgUrl && nextImgUrl !== (input.chapter.imgUrl ?? '')) {
+      await withRepositories((repositories) =>
+        repositories.chapters.updateImgUrl(input.chapter.id, nextImgUrl),
+      );
+      input.onChapterImgUrl?.(nextImgUrl);
     }
 
     return fetched.content;

@@ -1134,6 +1134,13 @@ async function runCacheOnlineBookContent(
           await repositories.chapters.updateTitle(chapter.id, nextTitle);
         }
 
+        // 图标地址与标题同源，但无值时不覆盖已有图标，避免书源临时失败清空旧数据
+        const nextImgUrl = fetched.imgUrl?.trim() ?? '';
+
+        if (nextImgUrl && nextImgUrl !== (chapter.imgUrl ?? '')) {
+          await repositories.chapters.updateImgUrl(chapter.id, nextImgUrl);
+        }
+
         await repositories.chapters.saveContent(chapter.id, fetched.content);
         cached += 1;
       } catch {
@@ -1187,6 +1194,8 @@ export interface OnlineChapterResult {
   content: string;
   /** ruleContent.title 解析出的章节标题；未配置或解析为空时为 null */
   title: string | null;
+  /** ruleContent.title 拆出的章节图标地址；无或不可信时为 null */
+  imgUrl?: string | null;
   /** 文本书源未配置正文规则时按 Legado 语义回落的章节地址，缓存层据此跳过保存 */
   contentFromEmptyRule?: boolean;
 }
@@ -1225,6 +1234,7 @@ export async function fetchOnlineChapter(
       return {
         content: chapterUrl,
         title: null,
+        imgUrl: null,
         ...(emptyRuleText ? { contentFromEmptyRule: true } : {}),
       };
     }
@@ -1245,7 +1255,11 @@ export async function fetchOnlineChapter(
       chapterUrl.startsWith(chapterMeta.title)
     ) {
       // 分卷章节没有正文页，直接返回其 tag
-      return { content: chapterMeta.tag ?? chapterMeta.chapterUpdatedAt ?? '', title: null };
+      return {
+        content: chapterMeta.tag ?? chapterMeta.chapterUpdatedAt ?? '',
+        title: null,
+        imgUrl: null,
+      };
     }
 
     const runner = createRuleRunner(runtime);
@@ -1322,6 +1336,7 @@ export async function fetchOnlineChapter(
     return {
       content: parsed.content,
       title: parsed.title,
+      imgUrl: parsed.imgUrl,
     };
   } finally {
     await flushSourceRuntime(runtime).catch(() => undefined);

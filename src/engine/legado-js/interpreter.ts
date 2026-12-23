@@ -41,6 +41,7 @@ import {
 import {
   getSubDomain,
   hostNameOf,
+  isLoginHeaderSite,
   isPublicSuffixHost,
   matchesCookieDomain,
   resolveUrl,
@@ -54,6 +55,12 @@ import {
 } from '@/engine/network/webView';
 import { mergeSourceHeader, parseSourceHeaders } from '../source/legadoConfig';
 
+import {
+  captureHostCryptoRandomSource,
+  getCryptoJs,
+  isCryptoJsGraphNode,
+  restoreCryptoJsState,
+} from './cryptoJs';
 import { digestBytes, hmacBytes, md5Hex, md5Hex16 } from './crypto';
 import { simplifiedToTraditional, traditionalToSimplified } from './chineseTransfer';
 import {
@@ -115,20 +122,30 @@ import {
   encodeEscapeQuery,
   isEscapeCharset,
   looksLikeUrl,
+  parseDnsIpAddresses,
   readOptionBody,
   readOptionBodyJs,
   readOptionCharset,
+  readOptionDnsIp,
   readOptionFollowRedirects,
   readOptionHeaders,
   readOptionJs,
   readOptionMethod,
+  readOptionOrigin,
+  readOptionProxy,
   readOptionRetry,
+  readOptionServerId,
   readOptionTimeout,
   readOptionType,
+  readProxyHeader,
   splitUrlOptions,
+  validateDnsIpProxyCompatibility,
 } from './urlOptions';
 
 const DEFAULT_MAX_ROUNDS = 24;
+
+/** 规则脚本默认超时时间（毫秒），与参考实现 READER_JS_TIMEOUT 默认值一致 */
+const DEFAULT_SCRIPT_TIMEOUT_MS = 120000;
 
 /**
  * java.cacheFile 的下载缓存索引（md5 键 → 缓存记录 JSON）。
@@ -173,6 +190,7 @@ const HOST_GLOBAL_KEYS = [
   'fromBookInfo',
   'GSON',
   'org',
+  'CryptoJS',
   'rssArticle',
   'Packages',
   'JavaImporter',
@@ -230,13 +248,71 @@ class PendingVerificationError extends Error {
   }
 }
 
-/** 引擎控制流错误（挂起请求、取消）必须继续上抛，不能按普通失败兜底 */
+/** 脚本执行超过 timeoutMs 时抛出；使用独立错误码，避免与普通规则不支持错误混淆，也不会被搜索取消逻辑当成 CANCELLED */
+class ScriptTimeoutError extends AppError {
+  constructor(timeoutMs: number) {
+    super('SCRIPT_TIMEOUT', `规则脚本执行超时（${timeoutMs}ms）`);
+    this.name = 'ScriptTimeoutError';
+  }
+}
+
+/** 脚本运行守卫：统一检查超时与外部取消信号 */
+interface ScriptRuntimeGuard {
+  readonly deadline: number;
+  readonly timeoutMs: number;
+  check(): void;
+  /** 只检查外部取消信号：用户交互等待期间不判超时 */
+  checkCancel(): void;
+  /** 顺延截止时间：交互等待结束后把等待耗时补回脚本超时预算 */
+  extend(ms: number): void;
+}
+
+function normalizeScriptTimeout(timeoutMs: number | undefined): number {
+  if (typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0) {
+    return Math.floor(timeoutMs);
+  }
+
+  return DEFAULT_SCRIPT_TIMEOUT_MS;
+}
+
+function createScriptRuntimeGuard(options: LegadoScriptOptions): ScriptRuntimeGuard {
+  const timeoutMs = normalizeScriptTimeout(options.timeoutMs);
+  let deadline = Date.now() + timeoutMs;
+  const checkCancel = () => {
+    if (options.signal?.aborted) {
+      throw new AppError('CANCELLED', '已停止测试');
+    }
+  };
+
+  return {
+    get deadline() {
+      return deadline;
+    },
+    timeoutMs,
+    check() {
+      checkCancel();
+
+      if (Date.now() >= deadline) {
+        throw new ScriptTimeoutError(timeoutMs);
+      }
+    },
+    checkCancel,
+    extend(ms: number) {
+      if (Number.isFinite(ms) && ms > 0) {
+        deadline += ms;
+      }
+    },
+  };
+}
+
+/** 引擎控制流错误（挂起请求、取消、超时）必须继续上抛，不能按普通失败兜底 */
 function isScriptControlFlowError(error: unknown): boolean {
   return (
     error instanceof PendingHttpError ||
     error instanceof PendingBrowserError ||
     error instanceof PendingWebViewError ||
     error instanceof PendingVerificationError ||
+    error instanceof ScriptTimeoutError ||
     (error instanceof AppError && error.code === 'CANCELLED')
   );
 }
@@ -1153,6 +1229,146 @@ export function hoistTopLevelDeclarations(source: string): string {
   return output;
 }
 
+/**
+ * 兼容 Legado/Rhino 的宽松箭头解构写法：list.map([a, b] => ...)。
+ *
+ * 标准 JavaScript 必须写成 list.map(([a, b]) => ...)。只改写明确列出的数组迭代回调，
+ * 且只在代码片段中替换：字符串、模板文本与注释里的相同文本保持原样。
+ */
+export function normalizeLegacyArrowDestructuring(source: string): string {
+  const text = String(source ?? '');
+  const pattern =
+    /(\.\s*(?:map|forEach|filter|some|every|find|findIndex|reduce|flatMap)\s*\(\s*)\[([A-Za-z_$][\w$]*(?:\s*,\s*[A-Za-z_$][\w$]*)*)\]\s*=>/g;
+  let output = '';
+  let code = '';
+  let index = 0;
+  let state: 'code' | 'single' | 'double' | 'template' | 'lineComment' | 'blockComment' = 'code';
+  let depth = 0;
+  const templateDepths: number[] = [];
+
+  const flushCode = () => {
+    if (!code) {
+      return;
+    }
+
+    output += code.replace(pattern, '$1([$2]) =>');
+    code = '';
+  };
+
+  while (index < text.length) {
+    const char = text[index] ?? '';
+    const next = text[index + 1] ?? '';
+
+    if (state === 'code') {
+      if (char === "'") {
+        flushCode();
+        state = 'single';
+        output += char;
+        index += 1;
+        continue;
+      }
+
+      if (char === '"') {
+        flushCode();
+        state = 'double';
+        output += char;
+        index += 1;
+        continue;
+      }
+
+      if (char === '`') {
+        flushCode();
+        state = 'template';
+        output += char;
+        index += 1;
+        continue;
+      }
+
+      if (char === '/' && next === '/') {
+        flushCode();
+        state = 'lineComment';
+        output += '//';
+        index += 2;
+        continue;
+      }
+
+      if (char === '/' && next === '*') {
+        flushCode();
+        state = 'blockComment';
+        output += '/*';
+        index += 2;
+        continue;
+      }
+
+      if (char === '{') {
+        depth += 1;
+      } else if (char === '}') {
+        if (depth === 0 && templateDepths.length > 0) {
+          depth = templateDepths.pop() ?? 0;
+          flushCode();
+          state = 'template';
+          output += char;
+          index += 1;
+          continue;
+        }
+
+        depth = Math.max(0, depth - 1);
+      }
+
+      code += char;
+      index += 1;
+      continue;
+    }
+
+    output += char;
+    index += 1;
+
+    if (state === 'lineComment') {
+      if (char === '\n') {
+        state = 'code';
+      }
+
+      continue;
+    }
+
+    if (state === 'blockComment') {
+      if (char === '*' && next === '/') {
+        output += '/';
+        index += 1;
+        state = 'code';
+      }
+
+      continue;
+    }
+
+    if (char === '\\') {
+      output += text[index] ?? '';
+      index += 1;
+      continue;
+    }
+
+    if (state === 'single' && char === "'") {
+      state = 'code';
+    } else if (state === 'double' && char === '"') {
+      state = 'code';
+    } else if (state === 'template') {
+      if (char === '`') {
+        state = 'code';
+      } else if (char === '$' && next === '{') {
+        output += '{';
+        index += 1;
+        templateDepths.push(depth);
+        depth = 0;
+        state = 'code';
+      }
+    }
+  }
+
+  flushCode();
+
+  return output;
+}
+
 /** 改写结果很小但源码可达上百 KB，缓存后重放时不必反复扫描 */
 const hoistCache = new Map<string, string>();
 const HOIST_CACHE_LIMIT = 4;
@@ -1164,7 +1380,9 @@ function hoisted(source: string): string {
     return cached;
   }
 
-  const output = hoistTopLevelDeclarations(source);
+  // 旧式箭头解构必须先于顶层声明提升处理，避免提升逻辑把改写后的参数当成声明
+  const normalized = normalizeLegacyArrowDestructuring(source);
+  const output = hoistTopLevelDeclarations(normalized);
 
   if (hoistCache.size >= HOIST_CACHE_LIMIT) {
     const oldest = hoistCache.keys().next();
@@ -1177,6 +1395,115 @@ function hoisted(source: string): string {
   hoistCache.set(source, output);
 
   return output;
+}
+
+function isSyntaxErrorLike(error: unknown): boolean {
+  if (error instanceof SyntaxError) {
+    return true;
+  }
+
+  return (
+    !!error && typeof error === 'object' && (error as { name?: unknown }).name === 'SyntaxError'
+  );
+}
+
+/** 只做语法编译探测：new Function 构造过程不执行函数体 */
+function probeScriptCompile(body: string): unknown | null {
+  try {
+    new Function(body);
+    return null;
+  } catch (error) {
+    if (isSyntaxErrorLike(error)) {
+      return error;
+    }
+
+    throw error;
+  }
+}
+
+/**
+ * 按参考实现顺序执行脚本文本，包装回退只在编译期语法错误时发生。
+ *
+ * 1. `{ ...code }`：保留最后一条语句的完成值，支持箭头函数与块内声明；
+ * 2. `(function(){ ...code })()`：兼容脚本顶层 return；
+ * 3. `(function(){ return ( ...code ); })()`：把单表达式/对象字面量作为返回值。
+ *
+ * 先编译探测再真正求值：运行期异常（包括 JSON.parse 抛出的 SyntaxError）必须原样抛出，
+ * 不能被下一次包装掩盖。探测只构造函数，不执行脚本。
+ */
+function runScriptSource(source: string, guard: ScriptRuntimeGuard): unknown {
+  guard.check();
+
+  if (typeof eval !== 'function') {
+    throw new AppError('RULE_UNSUPPORTED', '当前运行环境不支持动态执行书源脚本');
+  }
+
+  const code = hoisted(source);
+  const forms = [
+    { code: `{\n${code}\n}`, probeBody: code, first: true },
+    {
+      code: `(function(){\n${code}\n})()`,
+      probeBody: code,
+      first: false,
+    },
+    {
+      code: `(function(){ return (\n${code}\n); })()`,
+      probeBody: `return (\n${code}\n);`,
+      first: false,
+    },
+  ];
+  const compileErrors: unknown[] = [];
+
+  if (typeof Function === 'function') {
+    for (const form of forms) {
+      const probeError = probeScriptCompile(form.probeBody);
+
+      if (probeError) {
+        compileErrors.push(probeError);
+        continue;
+      }
+
+      try {
+        return (0, eval)(form.code);
+      } catch (error) {
+        // 第一种包装按脚本语法编译，顶层 return 属于编译期语法错；
+        // 退到函数体包装即可保留现有顶层 return 兼容。
+        if (form.first && isTopLevelReturnError(error)) {
+          compileErrors.push(error);
+          continue;
+        }
+
+        // 编译通过后进入真实运行期：任何异常（包括运行期 SyntaxError）原样抛出
+        throw error;
+      }
+    }
+
+    const lastError = compileErrors[compileErrors.length - 1];
+
+    if (lastError !== undefined) {
+      throw lastError;
+    }
+
+    throw new SyntaxError('规则脚本无法编译');
+  }
+
+  // 极少数环境没有 Function 构造器：直接按包装顺序尝试，仅顶层 return 时降级
+  let lastError: unknown = null;
+
+  for (const form of forms) {
+    try {
+      return (0, eval)(form.code);
+    } catch (error) {
+      if (form.first && isTopLevelReturnError(error)) {
+        lastError = error;
+        continue;
+      }
+
+      throw error;
+    }
+  }
+
+  throw lastError ?? new SyntaxError('规则脚本无法编译');
 }
 
 /** 脚本执行会临时改写全局变量，必须串行，避免并发书源互相覆盖 */
@@ -1553,7 +1880,7 @@ function buildRequest(
   enabledCookieJar: boolean,
   overrides: RequestOverrides = {},
   resolveUrlScript?: (code: string, currentUrl: string) => string | null,
-  input?: Pick<LegadoScriptInput, 'sourceHeaders' | 'sourceUrl'>,
+  input?: Pick<LegadoScriptInput, 'sourceHeaders' | 'sourceUrl' | 'values'>,
   extraOptions?: Record<string, unknown>,
 ): LegadoHttpRequest {
   const { url: optionUrl, options: urlOptions } = splitUrlOptions(raw);
@@ -1563,11 +1890,17 @@ function buildRequest(
   const optionCharset = readOptionCharset(options);
   const charset = optionCharset ?? undefined;
   const optionHeaders = readOptionHeaders(options);
+  // 登录头只发给与书源同站的目标地址：目标取 URL 选项 js 改写前的初始地址，
+  // 相对地址按上下文 baseUrl（无则书源地址）判定，@js 改写后的跨域跳转不在此保护范围
+  const loginBaseUrl = input?.values?.baseUrl?.trim() || input?.sourceUrl || '';
+  const loginHeaders = isLoginHeaderSite(input?.sourceUrl ?? '', optionUrl, loginBaseUrl)
+    ? readLoginHeaderMap(state, input?.sourceUrl ?? '')
+    : undefined;
   // 对齐 Legado AnalyzeUrl：先合并书源 header 与登录 header，
   // 再由脚本传入的 headers、URL 选项 headers 依次覆盖；最后补默认 UA
   const headers = mergeHeaderMaps(
     input?.sourceHeaders,
-    readLoginHeaderMap(state, input?.sourceUrl ?? ''),
+    loginHeaders,
     overrides.headers,
     optionHeaders,
   );
@@ -1575,6 +1908,23 @@ function buildRequest(
   if (!hasHeader(headers, 'user-agent')) {
     headers['User-Agent'] = resolveUserAgent(getNetworkSettings());
   }
+
+  // 剩余 URL 选项：只解析校验并随请求携带。RN 的 fetch 无法指定 DNS 与出站代理，
+  // 这些字段不改变实际网络行为；proxy 仍沿用既有逻辑不作为 HTTP 请求头发送
+  const dnsIp = readOptionDnsIp(options) ?? undefined;
+  const proxy =
+    readOptionProxy(options) ??
+    readProxyHeader(optionHeaders) ??
+    readProxyHeader(overrides.headers) ??
+    undefined;
+  validateDnsIpProxyCompatibility(proxy, dnsIp);
+
+  if (dnsIp) {
+    parseDnsIpAddresses(dnsIp);
+  }
+
+  const serverID = readOptionServerId(options) ?? undefined;
+  const origin = readOptionOrigin(options) ?? undefined;
 
   let body: string | null = null;
 
@@ -1669,6 +2019,10 @@ function buildRequest(
     webViewJs: webViewEnabled && rawWebJs ? rawWebJs : undefined,
     sourceRegex: rawSourceRegex || undefined,
     followRedirects: followRedirects ?? undefined,
+    dnsIp,
+    proxy,
+    serverID,
+    origin,
     maxBytes: overrides.maxBytes,
     skipRateLimit: overrides.skipRateLimit || undefined,
   };
@@ -1693,6 +2047,11 @@ function signatureOf(request: LegadoHttpRequest): string {
     request.webViewJs ?? '',
     request.sourceRegex ?? '',
     request.followRedirects ?? null,
+    // 剩余 URL 选项只参与携带与校验，但字段不同仍视为不同请求，避免跨选项复用缓存
+    request.dnsIp ?? '',
+    request.proxy ?? '',
+    request.serverID ?? 0,
+    request.origin ?? '',
     // 上限不同会得到不同的响应结果，必须参与缓存签名，否则受限请求会复用
     // 未受限请求的结果、反之亦然
     request.maxBytes ?? 0,
@@ -1743,6 +2102,8 @@ interface ExecutionContext {
   cache: Map<string, LegadoHttpResponse>;
   counters: Map<string, number>;
   options: LegadoScriptOptions;
+  /** 超时/取消守卫，贯穿整个重放执行过程 */
+  guard: ScriptRuntimeGuard;
   /**
    * 本轮遇到的待发请求。
    *
@@ -1908,7 +2269,7 @@ function createRssArticleHost(article: LegadoRssArticleState): Record<string, un
 }
 
 function createHostObjects(context: ExecutionContext): Record<string, unknown> {
-  const { input, state, cache, counters, options, pending } = context;
+  const { input, state, cache, counters, options, pending, guard } = context;
   const {
     browserCache,
     browserCounters,
@@ -1968,17 +2329,7 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
     globals.result = resultValue;
 
     try {
-      const source = hoisted(code);
-
-      try {
-        return (0, eval)(source);
-      } catch (error) {
-        if (isTopLevelReturnError(error)) {
-          return (0, eval)(`(function(){\n${source}\n})()`);
-        }
-
-        throw error;
-      }
+      return runScriptSource(code, guard);
     } finally {
       if (hadResult) {
         globals.result = previousResult;
@@ -2036,12 +2387,15 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
       return synthetic;
     }
 
+    // 挂起前检查超时/取消：避免已经过期的脚本继续请求网络
+    guard.check();
     const error = new PendingHttpError(located.key, located.request);
     pending.push(error);
     throw error;
   };
 
   const requestOnce = (raw: string, overrides?: RequestOverrides): LegadoHttpResponse => {
+    guard.check();
     const request = buildRequest(
       raw,
       state,
@@ -2104,6 +2458,7 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
         continue;
       }
 
+      guard.check();
       const error = new PendingHttpError(located.key, located.request, true);
       pending.push(error);
 
@@ -2155,19 +2510,25 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
       return hit;
     }
 
+    guard.check();
     const pendingError = new PendingWebViewError(key, request);
     pendingWebViews.push(pendingError);
     throw pendingError;
   };
 
-  /** 后台 WebView 加载页面时携带的请求头：书源 header、登录 header、CookieJar 与全局 UA */
+  /**
+   * 后台 WebView 加载页面时携带的请求头：书源 header、登录 header、CookieJar 与全局 UA。
+   * 登录 header 只在目标地址与书源同站时附带；拿不到目标地址（未传 url 或为空）时
+   * 保持原有行为，仍附带登录 header。
+   */
   const sourceHeaderMap = (url?: string): Record<string, string> => {
-    const headers = mergeHeaderMaps(
-      input.sourceHeaders,
-      readLoginHeaderMap(state, input.sourceUrl),
-    );
-
-    const targetUrl = url?.trim();
+    const targetUrl = url?.trim() ?? '';
+    const loginHeaders =
+      !targetUrl ||
+      isLoginHeaderSite(input.sourceUrl, targetUrl, input.values.baseUrl || input.sourceUrl)
+        ? readLoginHeaderMap(state, input.sourceUrl)
+        : undefined;
+    const headers = mergeHeaderMaps(input.sourceHeaders, loginHeaders);
 
     if (targetUrl) {
       const jarCookie =
@@ -2224,6 +2585,7 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
       return hit.value;
     }
 
+    guard.check();
     const pendingError = new PendingVerificationError(key, imageUrl);
     pendingVerifications.push(pendingError);
     throw pendingError;
@@ -2625,18 +2987,7 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
 
   /** 在已挂载宿主对象的全局作用域执行内联脚本（source.login 等） */
   const evaluateInlineScript = (code: string): void => {
-    const source = hoisted(code);
-
-    try {
-      (0, eval)(source);
-    } catch (error) {
-      if (isTopLevelReturnError(error)) {
-        (0, eval)(`(function(){\n${source}\n})()`);
-        return;
-      }
-
-      throw error;
-    }
+    runScriptSource(code, guard);
   };
 
   const sourceUrlText = input.sourceUrl ?? '';
@@ -3142,6 +3493,7 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
       const hit = browserCache.get(key);
 
       if (hit === undefined) {
+        guard.check();
         const error = new PendingBrowserError(key, request);
         pendingBrowsers.push(error);
         throw error;
@@ -3271,7 +3623,7 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
     },
     // 对齐 BaseSource.refreshJSLib：失效 jsLib 缓存，下一轮/下一次脚本重新加载
     refreshJSLib: () => {
-      loadedLib = null;
+      invalidateLibScope(input.lib);
     },
     getLoginInfo: () => JSON.stringify(state.loginInfo),
     getLoginInfoMap: () => ({ ...state.loginInfo }),
@@ -3327,11 +3679,17 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
       deleteLocal(state, `loginHeader.${input.sourceUrl}`);
       removeCookie(state, input.sourceUrl);
     },
-    getHeaderMap: (includeLoginHeader?: unknown) => {
-      // 对齐 Legado BaseSource.getHeaderMap：书源 header + 默认 UA + 可选登录 header
+    getHeaderMap: (includeLoginHeader?: unknown, url?: unknown) => {
+      // 对齐 Legado BaseSource.getHeaderMap：书源 header + 默认 UA + 可选登录 header。
+      // 传入目标地址时按同站判定过滤登录 header；不传时保持旧书源脚本的原有行为（总是附带）
+      const targetUrl = typeof url === 'string' ? url.trim() : '';
+      const loginAllowed =
+        includeLoginHeader !== false &&
+        (!targetUrl ||
+          isLoginHeaderSite(input.sourceUrl, targetUrl, input.values.baseUrl || input.sourceUrl));
       const headers = mergeHeaderMaps(
         input.sourceHeaders,
-        includeLoginHeader !== false ? readLoginHeaderMap(state, input.sourceUrl) : undefined,
+        loginAllowed ? readLoginHeaderMap(state, input.sourceUrl) : undefined,
       );
 
       if (!hasHeader(headers, 'user-agent')) {
@@ -3939,6 +4297,29 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
     return '';
   };
 
+  // 宿主桥接对象的方法统一加超时/取消守卫；同一原函数共享包装，保持
+  // source.ajax === java.ajax 这类方法引用一致。
+  const hostFunctionCache = new WeakMap<object, unknown>();
+  guardHostFunctions(java, guard, hostFunctionCache);
+  guardHostFunctions(source, guard, hostFunctionCache);
+  guardHostFunctions(cookie, guard, hostFunctionCache);
+  guardHostFunctions(cacheApi, guard, hostFunctionCache);
+  guardHostFunctions(book, guard, hostFunctionCache);
+  guardHostFunctions(chapter, guard, hostFunctionCache);
+
+  if (isRecord(infoMapHost)) {
+    guardHostFunctions(infoMapHost, guard, hostFunctionCache);
+  }
+
+  if (rssArticle) {
+    guardHostFunctions(rssArticle, guard, hostFunctionCache);
+  }
+
+  const guardedSaveKeys = (target?: unknown): string => {
+    guard.check();
+    return saveKeys(target);
+  };
+
   return {
     java,
     cookie,
@@ -3949,43 +4330,1093 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
     chapter,
     rssArticle: rssArticle ?? null,
     infoMap: infoMapHost,
-    saveKeys,
+    saveKeys: guardedSaveKeys,
   };
 }
 
-/**
- * 已加载 jsLib 的书源标识。
- *
- * jsLib 有一百多 KB，而目录规则会对每个章节执行一次 chapterUrl 脚本，
- * 每次执行都重新加载会让几百章的目录解析耗时几十秒。这里按书源缓存：
- * 同一书源只在第一次执行时加载，后续脚本与重放轮直接复用全局函数。
- */
-let loadedLib: string | null = null;
+/** 给宿主桥接对象的方法统一加超时/取消守卫 */
+function guardHostFunctions<T extends Record<string, unknown>>(
+  target: T,
+  guard: ScriptRuntimeGuard,
+  cache: WeakMap<object, unknown>,
+): T {
+  Object.getOwnPropertyNames(target).forEach((key) => {
+    const descriptor = Object.getOwnPropertyDescriptor(target, key);
 
-function ensureLibLoaded(lib: string): void {
-  if (loadedLib === lib) {
+    if (!descriptor || typeof descriptor.value !== 'function') {
+      return;
+    }
+
+    const original = descriptor.value as (...args: unknown[]) => unknown;
+    let wrapped = cache.get(original) as ((...args: unknown[]) => unknown) | undefined;
+
+    if (!wrapped) {
+      wrapped = function guardedHostFunction(this: unknown, ...args: unknown[]): unknown {
+        guard.check();
+        return original.apply(this, args);
+      };
+      cache.set(original, wrapped);
+    }
+
+    try {
+      Object.defineProperty(target, key, { ...descriptor, value: wrapped });
+    } catch {
+      // 宿主锁定属性时保持原函数，调用仍会经内部请求入口检查
+    }
+  });
+
+  return target;
+}
+
+/**
+ * 脚本作用域管理。
+ *
+ * Hermes/RN 没有 vm context，脚本仍在宿主 globalThis 上执行；为了保持
+ * 「每书源一个作用域、jsLib 按 md5 共享作用域」的隔离语义，这里用快照模拟：
+ * 执行前把对应作用域保存的全局键写回 globalThis，执行后把脚本新定义/修改的全局
+ * 记入快照并从宿主全局清理（宿主原有的全局属性恢复原值）。
+ * 所有执行都受 runExclusive 串行保护。
+ */
+
+/** 宿主 globalThis 原始属性快照，用于区分宿主全局与脚本作用域全局 */
+const hostBaselineDescriptors = new Map<string, PropertyDescriptor>();
+let hostBaselineReady = false;
+
+interface ScriptGlobalEntry {
+  descriptor: PropertyDescriptor;
+  /** 是否覆盖了宿主原有全局属性（清理时应恢复宿主原值） */
+  baseline: boolean;
+  /** 估算体积，用于单作用域内存预算 */
+  bytes?: number;
+}
+
+interface ScriptBuiltinEntry {
+  target: string;
+  key: PropertyKey;
+  descriptor: PropertyDescriptor;
+}
+
+interface ScriptGlobalScope {
+  entries: Map<string, ScriptGlobalEntry>;
+  /** 作用域顶层对内置原型与内置对象自有属性的扩展（jsLib 与书源作用域均支持），每次应用作用域时重放 */
+  builtinEntries?: ScriptBuiltinEntry[];
+  /** 该作用域保存的条目可能持有 CryptoJS 对象别名，后续执行需要恢复对象图 */
+  cryptoJsAliased?: boolean;
+}
+
+/** 书源自身作用域 LRU，超出后淘汰最旧书源并清理其全局键 */
+const sourceScopes = new Map<string, ScriptGlobalScope>();
+const SOURCE_SCOPE_LIMIT = 8;
+
+/** jsLib 共享作用域按 md5(jsLib) 缓存，超出后淘汰最旧 jsLib */
+const libScopes = new Map<string, ScriptGlobalScope>();
+const LIB_SCOPE_LIMIT = 4;
+
+/** 单作用域持久化的条目数量上限、单值估算上限与总估算上限 */
+const SCOPE_ENTRY_LIMIT = 256;
+const SCOPE_VALUE_MAX_BYTES = 512 * 1024;
+const SCOPE_TOTAL_BYTES = 2 * 1024 * 1024;
+
+/** 所有已纳入作用域快照的全局键，执行结束后统一恢复/清理 */
+const managedGlobalKeys = new Set<string>();
+
+const HOST_GLOBAL_KEY_SET: ReadonlySet<string> = new Set(HOST_GLOBAL_KEYS);
+
+function ensureHostBaseline(): void {
+  if (hostBaselineReady) {
     return;
   }
 
-  if (lib.trim()) {
-    (0, eval)(hoisted(lib));
+  const globals = globalThis as unknown as Record<string, unknown>;
+
+  Object.getOwnPropertyNames(globals).forEach((key) => {
+    const descriptor = Object.getOwnPropertyDescriptor(globals, key);
+
+    if (descriptor) {
+      hostBaselineDescriptors.set(key, descriptor);
+    }
+  });
+  hostBaselineReady = true;
+  ensureBuiltinBaseline();
+}
+
+function descriptorsEqual(first: PropertyDescriptor, second: PropertyDescriptor): boolean {
+  return (
+    first.configurable === second.configurable &&
+    first.enumerable === second.enumerable &&
+    first.writable === second.writable &&
+    Object.is(first.value, second.value) &&
+    first.get === second.get &&
+    first.set === second.set
+  );
+}
+
+interface BuiltinTargetSnapshot {
+  name: string;
+  target: object;
+  prototype: object | null;
+  descriptors: Map<PropertyKey, PropertyDescriptor>;
+}
+
+/** 宿主内建原型与内置对象的原始描述符基线，用于每次脚本执行结束后恢复原生环境 */
+const hostBuiltinSnapshots: BuiltinTargetSnapshot[] = [];
+const hostBuiltinSnapshotByName = new Map<string, BuiltinTargetSnapshot>();
+
+function collectOwnDescriptors(target: object): Map<PropertyKey, PropertyDescriptor> {
+  const descriptors = new Map<PropertyKey, PropertyDescriptor>();
+
+  Object.getOwnPropertyNames(target).forEach((key) => {
+    const descriptor = Object.getOwnPropertyDescriptor(target, key);
+
+    if (descriptor) {
+      descriptors.set(key, descriptor);
+    }
+  });
+
+  Object.getOwnPropertySymbols(target).forEach((key) => {
+    const descriptor = Object.getOwnPropertyDescriptor(target, key);
+
+    if (descriptor) {
+      descriptors.set(key, descriptor);
+    }
+  });
+
+  return descriptors;
+}
+
+function ensureBuiltinBaseline(): void {
+  if (hostBuiltinSnapshots.length > 0) {
+    return;
   }
 
-  loadedLib = lib;
+  const globals = globalThis as unknown as Record<string, unknown>;
+
+  const add = (name: string, value: unknown): void => {
+    const isTarget = (typeof value === 'object' && value !== null) || typeof value === 'function';
+
+    if (!isTarget || hostBuiltinSnapshotByName.has(name)) {
+      return;
+    }
+
+    const target = value as object;
+    let prototype: object | null = null;
+    let descriptors: Map<PropertyKey, PropertyDescriptor>;
+
+    try {
+      prototype = Object.getPrototypeOf(target) as object | null;
+      descriptors = collectOwnDescriptors(target);
+    } catch {
+      return;
+    }
+
+    const snapshot: BuiltinTargetSnapshot = { name, target, prototype, descriptors };
+
+    hostBuiltinSnapshots.push(snapshot);
+    hostBuiltinSnapshotByName.set(name, snapshot);
+  };
+
+  const constructorNames = [
+    'Object',
+    'Function',
+    'Array',
+    'String',
+    'Number',
+    'Boolean',
+    'Symbol',
+    'BigInt',
+    'RegExp',
+    'Date',
+    'Promise',
+    'Error',
+    'TypeError',
+    'RangeError',
+    'SyntaxError',
+    'ReferenceError',
+    'EvalError',
+    'URIError',
+    'Map',
+    'Set',
+    'WeakMap',
+    'WeakSet',
+    'ArrayBuffer',
+    'DataView',
+  ];
+
+  constructorNames.forEach((name) => {
+    const ctor = globals[name];
+
+    if (typeof ctor !== 'function') {
+      return;
+    }
+
+    add(name, ctor);
+
+    let prototype: unknown = undefined;
+
+    try {
+      prototype = (ctor as { prototype?: unknown }).prototype;
+    } catch {
+      prototype = undefined;
+    }
+
+    add(`${name}.prototype`, prototype);
+  });
+
+  ['JSON', 'Math', 'Reflect'].forEach((name) => add(name, globals[name]));
+
+  try {
+    const uint8 = globals.Uint8Array;
+
+    if (typeof uint8 === 'function') {
+      const typedArrayPrototype = (uint8 as { prototype?: object }).prototype;
+
+      if (typedArrayPrototype) {
+        add('TypedArray.prototype', Object.getPrototypeOf(typedArrayPrototype));
+      }
+    }
+  } catch {
+    // 运行时缺少 TypedArray 时忽略
+  }
+
+  const addIteratorPrototype = (name: string, readIterator: () => object): void => {
+    try {
+      add(name, Object.getPrototypeOf(readIterator()));
+    } catch {
+      // 运行时缺少对应迭代器原型时忽略
+    }
+  };
+
+  addIteratorPrototype('ArrayIterator.prototype', () => [][Symbol.iterator]());
+  addIteratorPrototype('StringIterator.prototype', () => ''[Symbol.iterator]());
+  addIteratorPrototype('MapIterator.prototype', () => new Map()[Symbol.iterator]());
+  addIteratorPrototype('SetIterator.prototype', () => new Set()[Symbol.iterator]());
+}
+
+function describeBuiltinKey(key: PropertyKey): string {
+  return typeof key === 'symbol' ? key.toString() : String(key);
+}
+
+interface BuiltinTargetStartState {
+  keys: PropertyKey[];
+  /** 本轮执行前已存在的非基线属性（如宿主后加的内建属性），恢复时必须保留 */
+  extras: Map<PropertyKey, PropertyDescriptor>;
+}
+
+interface BuiltinRoundStartState {
+  targets: Map<string, BuiltinTargetStartState>;
+}
+
+function readOwnPropertyKeys(target: object): PropertyKey[] | null {
+  try {
+    return [...Object.getOwnPropertyNames(target), ...Object.getOwnPropertySymbols(target)];
+  } catch {
+    return null;
+  }
+}
+
+/** 采集本轮脚本执行前的内建对象状态：只记录键集合与非基线宿主属性，不复制全量描述符 */
+function captureBuiltinRoundStartState(): BuiltinRoundStartState {
+  const targets = new Map<string, BuiltinTargetStartState>();
+
+  hostBuiltinSnapshots.forEach((snapshot) => {
+    const keys = readOwnPropertyKeys(snapshot.target);
+
+    if (!keys) {
+      return;
+    }
+
+    const extras = new Map<PropertyKey, PropertyDescriptor>();
+
+    keys.forEach((key) => {
+      if (snapshot.descriptors.has(key)) {
+        return;
+      }
+
+      try {
+        const descriptor = Object.getOwnPropertyDescriptor(snapshot.target, key);
+
+        if (descriptor) {
+          extras.set(key, descriptor);
+        }
+      } catch {
+        // 读取失败按不存在处理
+      }
+    });
+
+    targets.set(snapshot.name, {
+      keys,
+      extras,
+    });
+  });
+
+  return { targets };
+}
+
+function groupBuiltinEntries(
+  entries?: readonly ScriptBuiltinEntry[],
+): Map<string, Map<PropertyKey, PropertyDescriptor>> {
+  const grouped = new Map<string, Map<PropertyKey, PropertyDescriptor>>();
+
+  (entries ?? []).forEach((entry) => {
+    let target = grouped.get(entry.target);
+
+    if (!target) {
+      target = new Map();
+      grouped.set(entry.target, target);
+    }
+
+    target.set(entry.key, entry.descriptor);
+  });
+
+  return grouped;
+}
+
+function isWindowStringMethodKey(
+  targetName: string,
+  key: PropertyKey,
+  baseline: PropertyDescriptor | undefined,
+): boolean {
+  return (
+    targetName === 'String.prototype' &&
+    !baseline &&
+    typeof key === 'string' &&
+    (key === 'getBytes' || key === 'toCharArray')
+  );
+}
+
+function containsCryptoJsNode(value: unknown, depth = 0): boolean {
+  if ((typeof value !== 'object' || value === null) && typeof value !== 'function') {
+    return false;
+  }
+
+  if (isCryptoJsGraphNode(value)) {
+    return true;
+  }
+
+  if (depth >= 2 || typeof value === 'function') {
+    return false;
+  }
+
+  if (Array.isArray(value) && value.length > 32) {
+    return false;
+  }
+
+  let keys: string[] = [];
+
+  try {
+    keys = Object.keys(value as object);
+  } catch {
+    return false;
+  }
+
+  for (const key of keys.slice(0, 32)) {
+    try {
+      const descriptor = Object.getOwnPropertyDescriptor(value as object, key);
+
+      if (
+        descriptor &&
+        'value' in descriptor &&
+        containsCryptoJsNode(descriptor.value, depth + 1)
+      ) {
+        return true;
+      }
+    } catch {
+      // 忽略不可读取的属性
+    }
+  }
+
+  return false;
+}
+
+function descriptorReferencesTarget(descriptor: PropertyDescriptor): boolean {
+  if ('value' in descriptor && containsCryptoJsNode(descriptor.value)) {
+    return true;
+  }
+
+  return (
+    (typeof descriptor.get === 'function' && containsCryptoJsNode(descriptor.get)) ||
+    (typeof descriptor.set === 'function' && containsCryptoJsNode(descriptor.set))
+  );
+}
+
+function upsertScopeBuiltinEntry(
+  scope: ScriptGlobalScope,
+  target: string,
+  key: PropertyKey,
+  descriptor: PropertyDescriptor,
+): void {
+  const entries = scope.builtinEntries ?? (scope.builtinEntries = []);
+  const index = entries.findIndex((entry) => entry.target === target && entry.key === key);
+
+  if (index >= 0) {
+    entries[index] = { target, key, descriptor };
+  } else {
+    entries.push({ target, key, descriptor });
+  }
+
+  if (descriptorReferencesTarget(descriptor)) {
+    scope.cryptoJsAliased = true;
+  }
+}
+
+function removeScopeBuiltinEntry(scope: ScriptGlobalScope, target: string, key: PropertyKey): void {
+  if (!scope.builtinEntries) {
+    return;
+  }
+
+  const index = scope.builtinEntries.findIndex(
+    (entry) => entry.target === target && entry.key === key,
+  );
+
+  if (index >= 0) {
+    scope.builtinEntries.splice(index, 1);
+  }
+}
+
+function restoreBuiltinDescriptor(
+  target: object,
+  targetName: string,
+  key: PropertyKey,
+  desired: PropertyDescriptor,
+  current: PropertyDescriptor | undefined,
+  onWarning?: (message: string) => void,
+): void {
+  try {
+    if (!current || current.configurable) {
+      Object.defineProperty(target, key, desired);
+      return;
+    }
+
+    if ('value' in desired && 'value' in current && current.writable) {
+      Object.defineProperty(target, key, { ...current, value: desired.value });
+      return;
+    }
+  } catch {
+    // 落到统一告警
+  }
+
+  onWarning?.(`内置对象 ${targetName}.${describeBuiltinKey(key)} 被书源脚本修改且无法恢复`);
+}
+
+/**
+ * 以本轮执行前状态为基线，采集脚本对内建原型/内置对象的修改并合并进作用域，
+ * 随后把内建对象恢复到本轮执行前状态。
+ *
+ * 只处理本轮实际出现变化的键；执行前已存在于内建对象上的非基线宿主属性
+ * （如宿主后加的内建方法）会被保留，不再被无条件当成脚本新增键删除。
+ */
+function commitBuiltinChanges(
+  scope: ScriptGlobalScope,
+  roundStart: BuiltinRoundStartState,
+  libEntries?: readonly ScriptBuiltinEntry[],
+  onWarning?: (message: string) => void,
+): void {
+  const sourceApplied = groupBuiltinEntries(scope.builtinEntries);
+  const libApplied = groupBuiltinEntries(libEntries);
+
+  hostBuiltinSnapshots.forEach((snapshot) => {
+    const start = roundStart.targets.get(snapshot.name);
+
+    if (!start) {
+      return;
+    }
+
+    const target = snapshot.target;
+
+    try {
+      if (snapshot.prototype && Object.getPrototypeOf(target) !== snapshot.prototype) {
+        Object.setPrototypeOf(target, snapshot.prototype);
+      }
+    } catch {
+      onWarning?.(`内置原型 ${snapshot.name} 的原型链被书源脚本修改且无法恢复`);
+    }
+
+    const currentKeys = readOwnPropertyKeys(target);
+
+    if (!currentKeys) {
+      return;
+    }
+
+    const current = new Map<PropertyKey, PropertyDescriptor>();
+
+    currentKeys.forEach((key) => {
+      try {
+        const descriptor = Object.getOwnPropertyDescriptor(target, key);
+
+        if (descriptor) {
+          current.set(key, descriptor);
+        }
+      } catch {
+        // 忽略无法读取的属性
+      }
+    });
+
+    const sourceEntries = sourceApplied.get(snapshot.name);
+    const libEntriesByName = libApplied.get(snapshot.name);
+
+    // 1. 识别脚本本轮新增或改写的属性，合并进当前作用域
+    current.forEach((descriptor, key) => {
+      const baseline = snapshot.descriptors.get(key);
+      const extra = start.extras.get(key);
+      const sourceBaseline = sourceEntries?.get(key);
+      const libBaseline = libEntriesByName?.get(key);
+      const expected = sourceBaseline ?? libBaseline ?? extra ?? baseline;
+
+      if (expected && descriptorsEqual(expected, descriptor)) {
+        return;
+      }
+
+      if (isWindowStringMethodKey(snapshot.name, key, baseline)) {
+        return;
+      }
+
+      upsertScopeBuiltinEntry(scope, snapshot.name, key, descriptor);
+    });
+
+    // 2. 脚本删除了作用域此前重放的内建属性时，从作用域中移除对应条目
+    if (sourceEntries) {
+      sourceEntries.forEach((_descriptor, key) => {
+        if (!current.has(key)) {
+          removeScopeBuiltinEntry(scope, snapshot.name, key);
+        }
+      });
+    }
+
+    // 3. 恢复到本轮执行前状态：保留非基线宿主属性，移除脚本与作用域重放的改动
+    current.forEach((descriptor, key) => {
+      const startDescriptor = start.extras.get(key) ?? snapshot.descriptors.get(key);
+
+      if (!startDescriptor) {
+        if (!descriptor.configurable) {
+          onWarning?.(
+            `内置对象 ${snapshot.name}.${describeBuiltinKey(key)} 被书源脚本新增且无法恢复`,
+          );
+          return;
+        }
+
+        try {
+          Reflect.deleteProperty(target, key);
+        } catch {
+          onWarning?.(
+            `内置对象 ${snapshot.name}.${describeBuiltinKey(key)} 被书源脚本新增且无法恢复`,
+          );
+        }
+        return;
+      }
+
+      if (descriptorsEqual(startDescriptor, descriptor)) {
+        return;
+      }
+
+      restoreBuiltinDescriptor(target, snapshot.name, key, startDescriptor, descriptor, onWarning);
+    });
+
+    start.keys.forEach((key) => {
+      if (current.has(key)) {
+        return;
+      }
+
+      const startDescriptor = start.extras.get(key) ?? snapshot.descriptors.get(key);
+
+      if (!startDescriptor) {
+        return;
+      }
+
+      restoreBuiltinDescriptor(target, snapshot.name, key, startDescriptor, undefined, onWarning);
+    });
+  });
+}
+
+function applyBuiltinEntries(entries?: ScriptBuiltinEntry[]): void {
+  if (!entries || entries.length === 0) {
+    return;
+  }
+
+  entries.forEach((entry) => {
+    const snapshot = hostBuiltinSnapshotByName.get(entry.target);
+
+    if (!snapshot) {
+      return;
+    }
+
+    try {
+      Object.defineProperty(snapshot.target, entry.key, entry.descriptor);
+    } catch {
+      // 属性被锁定时忽略，执行结束后的基线恢复会再兜底
+    }
+  });
+}
+
+function writeGlobalDescriptor(key: string, descriptor: PropertyDescriptor): void {
+  const globals = globalThis as unknown as Record<string, unknown>;
+
+  try {
+    Object.defineProperty(globals, key, descriptor);
+    return;
+  } catch {
+    // 非可配置的 var/function 全局只能修改值
+  }
+
+  try {
+    const current = Object.getOwnPropertyDescriptor(globals, key);
+
+    if (!current || current.writable) {
+      globals[key] = descriptor.value;
+    }
+  } catch {
+    // 宿主锁定的全局属性无法恢复，忽略
+  }
+}
+
+/** 清理单个受管全局键：宿主原有键恢复原描述符，脚本新增键删除或置 undefined */
+function clearManagedGlobal(key: string): void {
+  const globals = globalThis as unknown as Record<string, unknown>;
+  const baseline = hostBaselineDescriptors.get(key);
+
+  if (baseline) {
+    writeGlobalDescriptor(key, baseline);
+    return;
+  }
+
+  try {
+    Reflect.deleteProperty(globals, key);
+  } catch {
+    // 忽略不可删除的全局绑定
+  }
+
+  const current = Object.getOwnPropertyDescriptor(globals, key);
+
+  if (current && !current.configurable && current.writable) {
+    try {
+      Object.defineProperty(globals, key, { ...current, value: undefined });
+    } catch {
+      // 极端情况下无法置空，保持原状
+    }
+  }
+}
+
+function deactivateManagedGlobals(): void {
+  managedGlobalKeys.forEach((key) => clearManagedGlobal(key));
+}
+
+function applyScope(scope: ScriptGlobalScope): void {
+  scope.entries.forEach((entry, key) => {
+    // 宿主桥接对象优先，不被作用域快照覆盖
+    if (HOST_GLOBAL_KEY_SET.has(key)) {
+      return;
+    }
+
+    writeGlobalDescriptor(key, entry.descriptor);
+  });
+  applyBuiltinEntries(scope.builtinEntries);
+}
+
+function snapshotGlobalDescriptors(): Map<string, PropertyDescriptor> {
+  const globals = globalThis as unknown as Record<string, unknown>;
+  const snapshot = new Map<string, PropertyDescriptor>();
+
+  Object.getOwnPropertyNames(globals).forEach((key) => {
+    // 宿主注入键由 backup 单独恢复，作用域捕获也跳过它们，不进入快照
+    if (HOST_GLOBAL_KEY_SET.has(key)) {
+      return;
+    }
+
+    const descriptor = Object.getOwnPropertyDescriptor(globals, key);
+
+    if (descriptor) {
+      snapshot.set(key, descriptor);
+    }
+  });
+
+  return snapshot;
+}
+
+const SCOPE_ESTIMATE_NODE_LIMIT = 2000;
+const SCOPE_ESTIMATE_DEPTH_LIMIT = 4;
+
+/** 估算作用域条目值占用的字节数，超过 maxBytes 时尽早返回，避免深遍历大对象 */
+function estimateScopeValueBytes(value: unknown, maxBytes: number): number {
+  if (typeof value === 'function') {
+    return 0;
+  }
+
+  if (typeof value === 'string') {
+    return value.length * 2;
+  }
+
+  if (value === null || typeof value !== 'object') {
+    return 16;
+  }
+
+  try {
+    if (ArrayBuffer.isView(value)) {
+      return 32 + (value as ArrayBufferView).byteLength;
+    }
+
+    if (value instanceof ArrayBuffer) {
+      return 32 + value.byteLength;
+    }
+  } catch {
+    return 64;
+  }
+
+  let bytes = 32;
+  const seen = new WeakSet<object>();
+  const stack: { value: object; depth: number }[] = [{ value, depth: 0 }];
+  let nodes = 0;
+
+  while (stack.length > 0) {
+    const item = stack.pop();
+
+    if (!item) {
+      break;
+    }
+
+    if (item.depth > SCOPE_ESTIMATE_DEPTH_LIMIT || nodes > SCOPE_ESTIMATE_NODE_LIMIT) {
+      bytes += 1024;
+
+      if (bytes > maxBytes) {
+        return bytes;
+      }
+
+      continue;
+    }
+
+    if (seen.has(item.value)) {
+      continue;
+    }
+
+    seen.add(item.value);
+    nodes += 1;
+
+    let keys: PropertyKey[] | null = null;
+
+    try {
+      keys = readOwnPropertyKeys(item.value);
+    } catch {
+      keys = null;
+    }
+
+    if (!keys) {
+      bytes += 64;
+      continue;
+    }
+
+    bytes += keys.length * 24;
+
+    if (bytes > maxBytes) {
+      return bytes;
+    }
+
+    for (const key of keys) {
+      let descriptor: PropertyDescriptor | undefined;
+
+      try {
+        descriptor = Object.getOwnPropertyDescriptor(item.value, key);
+      } catch {
+        continue;
+      }
+
+      if (!descriptor || descriptor.get || descriptor.set) {
+        bytes += 32;
+        continue;
+      }
+
+      const child = descriptor.value;
+
+      if (typeof child === 'function') {
+        continue;
+      }
+
+      if (typeof child === 'string') {
+        bytes += child.length * 2;
+      } else if (child && typeof child === 'object') {
+        try {
+          if (ArrayBuffer.isView(child)) {
+            bytes += 32 + (child as ArrayBufferView).byteLength;
+          } else if (child instanceof ArrayBuffer) {
+            bytes += 32 + child.byteLength;
+          } else {
+            stack.push({ value: child, depth: item.depth + 1 });
+          }
+        } catch {
+          bytes += 64;
+        }
+      } else {
+        bytes += 16;
+      }
+
+      if (bytes > maxBytes) {
+        return bytes;
+      }
+    }
+  }
+
+  return bytes;
+}
+
+/** 超出条目数或总字节预算时，按插入顺序淘汰最旧的条目（优先非函数条目） */
+function pruneScopeEntries(scope: ScriptGlobalScope): void {
+  let totalBytes = 0;
+
+  scope.entries.forEach((entry) => {
+    totalBytes += entry.bytes ?? 0;
+  });
+
+  while (scope.entries.size > SCOPE_ENTRY_LIMIT || totalBytes > SCOPE_TOTAL_BYTES) {
+    let victimKey: string | null = null;
+    let victimBytes = 0;
+
+    for (const [key, entry] of scope.entries) {
+      if (typeof entry.descriptor.value === 'function') {
+        continue;
+      }
+
+      victimKey = key;
+      victimBytes = entry.bytes ?? 0;
+      break;
+    }
+
+    if (victimKey === null) {
+      const oldest = scope.entries.keys().next();
+
+      if (oldest.done) {
+        break;
+      }
+
+      victimKey = oldest.value;
+      victimBytes = scope.entries.get(victimKey)?.bytes ?? 0;
+    }
+
+    scope.entries.delete(victimKey);
+    totalBytes -= victimBytes;
+  }
+}
+
+/**
+ * 捕获本轮脚本对作用域快照的修改。
+ *
+ * 只记录相对执行前快照发生变化的全局键；未变化的宿主键、jsLib 键不会写进书源作用域。
+ */
+function captureScopeChanges(
+  scope: ScriptGlobalScope,
+  before: Map<string, PropertyDescriptor>,
+): void {
+  const globals = globalThis as unknown as Record<string, unknown>;
+  const present = new Set<string>();
+
+  Object.getOwnPropertyNames(globals).forEach((key) => {
+    if (HOST_GLOBAL_KEY_SET.has(key)) {
+      return;
+    }
+
+    const descriptor = Object.getOwnPropertyDescriptor(globals, key);
+
+    if (!descriptor) {
+      return;
+    }
+
+    present.add(key);
+
+    const previous = before.get(key);
+
+    if (previous && descriptorsEqual(previous, descriptor)) {
+      return;
+    }
+
+    const baseline = hostBaselineDescriptors.get(key);
+
+    if (baseline && descriptorsEqual(baseline, descriptor)) {
+      // 脚本把宿主全局改回原值时不再保留作用域覆盖
+      scope.entries.delete(key);
+      return;
+    }
+
+    const value = descriptor.value;
+    const isFunction = typeof value === 'function';
+    const bytes = isFunction
+      ? 0
+      : estimateScopeValueBytes(value, Math.min(SCOPE_VALUE_MAX_BYTES, SCOPE_TOTAL_BYTES));
+
+    managedGlobalKeys.add(key);
+
+    // 非函数的大对象（响应 HTML/JSON、大数组）不持久化到作用域，避免内存长期驻留
+    if (!isFunction && bytes > SCOPE_VALUE_MAX_BYTES) {
+      scope.entries.delete(key);
+      return;
+    }
+
+    // 重新插入以刷新 Map 顺序，便于超限时优先淘汰最旧条目
+    scope.entries.delete(key);
+    scope.entries.set(key, { descriptor, baseline: baseline !== undefined, bytes });
+
+    if (containsCryptoJsNode(value)) {
+      scope.cryptoJsAliased = true;
+    }
+  });
+
+  Array.from(scope.entries.keys()).forEach((key) => {
+    if (!present.has(key)) {
+      // 脚本主动 delete 掉的全局从作用域快照中移除
+      scope.entries.delete(key);
+    }
+  });
+
+  pruneScopeEntries(scope);
+}
+
+function isManagedKeyReferenced(key: string): boolean {
+  for (const scope of sourceScopes.values()) {
+    if (scope.entries.has(key)) {
+      return true;
+    }
+  }
+
+  for (const scope of libScopes.values()) {
+    if (scope.entries.has(key)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+/** 作用域淘汰或失效后，清掉不再被任何作用域引用的全局键 */
+function releaseScopeEntries(scope: ScriptGlobalScope): void {
+  scope.entries.forEach((_entry, key) => {
+    if (!isManagedKeyReferenced(key)) {
+      clearManagedGlobal(key);
+      managedGlobalKeys.delete(key);
+    }
+  });
+  scope.entries.clear();
+}
+
+function pruneManagedGlobals(): void {
+  Array.from(managedGlobalKeys).forEach((key) => {
+    if (!isManagedKeyReferenced(key)) {
+      managedGlobalKeys.delete(key);
+    }
+  });
+}
+
+function getSourceScope(key: string): ScriptGlobalScope {
+  const existing = sourceScopes.get(key);
+
+  if (existing) {
+    // 访问即刷新 LRU 顺序
+    sourceScopes.delete(key);
+    sourceScopes.set(key, existing);
+    return existing;
+  }
+
+  if (sourceScopes.size >= SOURCE_SCOPE_LIMIT) {
+    const oldest = sourceScopes.keys().next();
+
+    if (!oldest.done) {
+      const evicted = sourceScopes.get(oldest.value);
+      sourceScopes.delete(oldest.value);
+
+      if (evicted) {
+        releaseScopeEntries(evicted);
+      }
+    }
+  }
+
+  const scope: ScriptGlobalScope = { entries: new Map(), builtinEntries: [] };
+  sourceScopes.set(key, scope);
+  return scope;
+}
+
+/**
+ * 取得或加载 jsLib 共享作用域（按 md5(jsLib) 缓存，同一 jsLib 只加载一次）。
+ *
+ * 加载时宿主对象已经注入，jsLib 顶层可以直接使用 java/source；加载完成后
+ * 记录它声明/修改的全局键，供后续执行按需恢复。
+ */
+function ensureLibScope(lib: string, guard: ScriptRuntimeGuard): ScriptGlobalScope | null {
+  if (!lib.trim()) {
+    return null;
+  }
+
+  const key = md5Hex(lib);
+  const existing = libScopes.get(key);
+
+  if (existing) {
+    libScopes.delete(key);
+    libScopes.set(key, existing);
+    return existing;
+  }
+
+  if (libScopes.size >= LIB_SCOPE_LIMIT) {
+    const oldest = libScopes.keys().next();
+
+    if (!oldest.done) {
+      const evicted = libScopes.get(oldest.value);
+      libScopes.delete(oldest.value);
+
+      if (evicted) {
+        releaseScopeEntries(evicted);
+      }
+    }
+  }
+
+  const scope: ScriptGlobalScope = { entries: new Map(), builtinEntries: [] };
+  const before = snapshotGlobalDescriptors();
+  const roundStart = captureBuiltinRoundStartState();
+
+  guard.check();
+
+  try {
+    (0, eval)(hoisted(lib));
+  } catch (error) {
+    // 加载失败的 jsLib 可能留下半截全局绑定，先清理再抛出
+    const failed: ScriptGlobalScope = { entries: new Map(), builtinEntries: [] };
+    captureScopeChanges(failed, before);
+    releaseScopeEntries(failed);
+    commitBuiltinChanges(failed, roundStart);
+    throw error;
+  }
+
+  captureScopeChanges(scope, before);
+  commitBuiltinChanges(scope, roundStart);
+  libScopes.set(key, scope);
+
+  return scope;
+}
+
+/** source.refreshJSLib：失效当前书源 jsLib 缓存，下一轮/下一次执行重新加载 */
+function invalidateLibScope(lib: string): void {
+  if (!lib.trim()) {
+    return;
+  }
+
+  // 正在执行的脚本仍会用到本轮已挂载的 jsLib 全局，这里只删除缓存条目，
+  // 本轮结束时统一清理全局键，下一次执行按 md5 重新加载。
+  libScopes.delete(md5Hex(lib));
 }
 
 function executeOnce(
   context: ExecutionContext,
   includeLib: boolean,
 ): { value: unknown; gInt: unknown } {
-  const { input } = context;
+  const { input, guard } = context;
   const host = createHostObjects(context);
 
   const globals = globalThis as unknown as Record<string, unknown>;
   const chapterTitle = input.values.chapter?.title;
+  const warn = (message: string): void => {
+    if (context.options.onWarning) {
+      context.options.onWarning(message);
+    } else {
+      context.options.onLog?.(message);
+    }
+  };
   const injected: Record<string, unknown> = {
     ...host,
     ...createJavaBridgeGlobals(),
+    // CryptoJS 与 Legado SharedJsScope 一致：jsLib 与所有规则脚本都要能看到，
+    // 改为执行期间的按需访问器，未访问的脚本不初始化也不恢复整棵对象图。
     result: input.values.result,
     baseUrl: input.values.baseUrl ?? '',
     key: input.values.key ?? '',
@@ -3998,12 +5429,70 @@ function executeOnce(
     fromBookInfo: input.values.fromBookInfo === true,
   };
 
+  // 预抓宿主安全随机源：按需初始化 CryptoJS 时脚本窗口内 globalThis.crypto 已被隐藏
+  captureHostCryptoRandomSource();
+  ensureHostBaseline();
+  // 兜底清理上一次异常中断可能残留的作用域全局
+  deactivateManagedGlobals();
+
+  // 记录本轮执行前的内建对象状态（含宿主后加的非基线属性），作为恢复基线
+  const roundBuiltinStart = captureBuiltinRoundStartState();
+
   const backup = new Map<string, { exists: boolean; value: unknown }>();
+  const cryptoJsBefore = Object.getOwnPropertyDescriptor(globals, 'CryptoJS');
+  let cryptoJsTouched = false;
 
   HOST_GLOBAL_KEYS.forEach((key) => {
+    if (key === 'CryptoJS') {
+      return;
+    }
+
     backup.set(key, { exists: key in globals, value: globals[key] });
     globals[key] = injected[key];
   });
+
+  // CryptoJS 按需初始化：首次访问时才求值内嵌源码并物化为普通数据属性
+  const installCryptoJsGlobal = (): void => {
+    try {
+      Object.defineProperty(globals, 'CryptoJS', {
+        configurable: true,
+        enumerable: true,
+        get() {
+          cryptoJsTouched = true;
+          const cryptoJs = getCryptoJs(warn);
+
+          Object.defineProperty(globals, 'CryptoJS', {
+            value: cryptoJs,
+            writable: true,
+            configurable: true,
+            enumerable: true,
+          });
+
+          return cryptoJs;
+        },
+        set(value: unknown) {
+          cryptoJsTouched = true;
+          Object.defineProperty(globals, 'CryptoJS', {
+            value,
+            writable: true,
+            configurable: true,
+            enumerable: true,
+          });
+        },
+      });
+    } catch {
+      // 宿主存在不可配置的同名属性时退回直接注入
+      cryptoJsTouched = true;
+
+      try {
+        globals['CryptoJS'] = getCryptoJs(warn);
+      } catch {
+        // 忽略不可写全局属性
+      }
+    }
+  };
+
+  installCryptoJsGlobal();
 
   // Node 等环境里的 globalThis.crypto 是只读 getter，书源若写 var crypto = ... 会静默失败。
   // 执行期间换成可写属性，结束后恢复原定义。
@@ -4025,42 +5514,38 @@ function executeOnce(
     overrideCrypto = true;
   }
 
-  let before: Set<string> | null = null;
   let restoreStringMethods: (() => void) | null = null;
+  let sourceScope: ScriptGlobalScope | null = null;
+  let activeLibScope: ScriptGlobalScope | null = null;
+  let preDescriptors: Map<string, PropertyDescriptor> | null = null;
 
   try {
     // 字符串的 Java 风格方法只在脚本执行窗口内可用，结束后立即还原，
     // 避免改写宿主 String.prototype 或把污染带到其它请求。
     restoreStringMethods = installJavaStringMethods();
 
-    // jsLib 也是普通脚本，加载时必须能看到 java / source 这些宿主对象。
-    if (includeLib) {
-      ensureLibLoaded(input.lib);
-    }
+    guard.check();
 
-    // jsLib 声明的全局函数此时已经存在，不会被下面的清理逻辑删除。
-    before = new Set(Object.getOwnPropertyNames(globals));
+    // jsLib 共享作用域：存在时先按 md5 缓存加载/激活，再叠加书源自身作用域；
+    // jsLib 顶层执行时只看到宿主桥接对象与已缓存的其它全局。
+    if (includeLib && input.lib.trim()) {
+      activeLibScope = ensureLibScope(input.lib, guard);
 
-    if (typeof eval !== 'function') {
-      throw new AppError('RULE_UNSUPPORTED', '当前运行环境不支持动态执行书源脚本');
-    }
-
-    // 间接 eval 让脚本运行在全局作用域：
-    // 1. 能拿到与 Rhino 一致的「最后一条语句完成值」；
-    // 2. jsLib 里的 this.java、this.getToken() 能命中全局宿主对象。
-    let value: unknown;
-
-    try {
-      value = (0, eval)(hoisted(input.code)) as unknown;
-    } catch (error) {
-      // 少数书源会在规则顶层写 return，全局脚本不允许，
-      // 这种情况下退化为函数体执行，返回值由 return 提供。
-      if (!isTopLevelReturnError(error)) {
-        throw error;
+      if (activeLibScope) {
+        applyScope(activeLibScope);
       }
-
-      value = (0, eval)(`(function(){\n${hoisted(input.code)}\n})()`) as unknown;
     }
+
+    const sourceKey = input.sourceUrl?.trim() || input.sourceName?.trim() || 'unknown';
+    sourceScope = getSourceScope(sourceKey);
+    applyScope(sourceScope);
+
+    preDescriptors = snapshotGlobalDescriptors();
+
+    // 间接 eval 让脚本运行在全局作用域：能拿到最后表达式完成值，
+    // jsLib 里的 this.java、this.getToken() 也能命中全局宿主对象。
+    // runScriptSource 内部按参考顺序包装并在编译期语法错时才降级。
+    const value = runScriptSource(input.code, guard);
 
     // 脚本可能在执行期间修改 gInt（formatJs 依赖它跨章节累加），
     // 必须在 finally 恢复宿主全局前读取终值。
@@ -4074,11 +5559,51 @@ function executeOnce(
     // 先恢复内置原型：下面的宿主全局恢复在脚本锁死属性时可能抛错。
     restoreStringMethods?.();
 
+    // 脚本对内置原型与内置对象的修改不在 globalThis 自有属性快照里：
+    // 以本轮执行前状态为基线采集进作用域并恢复，保留宿主后加的非基线内建属性。
+    try {
+      if (sourceScope) {
+        commitBuiltinChanges(sourceScope, roundBuiltinStart, activeLibScope?.builtinEntries, warn);
+      } else {
+        const discarded: ScriptGlobalScope = { entries: new Map(), builtinEntries: [] };
+        commitBuiltinChanges(discarded, roundBuiltinStart, undefined, warn);
+      }
+    } catch {
+      // 采集中断不影响后续宿主全局恢复
+    }
+
+    // 捕获本轮脚本写入的全局（异常中断前已声明的也保留，供同书源后续执行复用）
+    if (sourceScope && preDescriptors) {
+      try {
+        captureScopeChanges(sourceScope, preDescriptors);
+      } catch {
+        // 脚本把全局属性锁死时忽略捕获失败，不影响宿主恢复
+      }
+    }
+
+    // CryptoJS 单例对象内部属性不会被 globalThis 快照覆盖：
+    // 本轮访问过，或作用域中保存了 CryptoJS 别名（后续执行可能绕过 getter）时才恢复对象图。
+    if (
+      cryptoJsTouched ||
+      sourceScope?.cryptoJsAliased === true ||
+      activeLibScope?.cryptoJsAliased === true
+    ) {
+      try {
+        restoreCryptoJsState();
+      } catch {
+        // 恢复失败时模块内部会丢弃缓存，下次取用重新求值
+      }
+    }
+
     HOST_GLOBAL_KEYS.forEach((key) => {
       const saved = backup.get(key);
 
       if (saved?.exists) {
-        globals[key] = saved.value;
+        try {
+          globals[key] = saved.value;
+        } catch {
+          // 忽略脚本锁定宿主键后的恢复失败
+        }
       } else {
         try {
           delete globals[key];
@@ -4088,19 +5613,20 @@ function executeOnce(
       }
     });
 
-    if (before) {
-      const snapshot = before;
-
-      Object.getOwnPropertyNames(globals).forEach((key) => {
-        if (!snapshot.has(key)) {
-          try {
-            delete globals[key];
-          } catch {
-            // var 与 function 声明创建的全局属性不可删除，交给下一次执行覆盖
-          }
-        }
-      });
+    // CryptoJS 全局是执行期访问器或脚本改写后的数据属性，按执行前描述符恢复
+    try {
+      if (cryptoJsBefore) {
+        Object.defineProperty(globals, 'CryptoJS', cryptoJsBefore);
+      } else {
+        Reflect.deleteProperty(globals, 'CryptoJS');
+      }
+    } catch {
+      // 忽略无法恢复的全局绑定
     }
+
+    // 执行结束从宿主 globalThis 清理所有脚本作用域全局，避免跨书源污染
+    deactivateManagedGlobals();
+    pruneManagedGlobals();
 
     if (overrideCrypto && cryptoDescriptor) {
       try {
@@ -4549,6 +6075,29 @@ async function sendPending(
 
 async function runWithReplay(options: LegadoScriptOptions): Promise<LegadoScriptResult> {
   const maxRounds = options.maxRounds ?? DEFAULT_MAX_ROUNDS;
+  const guard = createScriptRuntimeGuard(options);
+  // 所有挂起等待（网络、网页、WebView、验证码）前后都检查超时与取消信号
+  const awaitWithGuard = async <T>(task: () => Promise<T>): Promise<T> => {
+    guard.check();
+    const result = await task();
+    guard.check();
+    return result;
+  };
+  // 用户交互等待（网页登录、验证码输入）只检查取消信号，等待耗时不计入脚本总超时预算
+  const awaitInteractionWithGuard = async <T>(task: () => Promise<T>): Promise<T> => {
+    guard.checkCancel();
+    const startedAt = Date.now();
+
+    try {
+      const result = await task();
+      guard.extend(Date.now() - startedAt);
+      guard.checkCancel();
+      return result;
+    } catch (error) {
+      guard.extend(Date.now() - startedAt);
+      throw error;
+    }
+  };
   const initial = cloneSessionState(options.state);
 
   if (options.stateSink) {
@@ -4565,9 +6114,8 @@ async function runWithReplay(options: LegadoScriptOptions): Promise<LegadoScript
     : undefined;
 
   for (let round = 1; round <= maxRounds; round += 1) {
-    if (options.signal?.aborted) {
-      throw new AppError('CANCELLED', '已停止测试');
-    }
+    // 重放轮次之间检查超时/取消（同时兼容旧的 signal 中止语义）
+    guard.check();
 
     const state = cloneSessionState(initial);
 
@@ -4607,6 +6155,7 @@ async function runWithReplay(options: LegadoScriptOptions): Promise<LegadoScript
             cache,
             counters,
             options: roundOptions,
+            guard,
             pending,
             browserCache,
             browserCounters,
@@ -4623,6 +6172,7 @@ async function runWithReplay(options: LegadoScriptOptions): Promise<LegadoScript
           true,
         ),
       );
+      guard.check();
       const value = outcome.value;
       const roundGInt =
         typeof outcome.gInt === 'number' && Number.isFinite(outcome.gInt)
@@ -4634,13 +6184,15 @@ async function runWithReplay(options: LegadoScriptOptions): Promise<LegadoScript
       const unresolved = collectUnresolved(pending, cache);
 
       if (unresolved.length > 0) {
-        await sendPending(
-          pickPending(unresolved),
-          cache,
-          options.send,
-          initial,
-          options.enabledCookieJar !== false,
-          options.signal,
+        await awaitWithGuard(() =>
+          sendPending(
+            pickPending(unresolved),
+            cache,
+            options.send,
+            initial,
+            options.enabledCookieJar !== false,
+            options.signal,
+          ),
         );
         continue;
       }
@@ -4650,15 +6202,12 @@ async function runWithReplay(options: LegadoScriptOptions): Promise<LegadoScript
       if (unresolvedBrowsers.length > 0) {
         // 与 Legado 的同步语义一致：一次只等一个网页，
         // 后面的等待要等脚本真正执行到那里再打开。
-        await openPendingBrowsers(
-          unresolvedBrowsers.slice(0, 1),
-          browserCache,
-          options.openBrowser,
-          {
+        await awaitInteractionWithGuard(() =>
+          openPendingBrowsers(unresolvedBrowsers.slice(0, 1), browserCache, options.openBrowser, {
             state: initial,
             send: options.send,
             enabledCookieJar: options.enabledCookieJar !== false,
-          },
+          }),
         );
         continue;
       }
@@ -4666,11 +6215,8 @@ async function runWithReplay(options: LegadoScriptOptions): Promise<LegadoScript
       const unresolvedWebViews = collectUnresolvedWebViews(pendingWebViews, webViewCache);
 
       if (unresolvedWebViews.length > 0) {
-        await runPendingWebViews(
-          unresolvedWebViews,
-          webViewCache,
-          options.runWebView,
-          options.signal,
+        await awaitWithGuard(() =>
+          runPendingWebViews(unresolvedWebViews, webViewCache, options.runWebView, options.signal),
         );
         continue;
       }
@@ -4681,10 +6227,12 @@ async function runWithReplay(options: LegadoScriptOptions): Promise<LegadoScript
       );
 
       if (unresolvedVerifications.length > 0) {
-        await runPendingVerifications(
-          unresolvedVerifications,
-          verificationCache,
-          options.requestVerificationCode,
+        await awaitInteractionWithGuard(() =>
+          runPendingVerifications(
+            unresolvedVerifications,
+            verificationCache,
+            options.requestVerificationCode,
+          ),
         );
         continue;
       }
@@ -4703,6 +6251,10 @@ async function runWithReplay(options: LegadoScriptOptions): Promise<LegadoScript
         throw error;
       }
 
+      if (error instanceof ScriptTimeoutError) {
+        throw error;
+      }
+
       if (error instanceof PendingHttpError) {
         const unresolved = collectUnresolved(pending, cache);
 
@@ -4713,13 +6265,15 @@ async function runWithReplay(options: LegadoScriptOptions): Promise<LegadoScript
           );
         }
 
-        await sendPending(
-          pickPending(unresolved),
-          cache,
-          options.send,
-          initial,
-          options.enabledCookieJar !== false,
-          options.signal,
+        await awaitWithGuard(() =>
+          sendPending(
+            pickPending(unresolved),
+            cache,
+            options.send,
+            initial,
+            options.enabledCookieJar !== false,
+            options.signal,
+          ),
         );
         continue;
       }
@@ -4734,11 +6288,13 @@ async function runWithReplay(options: LegadoScriptOptions): Promise<LegadoScript
           );
         }
 
-        await openPendingBrowsers(unresolved.slice(0, 1), browserCache, options.openBrowser, {
-          state: initial,
-          send: options.send,
-          enabledCookieJar: options.enabledCookieJar !== false,
-        });
+        await awaitInteractionWithGuard(() =>
+          openPendingBrowsers(unresolved.slice(0, 1), browserCache, options.openBrowser, {
+            state: initial,
+            send: options.send,
+            enabledCookieJar: options.enabledCookieJar !== false,
+          }),
+        );
         continue;
       }
 
@@ -4752,7 +6308,9 @@ async function runWithReplay(options: LegadoScriptOptions): Promise<LegadoScript
           );
         }
 
-        await runPendingWebViews(unresolved, webViewCache, options.runWebView, options.signal);
+        await awaitWithGuard(() =>
+          runPendingWebViews(unresolved, webViewCache, options.runWebView, options.signal),
+        );
         continue;
       }
 
@@ -4763,10 +6321,8 @@ async function runWithReplay(options: LegadoScriptOptions): Promise<LegadoScript
           throw new AppError('RULE_UNSUPPORTED', '书源脚本重复请求图片验证码但未拿到结果');
         }
 
-        await runPendingVerifications(
-          unresolved,
-          verificationCache,
-          options.requestVerificationCode,
+        await awaitInteractionWithGuard(() =>
+          runPendingVerifications(unresolved, verificationCache, options.requestVerificationCode),
         );
         continue;
       }
@@ -4777,13 +6333,15 @@ async function runWithReplay(options: LegadoScriptOptions): Promise<LegadoScript
       const unresolvedRequests = collectUnresolved(pending, cache);
 
       if (unresolvedRequests.length > 0) {
-        await sendPending(
-          pickPending(unresolvedRequests),
-          cache,
-          options.send,
-          initial,
-          options.enabledCookieJar !== false,
-          options.signal,
+        await awaitWithGuard(() =>
+          sendPending(
+            pickPending(unresolvedRequests),
+            cache,
+            options.send,
+            initial,
+            options.enabledCookieJar !== false,
+            options.signal,
+          ),
         );
         continue;
       }
@@ -4791,15 +6349,17 @@ async function runWithReplay(options: LegadoScriptOptions): Promise<LegadoScript
       const unresolvedBrowserTasks = collectUnresolvedBrowsers(pendingBrowsers, browserCache);
 
       if (unresolvedBrowserTasks.length > 0) {
-        await openPendingBrowsers(
-          unresolvedBrowserTasks.slice(0, 1),
-          browserCache,
-          options.openBrowser,
-          {
-            state: initial,
-            send: options.send,
-            enabledCookieJar: options.enabledCookieJar !== false,
-          },
+        await awaitInteractionWithGuard(() =>
+          openPendingBrowsers(
+            unresolvedBrowserTasks.slice(0, 1),
+            browserCache,
+            options.openBrowser,
+            {
+              state: initial,
+              send: options.send,
+              enabledCookieJar: options.enabledCookieJar !== false,
+            },
+          ),
         );
         continue;
       }
@@ -4807,11 +6367,13 @@ async function runWithReplay(options: LegadoScriptOptions): Promise<LegadoScript
       const unresolvedWebViewTasks = collectUnresolvedWebViews(pendingWebViews, webViewCache);
 
       if (unresolvedWebViewTasks.length > 0) {
-        await runPendingWebViews(
-          unresolvedWebViewTasks,
-          webViewCache,
-          options.runWebView,
-          options.signal,
+        await awaitWithGuard(() =>
+          runPendingWebViews(
+            unresolvedWebViewTasks,
+            webViewCache,
+            options.runWebView,
+            options.signal,
+          ),
         );
         continue;
       }
@@ -4822,10 +6384,12 @@ async function runWithReplay(options: LegadoScriptOptions): Promise<LegadoScript
       );
 
       if (unresolvedVerificationTasks.length > 0) {
-        await runPendingVerifications(
-          unresolvedVerificationTasks,
-          verificationCache,
-          options.requestVerificationCode,
+        await awaitInteractionWithGuard(() =>
+          runPendingVerifications(
+            unresolvedVerificationTasks,
+            verificationCache,
+            options.requestVerificationCode,
+          ),
         );
         continue;
       }

@@ -183,3 +183,240 @@ export function rankSearchBooks(
 export function searchBookDedupKey(book: SourceSearchBook): string {
   return `${normalizeSearchText(book.name)}|${normalizeSearchText(book.author)}`;
 }
+
+/** 搜索结果的来源信息，对应 Legado 的 origin（书源地址）。 */
+export interface SearchItemSource {
+  sourceId: string;
+  sourceName: string;
+  sourceUrl: string;
+}
+
+/** mergeSearchItems 的输入条目：书目 + 来源。 */
+export interface SearchResultItem {
+  book: SourceSearchBook;
+  source: SearchItemSource;
+}
+
+/** 多源合并的四个桶，顺序即最终输出顺序（other 仅非精确模式追加在末尾）。 */
+export type SearchMergeBucket = 'equal' | 'tags' | 'contains' | 'other';
+
+export interface MergedSearchItemCandidate {
+  book: SourceSearchBook;
+  source: SearchItemSource;
+}
+
+export interface MergedSearchItem {
+  book: SourceSearchBook;
+  bucket: SearchMergeBucket;
+  /** 来源去重集合，含 sourceId/sourceName/sourceUrl */
+  origins: SearchItemSource[];
+  /** 每个来源对应的书目，供「选择书源」展示与打开详情 */
+  candidates: MergedSearchItemCandidate[];
+}
+
+export interface MergeSearchItemsOptions {
+  /** 精确模式：为 true 时丢弃 other 桶（对齐参考，默认 false）。 */
+  precision?: boolean;
+  /** 已有合并结果（上一次 mergeSearchItems 的返回值），同一轮参与合并。 */
+  existing?: readonly MergedSearchItem[];
+  /**
+   * 比较前对书名、作者、分类与关键词做归一化，默认保持原值（对齐参考的 === 与 includes）。
+   * 书城搜索传入 normalizeSearchText，保持原有的「忽略空白与标点」同书归并。
+   */
+  normalizeText?: (value: string) => string;
+}
+
+function sourceKey(source: SearchItemSource): string {
+  return `${source.sourceId}\u0000${source.sourceUrl}`;
+}
+
+function cloneSource(source: SearchItemSource): SearchItemSource {
+  return {
+    sourceId: source.sourceId,
+    sourceName: source.sourceName,
+    sourceUrl: source.sourceUrl,
+  };
+}
+
+interface BucketEntry {
+  item: MergedSearchItem;
+  originKeys: Set<string>;
+}
+
+/** 跨桶合并时条目的桶优先级：数字越小优先级越高 */
+export const BUCKET_PRIORITY: Record<SearchMergeBucket, number> = {
+  equal: 0,
+  tags: 1,
+  contains: 2,
+  other: 3,
+};
+
+/**
+ * 多源搜索结果合并（移植 Legado SearchModel.mergeItems）。
+ *
+ * 四个桶：equal（书名或作者等于关键词）、tags（分类含关键词）、
+ * contains（书名或作者含关键词）、other（非精确模式下的其余结果）。
+ * 同名同作者跨桶合并 origins，条目归入优先级最高的桶（equal > tags > contains > other），
+ * 同一桶内按 origins 数量降序排列；输出顺序为 equal + tags + contains（+ other）。
+ *
+ * 与参考实现一致：已有结果先入桶、新结果后入桶，同书保留先到条目的书目身份；
+ * 去重改为跨桶 Map 索引，按来源数与条目数线性处理。
+ */
+export function mergeSearchItems(
+  items: readonly SearchResultItem[],
+  keyword: string,
+  options: MergeSearchItemsOptions = {},
+): MergedSearchItem[] {
+  const precision = options.precision === true;
+  const normalizeText = options.normalizeText ?? ((value: string) => value);
+  const key = normalizeText(keyword);
+
+  const buckets: Record<SearchMergeBucket, Map<string, BucketEntry>> = {
+    equal: new Map(),
+    tags: new Map(),
+    contains: new Map(),
+    other: new Map(),
+  };
+  // 跨桶 identity 索引：同名同作者在各桶间只保留一个条目
+  const entryIndex = new Map<string, { bucket: SearchMergeBucket; entry: BucketEntry }>();
+
+  const bookName = (book: SourceSearchBook) => normalizeText(book.name);
+  const bookAuthor = (book: SourceSearchBook) =>
+    book.author === null ? null : normalizeText(book.author);
+  const bookIdentity = (book: SourceSearchBook) =>
+    JSON.stringify([bookName(book), bookAuthor(book)]);
+
+  const bucketOf = (book: SourceSearchBook): SearchMergeBucket | null => {
+    const name = bookName(book);
+    const author = bookAuthor(book);
+
+    if (name === key || (author !== null && author === key)) {
+      return 'equal';
+    }
+
+    if (book.kind && normalizeText(book.kind).includes(key)) {
+      return 'tags';
+    }
+
+    if ((name && name.includes(key)) || (author !== null && author && author.includes(key))) {
+      return 'contains';
+    }
+
+    return precision ? null : 'other';
+  };
+
+  const ensureEntry = (bucket: SearchMergeBucket, book: SourceSearchBook): BucketEntry => {
+    const identity = bookIdentity(book);
+    const existing = entryIndex.get(identity);
+
+    if (existing) {
+      // 命中更高优先级桶时整体迁移，保留已有 origins/candidates 与代表书目
+      if (BUCKET_PRIORITY[bucket] < BUCKET_PRIORITY[existing.bucket]) {
+        buckets[existing.bucket].delete(identity);
+        existing.bucket = bucket;
+        existing.entry.item.bucket = bucket;
+        buckets[bucket].set(identity, existing.entry);
+      }
+
+      return existing.entry;
+    }
+
+    const entry: BucketEntry = {
+      item: { book, bucket, origins: [], candidates: [] },
+      originKeys: new Set<string>(),
+    };
+
+    buckets[bucket].set(identity, entry);
+    entryIndex.set(identity, { bucket, entry });
+    return entry;
+  };
+
+  const addEntry = (
+    bucket: SearchMergeBucket,
+    book: SourceSearchBook,
+    source: SearchItemSource,
+  ): void => {
+    const entry = ensureEntry(bucket, book);
+    const originKey = sourceKey(source);
+
+    // 同一来源重复出现时只保留首次的来源与书目，保证 origins 与 candidates 一一对应。
+    if (entry.originKeys.has(originKey)) {
+      return;
+    }
+
+    entry.originKeys.add(originKey);
+
+    const origin = cloneSource(source);
+    entry.item.origins.push(origin);
+    entry.item.candidates.push({ book, source: origin });
+  };
+
+  const absorbExisting = (existing: MergedSearchItem): void => {
+    const candidates = [
+      existing.bucket,
+      bucketOf(existing.book),
+      ...existing.candidates.map((candidate) => bucketOf(candidate.book)),
+    ];
+    let bucket: SearchMergeBucket | null = null;
+
+    for (const candidate of candidates) {
+      if (!candidate || (candidate === 'other' && precision)) {
+        continue;
+      }
+
+      if (!bucket || BUCKET_PRIORITY[candidate] < BUCKET_PRIORITY[bucket]) {
+        bucket = candidate;
+      }
+    }
+
+    if (!bucket) {
+      return;
+    }
+
+    const targetBucket = bucket;
+    const candidateByOrigin = new Map<string, MergedSearchItemCandidate>();
+
+    existing.candidates.forEach((candidate) => {
+      candidateByOrigin.set(sourceKey(candidate.source), candidate);
+    });
+
+    existing.origins.forEach((origin) => {
+      const candidate = candidateByOrigin.get(sourceKey(origin));
+      addEntry(targetBucket, candidate?.book ?? existing.book, candidate?.source ?? origin);
+    });
+
+    // 兜底：candidates 中存在 origins 未列出的来源时也并入。
+    existing.candidates.forEach((candidate) => {
+      addEntry(targetBucket, candidate.book, candidate.source);
+    });
+  };
+
+  for (const existing of options.existing ?? []) {
+    absorbExisting(existing);
+  }
+
+  for (const item of items) {
+    const bucket = bucketOf(item.book);
+
+    if (bucket) {
+      addEntry(bucket, item.book, item.source);
+    }
+  }
+
+  const collectBucket = (bucket: SearchMergeBucket): MergedSearchItem[] =>
+    Array.from(buckets[bucket].values())
+      .map((entry) => entry.item)
+      .sort((left, right) => right.origins.length - left.origins.length);
+
+  const merged: MergedSearchItem[] = [
+    ...collectBucket('equal'),
+    ...collectBucket('tags'),
+    ...collectBucket('contains'),
+  ];
+
+  if (!precision) {
+    merged.push(...Array.from(buckets.other.values()).map((entry) => entry.item));
+  }
+
+  return merged;
+}

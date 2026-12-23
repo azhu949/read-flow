@@ -13,6 +13,7 @@ interface ChapterRow {
   chapter_index: number;
   title: string;
   url: string | null;
+  img_url: string | null;
   volume: string | null;
   chapter_updated_at: string | null;
   is_cached: number;
@@ -31,6 +32,7 @@ function mapChapterRow(row: ChapterRow): Chapter {
     index: row.chapter_index,
     title: row.title,
     url: row.url,
+    imgUrl: row.img_url ?? null,
     volume: row.volume,
     chapterUpdatedAt: row.chapter_updated_at,
     isCached: row.is_cached === 1,
@@ -316,6 +318,17 @@ export function createChapterRepository(db: SqlDatabase): ChapterRepository {
 
       await db.runAsync('UPDATE chapters SET title = ?, updated_at = ? WHERE id = ?', [
         normalized,
+        Date.now(),
+        chapterId,
+      ]);
+    },
+
+    async updateImgUrl(chapterId: string, imgUrl: string | null): Promise<void> {
+      // 空串按无值处理，写入可空列；是否覆盖已有地址由调用方按「无值不覆盖」决定
+      const normalized = imgUrl?.trim() ?? '';
+
+      await db.runAsync('UPDATE chapters SET img_url = ?, updated_at = ? WHERE id = ?', [
+        normalized || null,
         Date.now(),
         chapterId,
       ]);

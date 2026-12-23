@@ -15,6 +15,7 @@ export type AppErrorCode =
   | 'NETWORK_ERROR'
   | 'CANCELLED'
   | 'RULE_UNSUPPORTED'
+  | 'SCRIPT_TIMEOUT'
   | 'UNKNOWN';
 
 export class AppError extends Error {
@@ -65,4 +66,11 @@ export function getErrorMessage(error: unknown): string {
 
 export function isAppError(error: unknown): error is AppError {
   return error instanceof AppError;
+}
+
+/** 脚本取消或超时属于引擎控制流错误，字段容错 catch 不能吞掉 */
+export function isScriptAbortError(error: unknown): boolean {
+  return (
+    error instanceof AppError && (error.code === 'CANCELLED' || error.code === 'SCRIPT_TIMEOUT')
+  );
 }

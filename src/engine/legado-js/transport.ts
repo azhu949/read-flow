@@ -9,6 +9,7 @@ import {
   parseWebViewDelay,
   runSourceWebView,
 } from '../network/webView';
+import { mergeSourceHeader } from '../source/legadoConfig';
 
 import { bytesToHex } from './encoding';
 import { decodeDataUrlPayload } from './interpreter';
@@ -33,6 +34,13 @@ import {
   readOptionRetry,
   readOptionTimeout,
   readOptionType,
+  parseDnsIpAddresses,
+  readOptionDnsIp,
+  readOptionOrigin,
+  readOptionProxy,
+  readOptionServerId,
+  readProxyHeader,
+  validateDnsIpProxyCompatibility,
   splitUrlOptions,
 } from './urlOptions';
 
@@ -398,6 +406,10 @@ async function sendHttpRequest(
       charset: isEscapeCharset(request.charset) ? undefined : request.charset,
       throwOnHttpError: false,
       followRedirects: request.followRedirects,
+      dnsIp: request.dnsIp,
+      proxy: request.proxy,
+      serverID: request.serverID,
+      origin: request.origin,
       maxBytes: request.maxBytes,
       signal: options?.signal,
     });
@@ -423,6 +435,10 @@ async function sendHttpRequest(
         charset: isEscapeCharset(request.charset) ? undefined : request.charset,
         throwOnHttpError: false,
         followRedirects: request.followRedirects,
+        dnsIp: request.dnsIp,
+        proxy: request.proxy,
+        serverID: request.serverID,
+        origin: request.origin,
         signal,
       });
 
@@ -513,6 +529,10 @@ async function sendHttpRequest(
     charset: isEscapeCharset(request.charset) ? undefined : request.charset,
     throwOnHttpError: false,
     followRedirects: request.followRedirects,
+    dnsIp: request.dnsIp,
+    proxy: request.proxy,
+    serverID: request.serverID,
+    origin: request.origin,
     signal: options?.signal,
   });
 
@@ -571,6 +591,14 @@ export interface SourceContentRequestOptions {
   bodyJs?: string;
   /** URL 选项 followRedirects：false 时不跟随重定向，保留 3xx 响应 */
   followRedirects?: boolean;
+  /** URL 选项 dnsIp（别名 resolveIp）：只解析校验与携带，RN fetch 无法指定 DNS */
+  dnsIp?: string;
+  /** URL 选项/请求头 proxy：只携带，RN fetch 无法指定出站代理 */
+  proxy?: string;
+  /** URL 选项 serverID：只解析携带，不改变网络行为 */
+  serverID?: number;
+  /** URL 选项 origin：只解析携带，不改变网络行为 */
+  origin?: string;
   /** 显式请求超时（毫秒）；未传时读取 URL 选项 timeout，都没有则跟随网络设置 */
   timeoutMs?: number;
   /** 执行 URL 选项 js / bodyJs 的脚本执行器 */
@@ -631,8 +659,11 @@ function readHeaderValue(headers: Record<string, string> | undefined, name: stri
  * 转成十六进制字符串交给后续脚本（脚本里用 hexDecodeToString 还原）。
  *
  * 地址可以带选项 JSON（,{...}），这里统一解析其中的 method / headers / body /
- * charset / webView / webViewDelayTime / webJs / js / bodyJs / retry / type / timeout；
+ * charset / webView / webViewDelayTime / webJs / js / bodyJs / retry / type / timeout /
+ * followRedirects / dnsIp / proxy / serverID / origin；
  * 除 headers 与 timeoutMs 外显式传入的 options 优先；headers 对齐 Legado，URL 选项覆盖传入的 headers。
+ * dnsIp（含别名 resolveIp）与 proxy 互斥，同时出现时抛 VALIDATION_FAILED；两者只解析携带，
+ * RN 的 fetch 无法指定 DNS 与出站代理，不改变实际网络行为。
  */
 export async function requestSourceContent(
   url: string,
@@ -680,10 +711,20 @@ export async function requestSourceContent(
     : (inlineCharset ?? options.charset);
   const charset = isEscapeCharset(decodeCharset) ? undefined : decodeCharset;
   const optionHeaders = readOptionHeaders(inline);
-  let headers: Record<string, string> = {
-    ...(options.headers ?? {}),
-    ...optionHeaders,
-  };
+  // proxy 是连接代理地址，不是普通 HTTP 请求头：先从原始头中提取用于互斥校验，
+  // 再按与解释器一致的规则合并（清洗头名、丢弃 proxy，URL 选项 headers 覆盖传入 headers）
+  const headerProxy = readProxyHeader(optionHeaders) ?? readProxyHeader(options.headers);
+  let headers: Record<string, string> = {};
+
+  [options.headers, optionHeaders].forEach((map) => {
+    if (!map) {
+      return;
+    }
+
+    Object.entries(map).forEach(([name, value]) => {
+      mergeSourceHeader(headers, name, value);
+    });
+  });
   let body = options.body !== undefined ? options.body : readOptionBody(inline);
   const escapeCharset = isEscapeCharset(encodeCharset);
 
@@ -718,6 +759,18 @@ export async function requestSourceContent(
   const sourceRegex = options.sourceRegex?.trim() || undefined;
   const followRedirects = options.followRedirects ?? readOptionFollowRedirects(inline) ?? undefined;
   const timeoutMs = options.timeoutMs ?? readOptionTimeout(inline) ?? undefined;
+  // 剩余 URL 选项：dnsIp（别名 resolveIp）/proxy/serverID/origin 只解析校验与携带。
+  // RN 的 fetch 无法指定 DNS 与出站代理，这些字段不改变实际网络行为；显式传入优先于 URL 选项。
+  const dnsIp = options.dnsIp ?? readOptionDnsIp(inline) ?? undefined;
+  const proxy = options.proxy ?? readOptionProxy(inline) ?? headerProxy;
+  validateDnsIpProxyCompatibility(proxy, dnsIp);
+
+  if (dnsIp) {
+    parseDnsIpAddresses(dnsIp);
+  }
+
+  const serverID = options.serverID ?? readOptionServerId(inline) ?? undefined;
+  const origin = options.origin ?? readOptionOrigin(inline) ?? undefined;
 
   // 对齐 Legado AnalyzeUrl.getStrResponse：限速在重试循环之外只占一次额度，
   // 之后的 WebView 尝试与网络重试都不再重复扣减，避免一次逻辑请求消耗多个额度。
@@ -740,6 +793,10 @@ export async function requestSourceContent(
       charset,
       throwOnHttpError: false,
       followRedirects,
+      dnsIp,
+      proxy,
+      serverID,
+      origin,
       signal: options.signal,
     });
 
@@ -887,6 +944,10 @@ export async function requestSourceContent(
           charset,
           throwOnHttpError: false,
           followRedirects,
+          dnsIp,
+          proxy,
+          serverID,
+          origin,
           maxBytes: options.maxBytes,
           signal: options.signal,
         });
@@ -924,6 +985,10 @@ export async function requestSourceContent(
         charset,
         throwOnHttpError: false,
         followRedirects,
+        dnsIp,
+        proxy,
+        serverID,
+        origin,
         signal: options.signal,
       });
 

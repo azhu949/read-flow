@@ -274,6 +274,8 @@ export interface ChapterRepository {
   updateCatalogMeta(bookId: string, metas: readonly ChapterCatalogMeta[]): Promise<number>;
   /** 更新单章标题（正文规则 ruleContent.title 解析出标题时使用） */
   updateTitle(chapterId: string, title: string): Promise<void>;
+  /** 更新单章图标地址（正文规则 ruleContent.title 拆出 imgUrl 时使用；null 表示清空） */
+  updateImgUrl(chapterId: string, imgUrl: string | null): Promise<void>;
   /** 清除一本书的正文缓存（保留手动编辑的章节），返回清除的章节数 */
   clearContents(bookId: string): Promise<number>;
   /** 统计一本书中手动编辑过的正文条数 */

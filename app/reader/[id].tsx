@@ -43,6 +43,7 @@ import { ActionSheet } from '@/components/ui/ActionSheet';
 import { AppText } from '@/components/ui/AppText';
 import { SegmentedControl } from '@/components/ui/SegmentedControl';
 import type { Bookmark, ChapterHighlight } from '@/domain';
+import type { LegadoJsAction } from '@/engine/legado-js/types';
 import { BookCover } from '@/features/bookshelf/components/BookCover';
 import { coverToneIndex } from '@/features/bookshelf/utils/coverTone';
 import { BookmarkEditPanel } from '@/features/bookmarks/BookmarkEditPanel';
@@ -118,6 +119,7 @@ import {
   refreshOnlineCatalog,
 } from '@/services/onlineBook';
 import { consumeBookSourceSwitch } from '@/services/sourceSwitch';
+import { runSourceImageAction } from '@/services/sourceImageAction';
 import {
   loadChapterContent,
   loadReaderSession,
@@ -172,6 +174,7 @@ import type { ReaderClickAction } from '@/theme/readerClickActions';
 import type { AsyncStatus } from '@/types';
 import { getErrorMessage } from '@/utils/errors';
 import { formatPercent, formatRelativeTime } from '@/utils/format';
+import { logger } from '@/utils/logger';
 
 const CATALOG_ROW_HEIGHT = 62;
 const CATALOG_VOLUME_ROW_HEIGHT = 40;
@@ -429,6 +432,14 @@ export default function ReaderScreen() {
     alt: string;
     referer: string | null;
   } | null>(null);
+  const imageActionAbortRef = useRef<AbortController | null>(null);
+  const abortImageAction = useCallback(() => {
+    imageActionAbortRef.current?.abort();
+    imageActionAbortRef.current = null;
+  }, []);
+
+  // 离开阅读页时中止仍在执行的图片点击脚本
+  useEffect(() => abortImageAction, [abortImageAction]);
 
   // 字体数据与文件地址绑定，地址一变旧数据自动失效，无需在 effect 里同步清空
   const customFontData =
@@ -901,6 +912,9 @@ export default function ReaderScreen() {
       return;
     }
 
+    // 切换书籍/会话重载时中止仍在运行的图片点击脚本
+    abortImageAction();
+
     let active = true;
 
     loadReaderSession(bookId)
@@ -952,7 +966,7 @@ export default function ReaderScreen() {
     return () => {
       active = false;
     };
-  }, [bookId, requestedChapter, resumeReadingTimer, sessionToken]);
+  }, [abortImageAction, bookId, requestedChapter, resumeReadingTimer, sessionToken]);
 
   useEffect(() => {
     if (!bookId) {
@@ -1002,6 +1016,34 @@ export default function ReaderScreen() {
         ...current,
         chapters: current.chapters.map((chapter) =>
           chapter.id === chapterId ? { ...chapter, title } : chapter,
+        ),
+      };
+
+      sessionRef.current = data;
+      setSessionState((prev) => (prev && prev.bookId === bookId ? { bookId, data } : prev));
+    },
+    [bookId],
+  );
+
+  /** 正文规则 ruleContent.title 拆出章节图标后，同步内存会话并刷新标题图标 */
+  const handleChapterImgUrl = useCallback(
+    (chapterId: string, imgUrl: string) => {
+      const current = sessionRef.current;
+
+      if (!current) {
+        return;
+      }
+
+      const target = current.chapters.find((chapter) => chapter.id === chapterId);
+
+      if (!target || target.imgUrl === imgUrl) {
+        return;
+      }
+
+      const data: ReaderSession = {
+        ...current,
+        chapters: current.chapters.map((chapter) =>
+          chapter.id === chapterId ? { ...chapter, imgUrl } : chapter,
         ),
       };
 
@@ -1119,6 +1161,7 @@ export default function ReaderScreen() {
       book,
       chapter: currentChapter,
       onChapterTitle: (title) => handleChapterTitle(currentChapter.id, title),
+      onChapterImgUrl: (imgUrl) => handleChapterImgUrl(currentChapter.id, imgUrl),
     })
       .then((text) => {
         if (!active) {
@@ -1146,7 +1189,14 @@ export default function ReaderScreen() {
     return () => {
       active = false;
     };
-  }, [chapterContent, currentChapter, contentToken, handleChapterTitle, session]);
+  }, [
+    chapterContent,
+    currentChapter,
+    contentToken,
+    handleChapterImgUrl,
+    handleChapterTitle,
+    session,
+  ]);
 
   // 当前章正文就绪后空闲预取前后各一章，翻到边界时直接命中缓存
   useEffect(() => {
@@ -1168,6 +1218,7 @@ export default function ReaderScreen() {
           book,
           chapter,
           onChapterTitle: (title) => handleChapterTitle(chapter.id, title),
+          onChapterImgUrl: (imgUrl) => handleChapterImgUrl(chapter.id, imgUrl),
         })
           .then((text) => {
             chapterCacheRef.current.set(chapter.id, text);
@@ -1177,7 +1228,7 @@ export default function ReaderScreen() {
     }, 900);
 
     return () => clearTimeout(timer);
-  }, [chapterContent, currentChapter, handleChapterTitle, session]);
+  }, [chapterContent, currentChapter, handleChapterImgUrl, handleChapterTitle, session]);
 
   const contentText = chapterContent?.text ?? null;
   const contentError = chapterContent?.text === null ? (chapterContent?.error ?? null) : null;
@@ -1414,6 +1465,7 @@ export default function ReaderScreen() {
                 book: current.book,
                 chapter,
                 onChapterTitle: (title) => handleChapterTitle(chapter.id, title),
+                onChapterImgUrl: (imgUrl) => handleChapterImgUrl(chapter.id, imgUrl),
               })
             : cached;
         chapterCacheRef.current.set(chapter.id, text);
@@ -1449,6 +1501,8 @@ export default function ReaderScreen() {
       scrollRatioRef.current = 0;
       scrollPercentRef.current = 0;
       setScrollPercent(0);
+      // 朗读自动续读换章时中止仍在运行的图片点击脚本
+      abortImageAction();
       chapterIndexRef.current = nextIndex;
       setChapterIndex(nextIndex);
 
@@ -1498,8 +1552,10 @@ export default function ReaderScreen() {
 
     return null;
   }, [
+    abortImageAction,
     chineseTypography,
     clearPageStarts,
+    handleChapterImgUrl,
     handleChapterTitle,
     replaceDisabledIds,
     replaceRules,
@@ -1685,6 +1741,8 @@ export default function ReaderScreen() {
         return;
       }
 
+      // 确认要切换章节后，中止旧章节仍在运行的图片点击脚本
+      abortImageAction();
       chapterLoadingRef.current = true;
       // 朗读进行中手动切章：新章正文就绪后接着读，暂停状态则保持停止
       const resumeSpeech = tts.active && !tts.paused;
@@ -1709,6 +1767,7 @@ export default function ReaderScreen() {
                 book: current.book,
                 chapter,
                 onChapterTitle: (title) => handleChapterTitle(chapter.id, title),
+                onChapterImgUrl: (imgUrl) => handleChapterImgUrl(chapter.id, imgUrl),
               })
             : cached;
         chapterCacheRef.current.set(chapter.id, text);
@@ -1746,6 +1805,8 @@ export default function ReaderScreen() {
       }).catch(() => undefined);
     },
     [
+      abortImageAction,
+      handleChapterImgUrl,
       handleChapterTitle,
       stopSpeechRaw,
       clearPageStarts,
@@ -2205,6 +2266,7 @@ export default function ReaderScreen() {
         chapter,
         forceRefresh: true,
         onChapterTitle: (title) => handleChapterTitle(chapter.id, title),
+        onChapterImgUrl: (imgUrl) => handleChapterImgUrl(chapter.id, imgUrl),
       });
 
       if (text === null) {
@@ -2231,7 +2293,7 @@ export default function ReaderScreen() {
       chapterLoadingRef.current = false;
       setRefreshing(false);
     }
-  }, [handleChapterTitle, isPaged, stopSpeech]);
+  }, [handleChapterImgUrl, handleChapterTitle, isPaged, stopSpeech]);
 
   /** 保存或恢复正文后重新注入 WebView，并尽量保持当前阅读位置 */
   const applyEditedContent = useCallback(
@@ -2400,6 +2462,8 @@ export default function ReaderScreen() {
         : -1;
 
       if (nextIndex >= 0 && nextIndex !== chapterIndexRef.current) {
+        // 目录刷新导致章节位置变化，中止旧章节仍在运行的图片点击脚本
+        abortImageAction();
         chapterIndexRef.current = nextIndex;
         setChapterIndex(nextIndex);
       }
@@ -2416,7 +2480,7 @@ export default function ReaderScreen() {
     } finally {
       setCatalogBusy(false);
     }
-  }, [bookId, cacheBusy, catalogBusy]);
+  }, [abortImageAction, bookId, cacheBusy, catalogBusy]);
 
   /** 清除本书全部正文缓存，下次阅读时重新下载 */
   const handleClearContentCache = useCallback(async () => {
@@ -3756,6 +3820,7 @@ export default function ReaderScreen() {
               ref={webReaderRef}
               chapterKey={`${currentChapter?.id ?? ''}#${contentToken}`}
               title={displayFormatted.title}
+              titleImgUrl={currentChapter?.imgUrl ?? null}
               blocks={displayFormatted.blocks}
               startPage={webStartPage}
               startRatio={webStartRatio}
@@ -3802,11 +3867,136 @@ export default function ReaderScreen() {
 
                 setAutoReading(false);
                 const chapter = sessionRef.current?.chapters[chapterIndexRef.current];
-                setViewerImage({
+                const viewerPayload = {
                   uri,
                   alt: block?.imageAlt ?? info.alt,
                   referer: chapter?.url ?? null,
-                });
+                };
+                // 图片带 click / js 参数时执行书源图片点击脚本，不再打开图片查看器；
+                // 脚本失败时提示用户，并提供回退到图片查看器的入口。
+                const hasImageAction = Boolean(block?.imageClick || block?.imageJs);
+                const sourceId = session?.book.format === 'online' ? session.book.sourceId : null;
+                const book = sessionRef.current?.book ?? session?.book;
+
+                if (hasImageAction && sourceId && book) {
+                  const actionSrc = `${uri}${block?.imageParams ? `,${block.imageParams}` : ''}`;
+                  // 再次点击图片时中止上一次尚未结束的脚本
+                  abortImageAction();
+                  const controller = new AbortController();
+
+                  imageActionAbortRef.current = controller;
+                  const startChapterId = chapter?.id ?? null;
+                  const isImageActionActive = () =>
+                    !controller.signal.aborted &&
+                    imageActionAbortRef.current === controller &&
+                    (sessionRef.current?.chapters[chapterIndexRef.current]?.id ?? null) ===
+                      startChapterId;
+                  const handledActions = new Set<string>();
+                  const dispatchAction = (action: LegadoJsAction) => {
+                    if (!isImageActionActive()) {
+                      return;
+                    }
+
+                    const actionKey =
+                      action.type === 'searchBook'
+                        ? `searchBook:${action.key}:${action.searchScope}`
+                        : action.type;
+
+                    if (handledActions.has(actionKey)) {
+                      return;
+                    }
+
+                    handledActions.add(actionKey);
+
+                    if (action.type === 'searchBook') {
+                      router.push({
+                        pathname: '/source/search/[id]',
+                        params: { id: sourceId, keyword: action.key },
+                      });
+                      return;
+                    }
+
+                    if (action.type === 'reLoginView') {
+                      router.push({ pathname: '/source/login/[id]', params: { id: sourceId } });
+                      return;
+                    }
+
+                    if (action.type === 'refreshTocUrl' || action.type === 'reGetBook') {
+                      void handleRefreshCatalog();
+                      return;
+                    }
+
+                    if (action.type === 'refreshExplore') {
+                      router.push({ pathname: '/source/explore/[id]', params: { id: sourceId } });
+                    }
+                  };
+
+                  void runSourceImageAction({
+                    sourceId,
+                    src: actionSrc,
+                    book,
+                    chapter: chapter ?? undefined,
+                    hooks: {
+                      signal: controller.signal,
+                      onToast: (message) => {
+                        if (!isImageActionActive()) {
+                          return;
+                        }
+
+                        const text = message.trim();
+
+                        if (text) {
+                          Alert.alert('提示', text);
+                        }
+                      },
+                      onSourceAction: dispatchAction,
+                    },
+                  })
+                    .then((result) => {
+                      if (!isImageActionActive()) {
+                        if (imageActionAbortRef.current === controller) {
+                          imageActionAbortRef.current = null;
+                        }
+
+                        return;
+                      }
+
+                      // 宿主动作可能已由 onSourceAction 即时分发，这里按去重后的清单再兜底处理一次
+                      result.actions.forEach(dispatchAction);
+
+                      if (imageActionAbortRef.current === controller) {
+                        imageActionAbortRef.current = null;
+                      }
+
+                      if (!result.ok) {
+                        logger.warn('[reader] 图片点击脚本执行失败：', result.error ?? '未知错误');
+                        Alert.alert('图片操作失败', result.error ?? '书源脚本执行失败', [
+                          { text: '查看图片', onPress: () => setViewerImage(viewerPayload) },
+                          { text: '关闭', style: 'cancel' },
+                        ]);
+                      }
+                    })
+                    .catch((error) => {
+                      const stillActive = isImageActionActive();
+
+                      if (imageActionAbortRef.current === controller) {
+                        imageActionAbortRef.current = null;
+                      }
+
+                      if (!stillActive) {
+                        return;
+                      }
+
+                      logger.warn('[reader] 图片点击脚本执行失败：', getErrorMessage(error));
+                      Alert.alert('图片操作失败', getErrorMessage(error), [
+                        { text: '查看图片', onPress: () => setViewerImage(viewerPayload) },
+                        { text: '关闭', style: 'cancel' },
+                      ]);
+                    });
+                  return;
+                }
+
+                setViewerImage(viewerPayload);
               }}
               onReady={() => {
                 // 滚动方式的自动阅读在换章后由 Web 侧停下，新正文就绪时重新启动

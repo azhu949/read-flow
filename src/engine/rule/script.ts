@@ -1,4 +1,4 @@
-import { AppError } from '@/utils/errors';
+import { AppError, isScriptAbortError } from '@/utils/errors';
 
 import type { LegadoScriptValues } from '@/engine/legado-js/types';
 import { outerHtmlOf, parseHtml, textOf } from './html';
@@ -617,7 +617,7 @@ export async function extractFieldAsync(
         try {
           output = (await extractFieldAsync(toRuleItem(output), rest, context)) ?? '';
         } catch (error) {
-          if (error instanceof AppError && error.code === 'CANCELLED') {
+          if (isScriptAbortError(error)) {
             throw error;
           }
 
@@ -757,7 +757,11 @@ export async function extractFieldValuesAsync(
             context.baseUrl,
             ruleEvalOptions(context),
           );
-        } catch {
+        } catch (error) {
+          if (isScriptAbortError(error)) {
+            throw error;
+          }
+
           values = [];
         }
       }
@@ -915,7 +919,7 @@ export async function selectItemsAsync(
     try {
       return await selectItemsAsync(text, script.rest, context);
     } catch (error) {
-      if (error instanceof AppError && error.code === 'CANCELLED') {
+      if (isScriptAbortError(error)) {
         throw error;
       }
 
@@ -1212,7 +1216,7 @@ export async function evaluateContentAsync(
 
     return extracted ?? text;
   } catch (error) {
-    if (error instanceof AppError && error.code === 'CANCELLED') {
+    if (isScriptAbortError(error)) {
       throw error;
     }
 
@@ -1316,7 +1320,11 @@ export async function evaluateContentValuesAsync(
             context.baseUrl,
             ruleEvalOptions(context),
           );
-        } catch {
+        } catch (error) {
+          if (isScriptAbortError(error)) {
+            throw error;
+          }
+
           // 脚本结果不是可解析内容时按无下一页处理
           values = [];
         }

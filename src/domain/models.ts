@@ -57,6 +57,8 @@ export const chapterSchema = z.object({
   index: z.number().int().nonnegative(),
   title: z.string().min(1),
   url: z.string().nullable(),
+  /** 正文规则 ruleContent.title 拆出的章节图标地址；无或旧数据为 null */
+  imgUrl: z.string().nullable(),
   /** 书源目录里的分卷名，只用于目录分组 */
   volume: z.string().nullable(),
   /** 书源目录给出的更新时间文本，保留原始格式 */

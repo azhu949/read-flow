@@ -162,6 +162,51 @@ export function getSubDomain(input: string): string {
   return labels.slice(-(suffixLength + 1)).join('.');
 }
 
+/** 只对 http(s) 地址取二级域名；空值或非 http(s) 地址返回空串（无法判定域名） */
+function httpSubDomainOf(value: string | null | undefined): string {
+  const trimmed = (value ?? '').trim();
+
+  if (!trimmed || !/^https?:\/\//i.test(trimmed)) {
+    return '';
+  }
+
+  if (!hostNameOf(trimmed)) {
+    return '';
+  }
+
+  return getSubDomain(trimmed);
+}
+
+/**
+ * 判断登录头（token / Authorization 等认证信息）是否允许发送给目标地址。
+ *
+ * 对齐 Legado AnalyzeUrl.isLoginHeaderSite：登录头只发给与书源同二级域名的请求，
+ * 相对地址按 baseUrl 判定；无法判定域名时保持原行为（仍附带登录头）。
+ * 只能以初始 URL 判定，@js 改写后的跨域跳转不在保护范围内，需要跨域携带认证头时
+ * 由 URL 选项 headers 显式指定。
+ */
+export function isLoginHeaderSite(
+  sourceUrl: string | null | undefined,
+  targetUrl?: string | null,
+  baseUrl?: string | null,
+): boolean {
+  const sourceDomain = httpSubDomainOf(sourceUrl);
+
+  if (!sourceDomain) {
+    return true;
+  }
+
+  const target = (targetUrl ?? '').trim();
+  const effectiveTarget = /^https?:\/\//i.test(target) ? target : (baseUrl ?? '').trim();
+  const targetDomain = httpSubDomainOf(effectiveTarget);
+
+  if (!targetDomain) {
+    return true;
+  }
+
+  return targetDomain.toLowerCase() === sourceDomain.toLowerCase();
+}
+
 /**
  * 校验 Set-Cookie 的 Domain 属性是否允许由 host 下发。
  *

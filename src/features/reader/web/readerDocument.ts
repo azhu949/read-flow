@@ -111,6 +111,17 @@ body {
   break-inside: avoid;
   page-break-inside: avoid;
 }
+.chapter-title-icon {
+  display: inline-block;
+  height: calc(var(--font-size) * var(--title-scale));
+  width: auto;
+  max-width: calc(var(--font-size) * var(--title-scale) * 1.6);
+  margin-right: 0.35em;
+  vertical-align: -0.12em;
+  border-radius: 4px;
+  object-fit: contain;
+  break-inside: avoid;
+}
 .para {
   margin: 0 var(--pad-x) var(--para-gap);
   font-family: var(--font-family);

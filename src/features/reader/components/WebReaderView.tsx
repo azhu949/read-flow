@@ -220,6 +220,8 @@ interface WebReaderViewProps {
   /** 章节标识，变化时重新注入正文 */
   chapterKey: string;
   title: string;
+  /** 章节标题图标地址（ruleContent.title 拆出的 imgUrl）；null 表示无图标 */
+  titleImgUrl?: string | null;
   blocks: readonly ChapterBlock[];
   /** 打开章节时定位的页；'last' 表示末页 */
   startPage: number | 'last';
@@ -288,6 +290,7 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
   {
     chapterKey,
     title,
+    titleImgUrl = null,
     blocks,
     startPage,
     startRatio = 0,
@@ -333,7 +336,10 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
   const readyRef = useRef(false);
   const sentContentRef = useRef<string | null>(null);
 
-  const html = useMemo(() => buildBlocksHtml(title, blocks), [blocks, title]);
+  const html = useMemo(
+    () => buildBlocksHtml(title, blocks, { titleImgUrl }),
+    [blocks, title, titleImgUrl],
+  );
   const textLength = useMemo(() => measureBlocksTextLength(blocks), [blocks]);
   // 分页内部切换翻页动画不需要重新注入正文，只有分页/滚动切换才算换布局
   const layoutMode = mode === 'scroll' ? 'scroll' : 'paged';

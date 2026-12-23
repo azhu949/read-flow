@@ -167,11 +167,25 @@ function blockStyleAttr(block: ChapterBlock, options: BlockStyleOptions = {}): s
   return parts.length > 0 ? ` style="${escapeAttribute(parts.join(';'))}"` : '';
 }
 
-export function buildBlocksHtml(title: string, blocks: readonly ChapterBlock[]): string {
+export interface BuildBlocksHtmlOptions {
+  /** 章节图标地址（ruleContent.title 拆出的 imgUrl）；null 表示无图标 */
+  titleImgUrl?: string | null;
+}
+
+export function buildBlocksHtml(
+  title: string,
+  blocks: readonly ChapterBlock[],
+  options: BuildBlocksHtmlOptions = {},
+): string {
   const parts: string[] = [];
 
   if (title) {
-    parts.push(`<h1 class="chapter-title">${escapeHtml(title)}</h1>`);
+    const titleImgUrl = options.titleImgUrl?.trim() ?? '';
+    const iconHtml = titleImgUrl
+      ? `<img class="chapter-title-icon" src="${escapeAttribute(titleImgUrl)}" alt="" referrerpolicy="no-referrer" draggable="false">`
+      : '';
+
+    parts.push(`<h1 class="chapter-title">${iconHtml}${escapeHtml(title)}</h1>`);
   }
 
   blocks.forEach((block, index) => {

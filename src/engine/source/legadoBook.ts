@@ -1,6 +1,6 @@
 import { decodeHtmlEntities, htmlToTextWithTagMarks } from '@/features/local-books/epub/html';
 import { getNetworkSettings } from '@/services/networkSettings';
-import { AppError } from '@/utils/errors';
+import { AppError, isScriptAbortError } from '@/utils/errors';
 
 import { formatIntro } from '../legado-js/htmlFormat';
 import { requestBytes } from '../network/client';
@@ -13,7 +13,6 @@ import {
   type SourceContentRequestOptions,
   type SourceContentResponse,
 } from '../legado-js/transport';
-import { splitUrlOptions } from '../legado-js/urlOptions';
 import { parseHtml } from '../rule/html';
 import {
   applyReplaceRegex,
@@ -40,6 +39,7 @@ import {
 import { protectSpecialContent } from '../rule/specialContent';
 import { getLegadoBookKind, type LegadoBookKind, type LegadoSourceConfig } from './legadoConfig';
 import { isScriptHeader, resolveSourceHeaders, withSessionCookies } from './legadoHeader';
+import { splitLegadoImageSrc } from './legadoImageParams';
 import {
   formatBookAuthor,
   formatBookName,
@@ -667,7 +667,7 @@ export async function parseBookDetail(
     try {
       downloadUrls = await extractBookDownloadUrls(item, downloadRule, itemContext, baseUrl);
     } catch (error) {
-      if (error instanceof AppError && error.code === 'CANCELLED') {
+      if (isScriptAbortError(error)) {
         throw error;
       }
 
@@ -805,7 +805,7 @@ export async function parseCatalog(
           elapsedMs: Date.now() - startedAt,
         });
       } catch (error) {
-        if (error instanceof AppError && error.code === 'CANCELLED') {
+        if (isScriptAbortError(error)) {
           throw error;
         }
 
@@ -817,6 +817,30 @@ export async function parseCatalog(
           note: 'preUpdateJs 执行失败，回退原目录页内容',
           elapsedMs: Date.now() - startedAt,
         });
+      }
+    }
+  }
+
+  // Rust 扩展字段 ruleToc.init（model/rule.rs:57、rule_engine.rs:1703-1705）：
+  // 在 preUpdateJs 得到最终目录页内容之后、目录条目选择之前执行，与详情 ruleBookInfo.init 一致地整段求值；
+  // 返回文本 trim 非空时作为新的目录页内容（baseUrl 保持当前页地址），空/空白或执行失败都回退原目录页，
+  // 不让目录整体失败（取消信号照常抛出）。非 Legado Android 标准字段。
+  const initRule = (rules.init ?? '').trim();
+
+  if (initRule) {
+    try {
+      const initOutput = await tracedEvaluateContent(tocContent, initRule, 'ruleToc.init', {
+        ...context,
+        baseUrl,
+      });
+
+      if (initOutput.trim()) {
+        tocContent = initOutput;
+      }
+    } catch (error) {
+      // tracedEvaluateContent 已记录 ruleToc.init 错误轨迹，这里只吞掉非取消错误并保留原目录页内容
+      if (isScriptAbortError(error)) {
+        throw error;
       }
     }
   }
@@ -991,7 +1015,11 @@ export async function parseCatalog(
         'ruleToc.nextTocUrl',
         nextContext,
       );
-    } catch {
+    } catch (error) {
+      if (isScriptAbortError(error)) {
+        throw error;
+      }
+
       // tracedEvaluateContentValues 已记录错误，页码规则失败时保留已取到的目录
       continue;
     }
@@ -1045,7 +1073,7 @@ export async function parseCatalog(
               followNext,
             };
           } catch (error) {
-            if (error instanceof AppError && error.code === 'CANCELLED') {
+            if (isScriptAbortError(error)) {
               throw error;
             }
 
@@ -1240,7 +1268,7 @@ export async function parseCatalog(
         }
       } catch (error) {
         // 取消要立刻向上抛，否则空 catch 会让整份目录继续跑完
-        if (error instanceof AppError && error.code === 'CANCELLED') {
+        if (isScriptAbortError(error)) {
           throw error;
         }
 
@@ -1297,7 +1325,10 @@ function readImageAttribute(tag: string, name: string): string {
 }
 
 function resolveContentImageUrl(rawSrc: string, baseUrl: string): string | null {
-  const src = rawSrc.trim();
+  // 先切出图片参数（`,{...}` / 七猫 `,【...】`），只把地址部分绝对化，
+  // 避免参数文本被当作地址片段编码或污染后续请求。
+  const { url } = splitLegadoImageSrc(rawSrc);
+  const src = url.trim();
 
   if (!src || PLACEHOLDER_IMAGE.test(src)) {
     return null;
@@ -1352,6 +1383,8 @@ function extractContentImages(
       readImageAttribute(tag, 'data-lazy-src') ||
       readImageAttribute(tag, 'data-actualsrc');
     const rawSrc = srcAttr && !PLACEHOLDER_IMAGE.test(srcAttr) ? srcAttr : lazySrc || srcAttr;
+    // 图片参数（click/js/style/width 等）原样保留到占位符第 5 段，只绝对化地址部分
+    const { rawOption } = splitLegadoImageSrc(rawSrc);
     const resolved = resolveContentImageUrl(rawSrc, baseUrl);
 
     if (!resolved) {
@@ -1359,9 +1392,18 @@ function extractContentImages(
     }
 
     const alt = readImageAttribute(tag, 'alt');
-    const stylePart = imageStyle ? `|${imageStyle}` : '';
+    const segments = [encodeURIComponent(resolved), encodeURIComponent(alt)];
 
-    return `\n{{IMG|${encodeURIComponent(resolved)}|${encodeURIComponent(alt)}${stylePart}}}\n`;
+    if (imageStyle || rawOption) {
+      segments.push(imageStyle ?? '');
+
+      if (rawOption) {
+        segments.push(encodeURIComponent(rawOption));
+      }
+    }
+
+    // 标记格式：{{IMG|enc(url)|enc(alt)[|style[|enc(rawOption)]]}}
+    return `\n{{IMG|${segments.join('|')}}}\n`;
   });
 }
 
@@ -1457,6 +1499,8 @@ export interface ParsedSourceContent {
   content: string;
   /** ruleContent.title 解析出的章节标题；未配置或解析为空时为 null */
   title: string | null;
+  /** ruleContent.title 拆出的章节图标地址（相对路径按正文 baseUrl 绝对化）；无或不可信时为 null */
+  imgUrl: string | null;
   /** ruleContent.imageStyle 规范化后的图片样式；默认样式时为 null */
   imageStyle: ContentImageStyle | null;
 }
@@ -1689,12 +1733,14 @@ function convertBareImageLines(
     .map((line) => {
       const trimmed = line.trim();
 
-      if (!BARE_IMAGE_URL_LINE.test(trimmed)) {
+      // 图片地址可能带 Legado 选项（,{...} / 七猫 ,【...】），先分开地址与参数，
+      // 只把地址绝对化并原样保留参数文本，避免选项被拼进地址或直接丢掉。
+      const { url: bareUrl, rawOption } = splitLegadoImageSrc(trimmed);
+
+      if (!BARE_IMAGE_URL_LINE.test(bareUrl)) {
         return line;
       }
 
-      // 图片地址可能带 Legado 选项（,{...}），占位符只保留地址部分
-      const { url: bareUrl } = splitUrlOptions(trimmed);
       const resolved = resolveContentImageUrl(bareUrl, baseUrl);
 
       if (!resolved) {
@@ -1702,7 +1748,12 @@ function convertBareImageLines(
       }
 
       const stylePart = imageStyle ?? '';
-      return `{{IMG|${encodeURIComponent(resolved)}||${stylePart}}}`;
+      // 标记格式：{{IMG|enc(url)||style[|enc(rawOption)]}}
+      const marker = rawOption
+        ? `{{IMG|${encodeURIComponent(resolved)}||${stylePart}|${encodeURIComponent(rawOption)}}}`
+        : `{{IMG|${encodeURIComponent(resolved)}||${stylePart}}}`;
+
+      return marker;
     })
     .join('\n');
 }
@@ -1747,9 +1798,292 @@ interface ContentPageTask {
  * 与 Android 版 `(.*)((?:data|https?):[\s\S]+)$` 的差别：地址必须紧贴字符串结尾，
  * 且只接受 URL 允许的 ASCII 字符，不再吞掉地址之后的文字。原写法会把
  * 「第1章 https://a.com/1.jpg 完」截成「第1章」，并把「完」当成图片地址的一部分。
+ * 相对路径需要带路径分隔符或以常见图片后缀结尾，避免把标题里的斜杠误判成图片地址。
+ *
+ * 用一次尾部扫描与单次锚定校验替代正则回溯，避免规则写宽返回长文本时出现 O(n²)。
  */
-const CONTENT_TITLE_IMAGE_PATTERN =
-  /^([\s\S]*?)(?:data:[\w.+-]+\/[\w.+-]+;base64,[A-Za-z0-9+/=]+|https?:\/\/[A-Za-z0-9\-._~:/?#[\]@!$&'()*+,;=%]+)$/;
+const CONTENT_TITLE_IMAGE_EXTENSIONS = ['png', 'jpeg', 'jpg', 'gif', 'webp', 'bmp', 'svg', 'avif'];
+
+/** 图片地址允许的 ASCII 字符集（与旧正则 URL 字符类一致） */
+function isContentTitleUrlCharCode(code: number): boolean {
+  if ((code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122)) {
+    return true;
+  }
+
+  switch (code) {
+    case 45: // -
+    case 46: // .
+    case 95: // _
+    case 126: // ~
+    case 58: // :
+    case 47: // /
+    case 63: // ?
+    case 35: // #
+    case 91: // [
+    case 93: // ]
+    case 64: // @
+    case 33: // !
+    case 36: // $
+    case 38: // &
+    case 39: // '
+    case 40: // (
+    case 41: // )
+    case 42: // *
+    case 43: // +
+    case 44: // ,
+    case 59: // ;
+    case 61: // =
+    case 37: // %
+      return true;
+    default:
+      return false;
+  }
+}
+
+/** [\w.+-] */
+function isContentTitleDataCharCode(code: number): boolean {
+  return (
+    (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    code === 95 ||
+    code === 46 ||
+    code === 43 ||
+    code === 45
+  );
+}
+
+/** [A-Za-z0-9+/=] */
+function isContentTitleBase64CharCode(code: number): boolean {
+  return (
+    (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    code === 43 ||
+    code === 47 ||
+    code === 61
+  );
+}
+
+/** [A-Za-z0-9._-] */
+function isContentTitleRelativePrefixCharCode(code: number): boolean {
+  return (
+    (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    code === 46 ||
+    code === 95 ||
+    code === 45
+  );
+}
+
+/** 忽略大小写比较 ASCII 前缀，targetLower 必须是已转小写的字面量 */
+function startsWithContentTextIgnoreCase(
+  text: string,
+  index: number,
+  targetLower: string,
+): boolean {
+  if (index < 0 || index + targetLower.length > text.length) {
+    return false;
+  }
+
+  for (let offset = 0; offset < targetLower.length; offset += 1) {
+    const code = text.charCodeAt(index + offset);
+    const lower = code >= 65 && code <= 90 ? code + 32 : code;
+
+    if (lower !== targetLower.charCodeAt(offset)) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+/** data:<mime>;base64,<data> 分支：从结尾反向定位唯一起点 */
+function findContentTitleDataStart(value: string, tailStart: number): number | null {
+  const length = value.length;
+  let index = length;
+
+  while (index > tailStart && isContentTitleBase64CharCode(value.charCodeAt(index - 1))) {
+    index -= 1;
+  }
+
+  if (index === length) {
+    return null;
+  }
+
+  const commaIndex = index - 1;
+
+  if (commaIndex < tailStart || value.charCodeAt(commaIndex) !== 44) {
+    return null;
+  }
+
+  const semiBase64 = ';base64';
+  const semiStart = commaIndex - semiBase64.length;
+
+  if (semiStart < tailStart || !startsWithContentTextIgnoreCase(value, semiStart, semiBase64)) {
+    return null;
+  }
+
+  // mime 类型：[\w.+-]+\/[\w.+-]+
+  let cursor = semiStart - 1;
+  const secondPartEnd = cursor;
+
+  while (cursor >= tailStart && isContentTitleDataCharCode(value.charCodeAt(cursor))) {
+    cursor -= 1;
+  }
+
+  if (cursor === secondPartEnd || cursor < tailStart || value.charCodeAt(cursor) !== 47) {
+    return null;
+  }
+
+  cursor -= 1;
+  const firstPartEnd = cursor;
+
+  while (cursor >= tailStart && isContentTitleDataCharCode(value.charCodeAt(cursor))) {
+    cursor -= 1;
+  }
+
+  if (cursor === firstPartEnd) {
+    return null;
+  }
+
+  const prefixStart = cursor + 1 - 5;
+
+  if (prefixStart < tailStart || !startsWithContentTextIgnoreCase(value, prefixStart, 'data:')) {
+    return null;
+  }
+
+  return prefixStart;
+}
+
+/** https?:// 分支：取尾部 URL 区里最早的协议起点 */
+function findContentTitleHttpStart(value: string, tailStart: number): number | null {
+  let best: number | null = null;
+
+  for (const scheme of ['http://', 'https://']) {
+    for (let index = tailStart; index + scheme.length < value.length; index += 1) {
+      const code = value.charCodeAt(index);
+
+      if (code !== 104 && code !== 72) {
+        continue;
+      }
+
+      if (!startsWithContentTextIgnoreCase(value, index, scheme)) {
+        continue;
+      }
+
+      if (best === null || index < best) {
+        best = index;
+      }
+
+      break;
+    }
+  }
+
+  return best;
+}
+
+/** 相对路径分支：先找尾部图片后缀，再取其后缀之前最早的路径前缀起点 */
+function findContentTitleRelativeStart(value: string, tailStart: number): number | null {
+  const length = value.length;
+  let extensionDot = -1;
+
+  for (let dot = length - 1; dot >= tailStart; dot -= 1) {
+    if (value.charCodeAt(dot) !== 46) {
+      continue;
+    }
+
+    for (const extension of CONTENT_TITLE_IMAGE_EXTENSIONS) {
+      const afterExtension = dot + 1 + extension.length;
+
+      if (afterExtension > length) {
+        continue;
+      }
+
+      if (!startsWithContentTextIgnoreCase(value, dot + 1, extension)) {
+        continue;
+      }
+
+      if (afterExtension === length || value.charCodeAt(afterExtension) === 63) {
+        extensionDot = dot;
+        break;
+      }
+    }
+
+    if (extensionDot >= 0) {
+      break;
+    }
+  }
+
+  if (extensionDot < 0) {
+    return null;
+  }
+
+  let slashIndex = -1;
+
+  for (let index = tailStart; index < extensionDot; index += 1) {
+    if (value.charCodeAt(index) === 47) {
+      slashIndex = index;
+      break;
+    }
+  }
+
+  if (slashIndex < 0) {
+    return null;
+  }
+
+  let start = slashIndex;
+
+  while (start > tailStart && isContentTitleRelativePrefixCharCode(value.charCodeAt(start - 1))) {
+    start -= 1;
+  }
+
+  return start;
+}
+
+/** 拆分「标题 + 尾部图片地址」，无匹配时返回 null */
+function splitContentTitleImage(value: string): { title: string; imgUrl: string } | null {
+  const length = value.length;
+
+  if (length === 0) {
+    return null;
+  }
+
+  let tailStart = length;
+
+  while (tailStart > 0 && isContentTitleUrlCharCode(value.charCodeAt(tailStart - 1))) {
+    tailStart -= 1;
+  }
+
+  if (tailStart === length) {
+    return null;
+  }
+
+  const dataStart = findContentTitleDataStart(value, tailStart);
+  const httpStart = findContentTitleHttpStart(value, tailStart);
+  const relativeStart = findContentTitleRelativeStart(value, tailStart);
+
+  let start = -1;
+
+  if (dataStart !== null) {
+    start = dataStart;
+  }
+
+  if (httpStart !== null && (start < 0 || httpStart < start)) {
+    start = httpStart;
+  }
+
+  if (relativeStart !== null && (start < 0 || relativeStart < start)) {
+    start = relativeStart;
+  }
+
+  if (start < 0) {
+    return null;
+  }
+
+  return { title: value.slice(0, start), imgUrl: value.slice(start) };
+}
 
 /** 正文标题候选的长度上限：超过即视为规则抽到了正文，回退目录原标题 */
 const CONTENT_TITLE_MAX_LENGTH = 120;
@@ -1772,16 +2106,43 @@ function decodeMarkerPart(value: string): string {
   }
 }
 
+interface ParsedContentTitle {
+  title: string | null;
+  imgUrl: string | null;
+}
+
+/**
+ * 章节标题图标地址：只接受 http(s)、data:image/ 与相对路径，
+ * 其余协议一律拒绝，与正文图片的协议白名单保持一致。
+ */
+function resolveTitleImageUrl(raw: string, baseUrl: string): string | null {
+  const trimmed = raw.trim();
+
+  if (!trimmed) {
+    return null;
+  }
+
+  if (
+    /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed) &&
+    !/^https?:\/\//i.test(trimmed) &&
+    !/^data:image\//i.test(trimmed)
+  ) {
+    return null;
+  }
+
+  return resolveContentImageUrl(trimmed, baseUrl);
+}
+
 async function resolveContentTitle(
   content: string,
   rule: string,
   context: RuleEvaluationContext,
   baseUrl: string,
-): Promise<string | null> {
+): Promise<ParsedContentTitle> {
   const trimmedRule = rule.trim();
 
   if (!trimmedRule) {
-    return null;
+    return { title: null, imgUrl: null };
   }
 
   try {
@@ -1794,41 +2155,50 @@ async function resolveContentTitle(
     const value = extracted?.trim() ?? '';
 
     if (!value) {
-      return null;
+      return { title: null, imgUrl: null };
     }
 
-    const match = CONTENT_TITLE_IMAGE_PATTERN.exec(value);
-
-    // 标题与图片地址共用一格时只保留标题；无 match 时整体作为候选
-    const candidate = (match ? (match[1] ?? '') : value).trim();
+    const split = splitContentTitleImage(value);
+    // 标题与图片地址共用一格时按 AppPattern.imgRegex 拆分，无匹配时整体作为候选
+    const candidate = (split ? split.title : value).trim();
+    const rawImgUrl = split ? split.imgUrl.trim() : '';
+    // 协议白名单与正文图片一致：http(s)、data:image/ 与相对路径按当前正文 baseUrl 绝对化
+    const imgUrl = rawImgUrl ? resolveTitleImageUrl(rawImgUrl, baseUrl) : null;
     const chapterTitle = context.values?.chapter?.title;
     const existingTitle = typeof chapterTitle === 'string' ? chapterTitle.trim() : '';
+    const acceptable = isAcceptableContentTitle(candidate);
 
-    if (isAcceptableContentTitle(candidate)) {
-      return candidate;
-    }
-
-    // 不可信候选直接放弃：返回目录原标题会触发一次无意义的同义更新，
-    // 三处写库调用方都对空标题有守卫，返回 null 即保持目录原标题不变
+    // 轨迹输出同时体现拆分后的标题与 imgUrl，便于调试标题规则
     context.trace?.({
       field: 'ruleContent.title',
       rule: trimmedRule,
-      status: 'empty',
-      output:
-        candidate.length > CONTENT_TITLE_MAX_LENGTH
+      status: acceptable ? 'success' : 'empty',
+      output: `标题：${acceptable ? candidate : '（未采用）'}；imgUrl：${imgUrl ?? '无'}`,
+      note: acceptable
+        ? null
+        : candidate.length > CONTENT_TITLE_MAX_LENGTH
           ? `候选标题 ${candidate.length} 字符，超过上限 ${CONTENT_TITLE_MAX_LENGTH}${existingTitle ? '，已回退目录原标题' : '，已忽略该标题'}`
           : `候选标题含换行（共 ${candidate.split(/\r\n|\r|\n/).length} 行）${existingTitle ? '，已回退目录原标题' : '，已忽略该标题'}`,
     });
 
-    return null;
+    if (acceptable) {
+      return { title: candidate, imgUrl };
+    }
+
+    // 不可信候选直接放弃标题；图片地址仍保留，写回时按「无值不覆盖」单独更新
+    return { title: null, imgUrl };
   } catch (error) {
+    if (isScriptAbortError(error)) {
+      throw error;
+    }
+
     context.trace?.({
       field: 'ruleContent.title',
       rule: trimmedRule,
       status: 'error',
       error: error instanceof Error ? error.message : '正文标题规则执行失败',
     });
-    return null;
+    return { title: null, imgUrl: null };
   }
 }
 
@@ -2102,7 +2472,7 @@ export async function decodeSourceCover(
     recordTrace('success', `已解密封面（${bytes.length} 字节）`);
     return `data:${mime};base64,${base64EncodeBytes(bytes)}`;
   } catch (error) {
-    if (error instanceof AppError && error.code === 'CANCELLED') {
+    if (isScriptAbortError(error)) {
       throw error;
     }
 
@@ -2251,7 +2621,7 @@ async function applyContentImageDecode(
 
       return { source, bytes: response.bytes, contentType: response.contentType };
     } catch (error) {
-      if (error instanceof AppError && error.code === 'CANCELLED') {
+      if (isScriptAbortError(error)) {
         throw error;
       }
 
@@ -2317,7 +2687,7 @@ async function applyContentImageDecode(
         bytes: result.length,
       });
     } catch (error) {
-      if (error instanceof AppError && error.code === 'CANCELLED') {
+      if (isScriptAbortError(error)) {
         throw error;
       }
 
@@ -2509,6 +2879,7 @@ export async function parseContentResult(
     return {
       content: fallbackContent,
       title: null,
+      imgUrl: null,
       imageStyle: null,
     };
   }
@@ -2519,6 +2890,7 @@ export async function parseContentResult(
     return {
       content: tag,
       title: null,
+      imgUrl: null,
       imageStyle: null,
     };
   }
@@ -2582,7 +2954,7 @@ export async function parseContentResult(
       raw = await tracedEvaluateContent(page.content, rule, 'ruleContent.content', pageContext);
     } catch (error) {
       // 取消请求不应被当成正文截断吞掉，与分页请求的取消处理保持一致
-      if (error instanceof AppError && error.code === 'CANCELLED') {
+      if (isScriptAbortError(error)) {
         throw error;
       }
 
@@ -2639,7 +3011,11 @@ export async function parseContentResult(
         'ruleContent.nextContentUrl',
         nextContext,
       );
-    } catch {
+    } catch (error) {
+      if (isScriptAbortError(error)) {
+        throw error;
+      }
+
       // tracedEvaluateContentValues 已记录错误，下一页规则失败时保留已取到的正文
       continue;
     }
@@ -2697,7 +3073,7 @@ export async function parseContentResult(
               followNext,
             };
           } catch (error) {
-            if (error instanceof AppError && error.code === 'CANCELLED') {
+            if (isScriptAbortError(error)) {
               throw error;
             }
 
@@ -2753,7 +3129,7 @@ export async function parseContentResult(
         );
       }
     } catch (error) {
-      if (error instanceof AppError && error.code === 'CANCELLED') {
+      if (isScriptAbortError(error)) {
         throw error;
       }
 
@@ -2787,6 +3163,10 @@ export async function parseContentResult(
         elapsedMs: Date.now() - startedAt,
       });
     } catch (error) {
+      if (isScriptAbortError(error)) {
+        throw error;
+      }
+
       context.trace?.({
         field: 'ruleContent.replaceRegex',
         rule: replaceRegexRule,
@@ -2822,7 +3202,7 @@ export async function parseContentResult(
     throw new AppError('VALIDATION_FAILED', '正文内容为空');
   }
 
-  const title = await resolveContentTitle(
+  const { title, imgUrl } = await resolveContentTitle(
     content,
     config.ruleContent.title ?? '',
     context,
@@ -2832,6 +3212,7 @@ export async function parseContentResult(
   return {
     content: normalized,
     title,
+    imgUrl,
     imageStyle,
   };
 }

@@ -41,11 +41,16 @@ import { useAppStore } from '@/stores/appStore';
 import { useAppTheme } from '@/theme';
 import { getErrorMessage } from '@/utils/errors';
 import {
+  BUCKET_PRIORITY,
   MIN_BEST_MATCH_SCORE,
+  mergeSearchItems,
   normalizeSearchText,
   rankSearchBooks,
-  searchBookDedupKey,
+  scoreBookMatch,
   type RankedSearchBook,
+  type SearchItemSource,
+  type SearchMergeBucket,
+  type SearchResultItem,
 } from '@/utils/searchRanking';
 
 /** 每个书源分组默认展示的条数，超出后折叠为「展开全部」。 */
@@ -104,8 +109,12 @@ interface BestMatch {
   book: SourceSearchBook;
   group: SourceSearchGroup;
   score: number;
+  /** 所属合并桶：equal / tags / contains / other */
+  bucket: SearchMergeBucket;
   /** 同一本书在各书源的全部候选，首项为匹配度最高的来源 */
   candidates: BestMatchCandidate[];
+  /** 去重后的来源列表（mergeSearchItems 的 origins） */
+  origins: SearchItemSource[];
 }
 
 interface BestSection {
@@ -413,8 +422,11 @@ export default function BookstoreScreen() {
   const filtersActive = activeFilterCount > 0;
 
   /**
-   * 关联度分析：各书源内部按关联度排序结果，并按书名 + 作者把同书结果聚合为
-   * 「最佳匹配」的多书源候选。只在结果、筛选条件或关键词变化时重算。
+   * 关联度分析：各书源内部按关联度排序结果，再用 mergeSearchItems 的四桶算法
+   * 做跨书源合并（equal / tags / contains 优先，桶内按来源数降序），
+   * 同名同作者合并 origins 作为「最佳匹配」的多书源候选；「最佳匹配」在截断前
+   * 再按桶优先级、关联度降序、来源数降序排序，保留相关性语义。
+   * 只在结果、筛选条件或关键词变化时重算。
    */
   const analysis = useMemo(() => {
     if (!result) {
@@ -422,48 +434,73 @@ export default function BookstoreScreen() {
     }
 
     const rankedBySource = new Map<string, RankedSearchBook[]>();
-    const matchesByKey = new Map<string, BestMatch>();
-    const seenCandidatesByKey = new Map<string, Set<string>>();
+    const groupById = new Map<string, SourceSearchGroup>();
+    const mergeInput: SearchResultItem[] = [];
 
     filteredGroups.forEach((group) => {
       const ranked = rankSearchBooks(group.books, searchedKeyword);
 
       rankedBySource.set(group.sourceId, ranked);
+      groupById.set(group.sourceId, group);
 
-      ranked.forEach(({ book, score }) => {
-        if (score < MIN_BEST_MATCH_SCORE) {
-          return;
-        }
+      const source: SearchItemSource = {
+        sourceId: group.sourceId,
+        sourceName: group.sourceName,
+        sourceUrl: group.sourceUrl,
+      };
 
-        const dedupKey = searchBookDedupKey(book);
-        const candidateKey = `${group.sourceId}|${
-          hasRuleBookUrl(book) ? book.bookUrl : `${book.name}|${book.author ?? ''}`
-        }`;
-        let seenCandidates = seenCandidatesByKey.get(dedupKey);
-
-        if (!seenCandidates) {
-          seenCandidates = new Set<string>();
-          seenCandidatesByKey.set(dedupKey, seenCandidates);
-        }
-
-        if (seenCandidates.has(candidateKey)) {
-          return;
-        }
-
-        seenCandidates.add(candidateKey);
-
-        let match = matchesByKey.get(dedupKey);
-
-        if (!match) {
-          match = { book, group, score, candidates: [] };
-          matchesByKey.set(dedupKey, match);
-        }
-
-        match.candidates.push({ book, group });
+      ranked.forEach(({ book }) => {
+        mergeInput.push({ book, source });
       });
     });
 
-    const best = Array.from(matchesByKey.values()).sort((left, right) => right.score - left.score);
+    const merged = mergeSearchItems(mergeInput, searchedKeyword, {
+      precision: false,
+      // 书城结果来自不同站点，书名/作者常有书名号与空白差异，沿用过滤使用的归一化
+      normalizeText: normalizeSearchText,
+    });
+
+    const best: BestMatch[] = [];
+
+    merged.forEach((item) => {
+      const score = scoreBookMatch(item.book, searchedKeyword);
+
+      if (score < MIN_BEST_MATCH_SCORE) {
+        return;
+      }
+
+      const candidates: BestMatchCandidate[] = [];
+
+      item.candidates.forEach((candidate) => {
+        const group = groupById.get(candidate.source.sourceId);
+
+        if (group) {
+          candidates.push({ book: candidate.book, group });
+        }
+      });
+
+      const primary = candidates[0];
+
+      if (!primary) {
+        return;
+      }
+
+      best.push({
+        book: item.book,
+        group: primary.group,
+        score,
+        bucket: item.bucket,
+        candidates,
+        origins: item.origins,
+      });
+    });
+
+    best.sort(
+      (left, right) =>
+        BUCKET_PRIORITY[left.bucket] - BUCKET_PRIORITY[right.bucket] ||
+        right.score - left.score ||
+        right.origins.length - left.origins.length,
+    );
 
     return { rankedBySource, best };
   }, [filteredGroups, result, searchedKeyword]);
@@ -878,10 +915,7 @@ export default function BookstoreScreen() {
                                 canOpen={match.candidates.some((candidate) =>
                                   hasRuleBookUrl(candidate.book),
                                 )}
-                                meta={buildBookMeta(
-                                  match.book,
-                                  `${match.candidates.length} 个来源`,
-                                )}
+                                meta={buildBookMeta(match.book, `${match.origins.length} 个来源`)}
                                 onPress={() => handleBestMatchPress(match)}
                                 showDivider={index < item.matches.length - 1}
                               />

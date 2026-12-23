@@ -52,6 +52,18 @@ export interface LegadoSourceConfig {
   exploreUrl: string;
   /** 是否启用书源自己的 Cookie 管理 */
   enabledCookieJar: boolean;
+  /**
+   * 加载地址时是否拼接书源地址（loadWithBaseUrl）。
+   * 非 Legado Android 标准扩展字段：Android BookSource 实体没有该字段，
+   * Rust 版 book_source.rs 只解析存储，当前引擎同样只读取承载，不改变请求行为。
+   */
+  loadWithBaseUrl: boolean;
+  /**
+   * 单地址条目书源标记（singleUrl）。
+   * 非 Legado Android 标准扩展字段：Android 只有 RssSource 有该字段，
+   * Rust 版 book_source.rs 只解析存储（RSS 订阅源另有消费），这里只读取承载，不改变请求行为。
+   */
+  singleUrl: boolean;
 }
 
 export function getLegadoBookKind(type: LegadoBookSourceType): LegadoBookKind {
@@ -252,7 +264,28 @@ export function readLegadoSourceConfig(rawConfig: string): LegadoSourceConfig {
     loginCheckJs: typeof config.loginCheckJs === 'string' ? config.loginCheckJs : '',
     exploreUrl: typeof config.exploreUrl === 'string' ? config.exploreUrl : '',
     enabledCookieJar: config.enabledCookieJar !== false,
+    loadWithBaseUrl: readLegadoBoolean(config.loadWithBaseUrl),
+    singleUrl: readLegadoBoolean(config.singleUrl),
   };
+}
+
+/** 容错读取书源布尔开关：true/false、'true'/'false'（忽略大小写）、1/0，缺省或非法值按 false */
+function readLegadoBoolean(value: unknown): boolean {
+  if (typeof value === 'boolean') {
+    return value;
+  }
+
+  if (typeof value === 'number') {
+    return value === 1;
+  }
+
+  if (typeof value === 'string') {
+    const normalized = value.trim().toLowerCase();
+
+    return normalized === 'true' || normalized === '1';
+  }
+
+  return false;
 }
 
 /** concurrentRate 在导出里可能是字符串或数字，统一保留去空白后的原文字符串 */

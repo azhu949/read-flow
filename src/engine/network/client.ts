@@ -39,6 +39,18 @@ export interface SourceRequestOptions {
    * false 时交给底层 fetch 的 manual 模式，响应保留 3xx 状态码。
    */
   followRedirects?: boolean;
+  /**
+   * 规则 URL 选项 dnsIp（别名 resolveIp）：自定义域名解析 IP 列表。
+   *
+   * RN 的 fetch 无法指定 DNS，这里只透传携带，不改变实际网络行为。
+   */
+  dnsIp?: string;
+  /** 出站代理地址（URL 选项或请求头 proxy）；RN fetch 无法指定代理，只透传携带 */
+  proxy?: string;
+  /** 规则 URL 选项 serverID：只透传携带，不改变网络行为 */
+  serverID?: number;
+  /** 规则 URL 选项 origin：只透传携带，不改变网络行为 */
+  origin?: string;
 }
 
 export interface SourceResponse {

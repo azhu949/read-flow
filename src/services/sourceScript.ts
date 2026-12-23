@@ -6,7 +6,7 @@ import {
   mergeRuntimeSessionChanges,
   persistRuntimeSession,
 } from '@/services/sourceSession';
-import { AppError, getErrorMessage, toAppError } from '@/utils/errors';
+import { AppError, getErrorMessage, isScriptAbortError, toAppError } from '@/utils/errors';
 
 import {
   fetchHttpSender,
@@ -123,6 +123,8 @@ export interface RuleRunnerHooks {
   requestVerificationCode?: (imageUrl: string) => Promise<string>;
   /** 书源脚本触发的宿主动作（refreshExplore / searchBook / reLoginView 等） */
   onSourceAction?: (action: LegadoJsAction) => void;
+  /** 单次脚本执行超时（毫秒），未传时走解释器默认值 */
+  timeoutMs?: number;
 }
 
 function throwIfCancelled(signal?: AbortSignal): void {
@@ -162,6 +164,7 @@ export function createRuleRunner(
         persist: false,
         onHttpExchange: hooks?.onHttpExchange,
         signal: hooks?.signal,
+        timeoutMs: hooks?.timeoutMs,
         openBrowser: hooks?.openBrowser,
         onOpenUrl: hooks?.onOpenUrl,
         requestVerificationCode: hooks?.requestVerificationCode,
@@ -173,7 +176,7 @@ export function createRuleRunner(
       lastGInt = result.gInt;
       return result.value;
     } catch (error) {
-      if (error instanceof AppError && error.code === 'CANCELLED') {
+      if (isScriptAbortError(error)) {
         throw error;
       }
 
@@ -213,7 +216,7 @@ export function createRuleRunner(
       throwIfCancelled(hooks?.signal);
       return result;
     } catch (error) {
-      if (error instanceof AppError && error.code === 'CANCELLED') {
+      if (isScriptAbortError(error)) {
         throw error;
       }
 
@@ -475,6 +478,8 @@ export interface RunSourceScriptOptions {
   onHttpExchange?: (exchange: SourceScriptHttpExchange) => void;
   /** 外部取消信号，用于批量测源停止时中止脚本内部请求 */
   signal?: AbortSignal;
+  /** 单次脚本执行超时（毫秒），未传时使用解释器默认值 120000 */
+  timeoutMs?: number;
   /** 是否在脚本结束后写回会话状态，默认为 true */
   persist?: boolean;
   /** 内部使用：执行书源 header 脚本时跳过再次求值，避免递归 */
@@ -512,6 +517,7 @@ async function resolveRuntimeSourceHeaders(
       onSourceAction: options.onSourceAction,
       onHttpExchange: options.onHttpExchange,
       signal: options.signal,
+      timeoutMs: options.timeoutMs,
     });
 
     return result.value;
@@ -524,7 +530,11 @@ async function resolveRuntimeSourceHeaders(
       runner,
       options.values ?? {},
     );
-  } catch {
+  } catch (error) {
+    if (isScriptAbortError(error)) {
+      throw error;
+    }
+
     return runtime.config.header;
   }
 }
@@ -575,6 +585,7 @@ export async function runSourceScript(
     openBrowser:
       options.openBrowser ?? ((request) => openSourceBrowserAwait(request, options.signal)),
     signal: options.signal,
+    timeoutMs: options.timeoutMs,
     onLog: options.onLog,
     onToast: options.onToast,
     onWarning: (message) => logger.warn('[legado-session]', message),
@@ -749,6 +760,10 @@ export async function requestRuntimeSourceContent(
       throwCancelled(originalError);
     }
 
+    if (originalError instanceof AppError && originalError.code === 'SCRIPT_TIMEOUT') {
+      throw originalError;
+    }
+
     const message = getErrorMessage(originalError);
     const errorBody =
       originalError instanceof Error && originalError.stack ? originalError.stack : message;
@@ -770,6 +785,10 @@ export async function requestRuntimeSourceContent(
     } catch (checkError) {
       if (isCancellation(checkError, options.signal)) {
         throwCancelled(checkError);
+      }
+
+      if (checkError instanceof AppError && checkError.code === 'SCRIPT_TIMEOUT') {
+        throw checkError;
       }
     }
 
@@ -832,6 +851,7 @@ export async function runSourceWebJs(
     persist: false,
     onHttpExchange: hooks?.onHttpExchange,
     signal: hooks?.signal,
+    timeoutMs: hooks?.timeoutMs,
     openBrowser: hooks?.openBrowser,
     onOpenUrl: hooks?.onOpenUrl,
     requestVerificationCode: hooks?.requestVerificationCode,

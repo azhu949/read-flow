@@ -83,6 +83,7 @@ CREATE TABLE IF NOT EXISTS chapters (
   chapter_index INTEGER NOT NULL,
   title TEXT NOT NULL,
   url TEXT,
+  img_url TEXT,
   volume TEXT,
   chapter_updated_at TEXT,
   is_cached INTEGER NOT NULL DEFAULT 0,

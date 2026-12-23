@@ -7,6 +7,7 @@
  */
 
 import { escapeEncode } from '../network/charset';
+import { AppError } from '@/utils/errors';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -678,6 +679,204 @@ export function readOptionTimeout(options: Record<string, unknown>): number | nu
   return Number.isInteger(timeout) && timeout >= 1 && timeout <= MAX_OPTION_TIMEOUT_MS
     ? timeout
     : null;
+}
+
+/** URL 选项 dnsIp（别名 resolveIp）：空白返回 null，可逗号分隔多个 IP 字面量，逐项校验交给 parseDnsIpAddresses */
+export function readOptionDnsIp(options: Record<string, unknown>): string | null {
+  return readOptionString(pickOption(options, ['dnsIp', 'resolveIp']));
+}
+
+/** URL 选项 serverID：按 Java parseInt 语义取整数，空白或非法值返回 null */
+export function readOptionServerId(options: Record<string, unknown>): number | null {
+  const value = options.serverID;
+
+  if (value === null || value === undefined) {
+    return null;
+  }
+
+  if (typeof value === 'string' && value.trim() === '') {
+    return null;
+  }
+
+  const parsed = Number.parseInt(String(value), 10);
+
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+/** URL 选项 origin：非空字符串，否则返回 null */
+export function readOptionOrigin(options: Record<string, unknown>): string | null {
+  return readOptionString(options.origin);
+}
+
+/**
+ * URL 选项 proxy 地址。
+ *
+ * Legado 把 proxy 当作连接代理而不是 HTTP 请求头；书源 header / 登录 header 里的
+ * proxy 仍在解析合并阶段丢弃（沿用第 27 项既有行为），这里只承载选项对象里的值。
+ */
+export function readOptionProxy(options: Record<string, unknown>): string | null {
+  return readOptionString(options.proxy);
+}
+
+/** 从请求头表提取 proxy 值（大小写不敏感，取第一个非空值）：proxy 是连接代理地址，不进入最终请求头 */
+export function readProxyHeader(headers?: Record<string, string>): string | undefined {
+  if (!headers) {
+    return undefined;
+  }
+
+  for (const name of Object.keys(headers)) {
+    if (name.toLowerCase() !== 'proxy') {
+      continue;
+    }
+
+    const value = (headers[name] ?? '').trim();
+
+    if (value.length > 0) {
+      return value;
+    }
+  }
+
+  return undefined;
+}
+
+/** IPv4 点分四段数字（对齐 Legado parseIpLiteral：每段纯数字且在 0..255） */
+function isIpv4Literal(value: string): boolean {
+  const parts = value.split('.');
+
+  if (parts.length !== 4) {
+    return false;
+  }
+
+  return parts.every((part) => /^\d+$/.test(part) && Number(part) <= 255);
+}
+
+function countIpv6Groups(part: string, allowIpv4Tail: boolean): number | null {
+  if (!part) {
+    return 0;
+  }
+
+  const groups = part.split(':');
+  let count = 0;
+
+  for (let index = 0; index < groups.length; index += 1) {
+    const group = groups[index] ?? '';
+
+    if (!group) {
+      return null;
+    }
+
+    if (allowIpv4Tail && index === groups.length - 1 && group.includes('.')) {
+      if (!isIpv4Literal(group)) {
+        return null;
+      }
+
+      count += 2;
+      continue;
+    }
+
+    if (!/^[0-9a-fA-F]{1,4}$/.test(group)) {
+      return null;
+    }
+
+    count += 1;
+  }
+
+  return count;
+}
+
+/** IPv6 字面量（支持 :: 压缩与末尾 IPv4 映射写法，不支持 zone id） */
+function isValidIpv6Literal(value: string): boolean {
+  if (!value.includes(':')) {
+    return false;
+  }
+
+  const doubleColon = value.indexOf('::');
+
+  if (doubleColon !== -1) {
+    if (value.indexOf('::', doubleColon + 2) !== -1) {
+      return false;
+    }
+
+    const leftCount = countIpv6Groups(value.slice(0, doubleColon), false);
+    const rightCount = countIpv6Groups(value.slice(doubleColon + 2), true);
+
+    if (leftCount === null || rightCount === null) {
+      return false;
+    }
+
+    return leftCount + rightCount <= 7;
+  }
+
+  return countIpv6Groups(value, true) === 8;
+}
+
+function invalidDnsIpError(): AppError {
+  return new AppError('VALIDATION_FAILED', 'dnsIp 只能包含 IPv4 或 IPv6 地址');
+}
+
+/** 去掉 IPv6 的 [..] 包裹并校验字面量；非法返回 null */
+function unwrapDnsIpLiteral(value: string): string | null {
+  let unwrapped = value;
+
+  if (value.startsWith('[') || value.endsWith(']')) {
+    if (!(value.startsWith('[') && value.endsWith(']')) || value.length <= 2) {
+      return null;
+    }
+
+    unwrapped = value.slice(1, -1);
+  }
+
+  if (!unwrapped || /[\s%]/.test(unwrapped)) {
+    return null;
+  }
+
+  if (unwrapped.includes(':')) {
+    return isValidIpv6Literal(unwrapped) ? unwrapped : null;
+  }
+
+  return isIpv4Literal(unwrapped) ? unwrapped : null;
+}
+
+/**
+ * 校验 dnsIp 选项并拆成 IP 列表。
+ *
+ * 对齐 Legado AnalyzeUrlNetworkOptions.parseDnsIpAddresses / parseIpLiteral：
+ * 逗号分隔并逐项 trim，只接受 IPv4 点分四段数字与 IPv6 字面量（可带 [..] 包裹，
+ * 不支持 %zone）。Legado 在请求前对非法条目直接抛 IllegalArgumentException，
+ * 这里转为 AppError('VALIDATION_FAILED')，避免依赖自定义 DNS 的书源静默拿到错误结果。
+ */
+export function parseDnsIpAddresses(value: string): string[] {
+  const entries = value
+    .split(',')
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0);
+
+  if (entries.length === 0) {
+    throw invalidDnsIpError();
+  }
+
+  return entries.map((entry) => {
+    const literal = unwrapDnsIpLiteral(entry);
+
+    if (literal === null) {
+      throw invalidDnsIpError();
+    }
+
+    return literal;
+  });
+}
+
+/**
+ * 对齐 Legado AnalyzeUrlNetworkOptions.validateDnsIpProxyCompatibility：
+ * dnsIp（含 resolveIp）与 proxy 不能同时生效，两者同时出现时抛 VALIDATION_FAILED。
+ */
+export function validateDnsIpProxyCompatibility(
+  proxy: string | null | undefined,
+  dnsIp: string | null | undefined,
+): void {
+  if (proxy && proxy.trim() && dnsIp && dnsIp.trim()) {
+    throw new AppError('VALIDATION_FAILED', 'dnsIp 与 proxy 不能同时使用');
+  }
 }
 
 export function readOptionJs(options: Record<string, unknown>): string | null {

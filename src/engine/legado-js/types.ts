@@ -34,6 +34,22 @@ export interface LegadoHttpRequest {
   /** 规则 URL 选项 followRedirects：false 时不跟随重定向 */
   followRedirects?: boolean;
   /**
+   * 规则 URL 选项 dnsIp（别名 resolveIp）解析出的 IP 字面量原串（可逗号分隔多个）。
+   *
+   * RN 的 fetch 无法指定 DNS，这里只解析校验并携带，不改变实际网络行为。
+   */
+  dnsIp?: string;
+  /**
+   * 出站代理地址（URL 选项 proxy 或脚本显式 headers 里的 proxy）。
+   *
+   * `proxy` 不作为 HTTP 请求头发送；RN 的 fetch 无法指定出站代理，这里只携带。
+   */
+  proxy?: string;
+  /** 规则 URL 选项 serverID：服务器 ID；只携带，不改变实际网络行为 */
+  serverID?: number;
+  /** 规则 URL 选项 origin：来源标识；只携带，不改变实际网络行为 */
+  origin?: string;
+  /**
    * 响应体字节上限（仅用于二进制下载）。
    *
    * java.downloadFile / java.cacheFile / queryTTF 会把响应转成十六进制字符串，
@@ -230,6 +246,13 @@ export interface LegadoScriptOptions {
   requestVerificationCode?: (imageUrl: string) => Promise<string>;
   /** 外部取消信号：批量测源停止时取消等待中的网页、验证码与后续重放 */
   signal?: AbortSignal;
+  /**
+   * 规则脚本执行超时时间（毫秒），默认 120000（与参考实现 READER_JS_TIMEOUT 默认值一致）。
+   *
+   * Hermes/RN 没有 vm timeout，纯同步死循环无法抢占中断；超时只在宿主回调边界、
+   * 待执行请求/WebView 挂起前后与重放轮次之间检查。
+   */
+  timeoutMs?: number;
   onLog?: (message: string) => void;
   onToast?: (message: string) => void;
   /**

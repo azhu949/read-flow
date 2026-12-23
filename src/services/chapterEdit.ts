@@ -100,6 +100,15 @@ export async function restoreChapterContent(input: RestoreChapterInput): Promise
         );
       }
 
+      // 图标地址与标题同源，无值时保留章节原有图标
+      const nextImgUrl = fetched.imgUrl?.trim() ?? '';
+
+      if (nextImgUrl && nextImgUrl !== (chapter.imgUrl ?? '')) {
+        await withRepositories((repositories) =>
+          repositories.chapters.updateImgUrl(chapter.id, nextImgUrl),
+        );
+      }
+
       if (fetched.content.trim().length === 0) {
         throw new AppError('VALIDATION_FAILED', '书源没有返回本章正文');
       }

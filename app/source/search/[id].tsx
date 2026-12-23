@@ -1,5 +1,5 @@
 import { useLocalSearchParams, useRouter } from 'expo-router';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ActivityIndicator, FlatList, StyleSheet, View } from 'react-native';
 
 import { AppText } from '@/components/ui/AppText';
@@ -27,20 +27,22 @@ import { rankSearchBooks } from '@/utils/searchRanking';
 export default function SourceSearchScreen() {
   const theme = useAppTheme();
   const router = useRouter();
-  const params = useLocalSearchParams<{ id: string }>();
+  const params = useLocalSearchParams<{ id: string; keyword?: string }>();
   const sourceId = typeof params.id === 'string' ? params.id : '';
+  const initialKeyword = typeof params.keyword === 'string' ? params.keyword.trim() : '';
 
   const [source, setSource] = useState<BookSource | null>(null);
   const [loadingSource, setLoadingSource] = useState(sourceId.length > 0);
   const [loadError, setLoadError] = useState<string | null>(sourceId ? null : '缺少书源参数');
   const [reloadToken, setReloadToken] = useState(0);
 
-  const [keyword, setKeyword] = useState('');
+  const [keyword, setKeyword] = useState(initialKeyword);
   const [searchedKeyword, setSearchedKeyword] = useState('');
   const [searching, setSearching] = useState(false);
   const [searchedBooks, setSearchedBooks] = useState<SourceSearchBook[] | null>(null);
   const [elapsedMs, setElapsedMs] = useState(0);
   const [searchError, setSearchError] = useState<string | null>(null);
+  const autoSearchRef = useRef(false);
 
   useEffect(() => {
     if (!sourceId) {
@@ -93,47 +95,60 @@ export default function SourceSearchScreen() {
     router.replace('/(tabs)/sources');
   };
 
-  const runSearch = useCallback(async () => {
-    const value = keyword.trim();
+  const runSearch = useCallback(
+    async (overrideKeyword?: string) => {
+      const value = (overrideKeyword ?? keyword).trim();
 
-    if (!value || !source || searching) {
+      if (!value || !source || searching) {
+        return;
+      }
+
+      setKeyword(value);
+      setSearchedKeyword(value);
+      setSearching(true);
+      setSearchError(null);
+      setSearchedBooks(null);
+      setElapsedMs(0);
+
+      try {
+        const result = await searchAcrossSources(value, undefined, {
+          sources: [source],
+          maxSources: 1,
+          ignoreEnabledSearch: true,
+        });
+        const group = result.groups[0];
+
+        if (!group) {
+          setSearchError('书源没有返回搜索结果');
+          return;
+        }
+
+        setElapsedMs(group.elapsedMs);
+
+        if (group.error) {
+          setSearchError(group.error);
+          return;
+        }
+
+        setSearchedBooks(group.books);
+      } catch (runError) {
+        setSearchError(getErrorMessage(runError));
+      } finally {
+        setSearching(false);
+      }
+    },
+    [keyword, searching, source],
+  );
+
+  // 图片点击脚本的 searchBook 动作跳转进来时，书源就绪后自动搜索一次
+  useEffect(() => {
+    if (autoSearchRef.current || !source || !initialKeyword) {
       return;
     }
 
-    setKeyword(value);
-    setSearchedKeyword(value);
-    setSearching(true);
-    setSearchError(null);
-    setSearchedBooks(null);
-    setElapsedMs(0);
-
-    try {
-      const result = await searchAcrossSources(value, undefined, {
-        sources: [source],
-        maxSources: 1,
-        ignoreEnabledSearch: true,
-      });
-      const group = result.groups[0];
-
-      if (!group) {
-        setSearchError('书源没有返回搜索结果');
-        return;
-      }
-
-      setElapsedMs(group.elapsedMs);
-
-      if (group.error) {
-        setSearchError(group.error);
-        return;
-      }
-
-      setSearchedBooks(group.books);
-    } catch (runError) {
-      setSearchError(getErrorMessage(runError));
-    } finally {
-      setSearching(false);
-    }
-  }, [keyword, searching, source]);
+    autoSearchRef.current = true;
+    void runSearch(initialKeyword);
+  }, [initialKeyword, runSearch, source]);
 
   const visibleBooks = useMemo(() => {
     if (!searchedBooks) {

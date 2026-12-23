@@ -8,6 +8,7 @@
  */
 
 import { base64Decode } from '@/engine/legado-js/encoding';
+import { parseLegadoImageParams } from '@/engine/source/legadoImageParams';
 import {
   parseEpubChapterContent,
   type EpubContentBlock,
@@ -51,8 +52,14 @@ export interface ChapterBlock {
   /** 图片地址：EPUB 为 data URL，在线正文为远程地址 */
   imageSrc?: string;
   imageAlt?: string;
-  /** 在线正文图片样式（书源 ruleContent.imageStyle） */
+  /** 在线正文图片样式（书源 ruleContent.imageStyle 或图片参数 style） */
   imageStyle?: ChapterImageStyle;
+  /** 图片点击脚本：来自图片参数 click（source 级 JS） */
+  imageClick?: string;
+  /** 图片点击脚本：来自图片参数 js（规则级 JS） */
+  imageJs?: string;
+  /** 图片参数原文（已去掉前导逗号，用于需要时重建完整 src 执行脚本） */
+  imageParams?: string;
   /** 表格表头与数据行 */
   tableHeader?: string[];
   tableRows?: string[][];
@@ -138,8 +145,18 @@ export function splitParagraphIndent(text: string): { indent: string; body: stri
 
 /** 与 legadoBook.parseContent 里的占位符保持一致 */
 const BUBBLE_MARKER = /\{\{(DP|MS)\|([^|}]*)\|([^}]*)\}\}/g;
-/** 正文图片占位符：地址与替代文字已经过 encodeURIComponent，避免分隔符冲突；可带第 4 段图片样式 */
-const IMAGE_MARKER = /\{\{IMG\|([^|]*)\|([^|]*)(?:\|([^}]*))?\}\}/g;
+/**
+ * 正文图片占位符：地址、替代文字与第 5 段图片参数已经过 encodeURIComponent，避免分隔符冲突；
+ * 第 3 段可带图片样式，第 4 段（可空）带原始图片参数文本，旧 3/4 段标记仍按原规则解析。
+ */
+const IMAGE_MARKER = /\{\{IMG\|([^|]*)\|([^|]*)(?:\|([^|}]*))?(?:\|([^}]*))?\}\}/g;
+
+/** 图片参数 width 只接受简单 CSS 长度，未知值忽略，避免任意文本进入样式属性 */
+function normalizeImageOptionWidth(value: string | null | undefined): string | undefined {
+  const text = value?.trim() ?? '';
+
+  return /^(?:\d+(?:\.\d+)?|\.\d+)(?:%|px|em|rem|vw|vh)?$/i.test(text) ? text : undefined;
+}
 
 function decodeMarkerPart(value: string): string {
   try {
@@ -604,15 +621,35 @@ export function formatChapterContent(
           pushTextLine(before, trimmedStart + cursor);
         }
 
-        const imageSrc = decodeMarkerPart(match[1] ?? '');
+        const rawImageSrc = decodeMarkerPart(match[1] ?? '');
         const imageAlt = decodeMarkerPart(match[2] ?? '');
-        const imageStyleText = decodeMarkerPart(match[3] ?? '')
+        const markerStyleText = decodeMarkerPart(match[3] ?? '')
           .trim()
           .toUpperCase();
-        const imageStyle: ChapterImageStyle | undefined =
-          imageStyleText === 'FULL' || imageStyleText === 'SINGLE' || imageStyleText === 'TEXT'
-            ? imageStyleText
+        const markerStyle: ChapterImageStyle | undefined =
+          markerStyleText === 'FULL' || markerStyleText === 'SINGLE' || markerStyleText === 'TEXT'
+            ? markerStyleText
             : undefined;
+        const paramText = decodeMarkerPart(match[4] ?? '').trim();
+        // 兼容旧缓存：参数可能仍粘在图片地址上；新标记放在第 5 段。
+        const parsedImage = parseLegadoImageParams(
+          paramText ? `${rawImageSrc},${paramText}` : rawImageSrc,
+        );
+        const imageSrc = parsedImage ? parsedImage.url : rawImageSrc;
+        let imageStyle = markerStyle;
+        let imageAlign: EpubImageAlign | undefined;
+        const optionStyle = parsedImage?.style?.trim().toLowerCase() ?? '';
+
+        if (optionStyle === 'text' || optionStyle === 'full' || optionStyle === 'single') {
+          imageStyle = optionStyle.toUpperCase() as ChapterImageStyle;
+        } else if (optionStyle === 'left' || optionStyle === 'right' || optionStyle === 'center') {
+          imageAlign = optionStyle;
+        }
+
+        const imageWidth = normalizeImageOptionWidth(parsedImage?.width);
+        const imageClick = parsedImage?.click?.trim() ? parsedImage.click : undefined;
+        const imageJs = parsedImage?.js?.trim() ? parsedImage.js : undefined;
+        const imageParams = parsedImage?.rawOption?.trim() || undefined;
 
         if (imageStyle === 'TEXT') {
           if (imageSrc.length > 0 || imageAlt.trim().length > 0) {
@@ -627,6 +664,11 @@ export function formatChapterContent(
             imageSrc,
             imageAlt,
             ...(imageStyle ? { imageStyle } : {}),
+            ...(imageAlign ? { imageAlign } : {}),
+            ...(imageWidth ? { imageWidth } : {}),
+            ...(imageClick ? { imageClick } : {}),
+            ...(imageJs ? { imageJs } : {}),
+            ...(imageParams ? { imageParams } : {}),
           });
         }
 

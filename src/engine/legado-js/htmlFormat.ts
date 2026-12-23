@@ -178,9 +178,9 @@ export function getAbsoluteUrl(baseUrl: string | null | undefined, relativePath:
     return relativeTrim;
   }
 
-  // 对齐 Legado AnalyzeUrl.paramPattern：先切出 `,{...}` 选项，只绝对化地址部分，
-  // 避免把选项里的双引号等字符交给 URL 规范化后变成 %22。
-  const optionMatch = /\s*,\s*(?=\s*\{)/.exec(relativeTrim);
+  // 对齐 Legado AnalyzeUrl.paramPattern：先切出 `,{...}` / 七猫 `,【...】` 选项，
+  // 只绝对化地址部分，避免把选项里的双引号等字符交给 URL 规范化后变成 %22。
+  const optionMatch = paramPattern.exec(relativeTrim);
   const urlPart = optionMatch ? relativeTrim.slice(0, optionMatch.index) : relativeTrim;
   const optionPart = optionMatch ? relativeTrim.slice(optionMatch.index) : '';
 
