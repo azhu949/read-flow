@@ -1,10 +1,13 @@
 import type { LegadoScriptValues } from '@/engine/legado-js/types';
-import { AppError } from '@/utils/errors';
+import { AppError, isScriptAbortError } from '@/utils/errors';
 import { findUrlOptionsSeparator, readOptionJs, splitUrlOptions } from '../legado-js/urlOptions';
 import { resolveUrl } from '../network/url';
 import { parseScriptRule, scriptValueToText } from '../rule/script';
 import { readLegadoSourceConfig, type LegadoBookSourceType } from './legadoConfig';
+import { createJsonStringEscaper } from './legadoHeader';
 import { replacePageRanges } from './pageRange';
+import { resolveUrlRule, hasUrlScriptSegments } from './urlRule';
+import { hasUrlTemplate, renderUrlTemplate } from './urlTemplate';
 
 /**
  * 发现页配置。
@@ -41,6 +44,18 @@ export interface ExploreEntry {
   viewName: string | null;
   /** 布局样式（ExploreKind.style），原样保留供后续 UI 消费 */
   style: Record<string, unknown> | null;
+  /** viewName 求值后的展示文本；未求值或求值失败为 null，展示时回落 title */
+  viewText?: string | null;
+}
+
+/** 发现条目展示名与动作模板求值的运行环境 */
+export interface ExploreEvalContext {
+  /** 脚本执行器（服务侧由 createRuleRunner 提供） */
+  runner: (code: string, values: LegadoScriptValues) => Promise<unknown>;
+  /** 当前发现页 InfoMap（筛选条读写后的会话值） */
+  infoMap?: Record<string, string> | null;
+  /** 书源地址，作为 baseUrl 绑定 */
+  baseUrl?: string;
 }
 
 export function readLegadoExploreConfig(rawConfig: string): LegadoExploreConfig {
@@ -642,6 +657,27 @@ function replaceExplorePageRanges(url: string, page: number): string {
   return `${replacePageRanges(url.slice(0, separator), page)}${url.slice(separator)}`;
 }
 
+/** 规则文本摘要：压缩空白并截断，用于把异常规则原文带进校验错误 */
+function summarizeExploreRule(text: string): string {
+  const compact = text.replace(/\s+/g, ' ').trim();
+  return compact.length > 80 ? `${compact.slice(0, 80)}...` : compact;
+}
+
+/**
+ * 发现页地址的 JSON 分类数组解析失败。
+ *
+ * 携带脚本片段求值后的完整文本，供书源调试日志定位是哪一段脚本结果破坏了 JSON 结构。
+ */
+export class ExploreUrlFormatError extends AppError {
+  /** 脚本片段求值后的完整文本（没有命中脚本片段时为规则原文） */
+  readonly resolvedText: string;
+
+  constructor(message: string, resolvedText: string) {
+    super('VALIDATION_FAILED', message);
+    this.resolvedText = resolvedText;
+  }
+}
+
 export async function resolveExploreUrl(
   exploreUrl: string,
   sourceUrl: string,
@@ -656,22 +692,46 @@ export async function resolveExploreUrl(
   const script = parseScriptRule(raw);
   let entries: ExploreEntry[];
 
-  if (script) {
+  if (script && !script.prefix && !script.rest) {
+    // 整段脚本：脚本产出分类数组（或 JSON/文本），结果为空也不回退文本解析
     const result = await runner(script.code, { page: 1, baseUrl: sourceUrl });
     entries = parseExploreEntries(scriptValueToText(result));
-  } else if (raw.startsWith('[')) {
-    const parsed = parseExploreJsonArray(raw);
-
-    if (parsed) {
-      entries = parsed;
-    } else if (raw.includes('::')) {
-      // [分类名]::地址 这类文本回退文本解析
-      entries = parseExploreTextEntries(raw);
-    } else {
-      throw new AppError('VALIDATION_FAILED', 'exploreUrl JSON 数组格式不正确');
-    }
   } else {
-    entries = parseExploreTextEntries(raw);
+    // 内嵌脚本片段：`<js>...</js>` / `@js:` 就近替换自身，JSON 数组与 `分类::地址` 文本原样保留；
+    // JSON 数组里的片段结果按字符串字面量边界转义，结果含引号或换行时不会破坏 JSON 结构
+    const isJsonArray = raw.startsWith('[');
+    const resolved = await resolveUrlRule(raw, {
+      runner: (code, values) => runner(code, values),
+      values: { page: 1, baseUrl: sourceUrl },
+      mode: 'inline',
+      transform: isJsonArray ? createJsonStringEscaper(raw) : undefined,
+    });
+    const text = resolved.matched ? resolved.text.trim() : raw;
+
+    if (resolved.matched && isJsonArray && !text.startsWith('[')) {
+      throw new ExploreUrlFormatError(
+        `exploreUrl JSON 数组格式不正确：${summarizeExploreRule(text || raw)}`,
+        text || raw,
+      );
+    }
+
+    if (text.startsWith('[')) {
+      const parsed = parseExploreJsonArray(text);
+
+      if (parsed) {
+        entries = parsed;
+      } else if (text.includes('::')) {
+        // [分类名]::地址 这类文本回退文本解析
+        entries = parseExploreTextEntries(text);
+      } else {
+        throw new ExploreUrlFormatError(
+          `exploreUrl JSON 数组格式不正确：${summarizeExploreRule(text)}`,
+          text,
+        );
+      }
+    } else {
+      entries = parseExploreTextEntries(text);
+    }
   }
 
   return entries
@@ -680,4 +740,368 @@ export async function resolveExploreUrl(
       ...entry,
       url: entry.url ? resolveUrl(sourceUrl, entry.url) : null,
     }));
+}
+
+function buildExploreValues(context: ExploreEvalContext): LegadoScriptValues {
+  return {
+    baseUrl: context.baseUrl ?? '',
+    ...(context.infoMap ? { infoMap: context.infoMap } : {}),
+  };
+}
+
+/**
+ * 发现条目 viewName 求值（对齐 LT ExploreAdapter.evalUiJs）。
+ *
+ * - 空值返回 null，调用方按 title 展示
+ * - 单引号包裹的短字面量（长度 3..19）直接取内部文本（LT 的 `'字面量'` 约定）
+ * - `{{...}}` 模板按 infoMap/baseUrl 求值（第 73 条 URL 模板口径，结果不做网址编码）
+ * - `<js>...</js>` 片段按第 93 条 resolveUrlRule 口径求值
+ * - 其余按 JS 表达式执行并转成文本；执行失败或结果为空返回 null，脚本取消/超时仍向上抛出
+ */
+export async function resolveExploreViewName(
+  viewName: string | null | undefined,
+  context: ExploreEvalContext,
+): Promise<string | null> {
+  const raw = (viewName ?? '').trim();
+
+  if (!raw) {
+    return null;
+  }
+
+  if (raw.length >= 3 && raw.length <= 19 && raw.startsWith("'") && raw.endsWith("'")) {
+    return raw.slice(1, -1) || null;
+  }
+
+  const values = buildExploreValues(context);
+
+  try {
+    if (hasUrlTemplate(raw)) {
+      const rendered = await renderUrlTemplate(raw, {
+        runner: context.runner,
+        infoMap: context.infoMap ?? null,
+        baseUrl: context.baseUrl,
+        formatResult: (text) => text,
+        splitUrlOptions: false,
+        missingRunner: 'keep',
+      });
+      const text = rendered.text.trim();
+
+      return text || null;
+    }
+
+    if (hasUrlScriptSegments(raw)) {
+      const resolved = await resolveUrlRule(raw, {
+        runner: (code, current) => context.runner(code, current),
+        values,
+        mode: 'inline',
+      });
+      const text = resolved.matched ? resolved.text.trim() : raw;
+
+      return text || null;
+    }
+
+    const result = await context.runner(raw, values);
+    const text = scriptValueToText(result).trim();
+
+    return text || null;
+  } catch (error) {
+    if (isScriptAbortError(error)) {
+      throw error;
+    }
+
+    // 对齐 LT：viewName 脚本失败按无效处理，UI 回落 title 展示；取消/超时除外
+    return null;
+  }
+}
+
+/** 批量求值发现条目的 viewName，返回带 viewText 的新条目数组（原始 viewName 保留） */
+export async function resolveExploreEntryViewNames(
+  entries: readonly ExploreEntry[],
+  context: ExploreEvalContext,
+): Promise<ExploreEntry[]> {
+  // 脚本共享同一个书源运行时状态，按条目串行执行避免并发读写 state 与瞬时放大网络请求
+  const resolved: ExploreEntry[] = [];
+
+  for (const entry of entries) {
+    if (!entry.viewName) {
+      resolved.push(entry);
+      continue;
+    }
+
+    const viewText = await resolveExploreViewName(entry.viewName, context);
+
+    resolved.push({ ...entry, viewText });
+  }
+
+  return resolved;
+}
+
+/** 模板求值结果写入待执行 JS 代码：按字符串字面量转义，避免引号、换行与行分隔符破坏或注入脚本 */
+function escapeJsLiteralContent(text: string): string {
+  return text
+    .replace(/\\/g, '\\\\')
+    .replace(/'/g, "\\'")
+    .replace(/"/g, '\\"')
+    .replace(/`/g, '\\`')
+    .replace(/\$\{/g, '\\${')
+    .replace(/\r/g, '\\r')
+    .replace(/\n/g, '\\n')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
+}
+
+interface JsStringRange {
+  start: number;
+  end: number;
+}
+
+/** 判断正则是否允许出现在上一个有效 token 之后，避免 /.../ 干扰字符串扫描 */
+function isRegexAllowedAfter(token: string): boolean {
+  if (!token) {
+    return true;
+  }
+
+  if (/^[(,=:\[!&|?{};+\-*%~^<>]$/.test(token)) {
+    return true;
+  }
+
+  return /^(?:return|typeof|case|in|of|do|else|void|delete|throw|new|yield|await)$/.test(token);
+}
+
+/**
+ * 收集 JS 代码中字符串字面量内容区间（单引号、双引号与模板字面量的静态段）。
+ * 用于判断 `{{...}}` 是否位于字符串内；模板字面量里的 `${...}` 属于代码位置，单独区分。
+ * 无法确定的部分按代码位置保守处理。
+ */
+function collectJsStringContentRanges(source: string): JsStringRange[] {
+  const ranges: JsStringRange[] = [];
+  const length = source.length;
+  const isIdentifierChar = (char: string): boolean => /[A-Za-z0-9_$]/.test(char);
+
+  function scanTemplate(startIndex: number): number {
+    let index = startIndex + 1;
+    let contentStart = index;
+
+    while (index < length) {
+      const char = source[index] ?? '';
+
+      if (char === '\\') {
+        index += 2;
+        continue;
+      }
+
+      if (char === '`') {
+        ranges.push({ start: contentStart, end: index });
+        return index + 1;
+      }
+
+      if (char === '$' && source[index + 1] === '{') {
+        ranges.push({ start: contentStart, end: index });
+        index = scanCode(index + 2, true);
+        contentStart = index;
+        continue;
+      }
+
+      index += 1;
+    }
+
+    ranges.push({ start: contentStart, end: length });
+    return length;
+  }
+
+  function scanCode(startIndex: number, stopAtClosingBrace: boolean): number {
+    let index = startIndex;
+    let depth = 0;
+    let lastToken = '';
+
+    while (index < length) {
+      const char = source[index] ?? '';
+      const next = source[index + 1] ?? '';
+
+      if (char === '/' && next === '/') {
+        index += 2;
+        while (index < length && source[index] !== '\n') {
+          index += 1;
+        }
+        continue;
+      }
+
+      if (char === '/' && next === '*') {
+        index += 2;
+        while (index < length && !(source[index] === '*' && source[index + 1] === '/')) {
+          index += 1;
+        }
+        index = Math.min(length, index + 2);
+        continue;
+      }
+
+      if (char === '"' || char === "'") {
+        const quote = char;
+        const contentStart = index + 1;
+        index += 1;
+
+        while (index < length) {
+          if (source[index] === '\\') {
+            index += 2;
+            continue;
+          }
+
+          if (source[index] === quote) {
+            ranges.push({ start: contentStart, end: index });
+            index += 1;
+            break;
+          }
+
+          index += 1;
+        }
+
+        lastToken = 'string';
+        continue;
+      }
+
+      if (char === '`') {
+        index = scanTemplate(index);
+        lastToken = 'string';
+        continue;
+      }
+
+      if (char === '/' && isRegexAllowedAfter(lastToken)) {
+        let inClass = false;
+        index += 1;
+
+        while (index < length) {
+          const regexChar = source[index];
+
+          if (regexChar === '\\') {
+            index += 2;
+            continue;
+          }
+
+          if (regexChar === '[') {
+            inClass = true;
+            index += 1;
+            continue;
+          }
+
+          if (regexChar === ']') {
+            inClass = false;
+            index += 1;
+            continue;
+          }
+
+          if (regexChar === '/' && !inClass) {
+            index += 1;
+            break;
+          }
+
+          if (regexChar === '\n' || regexChar === '\r') {
+            break;
+          }
+
+          index += 1;
+        }
+
+        lastToken = 'regex';
+        continue;
+      }
+
+      if (isIdentifierChar(char)) {
+        let end = index + 1;
+
+        while (end < length && isIdentifierChar(source[end] ?? '')) {
+          end += 1;
+        }
+
+        lastToken = source.slice(index, end);
+        index = end;
+        continue;
+      }
+
+      if (char === '{') {
+        depth += 1;
+        lastToken = char;
+        index += 1;
+        continue;
+      }
+
+      if (char === '}') {
+        if (stopAtClosingBrace && depth === 0) {
+          return index + 1;
+        }
+
+        depth = Math.max(0, depth - 1);
+        lastToken = char;
+        index += 1;
+        continue;
+      }
+
+      if (!/\s/.test(char)) {
+        lastToken = char;
+      }
+
+      index += 1;
+    }
+
+    return length;
+  }
+
+  scanCode(0, false);
+  return ranges;
+}
+
+function isOffsetInsideJsRanges(ranges: readonly JsStringRange[], offset: number): boolean {
+  return ranges.some((range) => offset >= range.start && offset < range.end);
+}
+
+/**
+ * 发现条目 action 的模板求值（以当前 infoMap 为环境，对齐第 73 条 URL 模板口径）。
+ *
+ * action 本身是 JS 代码，最终由书源运行时执行（runExploreAction / runSourceScript）。
+ * 只有位于字符串字面量内的 `{{...}}` 才替换成转义后的字符串内容；出现在表达式位置的占位符
+ * 一律保留原 action 不做替换，避免 infoMap 里的用户筛选值被当作 JS token 拼接执行。
+ */
+export async function resolveExploreAction(
+  action: string | null | undefined,
+  context: ExploreEvalContext,
+): Promise<string> {
+  const raw = (action ?? '').trim();
+
+  if (!raw || !hasUrlTemplate(raw)) {
+    return raw;
+  }
+
+  const stringRanges = collectJsStringContentRanges(raw);
+  let hasUnsafePlaceholder = false;
+
+  try {
+    const rendered = await renderUrlTemplate(raw, {
+      runner: context.runner,
+      infoMap: context.infoMap ?? null,
+      baseUrl: context.baseUrl,
+      formatResult: (text, meta) => {
+        if (!isOffsetInsideJsRanges(stringRanges, meta.offset)) {
+          hasUnsafePlaceholder = true;
+          return meta.raw;
+        }
+
+        return escapeJsLiteralContent(text);
+      },
+      splitUrlOptions: false,
+      missingRunner: 'keep',
+    });
+
+    if (hasUnsafePlaceholder) {
+      return raw;
+    }
+
+    const text = rendered.text.trim();
+
+    return text || raw;
+  } catch (error) {
+    if (isScriptAbortError(error)) {
+      throw error;
+    }
+
+    return raw;
+  }
 }

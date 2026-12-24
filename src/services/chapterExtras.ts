@@ -65,17 +65,13 @@ export function buildChapterVariableMap(
 }
 
 /**
- * 写回章节扩展字段。
- *
- * 沿用第 45/53 项写回惯例：只有非空且与旧值不同的字段才写入，空值不覆盖旧值。
- * 返回是否真的写入。
+ * 计算章节扩展字段的最小写入补丁：沿用第 45/53 项写回惯例，
+ * 只有非空且与旧值不同的字段才写入，空值不覆盖旧值。
  */
-export async function writeBackChapterExtras(
-  repository: Pick<ChapterRepository, 'updateChapterExtras'>,
-  chapterId: string,
+export function planChapterExtrasPatch(
   previous: ChapterExtras,
   next: { variables?: string | null; lyric?: string | null; danmaku?: string | null },
-): Promise<boolean> {
+): ChapterExtrasPatch {
   const patch: ChapterExtrasPatch = {};
   const nextVariables = normalizeExtrasText(next.variables);
 
@@ -94,6 +90,18 @@ export async function writeBackChapterExtras(
   if (nextDanmaku !== null && nextDanmaku !== previous.danmaku) {
     patch.danmaku = nextDanmaku;
   }
+
+  return patch;
+}
+
+/** 写回章节扩展字段，返回是否真的写入 */
+export async function writeBackChapterExtras(
+  repository: Pick<ChapterRepository, 'updateChapterExtras'>,
+  chapterId: string,
+  previous: ChapterExtras,
+  next: { variables?: string | null; lyric?: string | null; danmaku?: string | null },
+): Promise<boolean> {
+  const patch = planChapterExtrasPatch(previous, next);
 
   if (Object.keys(patch).length === 0) {
     return false;

@@ -389,6 +389,11 @@ export async function switchBookSource(
           url: chapter.url,
           volume: chapter.volume ?? null,
           chapterUpdatedAt: chapter.updateTime ?? null,
+          imgUrl: chapter.imgUrl ?? null,
+          resourceUrl: chapter.resourceUrl ?? null,
+          variables: chapter.variable ?? null,
+          start: chapter.start ?? null,
+          end: chapter.end ?? null,
           content: null,
           now,
         });

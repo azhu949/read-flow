@@ -1,4 +1,5 @@
 import { AppError } from '@/utils/errors';
+import { normalizeLastUpdateTimeMs, normalizeRespondTime } from '@/utils/timestamp';
 
 import { migrateLegadoSourceConfig } from '@/engine/source/legadoLegacy';
 
@@ -24,6 +25,12 @@ export interface BookSourceDraft {
   enabledSearch: boolean;
   enabledExplore: boolean;
   weight: number;
+  /** 书源 JSON 的 lastUpdateTime，缺失或非法为 null */
+  lastUpdateTime: number | null;
+  /** 书源 JSON 的 respondTime，缺失、占位或非法为 null */
+  respondTime: number | null;
+  /** 书源 JSON 的 bookSourceComment 原文，缺失或空白为 null */
+  bookSourceComment: string | null;
   /** 原始书源 JSON 文本 */
   rawConfig: string;
 }
@@ -113,6 +120,32 @@ function readInteger(value: unknown): number {
   return 0;
 }
 
+/** 读取可空数字（书源元数据字段），非法值返回 null */
+function readOptionalNumber(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return Math.trunc(value);
+  }
+
+  if (typeof value === 'string' && value.trim().length > 0) {
+    const parsed = Number(value);
+
+    if (Number.isFinite(parsed)) {
+      return Math.trunc(parsed);
+    }
+  }
+
+  return null;
+}
+
+/** 读取书源注释原文：保留原文空白，空白串按无值处理 */
+function readOptionalComment(value: unknown): string | null {
+  if (typeof value === 'string') {
+    return value.trim().length > 0 ? value : null;
+  }
+
+  return readText(value);
+}
+
 /** 从书源地址中提取主机名，作为缺少名称时的回退 */
 function hostOf(url: string): string | null {
   const match = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/([^/?#]+)/.exec(url);
@@ -170,6 +203,9 @@ function toDraft(value: unknown): BookSourceDraft | null {
     enabledSearch: readBoolean(dto.enabledSearch, true),
     enabledExplore: readBoolean(dto.enabledExplore, true),
     weight: readInteger(dto.customOrder ?? dto.weight),
+    lastUpdateTime: normalizeLastUpdateTimeMs(readOptionalNumber(dto.lastUpdateTime)),
+    respondTime: normalizeRespondTime(readOptionalNumber(dto.respondTime)),
+    bookSourceComment: readOptionalComment(dto.bookSourceComment),
     rawConfig: JSON.stringify(sourceRecord),
   };
 }

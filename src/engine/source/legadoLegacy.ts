@@ -129,6 +129,20 @@ const LEGACY_RULE_FIELDS: readonly {
   { target: 'ruleReview', fields: [] },
 ];
 
+/** Gson 的 Long 字段：数字串按整数还原（lastUpdateTime / respondTime） */
+function normalizeGsonLong(value: unknown): unknown {
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? Math.trunc(value) : value;
+  }
+
+  if (typeof value === 'string' && /^[+-]?\d+$/.test(value.trim())) {
+    const parsed = Number.parseInt(value.trim(), 10);
+    return Number.isSafeInteger(parsed) ? parsed : value;
+  }
+
+  return value;
+}
+
 /** 复刻 Gson nextString()：对象/数组转紧凑 JSON，布尔/数字转字符串 */
 function normalizeGsonString(value: unknown): unknown {
   if (typeof value === 'boolean' || typeof value === 'number') {
@@ -545,6 +559,13 @@ export function migrateLegadoSourceConfig(input: UnknownRecord): UnknownRecord {
   GSON_STRING_FIELDS.forEach((field) => {
     if (hasOwn(config, field)) {
       config[field] = normalizeGsonString(config[field]);
+    }
+  });
+
+  // lastUpdateTime / respondTime 是书源实体上的 Long 字段，数字串按 Gson 语义还原为数字
+  ['lastUpdateTime', 'respondTime'].forEach((field) => {
+    if (hasOwn(config, field)) {
+      config[field] = normalizeGsonLong(config[field]);
     }
   });
 

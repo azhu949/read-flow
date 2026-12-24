@@ -185,6 +185,9 @@ interface ChapterRow {
   url: string | null;
   img_url: string | null;
   variables: string | null;
+  resource_url: string | null;
+  start_pos: number | null;
+  end_pos: number | null;
   lyric: string | null;
   danmaku: string | null;
   volume: string | null;
@@ -1359,9 +1362,9 @@ async function restoreShelf(
     for (const row of preservedRssChapters) {
       await db.runAsync(
         `INSERT OR IGNORE INTO chapters (
-          id, book_id, chapter_index, title, url, img_url, variables, lyric, danmaku,
-          volume, chapter_updated_at, is_cached, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          id, book_id, chapter_index, title, url, img_url, variables, resource_url, start_pos, end_pos,
+          lyric, danmaku, volume, chapter_updated_at, is_cached, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           row.id,
           row.book_id,
@@ -1370,6 +1373,9 @@ async function restoreShelf(
           row.url,
           row.img_url ?? null,
           row.variables ?? null,
+          row.resource_url ?? null,
+          row.start_pos ?? null,
+          row.end_pos ?? null,
           row.lyric ?? null,
           row.danmaku ?? null,
           row.volume,
@@ -1393,9 +1399,9 @@ async function restoreShelf(
     for (const row of preservedOnlineChapters) {
       await db.runAsync(
         `INSERT OR IGNORE INTO chapters (
-          id, book_id, chapter_index, title, url, img_url, variables, lyric, danmaku,
-          volume, chapter_updated_at, is_cached, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          id, book_id, chapter_index, title, url, img_url, variables, resource_url, start_pos, end_pos,
+          lyric, danmaku, volume, chapter_updated_at, is_cached, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           row.id,
           row.book_id,
@@ -1404,6 +1410,9 @@ async function restoreShelf(
           row.url,
           row.img_url ?? null,
           row.variables ?? null,
+          row.resource_url ?? null,
+          row.start_pos ?? null,
+          row.end_pos ?? null,
           row.lyric ?? null,
           row.danmaku ?? null,
           row.volume,

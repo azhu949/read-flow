@@ -458,7 +458,7 @@ function parseBracketIndex(content: string): StageIndex | null {
   return items.length > 0 ? { items, exclude } : null;
 }
 
-/** 解析末端的 Legado 索引：`.0`、`.-1:10:2`、`!0:3` */
+/** 解析末端的 Legado 索引：`.0`、`.-1:10:2`（逐个索引）、`!0:3` */
 function parseLegacyIndexSuffix(value: string): { base: string; index: StageIndex | null } {
   let cursor = value.length;
   let digits = '';
@@ -511,25 +511,17 @@ function parseLegacyIndexSuffix(value: string): { base: string; index: StageInde
   }
 
   const ordered = [...collected].reverse();
-  const first = ordered[0];
-  const second = ordered[1];
-  const third = ordered[2];
 
-  if (ordered.length > 3 || first === undefined) {
+  if (ordered.length === 0) {
     return { base: value, index: null };
   }
 
-  let items: IndexItem[] = [{ kind: 'index', value: first }];
-
-  if (ordered.length === 2) {
-    items = [{ kind: 'range', start: first, end: second ?? first, step: 1 }];
-  } else if (ordered.length === 3) {
-    if (third === undefined || third === 0) {
-      return { base: value, index: null };
-    }
-
-    items = [{ kind: 'range', start: first, end: second ?? first, step: third }];
-  }
+  // 旧式写法里的 `:` 是索引分隔符而非区间（LT AnalyzeByJSoup.findIndexSet），
+  // `0:2` 取索引 0、2，`!0:3` 排除 0、3；保留文本中的出现顺序。
+  const items: IndexItem[] = ordered.map((indexValue) => ({
+    kind: 'index',
+    value: indexValue,
+  }));
 
   return {
     base: value.slice(0, baseEnd).trim(),

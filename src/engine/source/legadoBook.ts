@@ -104,6 +104,16 @@ export interface SourceChapter {
   tag?: string | null;
   /** 从 updateTime 中剥离出的字数文本（如 1.2万字） */
   wordCount?: string | null;
+  /** 章节图标地址（JS 源章节对象 imgUrl，落库为 img_url） */
+  imgUrl?: string | null;
+  /** 音频真实播放地址（JS 源章节对象 resourceUrl） */
+  resourceUrl?: string | null;
+  /** 章节变量表原文（JS 源章节对象 variable，落库为 variables） */
+  variable?: string | null;
+  /** JS 源章节起始位置（BookChapter.start） */
+  start?: number | null;
+  /** JS 源章节结束位置（BookChapter.end） */
+  end?: number | null;
 }
 
 /** Legado 规则脚本里的 book 字段，名称与 Legado Book 实体一致 */
@@ -378,7 +388,8 @@ export function createPageItem(content: string): RuleItem {
     }
   }
 
-  return { kind: 'html', node: parseHtml(content) };
+  // 整页条目按普通 HTML 解析；XPath 求值时再按原文做表格片段包裹
+  return { kind: 'html', node: parseHtml(content), raw: content };
 }
 
 /** 调试时每个阶段最多记录前两条目的字段结果 */
@@ -637,9 +648,9 @@ export async function parseBookDetail(
   updateBook({ kind });
   const wordCount = wordCountFormat(await field('wordCount', rules.wordCount ?? '')) || null;
   updateBook({ wordCount });
-  const lastChapter = await field('lastChapter', rules.lastChapter ?? '');
+  const lastChapter = (await field('lastChapter', rules.lastChapter ?? ''))?.trim() || null;
   updateBook({ latestChapterTitle: lastChapter });
-  const updateTime = await field('updateTime', rules.updateTime ?? '');
+  const updateTime = (await field('updateTime', rules.updateTime ?? ''))?.trim() || null;
   updateBook({ updateTime });
   const introRaw = await field('intro', rules.intro ?? '');
   const introTrimmed = (introRaw ?? '').trimStart();
@@ -974,7 +985,7 @@ export async function parseCatalog(
       ): Promise<string | null> =>
         tracedExtractField(item, rule, `ruleToc.${field}`, fieldContext, itemIndex, fieldOptions);
 
-      const name = await extract('chapterName', rules.chapterName ?? '');
+      const name = (await extract('chapterName', rules.chapterName ?? ''))?.trim() ?? '';
 
       if (!name) {
         continue;

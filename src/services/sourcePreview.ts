@@ -159,13 +159,17 @@ export async function loadSourceCatalog(
 
       const chapterCount = chapters.filter((chapter) => !chapter.isVolume).length;
 
+      // 对齐参考 JsSourceBook.getChapterListAwait：parseChapters 结果为空直接抛 TocEmptyException，
+      // 不能让预览按「解析成功、目录为空」返回（文本源的空目录由服务层既有兜底处理）。
+      // 判空口径与日志、测源侧统一为过滤分卷后的章节数，空目录不再先写 warn 再由 catch 重复记 error。
+      if (chapterCount === 0) {
+        throw new AppError('TOC_EMPTY', '目录解析结果为空，请检查书源的目录规则');
+      }
+
       await appendSourceDebugLog({
         sourceId,
-        level: chapterCount > 0 ? 'info' : 'warn',
-        message:
-          chapterCount > 0
-            ? `JS 源详情与目录解析成功：${info.detail.name ?? '未命名'}，共 ${chapterCount} 章`
-            : `JS 源详情解析成功，目录为空：${info.detail.name ?? '未命名'}`,
+        level: 'info',
+        message: `JS 源详情与目录解析成功：${info.detail.name ?? '未命名'}，共 ${chapterCount} 章`,
         detail: bookUrl,
       }).catch(() => undefined);
 
@@ -447,7 +451,7 @@ export async function loadSourceCatalog(
       message:
         chapterCount > 0
           ? `详情与目录解析成功：${detail.name ?? '未命名'}，共 ${chapterCount} 章`
-          : `详情解析成功，目录为空：${detail.name ?? '未命名'}`,
+          : `目录解析结果为空，请检查书源的目录规则：${detail.name ?? '未命名'}`,
       detail: tocUrl,
     }).catch(() => undefined);
 

@@ -1,9 +1,11 @@
 import { bookmarkStyleMigration } from './bookmark-style';
+import { bookSourceMetaMigration } from './book-source-meta';
 import { bookSourceTypeMigration } from './book-source-type';
 import { chapterByteSizeMigration } from './data-byte-size';
 import { chapterContentEditMigration } from './chapter-content-edit';
 import { chapterExtrasMigration } from './chapter-extras';
 import { chapterImgUrlMigration } from './chapter-img-url';
+import { chapterResourceFieldsMigration } from './chapter-resource-fields';
 import { highlightStyleNoteMigration } from './highlight-style-note';
 import { initialSchemaMigration } from './initial-schema';
 import { readingHistoryUniqueMigration } from './reading-history-unique';
@@ -29,6 +31,8 @@ export const MIGRATIONS: readonly Migration[] = [
   chapterImgUrlMigration,
   chapterExtrasMigration,
   bookSourceTypeMigration,
+  chapterResourceFieldsMigration,
+  bookSourceMetaMigration,
 ];
 
 export function getLatestSchemaVersion(migrations: readonly Migration[] = MIGRATIONS): number {

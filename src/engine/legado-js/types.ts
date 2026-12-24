@@ -143,6 +143,8 @@ export interface LegadoScriptValues {
   paraIndex?: unknown;
   /** 段评段落数据，对应 paraData（Legado localBindings.paraData） */
   paraData?: unknown;
+  /** 段评回复 ID，对应 reviewId（JS 源 getReviewReplies 的局部绑定） */
+  reviewId?: string;
   /** 书籍信息，对应 book */
   book?: Record<string, unknown>;
   /** 章节信息，对应 chapter */

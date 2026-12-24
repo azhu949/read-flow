@@ -1,9 +1,10 @@
 import { useRouter } from 'expo-router';
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { FlatList, Pressable, StyleSheet, View, useWindowDimensions } from 'react-native';
 
 import { AppText } from '@/components/ui/AppText';
 import { Spinner } from '@/components/ui/Spinner';
+import type { ExploreEntry } from '@/engine/source/legadoExplore';
 import { hasRuleBookUrl, type SourceSearchBook } from '@/engine/source/legadoSearch';
 import { BookCover } from '@/features/bookshelf/components/BookCover';
 import { SourceEmptyState } from '@/features/source/components/SourceEmptyState';
@@ -13,9 +14,11 @@ import type {
   ExploreAggregatedBookSource,
 } from '@/services/exploreAggregate';
 import { useAppTheme } from '@/theme';
+import { getErrorMessage } from '@/utils/errors';
 
 import { PillTabs, type PillTab } from './components/PillTabs';
 import { SourcePickerSheet, type SourcePickerItem } from './components/SourcePickerSheet';
+import { buildExploreFilterBar, nextExploreFilterChar } from './exploreFilterBar';
 import { useExploreAggregate } from './useExploreAggregate';
 import { useExploreFeed } from './useExploreFeed';
 
@@ -61,6 +64,14 @@ export function ExplorePane({ active }: ExplorePaneProps) {
 
   const [view, setView] = useState<'source' | 'aggregate'>('source');
   const [sourcePicker, setSourcePicker] = useState<ExploreAggregatedBook | null>(null);
+  /** 发现页动作脚本的提示信息（toast / 错误） */
+  const [notice, setNotice] = useState<string | null>(null);
+  const bar = useMemo(
+    () => buildExploreFilterBar(feed.entries, feed.infoMap, feed.activeEntryUrl),
+    [feed.activeEntryUrl, feed.entries, feed.infoMap],
+  );
+  /** 筛选写入或按钮动作执行中：整条筛选条锁定，避免连点重复执行书源脚本 */
+  const filterBarBusy = feed.filterPending || feed.actionPending;
 
   const aggregate = useExploreAggregate(
     active && view === 'aggregate',
@@ -197,12 +208,27 @@ export function ExplorePane({ active }: ExplorePaneProps) {
       );
     }
 
-    if (feed.categoryStatus === 'success' && feed.entries.length === 0) {
+    if (
+      feed.categoryStatus === 'success' &&
+      bar.categories.length === 0 &&
+      bar.filters.length === 0 &&
+      bar.buttons.length === 0
+    ) {
       return (
         <SourceEmptyState
           symbol="safari"
           title="该书源没有可用的发现分类"
           description="exploreUrl 没有返回带地址的分类，可以换一个书源试试"
+        />
+      );
+    }
+
+    if (bar.categories.length === 0) {
+      return (
+        <SourceEmptyState
+          symbol="safari"
+          title="当前书源只有筛选或按钮"
+          description="调整上方筛选条件，或点击按钮执行书源动作后再查看"
         />
       );
     }
@@ -552,11 +578,11 @@ export function ExplorePane({ active }: ExplorePaneProps) {
       : [];
 
   const entryTabs: PillTab[] =
-    view === 'source' && feed.entries.length > 0
-      ? feed.entries.map((entry, index) => ({
-          key: `${entry.url ?? entry.title}-${index}`,
-          label: plainLabel(entry.title),
-          selected: feed.activeEntryUrl === entry.url,
+    view === 'source' && bar.categories.length > 0
+      ? bar.categories.map((item) => ({
+          key: item.key,
+          label: plainLabel(item.label),
+          selected: item.selected,
         }))
       : [];
 
@@ -589,14 +615,134 @@ export function ExplorePane({ active }: ExplorePaneProps) {
   };
 
   const handleEntryTab = (key: string) => {
-    const index = feed.entries.findIndex(
-      (entry, entryIndex) => `${entry.url ?? entry.title}-${entryIndex}` === key,
-    );
-    const entry = index >= 0 ? feed.entries[index] : undefined;
+    const item = bar.categories.find((category) => category.key === key);
 
-    if (entry) {
-      feed.selectEntry(entry);
+    if (item) {
+      feed.selectEntry(item.entry);
     }
+  };
+
+  const handleApplyFilter = (entry: ExploreEntry, value: string) => {
+    setNotice(null);
+    void feed
+      .applyFilter(entry, value)
+      .then((output) => {
+        if (output) {
+          setNotice(output);
+        }
+      })
+      .catch((error: unknown) => {
+        setNotice(getErrorMessage(error));
+      });
+  };
+
+  const handleEntryAction = (entry: ExploreEntry) => {
+    setNotice(null);
+    void feed
+      .runEntryAction(entry)
+      .then((output) => {
+        if (output) {
+          setNotice(output);
+        }
+      })
+      .catch((error: unknown) => {
+        setNotice(getErrorMessage(error));
+      });
+  };
+
+  /** 筛选条：筛选条目按 chars 渲染候选胶囊（选中态来自 infoMap），按钮条目执行 action */
+  const renderFilterBar = () => {
+    if (view !== 'source' || (bar.filters.length === 0 && bar.buttons.length === 0)) {
+      return null;
+    }
+
+    return (
+      <View style={[styles.filterBar, { marginTop: theme.spacing.sm }]}>
+        {bar.filters.map((item) => (
+          <View key={item.key} style={styles.filterRow}>
+            <AppText
+              variant="caption1"
+              color="secondaryLabel"
+              numberOfLines={1}
+              style={styles.filterLabel}
+            >
+              {plainLabel(item.label)}
+            </AppText>
+            <PillTabs
+              tabs={item.options.map((option) => ({
+                key: option.key,
+                label: option.label,
+                selected: option.selected,
+              }))}
+              onSelect={(key) => {
+                const option = item.options.find((candidate) => candidate.key === key);
+
+                if (!option) {
+                  return;
+                }
+
+                // toggle 再点当前值按 chars 顺序切换（两值即取非），其余直接选中该值
+                const isToggle = (item.type ?? 'url').toLowerCase() === 'toggle';
+                const nextValue =
+                  isToggle && option.value === item.value
+                    ? nextExploreFilterChar(item.entry, item.value)
+                    : option.value;
+
+                if (nextValue === item.value) {
+                  return;
+                }
+
+                handleApplyFilter(item.entry, nextValue);
+              }}
+              disabled={filterBarBusy}
+              bleed
+              style={styles.filterTabs}
+            />
+          </View>
+        ))}
+
+        {bar.buttons.length > 0 ? (
+          <PillTabs
+            tabs={bar.buttons.map((item) => ({
+              key: item.key,
+              label: plainLabel(item.label),
+              selected: false,
+            }))}
+            onSelect={(key) => {
+              const item = bar.buttons.find((candidate) => candidate.key === key);
+
+              if (item) {
+                handleEntryAction(item.entry);
+              }
+            }}
+            disabled={filterBarBusy}
+            bleed
+            style={styles.filterTabs}
+          />
+        ) : null}
+
+        {filterBarBusy ? (
+          <View
+            style={[styles.filterPending, { marginTop: theme.spacing.xs, gap: theme.spacing.xs }]}
+          >
+            <Spinner size="small" color={theme.colors.secondaryLabel} />
+            <AppText variant="caption1" color="secondaryLabel">
+              {feed.actionPending ? '正在执行书源动作' : '正在应用筛选条件'}
+            </AppText>
+          </View>
+        ) : null}
+
+        {notice ? (
+          <AppText
+            variant="caption1"
+            color="secondaryLabel"
+            style={[styles.filterNotice, { marginTop: theme.spacing.xs }]}
+          >
+            {notice}
+          </AppText>
+        ) : null}
+      </View>
+    );
   };
 
   const sourcePickerItems: SourcePickerItem[] =
@@ -654,6 +800,8 @@ export function ExplorePane({ active }: ExplorePaneProps) {
         />
       ) : null}
 
+      {renderFilterBar()}
+
       <View style={[styles.body, { marginTop: theme.spacing.sm }]}>{renderContent()}</View>
 
       {sourcePicker ? (
@@ -707,6 +855,29 @@ const styles = StyleSheet.create({
   pageControls: {
     flexDirection: 'row',
     alignItems: 'center',
+  },
+  filterBar: {
+    gap: 4,
+  },
+  filterRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginHorizontal: 4,
+  },
+  filterLabel: {
+    minWidth: 48,
+  },
+  filterTabs: {
+    flex: 1,
+  },
+  filterNotice: {
+    marginHorizontal: 4,
+  },
+  filterPending: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginHorizontal: 4,
   },
   grid: {
     flex: 1,

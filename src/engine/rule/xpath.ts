@@ -23,6 +23,7 @@ type Axis =
   | 'ancestor'
   | 'ancestor-or-self'
   | 'attribute'
+  | 'namespace'
   | 'following-sibling'
   | 'preceding-sibling'
   | 'following'
@@ -33,13 +34,25 @@ type XNode =
   | { kind: 'element'; node: HtmlNode }
   | { kind: 'text'; node: ParserNode }
   | { kind: 'comment'; node: ParserNode }
-  | { kind: 'attribute'; owner: HtmlNode; name: string; value: string };
+  | { kind: 'attribute'; owner: HtmlNode; name: string; value: string }
+  | { kind: 'namespace'; owner: HtmlNode; prefix: string; uri: string };
 
 type XValue =
   | { type: 'nodes'; nodes: XNode[] }
   | { type: 'string'; value: string }
   | { type: 'number'; value: number }
   | { type: 'boolean'; value: boolean };
+
+/** 求值中遇到但未支持的 XPath 语义（仅记录，不改变结果），供调试与测试读取 */
+const UNSUPPORTED_XPATH_RECORDS = new Set<string>();
+
+export function getXPathUnsupportedRecords(): string[] {
+  return [...UNSUPPORTED_XPATH_RECORDS];
+}
+
+export function resetXPathUnsupportedRecords(): void {
+  UNSUPPORTED_XPATH_RECORDS.clear();
+}
 
 type NodeTest =
   | { type: 'any' }
@@ -179,6 +192,10 @@ function orderOf(node: XNode, runtime: XPathRuntime): number {
     return (runtime.order.get(node.owner) ?? 0) + 0.5;
   }
 
+  if (node.kind === 'namespace') {
+    return (runtime.order.get(node.owner) ?? 0) + 0.75;
+  }
+
   const target = node.kind === 'document' ? node.root : node.node;
   return runtime.order.get(target) ?? 0;
 }
@@ -189,6 +206,10 @@ function nodeKey(node: XNode, runtime: XPathRuntime): string {
   if (node.kind === 'attribute') {
     const name = runtime.xmlMode ? node.name : node.name.toLowerCase();
     return `a:${order}:${name}`;
+  }
+
+  if (node.kind === 'namespace') {
+    return `ns:${order}:${node.prefix}`;
   }
 
   return `${node.kind}:${order}`;
@@ -239,7 +260,7 @@ function collectDescendants(node: XNode, out: XNode[]): void {
 }
 
 function parentOf(node: XNode): XNode | null {
-  if (node.kind === 'attribute') {
+  if (node.kind === 'attribute' || node.kind === 'namespace') {
     return wrapHtmlNode(node.owner);
   }
 
@@ -288,8 +309,57 @@ function attributesOf(node: XNode): XNode[] {
   }));
 }
 
+const XML_NAMESPACE_URI = 'http://www.w3.org/XML/1998/namespace';
+
+/**
+ * XPath namespace 轴近似：只在 XML 模式按元素及其祖先上的 `xmlns` / `xmlns:prefix` 属性
+ * 收集在作用域内的命名空间节点（最近的声明生效，并补上始终存在的 `xml` 前缀）；
+ * HTML 模式与非元素节点返回空。
+ */
+function namespaceNodesOf(node: XNode, runtime: XPathRuntime): XNode[] {
+  if (!runtime.xmlMode || node.kind !== 'element') {
+    return [];
+  }
+
+  const entries = new Map<string, string>();
+  let current: XNode | null = node;
+
+  while (current) {
+    if (current.kind === 'element') {
+      const attributes = current.node.attributes ?? {};
+
+      for (const name of Object.keys(attributes)) {
+        if (name === 'xmlns') {
+          if (!entries.has('')) {
+            entries.set('', String(attributes[name] ?? ''));
+          }
+        } else if (name.startsWith('xmlns:')) {
+          const prefix = name.slice(6);
+
+          if (!entries.has(prefix)) {
+            entries.set(prefix, String(attributes[name] ?? ''));
+          }
+        }
+      }
+    }
+
+    current = parentOf(current);
+  }
+
+  if (!entries.has('xml')) {
+    entries.set('xml', XML_NAMESPACE_URI);
+  }
+
+  return [...entries.entries()].map(([prefix, uri]) => ({
+    kind: 'namespace' as const,
+    owner: node.node,
+    prefix,
+    uri,
+  }));
+}
+
 function siblingNodesOf(node: XNode, runtime: XPathRuntime, preceding: boolean): XNode[] {
-  if (node.kind === 'document' || node.kind === 'attribute') {
+  if (node.kind === 'document' || node.kind === 'attribute' || node.kind === 'namespace') {
     return [];
   }
 
@@ -345,7 +415,8 @@ function isDescendantOf(candidate: XNode, ancestor: XNode, runtime: XPathRuntime
 }
 
 function followingAxis(node: XNode, runtime: XPathRuntime, preceding: boolean): XNode[] {
-  const base = node.kind === 'attribute' ? wrapHtmlNode(node.owner) : node;
+  const base =
+    node.kind === 'attribute' || node.kind === 'namespace' ? wrapHtmlNode(node.owner) : node;
   const baseOrder = orderOf(base, runtime);
   const all = allNodesOf(runtime);
   const result: XNode[] = [];
@@ -407,6 +478,9 @@ function axisNodes(node: XNode, axis: Axis, runtime: XPathRuntime): XNode[] {
     case 'attribute':
       return attributesOf(node);
 
+    case 'namespace':
+      return namespaceNodesOf(node, runtime);
+
     case 'following-sibling':
       return siblingNodesOf(node, runtime, false);
 
@@ -428,6 +502,9 @@ function stringValue(node: XNode): string {
   switch (node.kind) {
     case 'attribute':
       return node.value;
+
+    case 'namespace':
+      return node.uri;
 
     case 'text':
     case 'comment':
@@ -482,17 +559,28 @@ function matchesNodeTest(node: XNode, test: NodeTest, axis: Axis, xmlMode = fals
   }
 
   if (test.type === 'processing-instruction') {
+    // node-html-parser 不产出 PI 节点，这里保持空结果并记录未支持
+    UNSUPPORTED_XPATH_RECORDS.add('processing-instruction');
     return false;
   }
 
   const attributeAxis = axis === 'attribute';
+  const namespaceAxis = axis === 'namespace';
 
   if (test.type === 'any') {
+    if (namespaceAxis) {
+      return node.kind === 'namespace';
+    }
+
     return attributeAxis ? node.kind === 'attribute' : node.kind === 'element';
   }
 
   if (xmlMode) {
     const wanted = test.name;
+
+    if (namespaceAxis) {
+      return node.kind === 'namespace' && node.prefix === wanted;
+    }
 
     if (attributeAxis) {
       return (
@@ -511,6 +599,10 @@ function matchesNodeTest(node: XNode, test: NodeTest, axis: Axis, xmlMode = fals
   }
 
   const wanted = test.name.toLowerCase();
+
+  if (namespaceAxis) {
+    return node.kind === 'namespace' && node.prefix.toLowerCase() === wanted;
+  }
 
   if (attributeAxis) {
     return node.kind === 'attribute' && node.name.toLowerCase() === wanted;
@@ -666,6 +758,7 @@ const AXES = new Set<Axis>([
   'ancestor',
   'ancestor-or-self',
   'attribute',
+  'namespace',
   'following-sibling',
   'preceding-sibling',
   'following',
@@ -1309,11 +1402,61 @@ function evaluateFunction(name: string, args: XExpr[], env: EvalEnv): XValue {
         };
       }
 
+      // XPath 1.0：namespace 节点的 name() / local-name() 都返回前缀
+      if (target.kind === 'namespace') {
+        return { type: 'string', value: target.prefix };
+      }
+
       return { type: 'string', value: '' };
     }
 
-    case 'namespace-uri':
+    case 'namespace-uri': {
+      const target =
+        first === undefined ? env.context : first.type === 'nodes' ? first.nodes[0] : undefined;
+
+      // namespace 节点按 XPath 1.0 返回声明的命名空间 URI；其它节点保持未支持并记录
+      if (target?.kind === 'namespace') {
+        return { type: 'string', value: target.uri };
+      }
+
+      UNSUPPORTED_XPATH_RECORDS.add('namespace-uri');
       return { type: 'string', value: '' };
+    }
+
+    case 'lang': {
+      const wanted = (first ? stringValueOf(first) : '').trim().toLowerCase();
+
+      if (!wanted) {
+        return { type: 'boolean', value: false };
+      }
+
+      let current: XNode | null =
+        env.context.kind === 'attribute' || env.context.kind === 'namespace'
+          ? wrapHtmlNode(env.context.owner)
+          : env.context;
+
+      if (current.kind === 'text' || current.kind === 'comment') {
+        current = parentOf(current);
+      }
+
+      while (current) {
+        if (current.kind === 'element') {
+          const value = getAttributeValue(current.node, 'xml:lang', env.runtime.xmlMode);
+
+          if (value !== null && value.trim().length > 0) {
+            const actual = value.trim().toLowerCase();
+            return {
+              type: 'boolean',
+              value: actual === wanted || actual.startsWith(`${wanted}-`),
+            };
+          }
+        }
+
+        current = parentOf(current);
+      }
+
+      return { type: 'boolean', value: false };
+    }
 
     case 'string':
       return {
@@ -1654,6 +1797,8 @@ function evaluateExpr(expr: XExpr, env: EvalEnv): XValue {
       return { type: 'number', value: expr.value };
 
     case 'variable':
+      // 单机规则没有 XPath 变量上下文：保持空串并记录未支持
+      UNSUPPORTED_XPATH_RECORDS.add('variable');
       return { type: 'string', value: '' };
 
     case 'neg':

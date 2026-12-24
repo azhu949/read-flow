@@ -1,3 +1,4 @@
+import { applyResponseCookies } from '@/engine/legado-js/interpreter';
 import type { LegadoSessionState } from '@/engine/legado-js/types';
 import { AppError } from '@/utils/errors';
 
@@ -83,5 +84,43 @@ export async function clearSourceCookies(sourceId: string): Promise<SourceCookie
     return toGroups(next.cookies);
   } catch (error) {
     throw new AppError('DATABASE_QUERY_FAILED', '清除书源 Cookie 失败', error);
+  }
+}
+
+/**
+ * 把网页登录页 document.cookie 读到的 Cookie 写入书源会话 CookieJar。
+ *
+ * 只同步页面可见 Cookie（HttpOnly 取不到）；按页面最终地址归一到 eTLD+1 保存，
+ * 与后续请求读取 CookieJar 的口径一致。
+ */
+export async function saveSourceCookiesFromPage(
+  sourceId: string,
+  url: string,
+  cookie: string,
+): Promise<void> {
+  const raw = cookie.trim();
+  const targetUrl = url.trim();
+
+  if (!raw || !/^https?:\/\//i.test(targetUrl)) {
+    return;
+  }
+
+  const cookies = raw
+    .split(';')
+    .map((part) => part.trim())
+    .filter((part) => part.includes('='));
+
+  if (cookies.length === 0) {
+    return;
+  }
+
+  try {
+    await updateSourceSession(sourceId, (state) => {
+      const next: LegadoSessionState = { ...state, cookies: { ...state.cookies } };
+      applyResponseCookies(next, targetUrl, cookies);
+      return next;
+    });
+  } catch (error) {
+    throw new AppError('DATABASE_QUERY_FAILED', '保存网页登录 Cookie 失败', error);
   }
 }

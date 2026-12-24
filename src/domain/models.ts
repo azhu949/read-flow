@@ -61,6 +61,12 @@ export const chapterSchema = z.object({
   url: z.string().nullable(),
   /** 正文规则 ruleContent.title 拆出的章节图标地址；无或旧数据为 null */
   imgUrl: z.string().nullable(),
+  /** 音频章节真实播放地址（章节对象 resourceUrl 带入）；无或旧数据为 null */
+  resourceUrl: z.string().nullable().optional(),
+  /** JS 源章节起始位置（BookChapter.start）；无或旧数据为 null */
+  start: z.number().int().nullable().optional(),
+  /** JS 源章节结束位置（BookChapter.end）；无或旧数据为 null */
+  end: z.number().int().nullable().optional(),
   /** 章节变量表 JSON（脚本 chapter.putVariable 写入），不含单独的 lyric / danmaku 键；旧数据或未写入时为 null */
   variables: z.string().nullable().optional(),
   /** 音频章节歌词文本（脚本 chapter.putLyric / ruleContent.subContent）；无则为 null */
@@ -94,6 +100,12 @@ export const bookSourceSchema = z.object({
   enabledSearch: z.boolean(),
   enabledExplore: z.boolean(),
   weight: z.number().int(),
+  /** 书源 JSON 的 lastUpdateTime（最后更新时间），仅展示/兼容保留，不参与规则解析 */
+  lastUpdateTime: z.number().int().nullable().optional(),
+  /** 最近一次测源/调试搜索阶段成功且有结果的耗时（毫秒），仅用于后续按响应时间排序，不影响 weight 排序 */
+  respondTime: z.number().int().nullable().optional(),
+  /** 书源 JSON 的 bookSourceComment 原文（兼容保留；错误信息仍写 lastError/lastErrorAt） */
+  bookSourceComment: z.string().nullable().optional(),
   /** Legado 原始规则配置，原样保留避免导入导出丢失字段 */
   rawConfig: z.string(),
   lastError: z.string().nullable(),

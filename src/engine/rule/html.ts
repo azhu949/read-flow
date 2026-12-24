@@ -58,6 +58,35 @@ export function isXmlDocument(node: HtmlNode): boolean {
   return current ? XML_DOCUMENTS.has(current) : false;
 }
 
+/** XPath 片段尾部模式：`</td>` 结尾补 `<tr>`，`</tr>`/`</tbody>` 结尾补 `<table>` */
+const XPATH_CELL_FRAGMENT = /<\/td>\s*$/i;
+const XPATH_ROW_FRAGMENT = /<\/(?:tr|tbody)>\s*$/i;
+
+/**
+ * XPath 字符串片段的表格包裹（对齐 LT AnalyzeByXPath.strToJXDocument 与 JS analyze-xpath parseDoc）：
+ * `</td>` 结尾的片段前置 `<tr>`，`</tr>` / `</tbody>` 结尾的片段前置 `<table>`；
+ * 两条判断依次执行，因此 `</td>` 结尾的片段会同时补上 `<tr>` 与 `<table>`。
+ * 只处理字符串输入，已解析节点不经过这里。
+ */
+export function wrapXPathHtmlFragment(html: string): string {
+  let wrapped = html;
+
+  if (XPATH_CELL_FRAGMENT.test(wrapped)) {
+    wrapped = `<tr>${wrapped}</tr>`;
+  }
+
+  if (XPATH_ROW_FRAGMENT.test(wrapped)) {
+    wrapped = `<table>${wrapped}</table>`;
+  }
+
+  return wrapped;
+}
+
+/** 解析字符串内容的 XPath 文档：先套用表格片段包裹，再走统一 parseHtml（`<?xml` 自动识别） */
+export function parseXPathHtml(html: string): HtmlNode {
+  return parseHtml(wrapXPathHtmlFragment(html));
+}
+
 const SPECIAL_PSEUDOS = new Set([
   'eq',
   'lt',
@@ -89,6 +118,33 @@ interface PseudoFilter {
 interface SelectorGroup {
   combinator: ' ' | '>' | '+' | '~' | null;
   part: string;
+}
+
+/** 预解析后的选择器分组：基础选择器与伪类过滤器只解析一次，供 :has / :not 逐节点复用 */
+interface CompiledSelectorGroup {
+  combinator: SelectorGroup['combinator'];
+  base: string;
+  filters: PseudoFilter[];
+}
+
+type CompiledSelectorPart = CompiledSelectorGroup[];
+type SelectorParseCache = Map<string, CompiledSelectorPart>;
+
+function getCompiledSelectorPart(part: string, cache: SelectorParseCache): CompiledSelectorPart {
+  const cached = cache.get(part);
+
+  if (cached) {
+    return cached;
+  }
+
+  const compiled = parseSelectorGroups(part).map((group) => {
+    const { base, filters } = extractStageFilters(group.part);
+
+    return { combinator: group.combinator, base, filters };
+  });
+
+  cache.set(part, compiled);
+  return compiled;
 }
 
 function selectorError(error: unknown): AppError {
@@ -319,11 +375,97 @@ function readNamespaceToken(source: string, index: number): { token: string; end
   return { token: source.slice(index, cursor), end: cursor };
 }
 
+/** 读取 `openIndex` 处 `(` 起头的完整参数内容（引号、转义、方括号内的括号不计深度）；未闭合返回 null */
+function readBalancedParen(
+  source: string,
+  openIndex: number,
+): { content: string; end: number } | null {
+  if (source[openIndex] !== '(') {
+    return null;
+  }
+
+  let depth = 1;
+  let quote: string | null = null;
+  let escaped = false;
+  let square = 0;
+  let content = '';
+
+  for (let cursor = openIndex + 1; cursor < source.length; cursor += 1) {
+    const ch = source[cursor] ?? '';
+
+    if (escaped) {
+      content += ch;
+      escaped = false;
+      continue;
+    }
+
+    if (ch === '\\') {
+      content += ch;
+      escaped = true;
+      continue;
+    }
+
+    if (quote) {
+      content += ch;
+
+      if (ch === quote) {
+        quote = null;
+      }
+
+      continue;
+    }
+
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      content += ch;
+      continue;
+    }
+
+    if (ch === '[') {
+      square += 1;
+      content += ch;
+      continue;
+    }
+
+    if (ch === ']') {
+      square = Math.max(0, square - 1);
+      content += ch;
+      continue;
+    }
+
+    if (square === 0 && ch === '(') {
+      depth += 1;
+      content += ch;
+      continue;
+    }
+
+    if (square === 0 && ch === ')') {
+      depth -= 1;
+
+      if (depth === 0) {
+        return { content, end: cursor };
+      }
+
+      content += ch;
+      continue;
+    }
+
+    content += ch;
+  }
+
+  return null;
+}
+
+/**
+ * 选择器是否含 Jsoup 扩展（特殊伪类、扩展属性选择器、命名空间标签）。
+ *
+ * `:has(...)` / `:not(...)` 的参数递归检查：参数里的 `:eq`、`:containsOwn`、`:matches`、
+ * `:matchText` 等特殊伪类只有走元素级谓词求值才能表达，不能下放给 css-select。
+ */
 function hasSpecialPseudo(selector: string): boolean {
   let quote: string | null = null;
   let escaped = false;
   let square = 0;
-  let round = 0;
 
   for (let index = 0; index < selector.length; index += 1) {
     const ch = selector[index] ?? '';
@@ -342,6 +484,7 @@ function hasSpecialPseudo(selector: string): boolean {
       if (ch === quote) {
         quote = null;
       }
+
       continue;
     }
 
@@ -350,7 +493,7 @@ function hasSpecialPseudo(selector: string): boolean {
       continue;
     }
 
-    if (square === 0 && round === 0 && ch === '[') {
+    if (square === 0 && ch === '[') {
       const end = findBracketEnd(selector, index);
 
       if (end < 0) {
@@ -375,23 +518,52 @@ function hasSpecialPseudo(selector: string): boolean {
       continue;
     }
 
+    if (square > 0) {
+      continue;
+    }
+
     if (ch === '(') {
-      round += 1;
+      const arg = readBalancedParen(selector, index);
+
+      if (!arg) {
+        return false;
+      }
+
+      if (hasSpecialPseudo(arg.content)) {
+        return true;
+      }
+
+      index = arg.end;
       continue;
     }
 
     if (ch === ')') {
-      round = Math.max(0, round - 1);
-      continue;
-    }
-
-    if (square > 0 || round > 0) {
       continue;
     }
 
     if (ch === ':') {
       const header = /^([a-zA-Z-]+)(\()?/.exec(selector.slice(index + 1));
       const name = header?.[1]?.toLowerCase() ?? '';
+
+      if (header?.[1] && (name === 'has' || name === 'not')) {
+        if (header[2] === '(') {
+          const arg = readBalancedParen(selector, index + 1 + header[1].length);
+
+          if (!arg) {
+            return false;
+          }
+
+          if (hasSpecialPseudo(arg.content)) {
+            return true;
+          }
+
+          index = arg.end;
+          continue;
+        }
+
+        index += header[1].length;
+        continue;
+      }
 
       if (
         name &&
@@ -674,6 +846,21 @@ function extractStageFilters(part: string): { base: string; filters: PseudoFilte
       const header = /^([a-zA-Z-]+)(\()?/.exec(part.slice(index + 1));
       const name = header?.[1]?.toLowerCase() ?? '';
 
+      // `:has(...)` / `:not(...)` 参数含特殊伪类时提取为元素级谓词，避免下放 css-select 报语法错误
+      if (header && (name === 'has' || name === 'not') && header[2] === '(') {
+        const arg = readBalancedParen(part, index + 1 + (header[1]?.length ?? 0));
+
+        if (!arg) {
+          throw new AppError('VALIDATION_FAILED', `非法 CSS 选择器：:${header[1]} 缺少 )`);
+        }
+
+        if (hasSpecialPseudo(arg.content)) {
+          filters.push({ name, arg: arg.content.trim() });
+          index = arg.end;
+          continue;
+        }
+      }
+
       if (
         header &&
         SPECIAL_PSEUDOS.has(name) &&
@@ -921,8 +1108,10 @@ function applyPseudoFilters(
   filters: PseudoFilter[],
   root: HtmlNode,
   xml = false,
+  cache?: SelectorParseCache,
 ): HtmlNode[] {
   let result = nodes;
+  const parseCache = cache ?? new Map<string, CompiledSelectorPart>();
 
   for (const filter of filters) {
     switch (filter.name) {
@@ -1006,6 +1195,30 @@ function applyPseudoFilters(
         result = pseudoNodes;
         break;
       }
+      case 'has': {
+        const selector = filter.arg;
+
+        if (result.length === 0) {
+          break;
+        }
+
+        const parts = splitSelectorList(selector);
+        result = result.filter((node) => matchesHasSelector(node, parts, xml, parseCache));
+        break;
+      }
+      case 'not': {
+        const selector = filter.arg;
+
+        if (result.length === 0) {
+          break;
+        }
+
+        const parts = splitSelectorList(selector);
+        result = result.filter(
+          (node) => !matchesElementSelector(node, parts, root, xml, parseCache),
+        );
+        break;
+      }
       case 'attrprefix': {
         const prefix = filter.arg.toLowerCase();
         result = result.filter((node) =>
@@ -1050,6 +1263,217 @@ function applyPseudoFilters(
   return result;
 }
 
+/**
+ * 元素级选择器匹配（用于 `:has(...)` / `:not(...)` 参数内的 Jsoup 专有伪类）。
+ * 支持逗号分隔列表、后代/子元素/兄弟组合与复合选择器（含特殊伪类）；
+ * 求值范围以内层同名选择器为准，与 Jsoup 的结构求值器一致。
+ */
+function matchesElementSelector(
+  node: HtmlNode,
+  parts: string[],
+  selectionRoot: HtmlNode,
+  xml: boolean,
+  parseCache: SelectorParseCache,
+): boolean {
+  for (const part of parts) {
+    const groups = getCompiledSelectorPart(part, parseCache);
+
+    if (
+      groups.length > 0 &&
+      matchesGroupChain(node, groups, selectionRoot, xml, false, parseCache)
+    ) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+/** 前序遍历 `node` 子树测试每个元素，命中即提前返回（等价 querySelectorAll('*').some） */
+function hasDescendantMatch(
+  node: HtmlNode,
+  groups: CompiledSelectorPart,
+  xml: boolean,
+  parseCache: SelectorParseCache,
+): boolean {
+  const stack: HtmlNode[] = [];
+
+  for (let index = node.childNodes.length - 1; index >= 0; index -= 1) {
+    const child = node.childNodes[index];
+
+    if (child && child.nodeType === 1) {
+      stack.push(child as HtmlNode);
+    }
+  }
+
+  while (stack.length > 0) {
+    const candidate = stack.pop() as HtmlNode;
+
+    if (matchesGroupChain(candidate, groups, node, xml, true, parseCache)) {
+      return true;
+    }
+
+    for (let index = candidate.childNodes.length - 1; index >= 0; index -= 1) {
+      const child = candidate.childNodes[index];
+
+      if (child && child.nodeType === 1) {
+        stack.push(child as HtmlNode);
+      }
+    }
+  }
+
+  return false;
+}
+
+/** `:has(arg)`：只支持后代与子元素（`>` 前缀）关系，参数内的特殊伪类同样走元素级谓词 */
+function matchesHasSelector(
+  node: HtmlNode,
+  parts: string[],
+  xml: boolean,
+  parseCache: SelectorParseCache,
+): boolean {
+  for (const part of parts) {
+    const groups = getCompiledSelectorPart(part, parseCache);
+    const first = groups[0];
+
+    if (!first || first.combinator === '+' || first.combinator === '~') {
+      continue;
+    }
+
+    // 单段 `> sel` 的候选必为直接子元素；多段选择器（如 `> div span`）的末段可能在深层
+    if (groups.length === 1 && first.combinator === '>') {
+      if (
+        node.children.some((child) => matchesCompoundSelector(child, first, node, xml, parseCache))
+      ) {
+        return true;
+      }
+
+      continue;
+    }
+
+    if (hasDescendantMatch(node, groups, xml, parseCache)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+/**
+ * 从最后一个分组向前回溯求值：分组之间按组合符找前一组的元素；
+ * `anchor` 为 true（`:has` 场景）时把回溯限制在 boundary 子树内，且第一组带 `>` 前缀
+ * 要求落在 boundary 的直接子元素上；`anchor` 为 false（`:not`）时不限制祖先链边界，
+ * 允许选区根之上的祖先参与匹配。
+ */
+function matchesGroupChain(
+  candidate: HtmlNode,
+  groups: CompiledSelectorPart,
+  boundary: HtmlNode,
+  xml: boolean,
+  anchor: boolean,
+  parseCache: SelectorParseCache,
+): boolean {
+  const limit: HtmlNode | null = anchor ? boundary : null;
+  const matchAt = (index: number, current: HtmlNode): boolean => {
+    const group = groups[index];
+
+    if (!group || (anchor && current === boundary)) {
+      return false;
+    }
+
+    if (!matchesCompoundSelector(current, group, boundary, xml, parseCache)) {
+      return false;
+    }
+
+    if (index === 0) {
+      if (!anchor) {
+        return true;
+      }
+
+      return group.combinator !== '>' || current.parentNode === boundary;
+    }
+
+    switch (group.combinator) {
+      case '>': {
+        const parent = current.parentNode as HtmlNode | null;
+
+        if (parent === null || !isElementNode(parent) || parent === limit) {
+          return false;
+        }
+
+        return matchAt(index - 1, parent);
+      }
+
+      case '+': {
+        const previous = current.previousElementSibling as HtmlNode | null;
+
+        if (previous === null || previous === limit) {
+          return false;
+        }
+
+        return matchAt(index - 1, previous);
+      }
+
+      case '~': {
+        let previous = current.previousElementSibling as HtmlNode | null;
+
+        while (previous) {
+          if (previous === limit) {
+            break;
+          }
+
+          if (matchAt(index - 1, previous)) {
+            return true;
+          }
+
+          previous = previous.previousElementSibling as HtmlNode | null;
+        }
+
+        return false;
+      }
+
+      default: {
+        let parent = current.parentNode as HtmlNode | null;
+
+        while (parent && isElementNode(parent)) {
+          if (parent === limit) {
+            break;
+          }
+
+          if (matchAt(index - 1, parent)) {
+            return true;
+          }
+
+          parent = parent.parentNode as HtmlNode | null;
+        }
+
+        return false;
+      }
+    }
+  };
+
+  return matchAt(groups.length - 1, candidate);
+}
+
+/** 单个元素是否匹配复合选择器（基础部分走 css-select，特殊伪类走同一套谓词过滤器） */
+function matchesCompoundSelector(
+  node: HtmlNode,
+  group: CompiledSelectorGroup,
+  selectionRoot: HtmlNode,
+  xml: boolean,
+  parseCache: SelectorParseCache,
+): boolean {
+  if (group.base && !matchesStrict(node, group.base, xml)) {
+    return false;
+  }
+
+  if (group.filters.length === 0) {
+    return true;
+  }
+
+  return applyPseudoFilters([node], group.filters, selectionRoot, xml, parseCache).length > 0;
+}
+
 function selectSingleWithPseudo(root: HtmlNode, selector: string, xml = false): HtmlNode[] {
   const groups = parseSelectorGroups(selector);
 
@@ -1057,6 +1481,7 @@ function selectSingleWithPseudo(root: HtmlNode, selector: string, xml = false): 
     return [];
   }
 
+  const parseCache: SelectorParseCache = new Map();
   let current: HtmlNode[] = [root];
 
   for (const group of groups) {
@@ -1118,7 +1543,7 @@ function selectSingleWithPseudo(root: HtmlNode, selector: string, xml = false): 
       }
     }
 
-    current = applyPseudoFilters(candidates, filters, root, xml);
+    current = applyPseudoFilters(candidates, filters, root, xml, parseCache);
 
     if (current.length === 0) {
       return [];
@@ -1627,5 +2052,6 @@ export function dataOf(node: HtmlNode): string {
 
 export function attributeOf(node: HtmlNode, name: string): string | null {
   const value = node.getAttribute(name);
-  return typeof value === 'string' ? value.trim() : null;
+  // 对齐 Legado AnalyzeByJSoup：属性返回原文，不额外 trim（是否需要去空白由消费方决定）
+  return typeof value === 'string' ? value : null;
 }

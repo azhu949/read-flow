@@ -23,6 +23,15 @@ const URL_SCRIPT_SEGMENT_PATTERN = /<js>[\w\W]*?<\/js>|@js:[\w\W]*/gi;
 const QUOTED_SEGMENT_PATTERN = /(['"`])(?:\\.|(?!\1)[\s\S])*\1/g;
 const KEY_IDENTIFIER_PATTERN = /\bkey\b/;
 
+export interface UrlTemplateFormatMeta {
+  /** 占位符在模板中的起始偏移 */
+  offset: number;
+  /** 占位符原文（含两侧花括号） */
+  raw: string;
+  /** 花括号内的表达式 */
+  expression: string;
+}
+
 export interface UrlTemplateOptions {
   /** 页码：`{{page}}` 整数字面量直接替换，其余表达式通过脚本执行器求值 */
   page?: number;
@@ -38,7 +47,7 @@ export interface UrlTemplateOptions {
   infoMap?: Record<string, string> | null;
   runner?: RuleScriptRunner;
   /** 表达式求值结果格式化（搜索地址按 URL 规则编码；不传按 charset 编码） */
-  formatResult?: (text: string) => string;
+  formatResult?: (text: string, meta: UrlTemplateFormatMeta) => string;
   /** 模板结果编码使用的字符集（GBK 等；escape 按 escapeEncode 编码） */
   charset?: string | null;
   /** 缺少脚本执行器时：keep 保留表达式原文（默认）；throw 抛 RULE_UNSUPPORTED */
@@ -168,9 +177,13 @@ function buildTemplateValues(options: UrlTemplateOptions): LegadoScriptValues {
   return values;
 }
 
-function formatTemplateExpressionResult(text: string, options: UrlTemplateOptions): string {
+function formatTemplateExpressionResult(
+  text: string,
+  options: UrlTemplateOptions,
+  meta: UrlTemplateFormatMeta,
+): string {
   if (options.formatResult) {
-    return options.formatResult(text);
+    return options.formatResult(text, meta);
   }
 
   return isEscapeCharset(options.charset)
@@ -182,6 +195,7 @@ async function evaluateTemplateExpression(
   raw: string,
   expression: string,
   options: UrlTemplateOptions,
+  meta: UrlTemplateFormatMeta,
 ): Promise<{ text: string; usesKey: boolean }> {
   const value = expression.trim();
 
@@ -202,7 +216,7 @@ async function evaluateTemplateExpression(
     }
 
     if (options.key !== undefined) {
-      const text = formatTemplateExpressionResult(options.key, options);
+      const text = formatTemplateExpressionResult(options.key, options, meta);
       return { text, usesKey: true };
     }
 
@@ -233,7 +247,7 @@ async function evaluateTemplateExpression(
   const text = templateValueToText(result);
 
   return {
-    text: formatTemplateExpressionResult(text, options),
+    text: formatTemplateExpressionResult(text, options, meta),
     usesKey,
   };
 }
@@ -271,8 +285,13 @@ async function renderTemplateText(
     output += template.slice(cursor, open);
 
     const raw = template.slice(open, close + 2);
+    const expression = template.slice(open + 2, close);
     // findTemplateEnd 返回的是 `}}` 的第一个 `}`，表达式区间是 open+2 .. close
-    const result = await evaluateTemplateExpression(raw, template.slice(open + 2, close), options);
+    const result = await evaluateTemplateExpression(raw, expression, options, {
+      offset: open,
+      raw,
+      expression,
+    });
 
     output += result.text;
     usesKey = usesKey || result.usesKey;

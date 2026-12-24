@@ -26,7 +26,7 @@ import { createPageItem } from './legadoBook';
 
 /** ruleReview 全部字段（标准 ReviewRule + 旧版 8 字段 + LegadoTeam summary/detail/reply） */
 export interface LegadoReviewRule {
-  /** 新版段评总开关；兼容旧书源：字段缺失按启用处理，显式 false/0 才禁用新版协议 */
+  /** 新版段评总开关；与参考 ReviewRule.enabled 一致，必须显式 true（true/1）才启用新版协议 */
   enabled: boolean;
   /** 标准 ReviewRule 字段 */
   reviewUrl: string;
@@ -80,8 +80,9 @@ export function readLegadoReviewRule(rules: Record<string, string>): LegadoRevie
   const rawEnabled = readRuleText(rules, 'enabled').toLowerCase();
 
   return {
-    // 旧书源没有 enabled 字段，缺失视为启用；只有显式 false/0 才禁用新版协议
-    enabled: rawEnabled === '' || rawEnabled === 'true' || rawEnabled === '1',
+    // 对齐参考 ReviewRule.enabled 缺省 false：只有显式 true/1 才启用新版协议
+    // （旧 8 字段路径不依赖 enabled，仍按 reviewList / nextReviewUrl / idRule / authorRule 回落）
+    enabled: rawEnabled === 'true' || rawEnabled === '1',
     reviewUrl: readRuleText(rules, 'reviewUrl'),
     avatarRule: readRuleText(rules, 'avatarRule'),
     contentRule: readRuleText(rules, 'contentRule'),
@@ -874,6 +875,8 @@ export interface MapReviewCommentOptions {
   /** 当前页地址，用于无 id 条目生成稳定的回退 id */
   baseUrl?: string;
   index: number;
+  /** 当前页码，分页场景下避免无 id 条目的回退 id 跨页重复 */
+  page?: number;
   /** 回复所属父评论 id，用于回复无 id 时生成回退 id */
   parentId?: string;
 }
@@ -884,11 +887,12 @@ export function mapReviewItemToComment(
   options: MapReviewCommentOptions,
 ): ReviewCommentRecord {
   const cleanId = item.id?.trim() ?? '';
+  const pageSuffix = options.page !== undefined ? `:p${options.page}` : '';
   const id = cleanId
     ? `source:${cleanId}`
     : options.parentId
-      ? `reply:${options.parentId}:${options.index}`
-      : `row:${options.baseUrl ?? ''}:${options.index}`;
+      ? `reply:${options.parentId}${pageSuffix}:${options.index}`
+      : `row:${options.baseUrl ?? ''}${pageSuffix}:${options.index}`;
 
   return {
     id,
@@ -906,6 +910,7 @@ export function mapReviewItemToComment(
       mapReviewItemToComment(reply, {
         baseUrl: options.baseUrl,
         index,
+        page: options.page,
         parentId: id,
       }),
     ),

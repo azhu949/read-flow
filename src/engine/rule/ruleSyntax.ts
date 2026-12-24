@@ -18,6 +18,11 @@ export interface RuleFieldOptions {
    * false 只取首个非空节点，用于 isUrl 等取首值场景。
    */
   mergeHtmlValues?: boolean;
+  /**
+   * 字段结果是否做 HTML 实体反转义：默认 true（对应 Legado getString 的 unescape=true）。
+   * 正文内容规则按 GAP #33 边界显式传 false；HTML 解析器已解码的来源由规则层跳过。
+   */
+  unescape?: boolean;
 }
 
 export interface RuleEvalOptions extends RuleFieldOptions {

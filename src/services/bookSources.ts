@@ -1,9 +1,11 @@
+import { maskSensitiveResponse, maskSensitiveUrl } from '@/engine/legado-js/transport';
 import { requestText } from '@/engine/network/client';
 import {
   createRepositories,
   getDatabase,
   type BookSourceOption,
   type BookSourceQuery,
+  type BookSourceSortKey,
   type Repositories,
 } from '@/database';
 import type { BookSource, BookSourceGroup } from '@/domain';
@@ -19,9 +21,10 @@ import {
 } from '@/services/sourceHealth';
 import { AppError, toAppError } from '@/utils/errors';
 import { createId } from '@/utils/id';
+import { normalizeRespondTime } from '@/utils/timestamp';
 
 /** 书源选择列表的轻量投影类型，页面从服务层引用，避免直接依赖数据库层 */
-export type { BookSourceOption };
+export type { BookSourceOption, BookSourceSortKey };
 
 /**
  * 书源数据服务。
@@ -253,6 +256,9 @@ async function importLegadoSourcesTextUnsafe(
               ? existing.enabledExplore
               : draft.enabledExplore,
             weight: options.preserveWeight ? existing.weight : draft.weight,
+            // 元数据字段随导入刷新；respondTime 是本地测源结果，重复导入保留本地值
+            lastUpdateTime: draft.lastUpdateTime ?? existing.lastUpdateTime ?? null,
+            bookSourceComment: draft.bookSourceComment ?? existing.bookSourceComment ?? null,
             rawConfig: draft.rawConfig,
             updatedAt: now,
           };
@@ -270,6 +276,9 @@ async function importLegadoSourcesTextUnsafe(
             enabledSearch: draft.enabledSearch,
             enabledExplore: draft.enabledExplore,
             weight: draft.weight,
+            lastUpdateTime: draft.lastUpdateTime,
+            respondTime: draft.respondTime,
+            bookSourceComment: draft.bookSourceComment,
             rawConfig: draft.rawConfig,
             lastError: null,
             lastErrorAt: null,
@@ -453,6 +462,13 @@ function buildLegadoSourceItem(
     enabledSearch: source.enabledSearch,
     enabledExplore: source.enabledExplore,
     customOrder: source.weight,
+    // 重复导入会整体替换 raw_config 但保留数据库列，导出以列为准避免丢注释与更新时间
+    ...(source.lastUpdateTime !== null && source.lastUpdateTime !== undefined
+      ? { lastUpdateTime: source.lastUpdateTime }
+      : {}),
+    ...(source.bookSourceComment !== null && source.bookSourceComment !== undefined
+      ? { bookSourceComment: source.bookSourceComment }
+      : {}),
   };
 }
 
@@ -795,6 +811,7 @@ export async function recordSourceError(
           return;
         }
 
+        const safeMessage = sanitizeSourceErrorMessage(message);
         const health = await readSourceHealth(repositories.settings);
         const previous = health[sourceId];
         const consecutiveFailures = (previous?.consecutiveFailures ?? 0) + 1;
@@ -807,7 +824,7 @@ export async function recordSourceError(
           shouldAutoDisable
             ? 'UPDATE book_sources SET last_error = ?, last_error_at = ?, enabled = 0, updated_at = ? WHERE id = ?'
             : 'UPDATE book_sources SET last_error = ?, last_error_at = ?, updated_at = ? WHERE id = ?',
-          [message, now, now, sourceId],
+          [safeMessage, now, now, sourceId],
         );
 
         await updateSourceHealth(repositories.settings, sourceId, () => ({
@@ -818,6 +835,242 @@ export async function recordSourceError(
       });
     } catch (error) {
       throw toAppError(error, 'DATABASE_QUERY_FAILED', '更新书源错误状态失败');
+    }
+  });
+}
+
+/**
+ * 记录书源最近一次测源/调试搜索阶段成功且有结果的耗时（毫秒）。
+ *
+ * 口径统一为搜索阶段（含书源加载/运行时初始化与结果解析），不含详情、目录与正文；
+ * 搜索阶段无结果或抛错时不写入、也不更新已有值；
+ * 只写 respond_time，不参与 weight 排序，也不改动 last_error / last_error_at 与 rawConfig；
+ * 写入点：testSourceSearch 与 sourceDebug / debugJsSourceRuntime 搜索阶段解析到结果后。
+ */
+export async function recordSourceRespondTime(
+  sourceId: string,
+  respondTimeMs: number,
+): Promise<void> {
+  const value = normalizeRespondTime(respondTimeMs);
+
+  if (value === null) {
+    return;
+  }
+
+  return enqueueBookSourceWrite(async () => {
+    try {
+      const db = await getDatabase();
+      await db.runAsync('UPDATE book_sources SET respond_time = ?, updated_at = ? WHERE id = ?', [
+        value,
+        Date.now(),
+        sourceId,
+      ]);
+    } catch (error) {
+      throw toAppError(error, 'DATABASE_QUERY_FAILED', '更新书源响应时间失败');
+    }
+  });
+}
+
+/** 错误注释段前缀，对齐 Legado BookSource.addErrorComment */
+const SOURCE_ERROR_COMMENT_PREFIX = '// Error: ';
+
+/** 单条错误注释的最大长度，避免响应文本或堆栈把注释撑得过大 */
+const SOURCE_ERROR_COMMENT_MAX_LENGTH = 500;
+
+/** 书源注释总长度上限：手写注释与错误段合计不超过该值 */
+const SOURCE_COMMENT_MAX_LENGTH = 2000;
+
+/** 错误消息入库前脱敏：URL 查询参数与常见敏感键值统一替换为 *** */
+function sanitizeSourceErrorMessage(message: string): string {
+  const maskedUrls = message.replace(/https?:\/\/[^\s"'<>]+/gi, (url) => maskSensitiveUrl(url));
+
+  return maskSensitiveResponse(maskedUrls);
+}
+
+/** 从 raw_config 读取书源注释；列为空（未回填）时作为手写注释来源，避免首次测源失败改写丢注释 */
+function readRawConfigComment(rawConfig: string): string | null {
+  try {
+    const parsed: unknown = JSON.parse(rawConfig);
+
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const comment = (parsed as Record<string, unknown>).bookSourceComment;
+
+      if (typeof comment === 'string' && comment.trim().length > 0) {
+        return comment;
+      }
+    }
+  } catch {
+    // 原始配置不是合法 JSON 时按无注释处理
+  }
+
+  return null;
+}
+
+/** 归一错误消息：压缩换行与连续空白并截断，空消息返回空串 */
+export function normalizeSourceErrorCommentMessage(message: string): string {
+  return message.replace(/\s+/g, ' ').trim().slice(0, SOURCE_ERROR_COMMENT_MAX_LENGTH);
+}
+
+/**
+ * 写入最新一段 `// Error: ...`，对齐 Legado BookSource.addErrorComment 的追加语义：
+ * 旧注释为空时只保留错误段，否则错误段在前、旧注释在后，段之间空行分隔；空消息不修改注释。
+ *
+ * 为避免反复失败时无限累积，写入前先移除既有 `// Error: ` 段（同一消息天然去重），
+ * 手写注释原样保留；整段注释超过总上限时优先保留手写注释并截断错误段，
+ * 手写注释自身已超过总上限时原样返回，不截断用户原文。
+ */
+export function appendSourceErrorComment(
+  comment: string | null | undefined,
+  message: string,
+): string | null {
+  const text = normalizeSourceErrorCommentMessage(message);
+
+  if (!text) {
+    return comment ?? null;
+  }
+
+  const manual = removeErrorCommentSegments(comment) ?? '';
+
+  // 手写注释自身已超过总上限：原样返回，不改写用户原文也不写入错误段
+  if (manual.length > SOURCE_COMMENT_MAX_LENGTH) {
+    return comment ?? null;
+  }
+
+  const errorSegment = `${SOURCE_ERROR_COMMENT_PREFIX}${text}`;
+  const separator = manual.length > 0 ? '\n\n' : '';
+  const budget = SOURCE_COMMENT_MAX_LENGTH - manual.length - separator.length;
+
+  // 余量放不下错误段前缀：保留手写注释原样，错误段不写入
+  if (budget <= SOURCE_ERROR_COMMENT_PREFIX.length) {
+    return manual.length > 0 ? manual : (comment ?? null);
+  }
+
+  const clippedError = errorSegment.slice(0, budget).trimEnd();
+  const next = manual.length > 0 ? `${clippedError}${separator}${manual}` : clippedError;
+
+  return next.length > 0 ? next : null;
+}
+
+/**
+ * 移除注释中所有以 `// Error: ` 开头的段（按空行拆分后过滤再拼回），
+ * 用户手写的注释原样保留；过滤后为空返回 null。
+ */
+export function removeErrorCommentSegments(comment: string | null | undefined): string | null {
+  if (!comment) {
+    return null;
+  }
+
+  const rest = comment
+    .split('\n\n')
+    .filter((segment) => !segment.trimStart().startsWith(SOURCE_ERROR_COMMENT_PREFIX))
+    .join('\n\n')
+    .trim();
+
+  return rest.length > 0 ? rest : null;
+}
+
+/** 把注释同步进 raw_config 的 bookSourceComment 键；无注释时删除该键，导出不会残留旧错误 */
+function syncRawConfigComment(rawConfig: string, comment: string | null): string {
+  try {
+    const parsed: unknown = JSON.parse(rawConfig);
+
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const next: Record<string, unknown> = {
+        ...migrateLegadoSourceConfig(parsed as Record<string, unknown>),
+      };
+
+      if (comment) {
+        next.bookSourceComment = comment;
+      } else {
+        delete next.bookSourceComment;
+      }
+
+      return JSON.stringify(next);
+    }
+  } catch {
+    // 原始配置不是合法 JSON 时保持原样，数据库注释列仍生效
+  }
+
+  return rawConfig;
+}
+
+/**
+ * 写回书源错误注释：在注释前追加 `// Error: ...` 段，并同步 raw_config 的 bookSourceComment。
+ *
+ * 不改动 last_error / last_error_at、weight 与分组；空消息直接忽略。
+ */
+export async function addSourceErrorComment(sourceId: string, message: string): Promise<void> {
+  const safeMessage = sanitizeSourceErrorMessage(message);
+
+  if (!normalizeSourceErrorCommentMessage(safeMessage)) {
+    return;
+  }
+
+  return enqueueBookSourceWrite(async () => {
+    try {
+      const db = await getDatabase();
+
+      await db.withExclusiveTransactionAsync(async (tx) => {
+        const repositories = createRepositories(tx);
+        const source = await repositories.sources.getById(sourceId);
+
+        if (!source) {
+          return;
+        }
+
+        const manualComment = source.bookSourceComment ?? readRawConfigComment(source.rawConfig);
+        const nextComment = appendSourceErrorComment(manualComment, safeMessage);
+
+        if (!nextComment || nextComment === (source.bookSourceComment ?? null)) {
+          return;
+        }
+
+        const rawConfig = syncRawConfigComment(source.rawConfig, nextComment);
+
+        await tx.runAsync(
+          'UPDATE book_sources SET book_source_comment = ?, raw_config = ?, updated_at = ? WHERE id = ?',
+          [nextComment, rawConfig, Date.now(), sourceId],
+        );
+      });
+    } catch (error) {
+      throw toAppError(error, 'DATABASE_QUERY_FAILED', '写回书源错误注释失败');
+    }
+  });
+}
+
+/**
+ * 清除书源错误注释：只移除 `// Error: ` 开头的段，用户手写注释保留，并同步 raw_config。
+ * 注释里没有错误段时不写库，避免无意义刷新 updated_at。
+ */
+export async function removeSourceErrorComment(sourceId: string): Promise<void> {
+  return enqueueBookSourceWrite(async () => {
+    try {
+      const db = await getDatabase();
+
+      await db.withExclusiveTransactionAsync(async (tx) => {
+        const repositories = createRepositories(tx);
+        const source = await repositories.sources.getById(sourceId);
+
+        if (!source) {
+          return;
+        }
+
+        const existing = source.bookSourceComment ?? null;
+        const nextComment = removeErrorCommentSegments(existing);
+
+        if (nextComment === existing) {
+          return;
+        }
+
+        const rawConfig = syncRawConfigComment(source.rawConfig, nextComment);
+
+        await tx.runAsync(
+          'UPDATE book_sources SET book_source_comment = ?, raw_config = ?, updated_at = ? WHERE id = ?',
+          [nextComment, rawConfig, Date.now(), sourceId],
+        );
+      });
+    } catch (error) {
+      throw toAppError(error, 'DATABASE_QUERY_FAILED', '清除书源错误注释失败');
     }
   });
 }

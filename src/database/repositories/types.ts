@@ -82,11 +82,16 @@ export interface BookRepository {
   count(): Promise<number>;
 }
 
+/** 书源列表排序方式：weight 为手工自定义顺序，其余按元数据（无值排最后） */
+export type BookSourceSortKey = 'weight' | 'respondTime' | 'lastUpdateTime';
+
 export interface BookSourceQuery {
   keyword?: string;
   enabledOnly?: boolean;
   /** undefined 表示不过滤；null 表示未分组 */
   groupId?: string | null;
+  /** 排序方式，默认 weight；respondTime 快的在前、lastUpdateTime 新的在前，无值排最后 */
+  sort?: BookSourceSortKey;
   limit?: number;
 }
 
@@ -242,6 +247,16 @@ export interface ChapterInput {
   volume?: string | null;
   /** 书源目录给出的更新时间文本 */
   chapterUpdatedAt?: string | null;
+  /** 章节图标地址（JS 源章节对象 imgUrl）；缺省不写入 */
+  imgUrl?: string | null;
+  /** 音频章节真实播放地址（JS 源章节对象 resourceUrl） */
+  resourceUrl?: string | null;
+  /** 章节变量表 JSON（JS 源章节对象 variable） */
+  variables?: string | null;
+  /** JS 源章节起始位置（BookChapter.start） */
+  start?: number | null;
+  /** JS 源章节结束位置（BookChapter.end） */
+  end?: number | null;
 }
 
 export interface ChapterCatalogMeta {
@@ -251,6 +266,12 @@ export interface ChapterCatalogMeta {
   chapterUpdatedAt: string | null;
   /** 目录格式化后的标题；null 表示本次不更新标题 */
   title?: string | null;
+  /** 音频章节播放地址；undefined 表示本次不回填，null 表示清空 */
+  resourceUrl?: string | null;
+  /** JS 源章节起始位置；undefined 表示本次不回填，null 表示清空 */
+  start?: number | null;
+  /** JS 源章节结束位置；undefined 表示本次不回填，null 表示清空 */
+  end?: number | null;
 }
 
 export interface ChapterContentState {

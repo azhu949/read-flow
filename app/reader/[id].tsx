@@ -59,9 +59,20 @@ import {
 } from '@/features/highlights/highlightStyles';
 import { AutoReadPanel } from '@/features/reader/components/AutoReadPanel';
 import { AutoReadProgressBar } from '@/features/reader/components/AutoReadProgressBar';
+import { ChapterAudioBar, useChapterAudio } from '@/features/reader/components/ChapterAudioBar';
+import {
+  ChapterVideoPlayer,
+  VideoPlayerOverlay,
+  type ChapterVideoPlayerHandle,
+} from '@/features/reader/components/ChapterVideoPlayer';
 import { ChapterCommentsPanel } from '@/features/reader/components/ChapterCommentsPanel';
 import { ChapterContentEditor } from '@/features/reader/components/ChapterContentEditor';
+import {
+  ChapterExtrasSheet,
+  hasChapterExtras,
+} from '@/features/reader/components/ChapterExtrasSheet';
 import { ChapterProgressBar } from '@/features/reader/components/ChapterProgressBar';
+import { useDanmakuSettings } from '@/features/reader/useDanmakuSettings';
 import {
   READER_GLASS_CONTROL_SIZE,
   ReaderEdgeFade,
@@ -105,6 +116,7 @@ import {
 } from '@/features/reader/utils/highlightAnchor';
 import { matchTagRule, toMarkColor } from '@/features/reader/utils/tagMarks';
 import { computeTocScrollRuler } from '@/features/reader/utils/tocScrollRuler';
+import { parsePlayUrlSource } from '@/features/reader/utils/videoSource';
 import { addChapterBookmark, loadBookmarks, removeBookmark } from '@/services/bookmarks';
 import { setBookFavorite } from '@/services/bookshelf';
 import {
@@ -129,10 +141,12 @@ import {
 } from '@/services/sourceCallback';
 import { consumeBookSourceSwitch } from '@/services/sourceSwitch';
 import { runSourceImageAction } from '@/services/sourceImageAction';
+import { appendSourceDebugLog } from '@/services/sourceDebugLogs';
 import {
   applySourceChapterUpdate,
   loadChapterContent,
   loadReaderSession,
+  loadVideoPlaybackHeaders,
   saveReadingProgress,
   type ReaderSession,
 } from '@/services/reader';
@@ -212,6 +226,8 @@ const PAGE_SPEECH_TURN_PAUSE_MS = 320;
 const TOP_BAR_FADE_HEIGHT = 20;
 /** 底部悬浮玻璃面板的圆角 */
 const BOTTOM_BAR_RADIUS = 28;
+/** 视频播放请求头的空表常量：不随渲染新建对象，避免播放器重复解析请求头 */
+const EMPTY_VIDEO_HEADERS: Record<string, string> = {};
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
@@ -444,6 +460,20 @@ export default function ReaderScreen() {
     alt: string;
     referer: string | null;
   } | null>(null);
+  /** 章节歌词与弹幕面板 */
+  const [extrasOpen, setExtrasOpen] = useState(false);
+  /** 音频切章自动播放标记（上下章 / 曲目列表 / 播完续章时置真，播放器启动后复位） */
+  const [audioAutoPlay, setAudioAutoPlay] = useState(false);
+  /** 视频切章自动播放标记（播完续章时置真，播放器消费后复位） */
+  const [videoAutoPlay, setVideoAutoPlay] = useState(false);
+  /** 音频播完后的续章动作：在 goToChapter 与章节边界就绪后经 effect 绑定 */
+  const audioEndedRef = useRef<() => void>(() => undefined);
+  /** 书源 openVideoPlayer 动作打开的内置视频播放器浮层 */
+  const [videoOverlay, setVideoOverlay] = useState<{
+    url: string;
+    title: string;
+    isFloat: boolean;
+  } | null>(null);
   const imageActionAbortRef = useRef<AbortController | null>(null);
   const abortImageAction = useCallback(() => {
     imageActionAbortRef.current?.abort();
@@ -555,9 +585,11 @@ export default function ReaderScreen() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [replacePanelOpen, setReplacePanelOpen] = useState(false);
   const [chromeVisible, setChromeVisible] = useState(false);
-  /** 仅在沉浸阅读（工具栏隐藏）且对应开关开启时隐藏系统栏 */
-  const statusBarHidden = hideStatusBar && !chromeVisible;
-  const homeIndicatorHidden = hideNavigationBar && !chromeVisible;
+  /** 视频章节全屏：由 ChapterVideoPlayer 的 onFullscreenChange 驱动，页面据此铺满正文区并隐藏其它覆盖层 */
+  const [videoFullscreen, setVideoFullscreen] = useState(false);
+  /** 仅在沉浸阅读（工具栏隐藏）且对应开关开启时隐藏系统栏；视频全屏时始终隐藏 */
+  const statusBarHidden = (hideStatusBar && !chromeVisible) || videoFullscreen;
+  const homeIndicatorHidden = (hideNavigationBar && !chromeVisible) || videoFullscreen;
   const screenOptions = useMemo(
     () => ({ autoHideHomeIndicator: homeIndicatorHidden }),
     [homeIndicatorHidden],
@@ -629,6 +661,10 @@ export default function ReaderScreen() {
   const [brightnessReady, setBrightnessReady] = useState(false);
 
   const webReaderRef = useRef<WebReaderHandle>(null);
+  /** 视频播放器句柄：打开歌词与弹幕面板时读取真实进度（暂停时没有 timeUpdate 事件） */
+  const videoPlayerRef = useRef<ChapterVideoPlayerHandle>(null);
+  /** 歌词与弹幕面板读取视频真实进度：面板打开期间由面板自身轮询，不再提升到阅读页状态 */
+  const readExtrasVideoTime = useCallback(() => videoPlayerRef.current?.getCurrentTime() ?? 0, []);
   const sessionRef = useRef<ReaderSession | null>(null);
   const chapterIndexRef = useRef(0);
   const pageIndexRef = useRef(0);
@@ -1200,6 +1236,14 @@ export default function ReaderScreen() {
     [applyChapterUpdateToSession],
   );
 
+  /** 正文规则解析出的歌词/弹幕落库后同步内存会话 */
+  const handleChapterExtras = useCallback(
+    (chapterId: string, extras: { lyric?: string; danmaku?: string }) => {
+      applyChapterUpdateToSession(chapterId, extras);
+    },
+    [applyChapterUpdateToSession],
+  );
+
   // 0 章书（例如旧版本转出来的空订阅源书籍）没有可读章节，
   // 直接给出错误提示，否则正文分支永远停在加载指示器上。
   const sessionChapterEmpty = session !== null && session.chapters.length === 0;
@@ -1211,6 +1255,92 @@ export default function ReaderScreen() {
     !bookId || loadErrorMessage ? 'error' : session ? 'success' : 'loading';
 
   const currentChapter = session?.chapters[chapterIndex] ?? null;
+  /** 书籍类型位掩码（Legado BookType：video 4 / text 8 / audio 32 / image 64 / webFile 128，缺口 76 已落库） */
+  const bookSourceType = session?.book.sourceType ?? 0;
+  const isAudioBook = (bookSourceType & 32) !== 0;
+  const isVideoBook = (bookSourceType & 4) !== 0;
+  /** 音视频播放共用的在线书源 id：播放请求头按书源 + 目标地址匹配 */
+  const videoBookSourceId =
+    session?.book.format === 'online' ? (session.book.sourceId ?? null) : null;
+  /** 视频章节地址兜底：章节资源地址（缺口 96）优先，其次章节内容地址 */
+  const chapterVideoFallbackUrl = currentChapter
+    ? (currentChapter.resourceUrl ?? '').trim() || (currentChapter.url ?? '').trim() || null
+    : null;
+  /** 音频章节试播地址：优先章节 resourceUrl（缺口 96），其次章节内容地址 */
+  const chapterAudioSrc = currentChapter
+    ? (currentChapter.resourceUrl ?? '').trim() || (currentChapter.url ?? '').trim() || null
+    : null;
+  /** 音频地址解析：拆掉 `,{...}` 选项，纯地址同时用于会话 Cookie 匹配 */
+  const audioPlaySource = useMemo(() => parsePlayUrlSource(chapterAudioSrc), [chapterAudioSrc]);
+  const audioPlaybackUrl = isAudioBook ? (audioPlaySource?.uri ?? null) : null;
+  const [audioHeaderState, setAudioHeaderState] = useState<{
+    sourceId: string;
+    url: string;
+    headers: Record<string, string>;
+  } | null>(null);
+
+  // 音频播放请求头：与视频复用同一套书源 header / headerText 脚本与会话 Cookie 解析
+  useEffect(() => {
+    if (!isAudioBook || !videoBookSourceId || !audioPlaybackUrl) {
+      return;
+    }
+
+    let active = true;
+    const sourceId = videoBookSourceId;
+    const targetUrl = audioPlaybackUrl;
+
+    loadVideoPlaybackHeaders(sourceId, targetUrl)
+      .then((headers) => {
+        if (active) {
+          setAudioHeaderState({ sourceId, url: targetUrl, headers });
+        }
+      })
+      .catch(() => {
+        if (active) {
+          setAudioHeaderState({ sourceId, url: targetUrl, headers: EMPTY_VIDEO_HEADERS });
+        }
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [audioPlaybackUrl, isAudioBook, videoBookSourceId]);
+
+  /** 当前书源与当前音频地址对应的请求头是否已就绪（换书 / 换地址期间的旧值不算） */
+  const audioHeaderMatched =
+    audioHeaderState !== null &&
+    videoBookSourceId !== null &&
+    audioHeaderState.sourceId === videoBookSourceId &&
+    audioHeaderState.url === audioPlaybackUrl;
+  /** 需要请求头的音频书章节：请求头就绪前不创建播放器，避免先用空请求头起播 */
+  const audioHeadersPending =
+    isAudioBook && Boolean(videoBookSourceId) && Boolean(audioPlaybackUrl) && !audioHeaderMatched;
+  const audioHeaders =
+    isAudioBook && audioHeaderMatched && audioHeaderState
+      ? audioHeaderState.headers
+      : EMPTY_VIDEO_HEADERS;
+  // 弹幕设置：视频弹幕叠加与歌词 / 弹幕面板共用，改动即写入 app_settings
+  const danmakuPrefs = useDanmakuSettings();
+  const handleAudioEnded = useCallback(() => {
+    audioEndedRef.current();
+  }, []);
+  const handleAudioAutoPlayConsumed = useCallback(() => {
+    setAudioAutoPlay(false);
+  }, []);
+  const handleVideoAutoPlayConsumed = useCallback(() => {
+    setVideoAutoPlay(false);
+  }, []);
+  // 播放器与播放状态提升到阅读页层持有，底栏隐藏或打开设置时不会卸载中断
+  const chapterAudio = useChapterAudio(isAudioBook ? chapterAudioSrc : null, {
+    title: currentChapter?.title,
+    autoPlay: audioAutoPlay,
+    headers: audioHeaders,
+    ready: !audioHeadersPending,
+    onAutoPlayConsumed: handleAudioAutoPlayConsumed,
+    onEnded: handleAudioEnded,
+  });
+
+  // 视频类型书籍由正文区内的 ChapterVideoPlayer 直接播放（缺口 83），不再弹一次性提示
   // 进入或切换章节时读取该章的划线
   useEffect(() => {
     const chapterId = currentChapter?.id ?? null;
@@ -1309,6 +1439,7 @@ export default function ReaderScreen() {
       chapter: currentChapter,
       onChapterTitle: (title) => handleChapterTitle(currentChapter.id, title),
       onChapterImgUrl: (imgUrl) => handleChapterImgUrl(currentChapter.id, imgUrl),
+      onChapterExtras: (extras) => handleChapterExtras(currentChapter.id, extras),
       onSourceAction: (action) => dispatchReaderSourceActionRef.current(action, currentChapter.id),
     })
       .then((text) => {
@@ -1341,6 +1472,7 @@ export default function ReaderScreen() {
     chapterContent,
     currentChapter,
     contentToken,
+    handleChapterExtras,
     handleChapterImgUrl,
     handleChapterTitle,
     session,
@@ -1367,6 +1499,7 @@ export default function ReaderScreen() {
           chapter,
           onChapterTitle: (title) => handleChapterTitle(chapter.id, title),
           onChapterImgUrl: (imgUrl) => handleChapterImgUrl(chapter.id, imgUrl),
+          onChapterExtras: (extras) => handleChapterExtras(chapter.id, extras),
         })
           .then((text) => {
             chapterCacheRef.current.set(chapter.id, text);
@@ -1376,10 +1509,136 @@ export default function ReaderScreen() {
     }, 900);
 
     return () => clearTimeout(timer);
-  }, [chapterContent, currentChapter, handleChapterImgUrl, handleChapterTitle, session]);
+  }, [
+    chapterContent,
+    currentChapter,
+    handleChapterExtras,
+    handleChapterImgUrl,
+    handleChapterTitle,
+    session,
+  ]);
 
   const contentText = chapterContent?.text ?? null;
   const contentError = chapterContent?.text === null ? (chapterContent?.error ?? null) : null;
+
+  /** 视频书源本次可交给浏览器 / 播放器使用的 HTTP(S) 地址（章节正文是地址时优先） */
+  const videoPlaybackUrl = useMemo(() => {
+    const text = (contentText ?? '').trim();
+
+    if (/^https?:\/\//i.test(text)) {
+      return text;
+    }
+
+    const fallback = chapterVideoFallbackUrl ?? '';
+    return /^https?:\/\//i.test(fallback) ? fallback : null;
+  }, [chapterVideoFallbackUrl, contentText]);
+  const [videoHeaderState, setVideoHeaderState] = useState<{
+    sourceId: string;
+    url: string | null;
+    headers: Record<string, string>;
+  } | null>(null);
+
+  // 视频播放请求头：书源静态 header / headerText 脚本 + 会话 Cookie，按目标地址合并
+  useEffect(() => {
+    if (!isVideoBook || !videoBookSourceId) {
+      return;
+    }
+
+    let active = true;
+
+    loadVideoPlaybackHeaders(videoBookSourceId, videoPlaybackUrl)
+      .then((headers) => {
+        if (active) {
+          setVideoHeaderState({ sourceId: videoBookSourceId, url: videoPlaybackUrl, headers });
+        }
+      })
+      .catch(() => {
+        if (active) {
+          setVideoHeaderState({
+            sourceId: videoBookSourceId,
+            url: videoPlaybackUrl,
+            headers: EMPTY_VIDEO_HEADERS,
+          });
+        }
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [isVideoBook, videoBookSourceId, videoPlaybackUrl]);
+
+  /** 当前书源与当前目标地址对应的请求头是否已就绪（换书 / 换地址期间的旧值不算） */
+  const videoHeaderMatched =
+    videoHeaderState !== null &&
+    videoHeaderState.sourceId === videoBookSourceId &&
+    videoHeaderState.url === videoPlaybackUrl;
+  /** 需要请求头的视频书章节：请求头就绪前不挂载播放器，避免先用空请求头发起请求 */
+  const videoHeadersPending = isVideoBook && Boolean(videoBookSourceId) && !videoHeaderMatched;
+  const videoHeaders =
+    isVideoBook && videoHeaderMatched && videoHeaderState
+      ? videoHeaderState.headers
+      : EMPTY_VIDEO_HEADERS;
+
+  /** openVideoPlayer 浮层的目标地址与独立请求头：文本书源同样需要 Referer / Cookie */
+  const videoOverlayUrl = videoOverlay?.url ?? null;
+  const [overlayHeaderState, setOverlayHeaderState] = useState<{
+    sourceId: string;
+    url: string;
+    headers: Record<string, string>;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!videoOverlayUrl || !videoBookSourceId) {
+      return;
+    }
+
+    let active = true;
+    const sourceId = videoBookSourceId;
+    const targetUrl = videoOverlayUrl;
+
+    loadVideoPlaybackHeaders(sourceId, targetUrl)
+      .then((headers) => {
+        if (active) {
+          setOverlayHeaderState({ sourceId, url: targetUrl, headers });
+        }
+      })
+      .catch(() => {
+        if (active) {
+          setOverlayHeaderState({ sourceId, url: targetUrl, headers: EMPTY_VIDEO_HEADERS });
+        }
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [videoBookSourceId, videoOverlayUrl]);
+
+  const overlayHeaderMatched =
+    overlayHeaderState !== null &&
+    overlayHeaderState.sourceId === videoBookSourceId &&
+    overlayHeaderState.url === videoOverlayUrl;
+  const overlayHeadersPending =
+    Boolean(videoOverlayUrl) && Boolean(videoBookSourceId) && !overlayHeaderMatched;
+  const overlayHeaders =
+    videoBookSourceId && overlayHeaderMatched && overlayHeaderState
+      ? overlayHeaderState.headers
+      : EMPTY_VIDEO_HEADERS;
+
+  const openVideoInBrowser = useCallback((url: string) => {
+    const target = url.trim();
+
+    if (!target) {
+      return;
+    }
+
+    void Linking.openURL(target).catch(() => {
+      Alert.alert('打开失败', '无法打开视频地址');
+    });
+  }, []);
+
+  const handleVideoPlayerError = useCallback((message: string) => {
+    logger.warn('[reader] 视频播放失败：', message);
+  }, []);
 
   // 离开阅读页时保存当前章节与页码，并结算剩余的前台阅读时长
   useEffect(() => {
@@ -1518,8 +1777,9 @@ export default function ReaderScreen() {
   }, [highlightResolution]);
 
   const ttsParagraphs = useMemo<ReaderTtsParagraph[]>(
-    () => (displayFormatted ? buildTtsParagraphs(displayFormatted) : []),
-    [displayFormatted],
+    // 视频书章节正文是播放地址或 mpd 文本，不能生成朗读队列，避免把地址念出来
+    () => (isVideoBook || !displayFormatted ? [] : buildTtsParagraphs(displayFormatted)),
+    [displayFormatted, isVideoBook],
   );
 
   /** 朗读高亮只染文字，颜色跟随当前配色 */
@@ -1614,6 +1874,7 @@ export default function ReaderScreen() {
                 chapter,
                 onChapterTitle: (title) => handleChapterTitle(chapter.id, title),
                 onChapterImgUrl: (imgUrl) => handleChapterImgUrl(chapter.id, imgUrl),
+                onChapterExtras: (extras) => handleChapterExtras(chapter.id, extras),
                 onSourceAction: (action) =>
                   dispatchReaderSourceActionRef.current(action, chapter.id),
               })
@@ -1705,6 +1966,7 @@ export default function ReaderScreen() {
     abortImageAction,
     chineseTypography,
     clearPageStarts,
+    handleChapterExtras,
     handleChapterImgUrl,
     handleChapterTitle,
     replaceDisabledIds,
@@ -1759,6 +2021,42 @@ export default function ReaderScreen() {
     setTtsFullscreenOpen(false);
     stopSpeechRaw();
   }, [invalidatePendingChapterSpeech, stopSpeechRaw]);
+
+  const chapterAudioPlaying = chapterAudio.playing;
+  const chapterAudioToggle = chapterAudio.toggle;
+
+  /** 开始章节音频前先停止朗读：避免章节音频与朗读同时出声 */
+  const handleChapterAudioToggle = useCallback(() => {
+    if (!chapterAudioPlaying) {
+      stopSpeech();
+    }
+
+    chapterAudioToggle();
+  }, [chapterAudioPlaying, chapterAudioToggle, stopSpeech]);
+
+  /** 视频开始播放（手动播放或自动播放）时停止朗读并暂停章节音频：避免朗读、音频、视频同时出声 */
+  const handleVideoPlayStart = useCallback(() => {
+    if (tts.active) {
+      stopSpeech();
+    }
+
+    if (chapterAudioPlaying) {
+      chapterAudioToggle();
+    }
+  }, [chapterAudioPlaying, chapterAudioToggle, stopSpeech, tts.active]);
+
+  // 朗读开始（含选区朗读、点击动作等入口）时暂停章节音频与视频，暂停保留进度
+  useEffect(() => {
+    if (!tts.active) {
+      return;
+    }
+
+    if (chapterAudioPlaying) {
+      chapterAudioToggle();
+    }
+
+    videoPlayerRef.current?.pause();
+  }, [chapterAudioPlaying, chapterAudioToggle, tts.active]);
 
   const activeBgmTrack = bgmTracks.find((track) => track.id === bgmTrackId) ?? bgmTracks[0] ?? null;
   const handleBgmError = useCallback((message: string) => {
@@ -1827,6 +2125,7 @@ export default function ReaderScreen() {
     (ttsFullscreenOpen && tts.active) ||
     reviewState !== null ||
     viewerImage !== null ||
+    extrasOpen ||
     editorTarget !== null ||
     highlightEditor !== null;
 
@@ -1860,6 +2159,8 @@ export default function ReaderScreen() {
       const current = sessionRef.current;
 
       if (!current || current.chapters.length === 0) {
+        // 无法切章：作废音频续章意图，避免残留到之后的手动切章
+        setAudioAutoPlay(false);
         return;
       }
 
@@ -1869,8 +2170,12 @@ export default function ReaderScreen() {
       setCatalogOpen(false);
       setChapterSearch(null);
       setSelection(null);
+      setVideoFullscreen(false);
 
       if (next === chapterIndexRef.current) {
+        // 目标就是当前章：本次不需要自动播放，复位音频续章意图
+        setAudioAutoPlay(false);
+
         if (modeRef.current === 'scroll') {
           webReaderRef.current?.goToParagraph(0);
           scrollRatioRef.current = 0;
@@ -1883,11 +2188,13 @@ export default function ReaderScreen() {
       }
 
       if (!chapter) {
+        setAudioAutoPlay(false);
         return;
       }
 
-      // 预加载期间重复触发（连续滑动、连点目录）直接忽略
+      // 预加载期间重复触发（连续滑动、连点目录）直接忽略；同时作废本次自动播放意图
       if (chapterLoadingRef.current) {
+        setAudioAutoPlay(false);
         return;
       }
 
@@ -1918,6 +2225,7 @@ export default function ReaderScreen() {
                 chapter,
                 onChapterTitle: (title) => handleChapterTitle(chapter.id, title),
                 onChapterImgUrl: (imgUrl) => handleChapterImgUrl(chapter.id, imgUrl),
+                onChapterExtras: (extras) => handleChapterExtras(chapter.id, extras),
                 onSourceAction: (action) =>
                   dispatchReaderSourceActionRef.current(action, chapter.id),
               })
@@ -1931,6 +2239,11 @@ export default function ReaderScreen() {
       }
 
       setChapterContent({ chapterId: chapter.id, text, error });
+
+      if (text === null) {
+        setVideoAutoPlay(false);
+      }
+
       pendingChapterSpeechRef.current =
         speechEpochRef.current === speechEpoch && resumeSpeech && text !== null;
       // 滚动模式用比例定位：下一章从章首开始，上一章停在章末
@@ -1958,6 +2271,7 @@ export default function ReaderScreen() {
     },
     [
       abortImageAction,
+      handleChapterExtras,
       handleChapterImgUrl,
       handleChapterTitle,
       stopSpeechRaw,
@@ -2419,6 +2733,7 @@ export default function ReaderScreen() {
         forceRefresh: true,
         onChapterTitle: (title) => handleChapterTitle(chapter.id, title),
         onChapterImgUrl: (imgUrl) => handleChapterImgUrl(chapter.id, imgUrl),
+        onChapterExtras: (extras) => handleChapterExtras(chapter.id, extras),
         onSourceAction: (action) => dispatchReaderSourceActionRef.current(action, chapter.id),
       });
 
@@ -2446,7 +2761,7 @@ export default function ReaderScreen() {
       chapterLoadingRef.current = false;
       setRefreshing(false);
     }
-  }, [handleChapterImgUrl, handleChapterTitle, isPaged, stopSpeech]);
+  }, [handleChapterExtras, handleChapterImgUrl, handleChapterTitle, isPaged, stopSpeech]);
 
   /** 保存或恢复正文后重新注入 WebView，并尽量保持当前阅读位置 */
   const applyEditedContent = useCallback(
@@ -2726,12 +3041,45 @@ export default function ReaderScreen() {
       }
 
       if (action.type === 'openVideoPlayer') {
-        // 播放器 UI 由第 83 条接入，这里只记录动作
+        const videoUrl = action.url.trim();
+
         logger.info('[reader] 书源请求打开视频播放器', {
           url: action.url,
           title: action.title,
           isFloat: action.isFloat,
         });
+
+        if (sourceId) {
+          void appendSourceDebugLog({
+            sourceId,
+            level: videoUrl ? 'info' : 'warn',
+            message: videoUrl
+              ? action.isFloat
+                ? '书源请求打开视频小窗播放'
+                : '书源请求打开内置视频播放器'
+              : '书源请求打开视频播放器，但没有给出视频地址',
+            detail: [action.title, videoUrl].filter(Boolean).join('\n'),
+          }).catch(() => undefined);
+        }
+
+        // 没有地址时无法播放，给出提示（保留书源日志轨迹，避免静默失败）
+        if (!videoUrl) {
+          Alert.alert('无法播放视频', '书源没有给出视频地址。');
+          return;
+        }
+
+        // 内置播放器浮层打开 action.url：isFloat 为小窗，其余为全屏覆盖层；浮层内保留浏览器打开兜底
+        // 浮层使用 autoPlay，打开前先停掉朗读并暂停章节音频（保留进度），避免与视频两路同时出声
+        if (tts.active) {
+          stopSpeech();
+        }
+
+        if (chapterAudioPlaying) {
+          chapterAudioToggle();
+        }
+
+        setVideoOverlay({ url: videoUrl, title: action.title, isFloat: action.isFloat });
+        return;
       }
     },
     [
@@ -2740,6 +3088,10 @@ export default function ReaderScreen() {
       refreshBookInfoFromAction,
       refreshChapter,
       router,
+      stopSpeech,
+      tts.active,
+      chapterAudioPlaying,
+      chapterAudioToggle,
     ],
   );
 
@@ -2885,6 +3237,24 @@ export default function ReaderScreen() {
     webReaderRef.current?.clearSelection();
     setSelection(null);
   }, [chromeVisible, clearSearchHighlight]);
+
+  /** 视频全屏切换：进入全屏时收起阅读页工具栏，退出后恢复可呼出状态 */
+  const handleVideoFullscreenChange = useCallback((next: boolean) => {
+    setVideoFullscreen(next);
+
+    if (next) {
+      setChromeVisible(false);
+    }
+  }, []);
+
+  /** 视频全屏期间忽略画面点击：避免在铺满的视频上呼出阅读页顶栏 / 底栏 */
+  const handleVideoToggleChrome = useCallback(() => {
+    if (videoFullscreen) {
+      return;
+    }
+
+    toggleChrome();
+  }, [toggleChrome, videoFullscreen]);
 
   /** 本章搜索交给 Web 正文：高亮命中段落并定位到段内偏移 */
   const runChapterSearch = useCallback((keyword: string) => {
@@ -4047,6 +4417,39 @@ export default function ReaderScreen() {
   const totalChapters = session?.chapters.length ?? 0;
   const isFirstChapter = chapterIndex <= 0;
   const isLastChapter = chapterIndex >= totalChapters - 1;
+
+  const handleVideoPrevChapter = useCallback(() => {
+    if (!isFirstChapter) {
+      setVideoAutoPlay(false);
+      void goToChapter(chapterIndex - 1);
+    }
+  }, [chapterIndex, goToChapter, isFirstChapter]);
+
+  const handleVideoNextChapter = useCallback(() => {
+    if (!isLastChapter) {
+      setVideoAutoPlay(false);
+      void goToChapter(chapterIndex + 1);
+    }
+  }, [chapterIndex, goToChapter, isLastChapter]);
+
+  const handleVideoEnded = useCallback(() => {
+    if (!isLastChapter) {
+      setVideoAutoPlay(true);
+      void goToChapter(chapterIndex + 1);
+    }
+  }, [chapterIndex, goToChapter, isLastChapter]);
+
+  // 音频播完：有下一章时自动切章并继续播放（回调经 ref 交给阅读页层持有的 useChapterAudio）
+  useEffect(() => {
+    audioEndedRef.current = () => {
+      if (isLastChapter) {
+        return;
+      }
+
+      setAudioAutoPlay(true);
+      void goToChapter(chapterIndex + 1);
+    };
+  }, [chapterIndex, goToChapter, isLastChapter]);
   const totalPages = webLayout.total;
   const bookProgress =
     totalChapters > 0
@@ -4131,15 +4534,70 @@ export default function ReaderScreen() {
       <View
         style={[
           styles.pageHost,
-          {
-            top: insets.top + PAGE_EDGE_GAP,
-            bottom: Math.max(insets.bottom - PAGE_FOOTER_INSET, 2),
-            left: insets.left,
-            right: insets.right,
-          },
+          videoFullscreen && isVideoBook
+            ? { top: 0, bottom: 0, left: 0, right: 0 }
+            : {
+                top: insets.top + PAGE_EDGE_GAP,
+                bottom: Math.max(insets.bottom - PAGE_FOOTER_INSET, 2),
+                left: insets.left,
+                right: insets.right,
+              },
         ]}
       >
-        {displayFormatted ? (
+        {isVideoBook && currentChapter ? (
+          chapterContent === null || chapterContent.chapterId !== currentChapter.id ? (
+            <View style={styles.centered}>
+              <ActivityIndicator color={palette.mutedText} />
+            </View>
+          ) : contentText === null ? (
+            <View style={styles.centered}>
+              <AppText style={{ color: palette.mutedText, textAlign: 'center' }}>
+                {contentError ?? '本章还没有视频内容'}
+              </AppText>
+              <Pressable
+                onPress={reloadContent}
+                hitSlop={8}
+                accessibilityRole="button"
+                accessibilityLabel="重新加载本章"
+                style={{ marginTop: theme.spacing.lg }}
+              >
+                <RotateCcw size={20} color={palette.mutedText} />
+              </Pressable>
+            </View>
+          ) : videoHeadersPending ? (
+            <View style={styles.centered}>
+              <ActivityIndicator color={palette.mutedText} />
+            </View>
+          ) : (
+            <View style={styles.videoBody}>
+              <ChapterVideoPlayer
+                key={currentChapter.id}
+                ref={videoPlayerRef}
+                title={currentChapter.title}
+                content={contentText}
+                fallbackUrl={chapterVideoFallbackUrl}
+                headers={videoHeaders}
+                accent={theme.colors.accent}
+                autoPlay={videoAutoPlay}
+                onAutoPlayConsumed={handleVideoAutoPlayConsumed}
+                onPlayStart={handleVideoPlayStart}
+                lyric={currentChapter.lyric}
+                danmaku={currentChapter.danmaku}
+                danmakuSettings={danmakuPrefs.settings}
+                onDanmakuSettingsChange={danmakuPrefs.update}
+                canPrevChapter={!isFirstChapter}
+                canNextChapter={!isLastChapter}
+                onPrevChapter={handleVideoPrevChapter}
+                onNextChapter={handleVideoNextChapter}
+                onEnded={handleVideoEnded}
+                onOpenExternal={openVideoInBrowser}
+                onError={handleVideoPlayerError}
+                onFullscreenChange={handleVideoFullscreenChange}
+                onToggleChrome={handleVideoToggleChrome}
+              />
+            </View>
+          )
+        ) : displayFormatted ? (
           <View style={styles.pagedBody}>
             <WebReaderView
               ref={webReaderRef}
@@ -4391,8 +4849,8 @@ export default function ReaderScreen() {
           </View>
         )}
 
-        {/* 护眼：暖色遮罩盖在正文上，不拦截触摸 */}
-        {eyeCareStrength > 0 ? (
+        {/* 护眼：暖色遮罩盖在正文上，不拦截触摸；视频全屏时不覆盖画面 */}
+        {eyeCareStrength > 0 && !videoFullscreen ? (
           <View
             pointerEvents="none"
             style={[
@@ -4403,8 +4861,8 @@ export default function ReaderScreen() {
         ) : null}
       </View>
 
-      {/* 自动阅读倒计时：分页方式下在右侧显示距离下一次翻页的进度 */}
-      {autoReading && autoReadMode !== 'scroll' ? (
+      {/* 自动阅读倒计时：分页方式下在右侧显示距离下一次翻页的进度；视频全屏时不显示 */}
+      {!videoFullscreen && autoReading && autoReadMode !== 'scroll' ? (
         <AutoReadProgressBar
           key={`${chapterIndex}-${pageIndex}`}
           durationMs={autoReadSeconds * 1000}
@@ -4589,6 +5047,52 @@ export default function ReaderScreen() {
         />
       ) : null}
 
+      {extrasOpen && currentChapter ? (
+        <ChapterExtrasSheet
+          chapterTitle={currentChapter.title}
+          lyric={currentChapter.lyric}
+          danmaku={currentChapter.danmaku}
+          onClose={() => setExtrasOpen(false)}
+          audioPlayer={isAudioBook ? chapterAudio.player : null}
+          getCurrentTime={isVideoBook ? readExtrasVideoTime : undefined}
+          onSeek={isAudioBook ? chapterAudio.seek : undefined}
+          danmakuSettings={danmakuPrefs.settings}
+          onDanmakuSettingsChange={danmakuPrefs.update}
+          palette={palette}
+          accent={theme.colors.accent}
+        />
+      ) : null}
+
+      {videoOverlay ? (
+        overlayHeadersPending ? (
+          <Modal
+            visible
+            transparent
+            animationType="fade"
+            statusBarTranslucent
+            onRequestClose={() => setVideoOverlay(null)}
+          >
+            <View style={[styles.centered, { backgroundColor: 'rgba(0, 0, 0, 0.4)' }]}>
+              <ActivityIndicator color={palette.mutedText} />
+            </View>
+          </Modal>
+        ) : (
+          <VideoPlayerOverlay
+            key={`${videoOverlay.url}:${videoOverlay.isFloat ? 'float' : 'full'}`}
+            url={videoOverlay.url}
+            title={videoOverlay.title}
+            isFloat={videoOverlay.isFloat}
+            headers={overlayHeaders}
+            palette={palette}
+            accent={theme.colors.accent}
+            onClose={() => setVideoOverlay(null)}
+            onOpenExternal={openVideoInBrowser}
+            onError={handleVideoPlayerError}
+            onPlayStart={handleVideoPlayStart}
+          />
+        )
+      ) : null}
+
       {viewerImage ? (
         <ReaderImageViewer image={viewerImage} onClose={() => setViewerImage(null)} />
       ) : null}
@@ -4741,6 +5245,49 @@ export default function ReaderScreen() {
             },
           ]}
         >
+          {isAudioBook && currentChapter ? (
+            <View style={styles.audioBar}>
+              <ChapterAudioBar
+                key={`${currentChapter.id}:${chapterAudioSrc ?? ''}`}
+                chapterTitle={currentChapter.title}
+                src={chapterAudioSrc}
+                palette={palette}
+                accent={theme.colors.accent}
+                playing={chapterAudio.playing}
+                error={chapterAudio.error}
+                onToggle={handleChapterAudioToggle}
+                player={chapterAudio.player}
+                rate={chapterAudio.rate}
+                onSeek={chapterAudio.seek}
+                onCycleRate={chapterAudio.cycleRate}
+                chapters={session?.chapters ?? []}
+                chapterIndex={chapterIndex}
+                onSelectChapter={(index) => {
+                  if (index === chapterIndex) {
+                    return;
+                  }
+
+                  setAudioAutoPlay(true);
+                  void goToChapter(index);
+                }}
+                canPrev={!isFirstChapter}
+                canNext={!isLastChapter}
+                onPrev={() => {
+                  if (!isFirstChapter) {
+                    setAudioAutoPlay(true);
+                    void goToChapter(chapterIndex - 1);
+                  }
+                }}
+                onNext={() => {
+                  if (!isLastChapter) {
+                    setAudioAutoPlay(true);
+                    void goToChapter(chapterIndex + 1);
+                  }
+                }}
+              />
+            </View>
+          ) : null}
+
           <TtsBar
             palette={palette}
             accent={theme.colors.accent}
@@ -4813,6 +5360,10 @@ export default function ReaderScreen() {
               }
 
               if (action === 'tts') {
+                if (isVideoBook) {
+                  return null;
+                }
+
                 return (
                   <ReaderGlassButton
                     key={action}
@@ -4877,6 +5428,19 @@ export default function ReaderScreen() {
                 />
               );
             })}
+
+            {hasChapterExtras(currentChapter?.lyric, currentChapter?.danmaku) ? (
+              <ReaderGlassButton
+                symbol="quote.bubble"
+                size={22}
+                color={palette.text}
+                label="本章歌词与弹幕"
+                onPress={() => {
+                  setExtrasOpen(true);
+                }}
+                style={styles.bottomActionButton}
+              />
+            ) : null}
           </View>
         </ReaderGlass>
       ) : null}
@@ -6069,6 +6633,10 @@ const styles = StyleSheet.create({
   pagedBody: {
     flex: 1,
   },
+  videoBody: {
+    flex: 1,
+    backgroundColor: '#000000',
+  },
   centered: {
     flex: 1,
     alignItems: 'center',
@@ -6114,6 +6682,11 @@ const styles = StyleSheet.create({
     paddingTop: 4,
     paddingBottom: 2,
     borderRadius: BOTTOM_BAR_RADIUS,
+  },
+  audioBar: {
+    paddingHorizontal: 12,
+    paddingTop: 4,
+    paddingBottom: 6,
   },
   bottomProgress: {
     paddingHorizontal: 8,

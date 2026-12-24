@@ -246,6 +246,7 @@ const HOST_GLOBAL_KEYS = [
   'chapters',
   'paraIndex',
   'paraData',
+  'reviewId',
   'index',
   'gInt',
   'infoMap',
@@ -3664,7 +3665,9 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
       const text = contentTextOf(content);
       const item: RuleItem = node ? { kind: 'html', node } : toRuleItem(text);
       const working = node ? trimmed : normalizeRuleForContent(trimmed, text);
-      const value = extractFieldSyncScripts(item, working, createSyncRuleContext());
+      const value = extractFieldSyncScripts(item, working, createSyncRuleContext(), {
+        unescape: false,
+      });
 
       return value === null || value === '' ? [] : [value];
     }
@@ -3674,13 +3677,17 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
     if (node) {
       return extractAllFromItem({ kind: 'html', node }, trimmed, ruleBase(), {
         variables: ruleVariables,
+        unescape: false,
       });
     }
 
     const text = contentTextOf(content);
     const normalized = normalizeRuleForContent(trimmed, text);
 
-    return extractAll(text, normalized, ruleBase(), { variables: ruleVariables });
+    return extractAll(text, normalized, ruleBase(), {
+      variables: ruleVariables,
+      unescape: false,
+    });
   };
 
   /** 缺口 66：getStringList 的同步脚本多值求值（脚本数组逐项展开、字符串按行拆分） */
@@ -3696,7 +3703,7 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
     const item: RuleItem = node ? { kind: 'html', node } : toRuleItem(text);
     const working = node ? trimmed : normalizeRuleForContent(trimmed, text);
 
-    return extractValuesSyncScripts(item, working, createSyncRuleContext());
+    return extractValuesSyncScripts(item, working, createSyncRuleContext(), { unescape: false });
   };
 
   const resolveRuleUrlValue = (value: string): string => {
@@ -3874,6 +3881,10 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
 
     if (name === 'paraData' && values.paraData !== undefined && values.paraData !== null) {
       return { found: true, value: values.paraData };
+    }
+
+    if (name === 'reviewId' && values.reviewId !== undefined && values.reviewId !== null) {
+      return { found: true, value: values.reviewId };
     }
 
     if (name === 'page' && values.page !== undefined && values.page !== null) {
@@ -4879,6 +4890,16 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
       } catch {
         state.loginInfo = {};
       }
+    },
+    // 缺口 94：对齐 BaseSource.removeLoginInfo，只清登录信息（state.loginInfo）；
+    // Cookie 与登录请求头由 removeLoginHeader / 宿主 logout 处理，两者互不清除
+    removeLoginInfo: () => {
+      state.loginInfo = {};
+    },
+    // 缺口 94：对齐 BaseSource.hasLoginForm，loginUi 去空白后非空且不是空数组 "[]"
+    hasLoginForm: () => {
+      const form = (input.loginUi ?? '').trim();
+      return form.length > 0 && form.replace(/\s+/g, '') !== '[]';
     },
     getLoginHeader: () => {
       const value = state.locals[`loginHeader.${input.sourceUrl}`];
@@ -7042,6 +7063,7 @@ function executeOnce(
     chapters: input.values.chapters,
     paraIndex: input.values.paraIndex,
     paraData: input.values.paraData,
+    reviewId: input.values.reviewId ?? '',
     index: input.values.index ?? 0,
     gInt: input.values.gInt ?? 0,
     title: input.values.title ?? (typeof chapterTitle === 'string' ? chapterTitle : ''),

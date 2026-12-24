@@ -413,7 +413,12 @@ export interface SourceLoginV2State {
 }
 
 export interface SourceLoginStatus {
+  /** 是否有可渲染的登录界面或可执行的登录操作（表单、v2 UI、登录脚本或已登录态） */
   hasLoginUi: boolean;
+  /** 书源是否声明了登录入口（loginUrl 非空、声明登录表单或存在 login() 脚本） */
+  hasLoginEntry: boolean;
+  /** 书源声明的网页登录地址（loginUrl 为 http(s) 链接时） */
+  webLoginUrl: string | null;
   /** 书源是否提供了可执行的登录脚本 */
   hasLoginScript: boolean;
   fields: LoginUiField[];
@@ -436,6 +441,41 @@ function canRunLoginScript(loginUrl: string, jsLib: string): boolean {
   }
 
   return findLoginFunction(source) || findLoginFunction(jsLib);
+}
+
+/**
+ * 缺口 94：对齐 BaseSource.hasLoginForm —— loginUi 去空白后非空且不是空数组 "[]"。
+ * 与解释器 source.hasLoginForm() 同一口径。
+ */
+export function sourceHasLoginForm(loginUi: string | null | undefined): boolean {
+  const form = (loginUi ?? '').trim();
+  return form.length > 0 && form.replace(/\s+/g, '') !== '[]';
+}
+
+/**
+ * 缺口 94：对齐 BaseSource.hasLogin —— 书源 loginUrl 非空，或声明了登录表单。
+ *
+ * 参数约定：
+ *  - sourceLoginUrl：书源自身的 loginUrl 字段（纯 JS 源没有这个字段，不要传 mainJs）；
+ *  - loginUi：解析后的登录界面定义文本；
+ *  - loginScript / jsLib：登录脚本与公共脚本，用于保留旧判定兼容
+ *    （loginUrl 或 jsLib 里存在 login() 函数也算有登录入口，避免已有登录入口的书源被误判为「未登录」）。
+ */
+export function sourceHasLogin(
+  sourceLoginUrl: string | null | undefined,
+  loginUi: string | null | undefined,
+  loginScript = '',
+  jsLib = '',
+): boolean {
+  if ((sourceLoginUrl ?? '').trim().length > 0) {
+    return true;
+  }
+
+  if (sourceHasLoginForm(loginUi)) {
+    return true;
+  }
+
+  return canRunLoginScript(loginScript, jsLib);
 }
 
 function hasCookie(state: LegadoSessionState): boolean {
@@ -855,11 +895,21 @@ export async function readSourceLoginStatus(sourceId: string): Promise<SourceLog
   const { loggedIn, hint } = await resolveSessionLoginVerdict(runtime);
 
   const hasLoginScript = canRunLoginScript(loginUrl, runtime.config.jsLib);
+  // 缺口 94：对齐 BaseSource.hasLogin（loginUrl 非空或声明的登录表单非空），保留登录入口声明判定
+  const hasLoginEntry = sourceHasLogin(
+    runtime.config.loginUrl,
+    loginUiText,
+    loginUrl,
+    runtime.config.jsLib,
+  );
+  const webLoginUrl = isHttpUrl(runtime.config.loginUrl) ? runtime.config.loginUrl.trim() : null;
 
   return {
-    // JS 源的 mainJs 充当登录脚本来源，不代表声明了登录界面；
-    // 只有 loginUi 字段或可执行登录脚本才算有登录入口，其余情况保留空状态提示。
-    hasLoginUi: fields.length > 0 || loginUiV2 !== null || hasLoginScript,
+    // hasLoginUi 只表示存在可渲染的登录界面或可执行的登录操作；
+    // 声明了 loginUrl 但无法在应用内渲染或执行时，由登录页按 hasLoginEntry / webLoginUrl 展示说明卡。
+    hasLoginUi: fields.length > 0 || loginUiV2 !== null || hasLoginScript || loggedIn,
+    hasLoginEntry,
+    webLoginUrl,
     hasLoginScript,
     fields,
     loginInfo: runtime.state.loginInfo,

@@ -9,7 +9,12 @@ import {
   type BookSourceOptionRow,
   type BookSourceRow,
 } from './mappers';
-import type { BookSourceOption, BookSourceQuery, BookSourceRepository } from './types';
+import type {
+  BookSourceOption,
+  BookSourceQuery,
+  BookSourceRepository,
+  BookSourceSortKey,
+} from './types';
 
 const DEFAULT_LIMIT = 2000;
 
@@ -19,9 +24,9 @@ function buildSourceFilter(query: BookSourceQuery): { where: string; params: Sql
   const params: SqlParams = [];
 
   if (query.keyword) {
-    clauses.push('(name LIKE ? OR url LIKE ?)');
+    clauses.push('(name LIKE ? OR url LIKE ? OR book_source_comment LIKE ?)');
     const pattern = `%${query.keyword}%`;
-    params.push(pattern, pattern);
+    params.push(pattern, pattern, pattern);
   }
 
   if (query.enabledOnly) {
@@ -40,6 +45,20 @@ function buildSourceFilter(query: BookSourceQuery): { where: string; params: Sql
   return { where: clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '', params };
 }
 
+/** 构造书源列表的 ORDER BY：weight 保持手工排序语义；元数据排序把空值排最后 */
+function buildSourceOrder(sort: BookSourceSortKey | undefined): string {
+  if (sort === 'respondTime') {
+    // 空值与非法值（<=0、Legado 占位 180000、超过上限）排最后，口径同 normalizeRespondTime
+    return '(respond_time IS NULL OR respond_time <= 0 OR respond_time = 180000 OR respond_time > 600000) ASC, respond_time ASC, weight DESC, name ASC';
+  }
+
+  if (sort === 'lastUpdateTime') {
+    return 'last_update_time IS NULL ASC, last_update_time DESC, weight DESC, name ASC';
+  }
+
+  return 'weight DESC, name ASC';
+}
+
 export function createBookSourceRepository(db: SqlDatabase): BookSourceRepository {
   return {
     async list(query: BookSourceQuery = {}): Promise<BookSource[]> {
@@ -47,7 +66,7 @@ export function createBookSourceRepository(db: SqlDatabase): BookSourceRepositor
       params.push(query.limit ?? DEFAULT_LIMIT);
 
       const rows = await db.getAllAsync<BookSourceRow>(
-        `SELECT * FROM book_sources ${where} ORDER BY weight DESC, name ASC LIMIT ?`,
+        `SELECT * FROM book_sources ${where} ORDER BY ${buildSourceOrder(query.sort)} LIMIT ?`,
         params,
       );
 
@@ -59,7 +78,7 @@ export function createBookSourceRepository(db: SqlDatabase): BookSourceRepositor
       params.push(query.limit ?? DEFAULT_LIMIT);
 
       const rows = await db.getAllAsync<BookSourceOptionRow>(
-        `SELECT id, name, url, enabled FROM book_sources ${where} ORDER BY weight DESC, name ASC LIMIT ?`,
+        `SELECT id, name, url, enabled FROM book_sources ${where} ORDER BY ${buildSourceOrder(query.sort)} LIMIT ?`,
         params,
       );
 
@@ -88,8 +107,9 @@ export function createBookSourceRepository(db: SqlDatabase): BookSourceRepositor
       await db.runAsync(
         `INSERT INTO book_sources (
           id, name, url, group_id, enabled, enabled_search, enabled_explore, weight,
-          raw_config, last_error, last_error_at, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          raw_config, last_error, last_error_at, last_update_time, respond_time,
+          book_source_comment, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           name = excluded.name,
           url = excluded.url,
@@ -101,6 +121,9 @@ export function createBookSourceRepository(db: SqlDatabase): BookSourceRepositor
           raw_config = excluded.raw_config,
           last_error = excluded.last_error,
           last_error_at = excluded.last_error_at,
+          last_update_time = excluded.last_update_time,
+          respond_time = excluded.respond_time,
+          book_source_comment = excluded.book_source_comment,
           updated_at = excluded.updated_at`,
         mapBookSourceToParams(source),
       );

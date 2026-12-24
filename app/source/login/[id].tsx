@@ -16,6 +16,7 @@ import { SourceNavButton } from '@/features/source/components/SourceNavButton';
 import type { LegadoBrowserRequest, LegadoBrowserResult } from '@/engine/legado-js/types';
 import type { LoginUiV2Row } from '@/engine/source/loginUiV2';
 import { loadBookSource } from '@/services/bookSources';
+import { saveSourceCookiesFromPage } from '@/services/sourceCookies';
 import {
   applySourceLoginField,
   defaultLoginValues,
@@ -67,10 +68,14 @@ export default function SourceLoginScreen() {
     url: string;
     title: string;
     html?: string;
+    /** 网页登录入口需要采集页面 Cookie，不能只在脚本等待页面结果时采集 */
+    capture?: boolean;
     resolve: ((result: LegadoBrowserResult) => void) | null;
   } | null>(null);
   /** 本轮操作是否打开过网页：网页本身就是反馈，关闭后不再补弹窗 */
   const pageOpenedRef = useRef(false);
+  /** 打开的是网页登录页：关闭后重新检查登录状态 */
+  const refreshAfterPageRef = useRef(false);
 
   const load = useCallback(async () => {
     if (!sourceId) {
@@ -125,6 +130,8 @@ export default function SourceLoginScreen() {
   );
 
   const v2Rows = status?.loginUiV2?.rows ?? null;
+  /** 书源声明的网页登录地址：说明卡据此提供打开入口 */
+  const webLoginUrl = status?.webLoginUrl ?? null;
 
   const fieldsByName = useMemo(() => {
     const map = new Map<string, LoginUiField>();
@@ -272,6 +279,22 @@ export default function SourceLoginScreen() {
       setDialog({ title: '无法打开链接', message: target, tone: 'danger' });
     });
   }, []);
+
+  /** 打开书源的网页登录地址；网页关闭后同步页面可见 Cookie 并重新检查登录状态 */
+  const openWebLogin = useCallback(
+    (url: string) => {
+      const target = url.trim();
+
+      if (!/^https?:\/\//i.test(target) && !target.startsWith('data:')) {
+        openUrl(url, '网页登录');
+        return;
+      }
+
+      refreshAfterPageRef.current = true;
+      setWebPage({ url: target, title: '网页登录', capture: true, resolve: null });
+    },
+    [openUrl],
+  );
 
   const handleLogin = useCallback(async () => {
     if (!sourceId || busy) {
@@ -634,11 +657,39 @@ export default function SourceLoginScreen() {
 
       {status && !status.hasLoginUi && !status.loginUiError ? (
         <View style={{ marginTop: theme.spacing.lg }}>
-          <SourceEmptyState
-            symbol="key"
-            title="该书源没有声明登录界面"
-            description="书源没有提供 loginUrl 或 loginUi，可能不需要登录即可使用"
-          />
+          {status.hasLoginEntry ? (
+            <Card>
+              <AppText variant="subheadline">该书源声明了登录入口，但无法在应用内直接登录</AppText>
+
+              <AppText variant="footnote" color="secondaryLabel" style={{ marginTop: 6 }}>
+                {webLoginUrl
+                  ? '该书源使用网页登录，请在网页中完成登录，返回后会同步页面可见 Cookie 并重新检查登录状态。'
+                  : '登录界面为空或登录脚本无法在应用内执行，请检查书源的 loginUi 与 loginUrl 配置。'}
+              </AppText>
+
+              {webLoginUrl ? (
+                <View style={{ marginTop: theme.spacing.md, gap: theme.spacing.sm }}>
+                  <SourceActionButton
+                    fullWidth
+                    label="打开登录网页"
+                    symbol="safari"
+                    onPress={() => openWebLogin(webLoginUrl)}
+                  />
+
+                  <AppText variant="caption1" color="tertiaryLabel">
+                    登录完成后点「完成并返回」，页面可读 Cookie
+                    会写入书源并重新检查登录状态；HttpOnly Cookie 无法自动回传。
+                  </AppText>
+                </View>
+              ) : null}
+            </Card>
+          ) : (
+            <SourceEmptyState
+              symbol="key"
+              title="该书源没有声明登录界面"
+              description="书源没有提供 loginUrl 或 loginUi，可能不需要登录即可使用"
+            />
+          )}
         </View>
       ) : null}
 
@@ -815,10 +866,34 @@ export default function SourceLoginScreen() {
 
       <SourceWebPage
         page={webPage}
-        capture={webPage?.resolve != null}
+        capture={webPage?.capture === true || webPage?.resolve != null}
+        captureHint="登录完成后点「完成并返回」：应用会读取页面可见 Cookie 写入书源并重新检查登录状态；HttpOnly Cookie 无法读取。"
         onClose={(html, meta) => {
+          const closedPage = webPage;
           webPage?.resolve?.({ html, cookie: meta?.cookie, url: meta?.url });
           setWebPage(null);
+
+          if (refreshAfterPageRef.current) {
+            refreshAfterPageRef.current = false;
+            void (async () => {
+              try {
+                const cookie = meta?.cookie ?? '';
+                const pageUrl = (meta?.url || closedPage?.url || '').trim();
+
+                if (cookie && pageUrl) {
+                  await saveSourceCookiesFromPage(sourceId, pageUrl, cookie);
+                }
+              } catch (cookieError) {
+                setDialog({
+                  title: '登录 Cookie 保存失败',
+                  message: getErrorMessage(cookieError),
+                  tone: 'danger',
+                });
+              }
+
+              await load();
+            })();
+          }
         }}
       />
     </Screen>

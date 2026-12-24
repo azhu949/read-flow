@@ -16,6 +16,9 @@ interface ChapterRow {
   url: string | null;
   img_url: string | null;
   variables: string | null;
+  resource_url: string | null;
+  start_pos: number | null;
+  end_pos: number | null;
   lyric: string | null;
   danmaku: string | null;
   volume: string | null;
@@ -38,6 +41,9 @@ function mapChapterRow(row: ChapterRow): Chapter {
     url: row.url,
     imgUrl: row.img_url ?? null,
     variables: row.variables ?? null,
+    resourceUrl: row.resource_url ?? null,
+    start: row.start_pos ?? null,
+    end: row.end_pos ?? null,
     lyric: row.lyric ?? null,
     danmaku: row.danmaku ?? null,
     volume: row.volume,
@@ -63,6 +69,12 @@ export async function insertChapter(
     chapterUpdatedAt: string | null;
     content: string | null;
     now: number;
+    /** 目录阶段携带的章节扩展字段；缺省不写入 */
+    imgUrl?: string | null;
+    resourceUrl?: string | null;
+    variables?: string | null;
+    start?: number | null;
+    end?: number | null;
   },
 ): Promise<void> {
   const id = `${input.bookId}-c${input.index + 1}`;
@@ -70,8 +82,9 @@ export async function insertChapter(
   await db.runAsync(
     `INSERT INTO chapters (
       id, book_id, chapter_index, title, url, volume, chapter_updated_at,
+      img_url, variables, resource_url, start_pos, end_pos,
       is_cached, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       id,
       input.bookId,
@@ -80,6 +93,11 @@ export async function insertChapter(
       input.url,
       input.volume,
       input.chapterUpdatedAt,
+      input.imgUrl ?? null,
+      input.variables ?? null,
+      input.resourceUrl ?? null,
+      input.start ?? null,
+      input.end ?? null,
       input.content !== null ? 1 : 0,
       input.now,
       input.now,
@@ -159,6 +177,11 @@ export async function replaceChaptersInTransaction(
       chapterUpdatedAt: chapter.chapterUpdatedAt ?? null,
       content: chapter.content,
       now,
+      imgUrl: chapter.imgUrl ?? null,
+      resourceUrl: chapter.resourceUrl ?? null,
+      variables: chapter.variables ?? null,
+      start: chapter.start ?? null,
+      end: chapter.end ?? null,
     });
 
     if (sameChapter && preserved) {
@@ -283,6 +306,11 @@ export function createChapterRepository(db: SqlDatabase): ChapterRepository {
             chapterUpdatedAt: chapter.chapterUpdatedAt ?? null,
             content: chapter.content,
             now,
+            imgUrl: chapter.imgUrl ?? null,
+            resourceUrl: chapter.resourceUrl ?? null,
+            variables: chapter.variables ?? null,
+            start: chapter.start ?? null,
+            end: chapter.end ?? null,
           });
 
           nextIndex += 1;
@@ -303,10 +331,39 @@ export function createChapterRepository(db: SqlDatabase): ChapterRepository {
 
       await db.withTransactionAsync(async () => {
         for (const meta of metas) {
+          const assignments = [
+            'volume = ?',
+            'chapter_updated_at = ?',
+            'title = COALESCE(?, title)',
+          ];
+          const values: (string | number | null)[] = [
+            meta.volume,
+            meta.chapterUpdatedAt,
+            meta.title ?? null,
+          ];
+
+          // undefined 表示本次不回填，null 表示显式清空旧值
+          if (meta.resourceUrl !== undefined) {
+            assignments.push('resource_url = ?');
+            values.push(meta.resourceUrl?.trim() || null);
+          }
+
+          if (meta.start !== undefined) {
+            assignments.push('start_pos = ?');
+            values.push(meta.start);
+          }
+
+          if (meta.end !== undefined) {
+            assignments.push('end_pos = ?');
+            values.push(meta.end);
+          }
+
+          assignments.push('updated_at = ?');
+          values.push(now, bookId, meta.url);
+
           const result = await db.runAsync(
-            `UPDATE chapters SET volume = ?, chapter_updated_at = ?, title = COALESCE(?, title), updated_at = ?
-             WHERE book_id = ? AND url = ?`,
-            [meta.volume, meta.chapterUpdatedAt, meta.title ?? null, now, bookId, meta.url],
+            `UPDATE chapters SET ${assignments.join(', ')} WHERE book_id = ? AND url = ?`,
+            values,
           );
 
           updated += result.changes;

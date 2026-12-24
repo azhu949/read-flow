@@ -11,6 +11,9 @@ export interface LegadoSourceDTO {
   bookSourceComment?: unknown;
   customOrder?: unknown;
   weight?: unknown;
+  /** 最后更新时间与响应时间（书源元数据，仅保留/排序用） */
+  lastUpdateTime?: unknown;
+  respondTime?: unknown;
   enabled?: unknown;
   enabledSearch?: unknown;
   enabledExplore?: unknown;

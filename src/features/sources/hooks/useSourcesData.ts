@@ -2,6 +2,7 @@ import { useFocusEffect } from 'expo-router';
 import { useCallback, useRef, useState } from 'react';
 
 import type { BookSource, BookSourceGroup } from '@/domain';
+import type { BookSourceSortKey } from '@/services/bookSources';
 import { loadSources } from '@/services/bookSources';
 import { loadSourceHealth, type SourceHealthMap } from '@/services/sourceHealth';
 import { useAppStore } from '@/stores/appStore';
@@ -12,6 +13,8 @@ export interface UseSourcesDataInput {
   keyword: string;
   /** undefined 表示全部，null 表示未分组 */
   groupId: string | null | undefined;
+  /** 排序方式，默认 weight（手工自定义顺序） */
+  sort?: BookSourceSortKey;
 }
 
 export interface SourcesDataState {
@@ -38,7 +41,7 @@ const initialState: SourcesDataState = {
 /**
  * 按筛选条件加载书源。数据库初始化完成后才发起查询，页面聚焦时自动刷新。
  */
-export function useSourcesData({ keyword, groupId }: UseSourcesDataInput) {
+export function useSourcesData({ keyword, groupId, sort }: UseSourcesDataInput) {
   const bootstrapStatus = useAppStore((state) => state.bootstrapStatus);
   const [state, setState] = useState<SourcesDataState>(initialState);
   const requestRef = useRef(0);
@@ -54,6 +57,7 @@ export function useSourcesData({ keyword, groupId }: UseSourcesDataInput) {
         loadSources({
           keyword: keyword.trim() || undefined,
           groupId,
+          sort,
         }),
         loadSourceHealth(),
       ]);
@@ -84,7 +88,7 @@ export function useSourcesData({ keyword, groupId }: UseSourcesDataInput) {
         error: getErrorMessage(error),
       }));
     }
-  }, [groupId, keyword]);
+  }, [groupId, keyword, sort]);
 
   useFocusEffect(
     useCallback(() => {

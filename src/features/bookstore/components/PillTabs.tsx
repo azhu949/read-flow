@@ -4,9 +4,11 @@ import {
   background,
   buttonStyle,
   contentShape,
+  disabled as disabledModifier,
   font,
   foregroundStyle,
   frame,
+  opacity,
   padding,
   shapes,
 } from '@expo/ui/swift-ui/modifiers';
@@ -26,6 +28,8 @@ export interface PillTab {
 interface PillTabsProps {
   tabs: readonly PillTab[];
   onSelect: (key: string) => void;
+  /** 整组禁用：筛选写入与动作脚本执行期间锁定，避免连续点击重复触发 */
+  disabled?: boolean;
   /** 横向滚动区域贴到页面两侧边缘，首尾再按页面边距留白 */
   bleed?: boolean;
   style?: StyleProp<ViewStyle>;
@@ -36,7 +40,13 @@ interface PillTabsProps {
  * 选中项填充强调色，其余为浅灰填充。
  * 书城的发现书源/分类与搜索结果筛选共用。
  */
-export function PillTabs({ tabs, onSelect, bleed = false, style }: PillTabsProps) {
+export function PillTabs({
+  tabs,
+  onSelect,
+  disabled = false,
+  bleed = false,
+  style,
+}: PillTabsProps) {
   const theme = useAppTheme();
 
   return (
@@ -55,7 +65,11 @@ export function PillTabs({ tabs, onSelect, bleed = false, style }: PillTabsProps
             <Button
               key={tab.key}
               onPress={() => onSelect(tab.key)}
-              modifiers={[buttonStyle('plain'), accessibilityLabel(tab.label)]}
+              modifiers={[
+                buttonStyle('plain'),
+                accessibilityLabel(tab.label),
+                ...(disabled ? [disabledModifier(true)] : []),
+              ]}
             >
               <Text
                 modifiers={[
@@ -71,6 +85,7 @@ export function PillTabs({ tabs, onSelect, bleed = false, style }: PillTabsProps
                     shapes.capsule(),
                   ),
                   contentShape(shapes.capsule()),
+                  ...(disabled ? [opacity(0.55)] : []),
                 ]}
               >
                 {tab.label}

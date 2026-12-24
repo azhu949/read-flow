@@ -53,6 +53,8 @@ interface SourceWebPageProps {
   page: SourceWebPageRequest | null;
   /** 书源是否在等待页面结果（startBrowserAwait） */
   capture?: boolean;
+  /** capture 模式下来源页面的提示语；不传使用设置页默认文案 */
+  captureHint?: string;
   /** 关闭时回传最终 HTML 与页面 Cookie、地址；点右上角关闭回传空串 */
   onClose: (html: string, meta?: { cookie?: string; url?: string }) => void;
 }
@@ -104,7 +106,7 @@ function decodeDataPage(url: string): string | null {
  * 页面元素上，脚本需要把最终 HTML 取回去解析，所以这里提供「完成并返回」，
  * 由 WebView 回传 documentElement.outerHTML。
  */
-export function SourceWebPage({ page, capture = false, onClose }: SourceWebPageProps) {
+export function SourceWebPage({ page, capture = false, captureHint, onClose }: SourceWebPageProps) {
   const theme = useAppTheme();
   const webRef = useRef<WebViewHandle>(null);
   const settledRef = useRef(false);
@@ -211,7 +213,7 @@ export function SourceWebPage({ page, capture = false, onClose }: SourceWebPageP
             color="tertiaryLabel"
             style={{ paddingHorizontal: theme.spacing.md, paddingTop: theme.spacing.xs }}
           >
-            页面里的修改需要点「完成并返回」才会交给书源
+            {captureHint ?? '页面里的修改需要点「完成并返回」才会交给书源'}
           </AppText>
         ) : null}
 

@@ -23,7 +23,7 @@ import {
   javaUrlEncode,
   normalizeCharset,
 } from '../network/charset';
-import { tryCompileJavaRegex } from '../rule/javaRegex';
+import { compileJavaRegex, tryCompileJavaRegex } from '../rule/javaRegex';
 import {
   attributeOf,
   innerHtmlOf,
@@ -441,6 +441,332 @@ export function formatJavaTime(timeMs: number, pattern: string, offsetMs?: numbe
   }
 
   return output;
+}
+
+// ---------------------------------------------------------------- 时间解析（SimpleDateFormat.parse）
+
+/** 把字面量转成正则片段 */
+function escapeTimeLiteral(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
+}
+
+/** `+08:00` / `+0800` / `+08` / `Z` 转成毫秒偏移；非法返回 null */
+function parseTimeZoneOffset(raw: string): number | null {
+  const text = raw.trim();
+
+  if (/^z$/i.test(text)) {
+    return 0;
+  }
+
+  const match = /^([+-])(\d{2})(?::?(\d{2}))?$/.exec(text);
+
+  if (!match) {
+    return null;
+  }
+
+  const sign = match[1] === '-' ? -1 : 1;
+  const hours = Number(match[2]);
+  const minutes = match[3] === undefined ? 0 : Number(match[3]);
+
+  if (hours > 23 || minutes > 59) {
+    return null;
+  }
+
+  return sign * (hours * 3600000 + minutes * 60000);
+}
+
+/**
+ * java.util.TimeZone 的 ID 转成固定偏移毫秒（东为正）。
+ * 只识别 Java 自定义时区 ID：GMT / UTC / UT（偏移 0）与 GMT±hh[[:]mm]（如 GMT+8、GMT-05:30、GMT+0830）；
+ * IANA 区域（Asia/Shanghai）、三字母缩写（PST）等无法按固定偏移表达的写法返回 null，由调用方给出可读错误。
+ */
+function parseJavaTimeZoneId(raw: string): number | null {
+  const text = raw.trim().toUpperCase();
+
+  if (text === 'GMT' || text === 'UTC' || text === 'UT') {
+    return 0;
+  }
+
+  const match = /^GMT([+-])(\d{1,2})(?::?(\d{2}))?$/.exec(text);
+
+  if (!match) {
+    return null;
+  }
+
+  const hours = Number(match[2] ?? 0);
+  const minutes = Number(match[3] ?? 0);
+
+  if (hours > 23 || minutes > 59) {
+    return null;
+  }
+
+  return (match[1] === '-' ? -1 : 1) * (hours * 3600000 + minutes * 60000);
+}
+
+/**
+ * setTimeZone 的入参归一为偏移毫秒：字符串按 TimeZone ID 解析；
+ * 带 getRawOffset() 的对象（java.util.TimeZone 的桥对象）直接取其原始偏移；其余返回 null。
+ */
+function resolveJavaTimeZoneOffset(zone: unknown): number | null {
+  if (typeof zone === 'string') {
+    return parseJavaTimeZoneId(zone);
+  }
+
+  if (typeof zone === 'object' && zone !== null) {
+    const getRawOffset = (zone as { getRawOffset?: unknown }).getRawOffset;
+
+    if (typeof getRawOffset === 'function') {
+      const raw = Number((getRawOffset as () => number).call(zone));
+      return Number.isFinite(raw) ? raw : null;
+    }
+  }
+
+  return null;
+}
+
+/**
+ * `SimpleDateFormat.parse` 的反向实现，模式字母子集与 formatJavaTime 一致：
+ * y / M / d / H / h / m / s / S / a / E / Z / X，以及 `'...'` 字面量。
+ *
+ * 约定：
+ *  - 只匹配字符串开头（Java 同样允许只消费前缀，尾部多余文本忽略）；
+ *  - 缺省字段按 1970-01-01 00:00:00.000 补齐；
+ *  - lenient：非法日期（如 2 月 30 日）按 Date 顺延，越界字段（月 > 12、时 > 23 等）返回 null；
+ *  - 两位年份按 70 分界（< 70 → 20xx，否则 19xx），Java 的两个世纪窗口不同，这里取书源常见口径；
+ *  - 模式里有 Z / X 时按文本里的时区计算，否则按 offsetMs（有传）或本地时区。
+ */
+export function parseJavaTime(text: string, pattern: string, offsetMs?: number): number | null {
+  const input = String(text ?? '');
+  const source = String(pattern ?? '');
+  const fields: string[] = [];
+  const capture = (field: string | null, body: string): string => {
+    if (field !== null) {
+      fields.push(field);
+    } else {
+      fields.push('');
+    }
+
+    return `(${body})`;
+  };
+
+  let regex = '^';
+  let index = 0;
+
+  while (index < source.length) {
+    const char = source[index] ?? '';
+
+    if (char === "'") {
+      if (source[index + 1] === "'") {
+        regex += "'";
+        index += 2;
+        continue;
+      }
+
+      index += 1;
+      let literal = '';
+
+      while (index < source.length) {
+        if (source[index] === "'") {
+          if (source[index + 1] === "'") {
+            literal += "'";
+            index += 2;
+            continue;
+          }
+
+          index += 1;
+          break;
+        }
+
+        literal += source[index] ?? '';
+        index += 1;
+      }
+
+      regex += escapeTimeLiteral(literal);
+      continue;
+    }
+
+    if (/[A-Za-z]/.test(char)) {
+      let end = index + 1;
+
+      while (end < source.length && source[end] === char) {
+        end += 1;
+      }
+
+      const count = end - index;
+      index = end;
+
+      switch (char) {
+        case 'y':
+          regex +=
+            count === 1
+              ? capture('year1', '\\d{1,4}')
+              : count === 2
+                ? capture('year2', '\\d{2}')
+                : capture('year', '\\d{4}');
+          break;
+        case 'M':
+          regex += count >= 3 ? capture('month', '\\d{1,2}') + '月' : capture('month', '\\d{1,2}');
+          break;
+        case 'd':
+          regex += capture('day', '\\d{1,2}');
+          break;
+        case 'H':
+          regex += capture('hour', '\\d{1,2}');
+          break;
+        case 'h':
+          regex += capture('hour12', '\\d{1,2}');
+          break;
+        case 'm':
+          regex += capture('minute', '\\d{1,2}');
+          break;
+        case 's':
+          regex += capture('second', '\\d{1,2}');
+          break;
+        case 'S':
+          regex += capture('millisecond', '\\d{1,3}');
+          break;
+        case 'a':
+          regex += capture('ampm', '上午|下午|AM|PM|am|pm');
+          break;
+        case 'E':
+          regex += capture(null, '星期[日一二三四五六]|周[日一二三四五六]|[A-Za-z]+');
+          break;
+        case 'Z':
+        case 'X':
+          regex += capture('zone', '[+-]\\d{2}(?::?\\d{2})?|[Zz]');
+          break;
+        default:
+          regex += escapeTimeLiteral(char.repeat(count));
+          break;
+      }
+
+      continue;
+    }
+
+    regex += escapeTimeLiteral(char);
+    index += 1;
+  }
+
+  let match: RegExpExecArray | null = null;
+
+  try {
+    match = new RegExp(regex).exec(input);
+  } catch {
+    return null;
+  }
+
+  if (!match) {
+    return null;
+  }
+
+  let year = 1970;
+  let month = 1;
+  let day = 1;
+  let hour = 0;
+  let minute = 0;
+  let second = 0;
+  let millisecond = 0;
+  let hour12: number | null = null;
+  let ampm: string | null = null;
+  let zoneOffset: number | null = null;
+  let invalidZone = false;
+
+  fields.forEach((field, position) => {
+    const raw = match[position + 1] ?? '';
+
+    switch (field) {
+      case 'year':
+        year = Number(raw);
+        break;
+      case 'year1': {
+        // 单字母 y 与 yy 同为缩写年：只有两位数字按世纪窗口映射，其余按字面年份
+        const one = Number(raw);
+        year = raw.length === 2 ? (one < 70 ? 2000 + one : 1900 + one) : one;
+        break;
+      }
+      case 'year2': {
+        const two = Number(raw);
+        year = two < 70 ? 2000 + two : 1900 + two;
+        break;
+      }
+      case 'month':
+        month = Number(raw);
+        break;
+      case 'day':
+        day = Number(raw);
+        break;
+      case 'hour':
+        hour = Number(raw);
+        break;
+      case 'hour12':
+        hour12 = Number(raw);
+        break;
+      case 'minute':
+        minute = Number(raw);
+        break;
+      case 'second':
+        second = Number(raw);
+        break;
+      case 'millisecond':
+        millisecond = Number(raw.padEnd(3, '0').slice(0, 3));
+        break;
+      case 'ampm':
+        ampm = raw;
+        break;
+      case 'zone': {
+        const parsed = parseTimeZoneOffset(raw);
+
+        if (parsed === null) {
+          invalidZone = true;
+        } else {
+          zoneOffset = parsed;
+        }
+
+        break;
+      }
+      default:
+        break;
+    }
+  });
+
+  if (invalidZone) {
+    return null;
+  }
+
+  if (hour12 !== null) {
+    const isAfternoon = ampm !== null && /下午|pm/i.test(ampm);
+    hour = (hour12 % 12) + (isAfternoon ? 12 : 0);
+  }
+
+  if (
+    !Number.isFinite(year) ||
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > 31 ||
+    hour < 0 ||
+    hour > 23 ||
+    minute < 0 ||
+    minute > 59 ||
+    second < 0 ||
+    second > 59
+  ) {
+    return null;
+  }
+
+  if (zoneOffset !== null || offsetMs !== undefined) {
+    const shifted =
+      Date.UTC(year, month - 1, day, hour, minute, second, millisecond) -
+      (zoneOffset ?? offsetMs ?? 0);
+    return Number.isFinite(shifted) ? shifted : null;
+  }
+
+  const date = new Date(2000, 0, 1, 0, 0, 0, 0);
+  date.setFullYear(year, month - 1, day);
+  date.setHours(hour, minute, second, millisecond);
+  const time = date.getTime();
+
+  return Number.isFinite(time) ? time : null;
 }
 
 // ---------------------------------------------------------------- 中文章节序号
@@ -1387,6 +1713,8 @@ class DatatypeConverterClass {
 
 class SimpleDateFormat {
   private readonly pattern: string;
+  /** setTimeZone 设定的固定偏移（毫秒，东为正）；未设置时为 undefined，format / parse 按设备本地时区 */
+  private zoneOffsetMs: number | undefined;
 
   constructor(pattern: unknown) {
     this.pattern = String(pattern ?? '');
@@ -1402,11 +1730,405 @@ class SimpleDateFormat {
           ? Number((value as { getTime: () => number }).getTime())
           : Number(value);
 
-    return formatJavaTime(Number.isFinite(time) ? time : Date.now(), this.pattern);
+    return formatJavaTime(
+      Number.isFinite(time) ? time : Date.now(),
+      this.pattern,
+      this.zoneOffsetMs,
+    );
+  }
+
+  /**
+   * 按与 format 同一套模式语法反向解析。
+   *
+   * Java 语义是解析失败抛 ParseException；这里选择返回 null 而不抛异常：
+   * 书源脚本普遍不写 try/catch，抛异常会中断整段脚本，返回 null 能沿用脚本里的 `if (date)` 判断。
+   * 成功时与 format 的入参约定一致，返回 java.util.Date 桥对象（DateClass，getTime() 为毫秒）。
+   * 只覆盖 formatJavaTime 支持的模式字母子集，细节见 parseJavaTime 注释。
+   */
+  parse(text: unknown): DateClass | null {
+    const time = parseJavaTime(String(text ?? ''), this.pattern, this.zoneOffsetMs);
+
+    return time === null ? null : new DateClass(time);
+  }
+
+  setTimeZone(zone: unknown): void {
+    const offset = resolveJavaTimeZoneOffset(zone);
+
+    if (offset === null) {
+      // 无法识别时不静默忽略：否则 format / parse 仍按本地时区，书源拿它生成的签名或时间戳会悄悄算错
+      throw new Error(
+        `SimpleDateFormat.setTimeZone：无法识别的时区「${String(zone)}」，仅支持 GMT、UTC、GMT±hh[:mm] 或带 getRawOffset() 的时区对象`,
+      );
+    }
+
+    this.zoneOffsetMs = offset;
+  }
+
+  setLenient(lenient: unknown): void {
+    // 空实现：parse 始终按 lenient（非法日期顺延）近似处理
+    void lenient;
   }
 
   applyPattern(pattern: unknown): void {
     (this as unknown as { pattern: string }).pattern = String(pattern ?? '');
+  }
+}
+
+// ---------------------------------------------------------------- java.util.regex
+
+/** java.util.regex.Pattern 的常用标志位 */
+const JAVA_PATTERN_FLAG = {
+  UNIX_LINES: 0x01,
+  CASE_INSENSITIVE: 0x02,
+  COMMENTS: 0x04,
+  MULTILINE: 0x08,
+  LITERAL: 0x10,
+  DOTALL: 0x20,
+  UNICODE_CASE: 0x40,
+  CANON_EQ: 0x80,
+  UNICODE_CHARACTER_CLASS: 0x100,
+};
+
+/** 运行环境是否支持 RegExp 的 d（hasIndices）标志，用于 start(i)/end(i) 定位捕获组 */
+const SUPPORTS_REGEX_INDICES = (() => {
+  try {
+    return (new RegExp('', 'd') as RegExp & { hasIndices?: boolean }).hasIndices === true;
+  } catch {
+    return false;
+  }
+})();
+
+/**
+ * Pattern 实例：保存 Java 模式串与 JS flags，正则能力完全复用 rule/javaRegex.ts 的 compileJavaRegex
+ * （Java 专有语法受该模块转换面限制，见其模块头注释）。
+ */
+class JavaPatternInstance {
+  private readonly pattern: string;
+  private readonly baseFlags: string;
+  private readonly compiledTemplates = new Map<string, { source: string; flags: string }>();
+  private captureCountCache: number | null = null;
+
+  constructor(pattern: string, baseFlags: string) {
+    this.pattern = pattern;
+    this.baseFlags = baseFlags;
+
+    // Pattern.compile 阶段立即编译校验并缓存结果，非法模式在调用点抛出，
+    // 脚本里的 try/catch 才能捕获；后续 matcher()/find() 复用已校验的模板。
+    try {
+      this.compileTemplate('');
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      throw new Error(`Pattern.compile 语法错误（${pattern}）：${message}`);
+    }
+  }
+
+  /** 转换并编译一次模式模板并缓存；Matcher 各自持有 RegExp，避免共享 lastIndex */
+  private compileTemplate(extraFlags: string): { source: string; flags: string } {
+    const cached = this.compiledTemplates.get(extraFlags);
+
+    if (cached) {
+      return cached;
+    }
+
+    const compiled = compileJavaRegex(this.pattern, this.baseFlags + extraFlags);
+    const template = { source: compiled.source, flags: compiled.flags };
+    this.compiledTemplates.set(extraFlags, template);
+    return template;
+  }
+
+  /** 按需生成 RegExp：Matcher 各自持有实例，避免共享 lastIndex */
+  compile(extraFlags: string): RegExp {
+    const template = this.compileTemplate(extraFlags);
+    const flags =
+      SUPPORTS_REGEX_INDICES && !template.flags.includes('d')
+        ? `${template.flags}d`
+        : template.flags;
+    return new RegExp(template.source, flags);
+  }
+
+  /** 全串匹配用 RegExp：尾部零宽断言要求匹配到输入末尾，允许模式内部正常回溯 */
+  compileFullMatch(): RegExp {
+    const template = this.compileTemplate('');
+    const flags =
+      SUPPORTS_REGEX_INDICES && !template.flags.includes('d')
+        ? `${template.flags}d`
+        : template.flags;
+    return new RegExp(`(?:${template.source})(?![\\s\\S])`, flags);
+  }
+
+  matcher(input: unknown): JavaMatcherInstance {
+    return new JavaMatcherInstance(this, String(input ?? ''));
+  }
+
+  /** 捕获组数量：JS 没有直接 API，用空分支探测 `source|` 的 exec 结果长度 */
+  captureCount(): number {
+    if (this.captureCountCache === null) {
+      try {
+        const source = compileJavaRegex(this.pattern, this.baseFlags).source;
+        const probe = new RegExp(`${source}|`, 'u').exec('');
+        this.captureCountCache = probe ? probe.length - 1 : 0;
+      } catch {
+        this.captureCountCache = 0;
+      }
+    }
+
+    return this.captureCountCache;
+  }
+
+  toString(): string {
+    return this.pattern;
+  }
+}
+
+/**
+ * Matcher 实例，对齐 java.util.regex.Matcher 的常用方法。
+ *
+ * 约定：
+ *  - find() 从生成 Matcher 后或上一次匹配结束处继续查找（与 Java 一致）；
+ *  - find() 一旦返回 false 即视为耗尽，后续调用持续返回 false（与 Java 一致）；
+ *  - group(n) 未匹配到返回 null（Java 对未参与匹配的可选组也返回 null）；
+ *  - start() / end() 无匹配时返回 -1（Java 抛 IllegalStateException，这里取容错值）；
+ *  - replaceAll / replaceFirst 的替换串沿用 JS `$1` / `$&` 语法，Java 的 `\$` 转义不额外翻译。
+ */
+class JavaMatcherInstance {
+  private readonly patternInstance: JavaPatternInstance;
+  private readonly input: string;
+  private readonly searchRegex: RegExp;
+  private match: RegExpExecArray | null = null;
+  /** 搜索耗尽：Java 的 Matcher 一旦 find() 返回 false，后续调用持续返回 false */
+  private exhausted = false;
+
+  constructor(patternInstance: JavaPatternInstance, input: string) {
+    this.patternInstance = patternInstance;
+    this.input = input;
+    this.searchRegex = patternInstance.compile('g');
+  }
+
+  find(): boolean {
+    if (this.exhausted) {
+      this.match = null;
+      return false;
+    }
+
+    const result = this.searchRegex.exec(this.input);
+
+    if (!result) {
+      // JS 的 g 正则匹配失败会把 lastIndex 归零，再调用会从头重新命中；
+      // 用标记固定 Java 的“耗尽后持续 false”，不依赖 JS 的 lastIndex 复位行为。
+      this.exhausted = true;
+      this.match = null;
+      return false;
+    }
+
+    // 零宽匹配后 exec 不前进，手动推进避免死循环
+    if (result[0].length === 0) {
+      const next = result.index + 1;
+
+      // 推进位置越过输入末尾，已没有可继续搜索的位置，直接视为耗尽
+      if (next > this.input.length) {
+        this.exhausted = true;
+      }
+
+      this.searchRegex.lastIndex = next;
+    }
+
+    this.match = result;
+    return true;
+  }
+
+  matches(): boolean {
+    const result = this.patternInstance.compileFullMatch().exec(this.input);
+
+    if (!result || result.index !== 0 || result[0].length !== this.input.length) {
+      this.match = null;
+      return false;
+    }
+
+    this.match = result;
+    return true;
+  }
+
+  /** 从输入开头尝试匹配（不要求匹配到末尾），对齐 Java Matcher.lookingAt */
+  lookingAt(): boolean {
+    const anchored = this.patternInstance.compile('y');
+    anchored.lastIndex = 0;
+    const result = anchored.exec(this.input);
+
+    if (!result || result.index !== 0) {
+      this.match = null;
+      return false;
+    }
+
+    this.match = result;
+    return true;
+  }
+
+  /** 重置 Matcher 匹配状态，对齐 Java Matcher.reset */
+  reset(): void {
+    this.match = null;
+    this.exhausted = false;
+    this.searchRegex.lastIndex = 0;
+  }
+
+  group(index?: unknown): string | null {
+    if (!this.match) {
+      return null;
+    }
+
+    if (typeof index === 'string') {
+      const groups = (this.match as unknown as { groups?: Record<string, string | undefined> })
+        .groups;
+      const value = groups?.[index];
+      return value === undefined ? null : value;
+    }
+
+    const position = index === undefined || index === null ? 0 : Number(index);
+
+    if (!Number.isInteger(position) || position < 0) {
+      return null;
+    }
+
+    const value = this.match[position];
+    return value === undefined ? null : value;
+  }
+
+  groupCount(): number {
+    return this.patternInstance.captureCount();
+  }
+
+  start(index?: unknown): number {
+    return this.groupBoundary(index, 'start');
+  }
+
+  end(index?: unknown): number {
+    return this.groupBoundary(index, 'end');
+  }
+
+  /** 捕获组边界：优先用 d 标志提供的 indices，缺失时按匹配文本回落近似定位 */
+  private groupBoundary(index: unknown, edge: 'start' | 'end'): number {
+    if (!this.match) {
+      return -1;
+    }
+
+    const fullStart = this.match.index;
+    const fullEnd = fullStart + this.match[0].length;
+
+    if (index === undefined || index === null) {
+      return edge === 'start' ? fullStart : fullEnd;
+    }
+
+    const indices = (
+      this.match as unknown as {
+        indices?: ([number, number] | undefined)[] & {
+          groups?: Record<string, [number, number] | undefined>;
+        };
+      }
+    ).indices;
+
+    if (typeof index === 'string') {
+      const range = indices?.groups?.[index];
+      return range ? (edge === 'start' ? range[0] : range[1]) : -1;
+    }
+
+    const position = Number(index);
+
+    if (!Number.isInteger(position) || position < 0) {
+      return -1;
+    }
+
+    if (position === 0) {
+      return edge === 'start' ? fullStart : fullEnd;
+    }
+
+    const range = indices?.[position];
+
+    if (range) {
+      return edge === 'start' ? range[0] : range[1];
+    }
+
+    const value = this.match[position];
+
+    if (value === undefined) {
+      return -1;
+    }
+
+    const offset = this.match[0].indexOf(value);
+
+    if (offset < 0) {
+      return -1;
+    }
+
+    return edge === 'start' ? fullStart + offset : fullStart + offset + value.length;
+  }
+
+  replaceAll(replacement: unknown): string {
+    const text = String(replacement ?? '');
+    const regex = this.patternInstance.compile('g');
+    regex.lastIndex = 0;
+    return this.input.replace(regex, text);
+  }
+
+  replaceFirst(replacement: unknown): string {
+    const text = String(replacement ?? '');
+    const regex = this.patternInstance.compile('');
+    return this.input.replace(regex, text);
+  }
+}
+
+/** Pattern.compile(pattern, flags?)：flags 为 java.util.regex.Pattern 的数字标志位 */
+function createJavaPattern(pattern: string, flags?: unknown): JavaPatternInstance {
+  const numeric = flags === undefined || flags === null ? 0 : Number(flags);
+  const mask = Number.isFinite(numeric) ? numeric : 0;
+  let source = pattern;
+  let jsFlags = '';
+
+  if (mask & JAVA_PATTERN_FLAG.LITERAL) {
+    source = `\\Q${source}\\E`;
+  }
+
+  if (mask & JAVA_PATTERN_FLAG.COMMENTS) {
+    source = `(?x)${source}`;
+  }
+
+  if (mask & JAVA_PATTERN_FLAG.CASE_INSENSITIVE) {
+    jsFlags += 'i';
+  }
+
+  if (mask & JAVA_PATTERN_FLAG.MULTILINE) {
+    jsFlags += 'm';
+  }
+
+  if (mask & JAVA_PATTERN_FLAG.DOTALL) {
+    jsFlags += 's';
+  }
+
+  return new JavaPatternInstance(source, jsFlags);
+}
+
+class JavaPatternClass {
+  static UNIX_LINES = JAVA_PATTERN_FLAG.UNIX_LINES;
+  static CASE_INSENSITIVE = JAVA_PATTERN_FLAG.CASE_INSENSITIVE;
+  static COMMENTS = JAVA_PATTERN_FLAG.COMMENTS;
+  static MULTILINE = JAVA_PATTERN_FLAG.MULTILINE;
+  static LITERAL = JAVA_PATTERN_FLAG.LITERAL;
+  static DOTALL = JAVA_PATTERN_FLAG.DOTALL;
+  static UNICODE_CASE = JAVA_PATTERN_FLAG.UNICODE_CASE;
+  static CANON_EQ = JAVA_PATTERN_FLAG.CANON_EQ;
+  static UNICODE_CHARACTER_CLASS = JAVA_PATTERN_FLAG.UNICODE_CHARACTER_CLASS;
+
+  static compile(regex: unknown, flags?: unknown): JavaPatternInstance {
+    return createJavaPattern(String(regex ?? ''), flags);
+  }
+
+  static matches(regex: unknown, input: unknown): boolean {
+    return createJavaPattern(String(regex ?? ''), 0)
+      .matcher(String(input ?? ''))
+      .matches();
+  }
+
+  /** 对齐 Pattern.quote：返回 `\Q...\E` 包裹的字面量，交给 compileJavaRegex 展开 */
+  static quote(literal: unknown): string {
+    return `\\Q${String(literal ?? '')}\\E`;
   }
 }
 
@@ -3274,6 +3996,15 @@ const JavaLang = markJavaPackage(
   'java.lang',
 );
 
+const JavaUtilRegex = markJavaPackage(
+  {
+    Pattern: markJavaClass(JavaPatternClass, 'Pattern'),
+    // Matcher 在 Java 里是接口，由 Pattern.matcher 产出；这里只暴露类型名占位
+    Matcher: markJavaClass({}, 'Matcher'),
+  },
+  'java.util.regex',
+);
+
 const JavaUtil = markJavaPackage(
   {
     Base64: markJavaClass(jclass(Base64Class), 'Base64'),
@@ -3287,6 +4018,7 @@ const JavaUtil = markJavaPackage(
     ArrayList: markJavaClass(jclass(ArrayListClass), 'ArrayList'),
     List: markJavaClass({}, 'List'),
     Map: markJavaClass({}, 'Map'),
+    regex: JavaUtilRegex,
   },
   'java.util',
 );

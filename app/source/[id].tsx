@@ -15,6 +15,7 @@ import { SourceVariablesModal } from '@/features/source/components/SourceVariabl
 import {
   buildLegadoSourceJson,
   loadBookSource,
+  removeErrorCommentSegments,
   updateSourceFlags,
   type BookSourceDetail,
 } from '@/services/bookSources';
@@ -29,6 +30,7 @@ import { readSourceVariableComment } from '@/services/sourceRules';
 import { useAppTheme } from '@/theme';
 import type { AsyncStatus } from '@/types';
 import { getErrorMessage } from '@/utils/errors';
+import { normalizeLastUpdateTimeMs, normalizeRespondTime } from '@/utils/timestamp';
 
 export default function SourceDetailScreen() {
   const theme = useAppTheme();
@@ -108,6 +110,12 @@ export default function SourceDetailScreen() {
     [source],
   );
 
+  // 只展示手写注释：自动写入的 // Error: 段由「最近错误」卡片单独展示
+  const sourceComment = useMemo(
+    () => (source ? removeErrorCommentSegments(source.bookSourceComment) : null),
+    [source],
+  );
+
   return (
     <>
       <Stack.Screen
@@ -174,12 +182,30 @@ export default function SourceDetailScreen() {
               <InfoRow label="分组" value={detail?.groupName ?? '未分组'} showDivider />
               <InfoRow label="权重" value={String(source.weight)} showDivider />
               <InfoRow label="书源地址" value={source.url} showDivider />
+              <InfoRow label="响应时间" value={formatRespondTime(source.respondTime)} showDivider />
+              <InfoRow
+                label="最后更新"
+                value={formatLastUpdateTime(source.lastUpdateTime)}
+                showDivider
+              />
               <InfoRow
                 label="失效等级"
                 value={describeSourceHealthLevel(healthLevel)}
                 valueColor={healthColor}
               />
             </Card>
+
+            {sourceComment ? (
+              <Card style={{ marginTop: theme.spacing.md, gap: theme.spacing.xs }}>
+                <AppText variant="footnote" color="secondaryLabel">
+                  书源注释
+                </AppText>
+
+                <AppText variant="footnote" color="label" selectable>
+                  {sourceComment}
+                </AppText>
+              </Card>
+            ) : null}
 
             {source.lastError ? (
               <Card style={{ marginTop: theme.spacing.md, gap: theme.spacing.xs }}>
@@ -206,7 +232,7 @@ export default function SourceDetailScreen() {
 
                 {source.lastErrorAt ? (
                   <AppText variant="caption1" color="tertiaryLabel">
-                    {formatHealthTime(source.lastErrorAt)}
+                    {formatDateTime(source.lastErrorAt)}
                     {health && health.consecutiveFailures > 0
                       ? ` · 连续失败 ${health.consecutiveFailures} 次`
                       : ''}
@@ -415,7 +441,19 @@ function InfoRow({
   );
 }
 
-function formatHealthTime(timestamp: number): string {
+function formatRespondTime(value: number | null | undefined): string {
+  const normalized = normalizeRespondTime(value);
+
+  return normalized !== null ? `${normalized} ms` : '暂无';
+}
+
+function formatLastUpdateTime(timestamp: number | null | undefined): string {
+  const normalized = normalizeLastUpdateTimeMs(timestamp);
+
+  return normalized !== null ? formatDateTime(normalized) : '暂无';
+}
+
+function formatDateTime(timestamp: number): string {
   const date = new Date(timestamp);
   const pad = (value: number) => `${value}`.padStart(2, '0');
 

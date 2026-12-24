@@ -582,7 +582,7 @@ export async function parseBookList(
     const author = formatBookAuthor(await extract('author', rules.author ?? '')) || null;
     const kind = joinBookKind(await extractValues('kind', rules.kind ?? ''));
     const wordCount = wordCountFormat(await extract('wordCount', rules.wordCount ?? '')) || null;
-    const lastChapter = await extract('lastChapter', rules.lastChapter ?? '');
+    const lastChapter = (await extract('lastChapter', rules.lastChapter ?? ''))?.trim() || null;
     const introRaw = await extract('intro', rules.intro ?? '');
     const intro = formatIntro(introRaw ?? '') || null;
     // URL 字段按 Legado isUrl 语义只取首个值，其余字段默认按多值合并
@@ -601,7 +601,7 @@ export async function parseBookList(
       intro,
       kind,
       latestChapter: lastChapter,
-      updateTime: await extract('updateTime', rules.updateTime ?? ''),
+      updateTime: (await extract('updateTime', rules.updateTime ?? ''))?.trim() || null,
       wordCount,
       ...(typeof bookType === 'number' && bookType > 0 ? { type: bookType } : {}),
     });

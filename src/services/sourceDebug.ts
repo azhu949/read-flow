@@ -29,7 +29,13 @@ import {
   resolveCheckKeyWord,
   type SourceSearchBook,
 } from '@/engine/source/legadoSearch';
-import { loadBookSource, recordSourceError } from '@/services/bookSources';
+import {
+  addSourceErrorComment,
+  loadBookSource,
+  recordSourceError,
+  recordSourceRespondTime,
+  removeSourceErrorComment,
+} from '@/services/bookSources';
 import { appendSourceDebugLog } from '@/services/sourceDebugLogs';
 import {
   loadJsSourceMeta,
@@ -327,6 +333,7 @@ async function debugJsSourceRuntime(
   let currentStage: SourceDebugStage = 'search';
   const searchRequestUrl = maskSensitiveUrl(source.url);
   let requestUrl = searchRequestUrl;
+  let searchElapsedMs: number | null = null;
 
   const hooks = {
     onHttpExchange: (exchange: SourceScriptHttpExchange) => {
@@ -380,6 +387,9 @@ async function debugJsSourceRuntime(
       itemCount: total,
       elapsedMs: Date.now() - searchStart,
     });
+
+    // 响应时间只记录搜索阶段（含元数据校验），不含详情、目录与正文
+    searchElapsedMs = Date.now() - startedAt;
 
     if (total === 0) {
       status = 'empty';
@@ -514,10 +524,18 @@ async function debugJsSourceRuntime(
   }
 
   try {
+    // 搜索阶段解析到结果即记录搜索耗时，不受后续详情/目录/正文阶段结果影响
+    if (searchElapsedMs !== null && total > 0) {
+      await recordSourceRespondTime(source.id, searchElapsedMs).catch(() => undefined);
+    }
+
     if (status === 'success') {
       await recordSourceError(source.id, null);
+      await removeSourceErrorComment(source.id).catch(() => undefined);
     } else if (status === 'failed') {
-      await recordSourceError(source.id, errorMessage ?? '调试未通过');
+      const message = errorMessage ?? '调试未通过';
+      await recordSourceError(source.id, message);
+      await addSourceErrorComment(source.id, message).catch(() => undefined);
     }
   } catch {
     // 记录书源最近错误失败不影响调试结果
@@ -581,6 +599,7 @@ export async function debugSource(
   let books: SourceSearchBook[] = [];
   let chapterCount = 0;
   let contentLength = 0;
+  let searchElapsedMs: number | null = null;
   let status: SourceDebugResult['status'] = 'success';
   let errorMessage: string | null = null;
   let runtime: SourceRuntime | null = null;
@@ -654,6 +673,8 @@ export async function debugSource(
         createTraceCollector('search', steps),
       );
       total = books.length;
+      // 响应时间只记录搜索阶段（含书源加载与运行时初始化），与测源口径一致
+      searchElapsedMs = Date.now() - startedAt;
 
       if (total === 0) {
         status = 'empty';
@@ -977,10 +998,18 @@ export async function debugSource(
   }
 
   try {
+    // 搜索阶段解析到结果即记录搜索耗时，不受后续详情/目录/正文阶段结果影响
+    if (searchElapsedMs !== null && total > 0) {
+      await recordSourceRespondTime(sourceId, searchElapsedMs).catch(() => undefined);
+    }
+
     if (status === 'success') {
       await recordSourceError(sourceId, null).catch(() => undefined);
+      await removeSourceErrorComment(sourceId).catch(() => undefined);
     } else if (status === 'failed') {
-      await recordSourceError(sourceId, errorMessage ?? '调试未通过').catch(() => undefined);
+      const message = errorMessage ?? '调试未通过';
+      await recordSourceError(sourceId, message).catch(() => undefined);
+      await addSourceErrorComment(sourceId, message).catch(() => undefined);
     }
   } catch {
     // 记录书源最近错误失败不影响调试结果

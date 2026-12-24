@@ -27,11 +27,19 @@ import {
   normalizeJsContent,
   parseJsBookInfo,
   parseJsChapters,
+  parseJsReviewDetail,
+  parseJsReviewReplies,
+  parseJsReviewSummary,
   parseJsSearchBooks,
   parseJsSourceMeta,
   type JsSourceFunctionName,
   type JsSourceMeta,
 } from '@/engine/source/jsSource';
+import type {
+  LegadoReviewDetailItem,
+  ReviewDetailPageResult,
+  ReviewSummaryResult,
+} from '@/engine/source/legadoReview';
 import type { SourceSearchBook } from '@/engine/source/legadoSearch';
 import { AppError } from '@/utils/errors';
 
@@ -315,6 +323,136 @@ export async function runJsSourceChapters(
   const tocUrl = typeof book.tocUrl === 'string' ? book.tocUrl.trim() : '';
 
   return parseJsChapters(value, { bookUrl, tocUrl: tocUrl || bookUrl });
+}
+
+/** JS 源段评调用的 book/chapter 上下文（与 mainJs 其他函数一致） */
+export interface JsSourceReviewContext {
+  book: Record<string, unknown>;
+  chapter: Record<string, unknown>;
+}
+
+export interface JsSourceReviewDetailInput extends JsSourceReviewContext {
+  /** 段落序号（JS 侧为数字，验证通过后为 -1 或正数） */
+  paraIndex: number;
+  paraData: string;
+  page: number;
+}
+
+export interface JsSourceReviewRepliesInput extends JsSourceReviewContext {
+  paraIndex: number;
+  paraData: string;
+  reviewId: string;
+  page: number;
+}
+
+/** 段评解析基准地址：优先章节地址，缺失时回退书源地址（对齐 JsSourceReview 使用 chapter.url） */
+function reviewBaseUrl(runtime: SourceRuntime, input: JsSourceReviewContext): string {
+  const chapterUrl = input.chapter.url;
+
+  return typeof chapterUrl === 'string' && chapterUrl.trim()
+    ? chapterUrl.trim()
+    : runtime.source.url;
+}
+
+/**
+ * JS 源段评段落统计：调用 getReviewSummary(chapter, book)。
+ *
+ * 函数未声明或返回空值/非数组时返回空统计（对齐 JsSourceReview.getReviewSummaryAwait
+ * 返回 null 后由 ReviewController 兜底为空结果）；调用方无需再判空。
+ */
+export async function runJsSourceReviewSummary(
+  runtime: SourceRuntime,
+  input: JsSourceReviewContext,
+  hooks?: JsSourceHooks,
+): Promise<ReviewSummaryResult> {
+  const meta = await loadJsSourceMeta(runtime, hooks);
+
+  if (!meta.functions.getReviewSummary) {
+    return { counts: {}, keys: {} };
+  }
+
+  const value = await callJsSourceFunction(
+    runtime,
+    'getReviewSummary',
+    'chapter, book',
+    {
+      book: input.book,
+      chapter: input.chapter,
+      baseUrl: reviewBaseUrl(runtime, input),
+    },
+    hooks,
+  );
+
+  return parseJsReviewSummary(value);
+}
+
+/**
+ * JS 源段评详情：调用 getReviewDetail(chapter, book, paraIndex, paraData, page)。
+ *
+ * 函数缺失按 JsSourceEngine.callFunction 语义抛「JS源缺少函数 getReviewDetail」；
+ * 返回空值或缺少 items 数组时返回 null（对齐 JsSourceReview.getReviewDetailAwait）。
+ */
+export async function runJsSourceReviewDetail(
+  runtime: SourceRuntime,
+  input: JsSourceReviewDetailInput,
+  hooks?: JsSourceHooks,
+): Promise<ReviewDetailPageResult | null> {
+  const meta = await loadJsSourceMeta(runtime, hooks);
+
+  requireJsFunction(meta, 'getReviewDetail');
+
+  const value = await callJsSourceFunction(
+    runtime,
+    'getReviewDetail',
+    'chapter, book, paraIndex, paraData, page',
+    {
+      book: input.book,
+      chapter: input.chapter,
+      paraIndex: input.paraIndex,
+      paraData: input.paraData,
+      page: input.page,
+      baseUrl: reviewBaseUrl(runtime, input),
+    },
+    hooks,
+  );
+
+  return parseJsReviewDetail(value, reviewBaseUrl(runtime, input));
+}
+
+/**
+ * JS 源段评回复：调用 getReviewReplies(chapter, book, paraIndex, paraData, reviewId, page)。
+ *
+ * 函数未声明返回 null（对齐 callOptionalFunction）；返回空值视为空列表；
+ * 返回格式错误或缺少 items 数组时抛出「JS源 getReviewReplies 返回格式错误」语义的错误。
+ */
+export async function runJsSourceReviewReplies(
+  runtime: SourceRuntime,
+  input: JsSourceReviewRepliesInput,
+  hooks?: JsSourceHooks,
+): Promise<LegadoReviewDetailItem[] | null> {
+  const meta = await loadJsSourceMeta(runtime, hooks);
+
+  if (!meta.functions.getReviewReplies) {
+    return null;
+  }
+
+  const value = await callJsSourceFunction(
+    runtime,
+    'getReviewReplies',
+    'chapter, book, paraIndex, paraData, reviewId, page',
+    {
+      book: input.book,
+      chapter: input.chapter,
+      paraIndex: input.paraIndex,
+      paraData: input.paraData,
+      reviewId: input.reviewId,
+      page: input.page,
+      baseUrl: reviewBaseUrl(runtime, input),
+    },
+    hooks,
+  );
+
+  return parseJsReviewReplies(value, reviewBaseUrl(runtime, input));
 }
 
 export interface JsSourceContentInput {

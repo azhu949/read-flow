@@ -4,7 +4,13 @@ import {
   type ChapterExtrasPatch,
   type Repositories,
 } from '@/database';
+import { hostOfUrl, jarCookieFor } from '@/engine/legado-js/interpreter';
 import type { LegadoChapterUpdate, LegadoJsAction } from '@/engine/legado-js/types';
+import {
+  resolveSourceHeaders,
+  withDefaultUserAgent,
+  withSessionCookies,
+} from '@/engine/source/legadoHeader';
 import {
   normalizeScrollRatio,
   type Book,
@@ -15,12 +21,18 @@ import {
 import { scheduleChapterCacheLimitCleanup } from '@/services/chapterCacheLimit';
 import {
   parseChapterVariables,
+  planChapterExtrasPatch,
   readChapterExtras,
-  writeBackChapterExtras,
 } from '@/services/chapterExtras';
 import { fetchOnlineChapter } from '@/services/onlineBook';
 import { resolveRssChapterBody } from '@/services/rss';
 import { findRssSourceByUrl } from '@/services/rssSources';
+import {
+  createRuleRunner,
+  flushSourceRuntime,
+  loadSourceRuntime,
+  type SourceRuntime,
+} from '@/services/sourceScript';
 import { AppError, getErrorMessage, toAppError } from '@/utils/errors';
 import { logger } from '@/utils/logger';
 
@@ -99,6 +111,8 @@ export interface LoadChapterInput {
   onChapterTitle?: (title: string) => void;
   /** 正文规则 ruleContent.title 拆出章节图标地址后回调（数据库已同步） */
   onChapterImgUrl?: (imgUrl: string) => void;
+  /** 正文规则解析出的歌词/弹幕写回数据库后回调（仅包含实际变更的字段，数据库已同步） */
+  onChapterExtras?: (extras: { lyric?: string; danmaku?: string }) => void;
   /** 缺口 72：正文脚本触发的宿主动作（updateChapter / refresh* / openVideoPlayer） */
   onSourceAction?: (action: LegadoJsAction) => void;
 }
@@ -184,14 +198,31 @@ export async function loadChapterContent(input: LoadChapterInput): Promise<strin
     }
 
     // 章节变量、歌词与弹幕只在非空且与旧值不同时写回，空值不覆盖旧值
-    await withRepositories((repositories) =>
-      writeBackChapterExtras(
-        repositories.chapters,
-        input.chapter.id,
-        readChapterExtras(input.chapter),
-        fetched,
-      ),
-    );
+    let appliedExtras: ChapterExtrasPatch = {};
+
+    await withRepositories(async (repositories) => {
+      appliedExtras = planChapterExtrasPatch(readChapterExtras(input.chapter), fetched);
+
+      if (Object.keys(appliedExtras).length === 0) {
+        return;
+      }
+
+      await repositories.chapters.updateChapterExtras(input.chapter.id, appliedExtras);
+    });
+
+    const nextExtras: { lyric?: string; danmaku?: string } = {};
+
+    if (typeof appliedExtras.lyric === 'string') {
+      nextExtras.lyric = appliedExtras.lyric;
+    }
+
+    if (typeof appliedExtras.danmaku === 'string') {
+      nextExtras.danmaku = appliedExtras.danmaku;
+    }
+
+    if (Object.keys(nextExtras).length > 0) {
+      input.onChapterExtras?.(nextExtras);
+    }
 
     return fetched.content;
   } catch (error) {
@@ -386,5 +417,50 @@ async function saveReadingProgressInternal(input: SaveProgressInput): Promise<vo
   } catch (error) {
     logger.error('保存阅读进度失败', { bookId: input.bookId, chapterId: input.chapterId }, error);
     throw toAppError(error, 'DATABASE_QUERY_FAILED', '保存阅读进度失败');
+  }
+}
+
+/**
+ * 视频书源播放请求头（缺口 83）。
+ *
+ * 复用正文抓取同一套书源请求头解析：静态 header 与 headerText 脚本都参与，
+ * 再按目标地址合并书源会话 Cookie。header 脚本里引用 book/chapter 变量的场景因缺少
+ * 规则上下文会失败，此时回落到书源的静态 header；任何异常都返回空对象，不影响播放。
+ */
+export async function loadVideoPlaybackHeaders(
+  sourceId: string,
+  url?: string | null,
+): Promise<Record<string, string>> {
+  let runtime: SourceRuntime | null = null;
+  let staticHeaders: Record<string, string> = {};
+
+  try {
+    const activeRuntime = await loadSourceRuntime(sourceId);
+    runtime = activeRuntime;
+    staticHeaders = activeRuntime.config.header;
+    const headers = await resolveSourceHeaders(
+      activeRuntime.config.headerText,
+      activeRuntime.config.header,
+      createRuleRunner(activeRuntime),
+      {},
+    );
+    const target = (url ?? '').trim();
+
+    if (!/^https?:\/\//i.test(target)) {
+      return headers;
+    }
+
+    return withSessionCookies(
+      headers,
+      (targetUrl) => jarCookieFor(activeRuntime.state, hostOfUrl(targetUrl)),
+      target,
+    );
+  } catch (error) {
+    logger.warn('[reader] 解析视频播放请求头失败：', getErrorMessage(error));
+    return withDefaultUserAgent(staticHeaders);
+  } finally {
+    if (runtime) {
+      await flushSourceRuntime(runtime).catch(() => undefined);
+    }
   }
 }

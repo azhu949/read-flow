@@ -437,6 +437,11 @@ export async function addOnlineBook(input: AddOnlineBookInput): Promise<AddOnlin
         url: chapter.url,
         volume: chapter.volume ?? null,
         chapterUpdatedAt: chapter.updateTime ?? null,
+        imgUrl: chapter.imgUrl ?? null,
+        resourceUrl: chapter.resourceUrl ?? null,
+        variables: chapter.variable ?? null,
+        start: chapter.start ?? null,
+        end: chapter.end ?? null,
       })),
     );
 
@@ -592,6 +597,11 @@ async function runRefreshOnlineBook(bookId: string): Promise<RefreshOnlineBookRe
         url: chapter.url,
         volume: chapter.volume ?? null,
         chapterUpdatedAt: chapter.updateTime ?? null,
+        imgUrl: chapter.imgUrl ?? null,
+        resourceUrl: chapter.resourceUrl ?? null,
+        variables: chapter.variable ?? null,
+        start: chapter.start ?? null,
+        end: chapter.end ?? null,
       })),
     );
 
@@ -790,11 +800,22 @@ async function runRefreshOnlineCatalog(bookId: string): Promise<RefreshOnlineCat
       const titleChanged = title.length > 0 && title !== normalizeCatalogTitle(current.title);
       const volume = chapter.volume ?? null;
       const chapterUpdatedAt = chapter.updateTime ?? null;
+      const resourceUrl =
+        chapter.resourceUrl === undefined ? undefined : chapter.resourceUrl?.trim() || null;
+      const start = chapter.start;
+      const end = chapter.end;
+      const resourceChanged =
+        resourceUrl !== undefined && resourceUrl !== (current.resourceUrl ?? null);
+      const startChanged = start !== undefined && start !== (current.start ?? null);
+      const endChanged = end !== undefined && end !== (current.end ?? null);
 
       if (
         !titleChanged &&
         volume === current.volume &&
-        chapterUpdatedAt === current.chapterUpdatedAt
+        chapterUpdatedAt === current.chapterUpdatedAt &&
+        !resourceChanged &&
+        !startChanged &&
+        !endChanged
       ) {
         return [];
       }
@@ -805,6 +826,9 @@ async function runRefreshOnlineCatalog(bookId: string): Promise<RefreshOnlineCat
           volume,
           chapterUpdatedAt,
           title: titleChanged ? title : null,
+          resourceUrl: resourceChanged ? resourceUrl : undefined,
+          start: startChanged ? start : undefined,
+          end: endChanged ? end : undefined,
         },
       ];
     });
@@ -820,6 +844,11 @@ async function runRefreshOnlineCatalog(bookId: string): Promise<RefreshOnlineCat
         url: chapter.url,
         volume: chapter.volume ?? null,
         chapterUpdatedAt: chapter.updateTime ?? null,
+        imgUrl: chapter.imgUrl ?? null,
+        resourceUrl: chapter.resourceUrl ?? null,
+        variables: chapter.variable ?? null,
+        start: chapter.start ?? null,
+        end: chapter.end ?? null,
       })),
     );
 

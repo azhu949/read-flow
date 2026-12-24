@@ -11,12 +11,18 @@ import {
   getSourceHealthLevel,
   type SourceHealthRecord,
 } from '@/services/sourceHealth';
+import { removeErrorCommentSegments } from '@/services/bookSources';
 import { useAppTheme } from '@/theme';
 import { withReaderColorAlpha } from '@/theme/readerTheme';
+import { normalizeRespondTime } from '@/utils/timestamp';
 
 interface SourceListItemProps {
   /** 只用到名称、地址、启用状态与最近错误，轻量选择列表的书源投影也能直接传入 */
-  source: Pick<BookSource, 'id' | 'name' | 'url' | 'enabled'> & { lastError?: string | null };
+  source: Pick<BookSource, 'id' | 'name' | 'url' | 'enabled'> & {
+    lastError?: string | null;
+    respondTime?: number | null;
+    bookSourceComment?: string | null;
+  };
   /** 连续失败次数与自动停用标记；不传时只按最近错误显示等级 */
   health?: SourceHealthRecord | null;
   groupName: string | null;
@@ -48,7 +54,12 @@ export function SourceListItem({
   selected = false,
 }: SourceListItemProps) {
   const theme = useAppTheme();
-  const subtitle = `${stripScheme(source.url)} · ${groupName ?? '未分组'}`;
+  const respondTime = normalizeRespondTime(source.respondTime);
+  const respondText = respondTime !== null ? `${respondTime} ms` : null;
+  const comment = removeErrorCommentSegments(source.bookSourceComment);
+  const subtitle = [stripScheme(source.url), groupName ?? '未分组', respondText]
+    .filter((item): item is string => Boolean(item))
+    .join(' · ');
   const healthLevel = getSourceHealthLevel(
     { lastError: source.lastError ?? null },
     health ?? undefined,
@@ -110,6 +121,12 @@ export function SourceListItem({
         <AppText variant="subheadline" color="secondaryLabel" numberOfLines={1} style={styles.meta}>
           {subtitle}
         </AppText>
+
+        {comment ? (
+          <AppText variant="footnote" color="tertiaryLabel" numberOfLines={1} style={styles.meta}>
+            {comment}
+          </AppText>
+        ) : null}
 
         {isAutoDisabled ? (
           <AppText variant="footnote" color="danger" numberOfLines={1} style={styles.meta}>

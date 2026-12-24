@@ -14,6 +14,7 @@ import {
 } from '@/engine/source/jsSourceImport';
 import { AppError, getErrorMessage, toAppError } from '@/utils/errors';
 import { createId } from '@/utils/id';
+import { normalizeLastUpdateTimeMs, normalizeRespondTime } from '@/utils/timestamp';
 
 import { enqueueBookSourceWrite } from './bookSourceWriteQueue';
 
@@ -46,6 +47,12 @@ export interface JsSourceImportDraft {
   enabledSearch: boolean;
   enabledExplore: boolean;
   weight: number;
+  /** 书源 config 的 lastUpdateTime，缺失或非法为 null */
+  lastUpdateTime: number | null;
+  /** 书源 config 的 respondTime，缺失、占位或非法为 null */
+  respondTime: number | null;
+  /** 书源 config 的 bookSourceComment 原文，缺失或空白为 null */
+  bookSourceComment: string | null;
   rawConfig: string;
 }
 
@@ -142,6 +149,30 @@ function readInteger(value: unknown): number {
   return 0;
 }
 
+function readOptionalNumber(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return Math.trunc(value);
+  }
+
+  if (typeof value === 'string' && value.trim().length > 0) {
+    const parsed = Number(value);
+
+    if (Number.isFinite(parsed)) {
+      return Math.trunc(parsed);
+    }
+  }
+
+  return null;
+}
+
+function readOptionalComment(value: unknown): string | null {
+  if (typeof value === 'string') {
+    return value.trim().length > 0 ? value : null;
+  }
+
+  return readText(value);
+}
+
 function toJsSourceDraft(source: Record<string, unknown>): JsSourceImportDraft {
   const url = readText(source.bookSourceUrl) ?? '';
   const name = readText(source.bookSourceName) ?? '';
@@ -160,6 +191,9 @@ function toJsSourceDraft(source: Record<string, unknown>): JsSourceImportDraft {
     enabledSearch: readBoolean(source.enabledSearch, true),
     enabledExplore: readBoolean(source.enabledExplore, true),
     weight: readInteger(source.customOrder ?? source.weight),
+    lastUpdateTime: normalizeLastUpdateTimeMs(readOptionalNumber(source.lastUpdateTime)),
+    respondTime: normalizeRespondTime(readOptionalNumber(source.respondTime)),
+    bookSourceComment: readOptionalComment(source.bookSourceComment),
     rawConfig: JSON.stringify(source),
   };
 }
@@ -301,6 +335,8 @@ export async function importJsSourceText(
             enabledSearch: preserveEnabled ? existing.enabledSearch : draft.enabledSearch,
             enabledExplore: preserveEnabled ? existing.enabledExplore : draft.enabledExplore,
             weight: preserveWeight ? existing.weight : draft.weight,
+            lastUpdateTime: draft.lastUpdateTime ?? existing.lastUpdateTime ?? null,
+            bookSourceComment: draft.bookSourceComment ?? existing.bookSourceComment ?? null,
             rawConfig: draft.rawConfig,
             updatedAt: now,
           };
@@ -319,6 +355,9 @@ export async function importJsSourceText(
           enabledSearch: draft.enabledSearch,
           enabledExplore: draft.enabledExplore,
           weight: draft.weight,
+          lastUpdateTime: draft.lastUpdateTime,
+          respondTime: draft.respondTime,
+          bookSourceComment: draft.bookSourceComment,
           rawConfig: draft.rawConfig,
           lastError: null,
           lastErrorAt: null,

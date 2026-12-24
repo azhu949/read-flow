@@ -13,6 +13,7 @@ import type {
 } from '@/engine/legado-js/types';
 import { requestText } from '@/engine/network/client';
 import { resolveRuleUrl } from '@/engine/network/url';
+import { hasUrlScriptSegments, resolveUrlRule } from '@/engine/source/urlRule';
 import {
   buildWebJsRuleScript,
   evaluateContentAsync,
@@ -336,7 +337,10 @@ async function resolveRssSortsWithRunner(
   const scriptJson = parseSortJson(value);
 
   if (scriptJson) {
-    return scriptJson;
+    // 脚本产物同样是页面数据：分类地址携带脚本片段时丢弃，不再二次当规则求值
+    const safeSorts = scriptJson.filter((sort) => !hasUrlScriptSegments(sort.url));
+
+    return safeSorts.length > 0 ? safeSorts : fallback;
   }
 
   const segments = value
@@ -349,8 +353,10 @@ async function resolveRssSortsWithRunner(
   }
 
   // 兼容返回单个地址的脚本：没有 :: 且只有一段时当成匿名分类地址
-  if (segments.length === 1 && !segments[0].includes('::')) {
-    return [{ name: '', url: segments[0] }];
+  const singleSegment = segments.length === 1 ? (segments[0] ?? '') : '';
+
+  if (singleSegment && !singleSegment.includes('::')) {
+    return hasUrlScriptSegments(singleSegment) ? fallback : [{ name: '', url: singleSegment }];
   }
 
   const sorts: RssSort[] = [];
@@ -365,7 +371,7 @@ async function resolveRssSortsWithRunner(
     const name = segment.slice(0, index).trim();
     const url = segment.slice(index + 2).trim();
 
-    if (url) {
+    if (url && !hasUrlScriptSegments(url)) {
       sorts.push({ name, url });
     }
   });
@@ -679,6 +685,11 @@ async function resolveNextPage(
       return { nextPage: null, nextUrl: null };
     }
 
+    // 页面内容提取出的下一页地址只是数据：携带脚本片段的链接不得再当规则求值
+    if (hasUrlScriptSegments(value)) {
+      return { nextPage: null, nextUrl: null };
+    }
+
     return { nextPage: null, nextUrl: resolveRuleUrl(baseUrl, value) };
   } catch {
     return { nextPage: null, nextUrl: null };
@@ -736,14 +747,43 @@ export async function fetchRssArticles(
       }
     }
 
-    const { url: urlTemplate, options: requestOptions } = splitLegadoUrlOptions(target, {
-      skipTemplates: true,
-    });
-    let resolvedPath = applyTemplate(urlTemplate, {
-      page,
-      key: '',
-      variables: runner.getVariables(),
-    });
+    // URL 片段脚本与模板只来自书源配置地址；nextUrl 是上一页内容提取出的数据，
+    // 不按规则求值（否则页面可注入 <js>/@js: 触发脚本执行），也不替换变量模板，
+    // 但仍拆出 ,{...} 选项供请求头、请求体与编码使用，地址部分保持原样。
+    let urlTemplate = target;
+    let requestOptions: Record<string, unknown> = {};
+
+    if (usingNextUrl) {
+      if (hasUrlScriptSegments(target)) {
+        return { articles: [], nextPage: null, nextUrl: null };
+      }
+
+      // 纯文本拆分：只做分隔符扫描与 JSON 解析，不执行脚本，也不求值模板
+      const split = splitLegadoUrlOptions(target, { skipTemplates: true });
+
+      urlTemplate = split.url;
+      requestOptions = split.options;
+    } else {
+      // URL 片段脚本（`<js>...</js>` / `@result`）先求值，再拆 `,{...}` 选项与替换模板变量
+      const resolvedTarget = await resolveUrlRule(target, {
+        runner,
+        values: { page, key: '', baseUrl: source.sourceUrl },
+      });
+      const split = splitLegadoUrlOptions(resolvedTarget.text, {
+        skipTemplates: true,
+      });
+
+      urlTemplate = split.url;
+      requestOptions = split.options;
+    }
+
+    let resolvedPath = usingNextUrl
+      ? urlTemplate
+      : applyTemplate(urlTemplate, {
+          page,
+          key: '',
+          variables: runner.getVariables(),
+        });
 
     // ruleNextPage 写 PAGE 但地址里没有 {{page}} 时，按常见 page 参数继续翻页。
     // 地址已自带 page=1 时必须替换而不是追加，否则会拼成 ?page=1&page=2，

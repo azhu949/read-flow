@@ -37,6 +37,7 @@ import {
   importLegadoSources,
   moveSourcesToGroup,
   setSourcesEnabled,
+  type BookSourceSortKey,
   updateSourceFlags,
 } from '@/services/bookSources';
 import { useAppTheme } from '@/theme';
@@ -60,6 +61,7 @@ export default function SourcesScreen() {
   const { width } = useWindowDimensions();
 
   const [keyword, setKeyword] = useState('');
+  const [sort, setSort] = useState<BookSourceSortKey>('weight');
   const [searchOpen, setSearchOpen] = useState(false);
   const [activeGroup, setActiveGroup] = useState<string>(SOURCE_GROUP_ALL);
   const [importing, setImporting] = useState(false);
@@ -80,6 +82,7 @@ export default function SourcesScreen() {
   const { status, sources, groups, total, enabledCount, health, error, reload } = useSourcesData({
     keyword,
     groupId: groupFilter,
+    sort,
   });
 
   const groupNames = useMemo(() => {
@@ -105,6 +108,15 @@ export default function SourcesScreen() {
         selected: activeGroup === option.value,
       })),
     [activeGroup, groupOptions],
+  );
+
+  const sortTabs = useMemo(
+    () => [
+      { key: 'weight', label: '自定义顺序', selected: sort === 'weight' },
+      { key: 'respondTime', label: '响应时间', selected: sort === 'respondTime' },
+      { key: 'lastUpdateTime', label: '更新时间', selected: sort === 'lastUpdateTime' },
+    ],
+    [sort],
   );
 
   const selectedCount = selectedIds.size;
@@ -136,6 +148,12 @@ export default function SourcesScreen() {
   const handleGroupChange = (value: string) => {
     setActiveGroup(value);
     setSelectedIds(new Set());
+  };
+
+  const handleSortChange = (value: string) => {
+    if (value === 'weight' || value === 'respondTime' || value === 'lastUpdateTime') {
+      setSort(value);
+    }
   };
 
   const closeSearch = () => {
@@ -478,14 +496,25 @@ export default function SourcesScreen() {
                 value={keyword}
                 onChangeText={handleKeywordChange}
                 onCancel={closeSearch}
-                placeholder="搜索书源名称或地址"
-                accessibilityLabel="搜索书源名称或地址"
+                placeholder="搜索书源名称、地址或注释"
+                accessibilityLabel="搜索书源名称、地址或注释"
               />
             </View>
           ) : null}
 
           <View style={{ marginTop: theme.spacing.md }}>
             <PillTabs tabs={groupTabs} onSelect={handleGroupChange} bleed />
+          </View>
+
+          <View style={{ marginTop: theme.spacing.sm }}>
+            <AppText
+              variant="caption1"
+              color="tertiaryLabel"
+              style={{ marginHorizontal: theme.spacing.xs, marginBottom: theme.spacing.xs }}
+            >
+              排序方式
+            </AppText>
+            <PillTabs tabs={sortTabs} onSelect={handleSortChange} bleed />
           </View>
 
           {importing ? (

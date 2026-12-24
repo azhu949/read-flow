@@ -9,7 +9,13 @@ import {
 } from '@/engine/source/legadoSearch';
 import { createLegadoBookContext, createLegadoChapterContext } from '@/engine/source/legadoBook';
 import { isJsSource } from '@/engine/source/legadoConfig';
-import { loadBookSource, recordSourceError } from '@/services/bookSources';
+import {
+  addSourceErrorComment,
+  loadBookSource,
+  recordSourceError,
+  recordSourceRespondTime,
+  removeSourceErrorComment,
+} from '@/services/bookSources';
 import { runJsSourceSearch } from '@/services/jsSource';
 import { getNetworkSettings } from '@/services/networkSettings';
 import { loadSourceCatalog, loadSourceContent } from '@/services/sourcePreview';
@@ -112,8 +118,14 @@ export async function testSourceSearch(
 
     const elapsedMs = Date.now() - startedAt;
 
-    if (!options.skipErrorRecord && books.length > 0) {
-      await recordSourceError(sourceId, null).catch(() => undefined);
+    // 只有解析到结果才视为测源成功：此刻才记录响应时间并清理错误状态，口径与调试一致
+    if (books.length > 0) {
+      await recordSourceRespondTime(sourceId, elapsedMs).catch(() => undefined);
+
+      if (!options.skipErrorRecord) {
+        await recordSourceError(sourceId, null).catch(() => undefined);
+        await removeSourceErrorComment(sourceId).catch(() => undefined);
+      }
     }
 
     await appendSourceDebugLog({
@@ -145,6 +157,7 @@ export async function testSourceSearch(
 
     if (!options.skipErrorRecord) {
       await recordSourceError(sourceId, message).catch(() => undefined);
+      await addSourceErrorComment(sourceId, message).catch(() => undefined);
     }
 
     await appendSourceDebugLog({
@@ -255,8 +268,11 @@ async function runBatchItem(
     if (recordResult) {
       if (status === 'success') {
         await recordSourceError(sourceId, null).catch(() => undefined);
+        await removeSourceErrorComment(sourceId).catch(() => undefined);
       } else if (status === 'failed') {
-        await recordSourceError(sourceId, failureMessage ?? '测源未通过').catch(() => undefined);
+        const message = failureMessage ?? '测源未通过';
+        await recordSourceError(sourceId, message).catch(() => undefined);
+        await addSourceErrorComment(sourceId, message).catch(() => undefined);
       }
     }
 
@@ -456,7 +472,7 @@ async function runBatchItem(
         status: 'empty',
         count: 0,
         elapsedMs: Date.now() - catalogStartedAt,
-        message: '详情解析成功但目录为空',
+        message: '目录解析结果为空，请检查书源的目录规则',
       });
     }
   } catch (error) {
@@ -470,13 +486,23 @@ async function runBatchItem(
       return finishCancelled();
     }
 
-    addStep({
-      key: 'catalog',
-      status: 'failed',
-      count: 0,
-      elapsedMs: Date.now() - catalogStartedAt,
-      message: getErrorMessage(error),
-    });
+    if (error instanceof AppError && error.code === 'TOC_EMPTY') {
+      addStep({
+        key: 'catalog',
+        status: 'empty',
+        count: 0,
+        elapsedMs: Date.now() - catalogStartedAt,
+        message: getErrorMessage(error),
+      });
+    } else {
+      addStep({
+        key: 'catalog',
+        status: 'failed',
+        count: 0,
+        elapsedMs: Date.now() - catalogStartedAt,
+        message: getErrorMessage(error),
+      });
+    }
   }
 
   if (depth !== 'content') {

@@ -11,6 +11,7 @@ export type AppErrorCode =
   | 'STORAGE_CLEAR_FAILED'
   | 'STORAGE_VACUUM_FAILED'
   | 'VALIDATION_FAILED'
+  | 'TOC_EMPTY'
   | 'NOT_FOUND'
   | 'NETWORK_ERROR'
   | 'CANCELLED'

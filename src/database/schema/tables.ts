@@ -31,6 +31,9 @@ CREATE TABLE IF NOT EXISTS book_sources (
   raw_config TEXT NOT NULL,
   last_error TEXT,
   last_error_at INTEGER,
+  last_update_time INTEGER,
+  respond_time INTEGER,
+  book_source_comment TEXT,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );`;
@@ -86,6 +89,9 @@ CREATE TABLE IF NOT EXISTS chapters (
   url TEXT,
   img_url TEXT,
   variables TEXT,
+  resource_url TEXT,
+  start_pos INTEGER,
+  end_pos INTEGER,
   lyric TEXT,
   danmaku TEXT,
   volume TEXT,

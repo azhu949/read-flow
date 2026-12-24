@@ -1,12 +1,15 @@
-import type { LegadoBrowserHandler } from '@/engine/legado-js/types';
+import type { LegadoBrowserHandler, LegadoJsAction } from '@/engine/legado-js/types';
 import { readOptionCharset, splitUrlOptions } from '@/engine/legado-js/urlOptions';
 import { resolveSourceHeaders } from '@/engine/source/legadoHeader';
 import { isJsSource, legadoBookTypeOf } from '@/engine/source/legadoConfig';
 import {
+  ExploreUrlFormatError,
   applyExplorePageUrl,
   canExplorePagePaginate,
   readLegadoExploreConfig,
+  resolveExploreAction,
   resolveExploreBookRules,
+  resolveExploreEntryViewNames,
   resolveExploreUrl,
   type ExploreEntry,
 } from '@/engine/source/legadoExplore';
@@ -23,6 +26,7 @@ import {
   requestRuntimeSourceContent,
   runSourceScript,
 } from './sourceScript';
+import { updateSourceSession } from './sourceSession';
 import { appendSourceDebugLog } from './sourceDebugLogs';
 
 /**
@@ -62,20 +66,28 @@ export async function loadExploreEntries(sourceId: string): Promise<ExploreEntry
   });
 
   try {
-    const entries = await resolveExploreUrl(exploreUrlText, runtime.source.url, runner);
+    const resolved = await resolveExploreUrl(exploreUrlText, runtime.source.url, runner);
+    const withRefresh = refreshRequest.requested
+      ? // 脚本调用 java.refreshExplore()：忽略首次结果，重新拉取一次分类
+        await resolveExploreUrl(exploreUrlText, runtime.source.url, runner)
+      : resolved;
+    // viewName 按当前 InfoMap 求值成展示文本（求值失败回落 title，不影响分类本身）
+    const entries = await resolveExploreEntryViewNames(withRefresh, {
+      runner,
+      infoMap: runtime.state.infoMap,
+      baseUrl: runtime.source.url,
+    });
 
-    if (!refreshRequest.requested) {
-      return entries;
-    }
-
-    // 脚本调用 java.refreshExplore()：忽略首次结果，重新拉取一次分类
-    return await resolveExploreUrl(exploreUrlText, runtime.source.url, runner);
+    return entries;
   } catch (error) {
+    // JSON 数组格式错误时把脚本求值后的完整文本带进调试日志，便于定位是哪段脚本结果破坏了结构
+    const resolvedText = error instanceof ExploreUrlFormatError ? error.resolvedText.trim() : '';
+
     await appendSourceDebugLog({
       sourceId,
       level: 'error',
       message: `发现页加载失败：${getErrorMessage(error)}`,
-      detail: runtime.source.url,
+      detail: resolvedText || runtime.source.url,
     }).catch(() => undefined);
 
     throw new AppError('RULE_UNSUPPORTED', `发现页加载失败：${getErrorMessage(error)}`, error);
@@ -114,6 +126,8 @@ export async function loadExploreBooks(
         page: safePage,
         url: rawEntryUrl,
         baseUrl: runtime.source.url,
+        // 筛选条写入的 InfoMap：地址里的 {{infoMap[...]}} 表达式按当前选中值拼接参数
+        infoMap: runtime.state.infoMap,
         charset: inlineCharset || config.charset || null,
         missingRunner: 'keep',
       });
@@ -191,21 +205,79 @@ export async function loadExploreBooks(
   }
 }
 
-/** 执行发现页按钮声明的脚本，例如刷新云端配置 */
+/** 读取书源发现页 InfoMap（会话存储，供筛选条初始化与回显） */
+export async function loadExploreInfoMap(sourceId: string): Promise<Record<string, string>> {
+  const runtime = await loadSourceRuntime(sourceId);
+
+  return { ...runtime.state.infoMap };
+}
+
+/** 写入发现页 InfoMap 的若干键（筛选条选中值 / 默认值），只合并传入的键并落库 */
+export async function saveExploreInfoMap(
+  sourceId: string,
+  values: Record<string, string>,
+): Promise<Record<string, string>> {
+  if (Object.keys(values).length === 0) {
+    return loadExploreInfoMap(sourceId);
+  }
+
+  const state = await updateSourceSession(sourceId, (current) => ({
+    ...current,
+    infoMap: { ...current.infoMap, ...values },
+  }));
+
+  return { ...state.infoMap };
+}
+
+/** 按当前 InfoMap 重新求值发现条目的 viewName（筛选值变化后刷新动态标题） */
+export async function resolveExploreEntryViewTexts(
+  sourceId: string,
+  entries: readonly ExploreEntry[],
+): Promise<ExploreEntry[]> {
+  const runtime = await loadSourceRuntime(sourceId);
+  const runner = createRuleRunner(runtime);
+
+  try {
+    return await resolveExploreEntryViewNames(entries, {
+      runner,
+      infoMap: runtime.state.infoMap,
+      baseUrl: runtime.source.url,
+    });
+  } finally {
+    await flushSourceRuntime(runtime).catch(() => undefined);
+  }
+}
+
+/** 发现页条目 action 执行时可选的宿主动作透传 */
+export interface RunExploreActionOptions {
+  /** 书源脚本触发的宿主动作（如 refreshExplore），未传时忽略 */
+  onSourceAction?: (action: LegadoJsAction) => void;
+}
+
+/** 执行发现页按钮/筛选条目声明的脚本，例如刷新云端配置；action 里的 {{...}} 模板先按 InfoMap 求值 */
 export async function runExploreAction(
   sourceId: string,
   action: string,
   onOpenUrl?: (url: string, title?: string, html?: string) => void,
   openBrowser?: LegadoBrowserHandler,
+  options?: RunExploreActionOptions,
 ): Promise<string> {
   const runtime = await loadSourceRuntime(sourceId);
   const messages: string[] = [];
 
   try {
-    await runSourceScript(runtime, action, {
+    const runner = createRuleRunner(runtime, { onSourceAction: options?.onSourceAction });
+    const resolvedAction = await resolveExploreAction(action, {
+      runner,
+      infoMap: runtime.state.infoMap,
+      baseUrl: runtime.source.url,
+    });
+
+    await runSourceScript(runtime, resolvedAction, {
       onToast: (message) => messages.push(message.trim()),
       onOpenUrl,
       openBrowser,
+      onSourceAction: options?.onSourceAction,
     });
 
     return messages.filter(Boolean).pop() ?? '';

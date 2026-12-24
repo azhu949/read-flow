@@ -9,6 +9,14 @@ import {
 } from './legadoConfig';
 import { LOGIN_UI_V2_MARKER } from './loginUiV2';
 import type { SourceSearchBook } from './legadoSearch';
+import {
+  absolutizeReviewUrl,
+  parseReviewContentProtocol,
+  splitBadgeValue,
+  type LegadoReviewDetailItem,
+  type ReviewDetailPageResult,
+  type ReviewSummaryResult,
+} from './legadoReview';
 
 /**
  * 纯 JS 单文件书源（mainJs）协议层。
@@ -731,6 +739,41 @@ export function mergeJsBookInfo(
   };
 }
 
+/** 读取 JS 源章节的 start/end（BookChapter 的 Long?）：只接受有限数字或数字字符串，其余为 null */
+function readJsChapterPosition(value: unknown): number | null {
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? Math.trunc(value) : null;
+  }
+
+  if (typeof value === 'string' && /^[+-]?\d+$/.test(value.trim())) {
+    const parsed = Number.parseInt(value.trim(), 10);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+
+  return null;
+}
+
+/** 读取 chapters 表 variables 列文本（JS 章节对象 variable）：字符串保留原文，对象/数组序列化 */
+function readJsChapterVariable(value: unknown): string | null {
+  if (typeof value === 'string') {
+    return value.trim() ? value : null;
+  }
+
+  if (typeof value === 'number' || typeof value === 'boolean') {
+    return String(value);
+  }
+
+  if (typeof value === 'object' && value !== null) {
+    try {
+      return JSON.stringify(value);
+    } catch {
+      return null;
+    }
+  }
+
+  return null;
+}
+
 /** 解析 getChapters 返回值（对齐 JsSourceMarshaller.parseChapters） */
 export function parseJsChapters(
   value: unknown,
@@ -780,6 +823,11 @@ export function parseJsChapters(
       tag,
       updateTime: tag,
       wordCount: readTrimmedText(entry.wordCount) || null,
+      imgUrl: readTrimmedText(entry.imgUrl) || null,
+      resourceUrl: readTrimmedText(entry.resourceUrl) || null,
+      variable: readJsChapterVariable(entry.variable),
+      start: readJsChapterPosition(entry.start),
+      end: readJsChapterPosition(entry.end),
     });
   });
 
@@ -801,4 +849,258 @@ export function normalizeJsContent(value: unknown): string {
   } catch {
     return String(value);
   }
+}
+
+/** JS 段评对象的标量字符串：对齐 Gson optString，对象/数组返回 null */
+function readJsReviewScalarString(value: unknown): string | null {
+  if (value === null || value === undefined) {
+    return null;
+  }
+
+  if (typeof value === 'string') {
+    return value;
+  }
+
+  if (typeof value === 'number' || typeof value === 'boolean') {
+    return String(value);
+  }
+
+  return null;
+}
+
+/** JS 段评对象的整数：对齐 Gson asInt（数字取整、数字串解析，布尔/对象/数组为 null） */
+function readJsReviewInt(value: unknown): number | null {
+  if (value === null || value === undefined) {
+    return null;
+  }
+
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? Math.trunc(value) : null;
+  }
+
+  if (typeof value === 'boolean') {
+    return null;
+  }
+
+  if (typeof value === 'string') {
+    const text = value.trim();
+
+    if (!text) {
+      return null;
+    }
+
+    if (/^[+-]?\d+$/.test(text)) {
+      const parsed = Number.parseInt(text, 10);
+      return Number.isFinite(parsed) ? parsed : null;
+    }
+
+    const parsed = Number(text);
+    return Number.isFinite(parsed) ? Math.trunc(parsed) : null;
+  }
+
+  return null;
+}
+
+/** JS 段评 content 字段：对象按紧凑 JSON 文本处理，其它标量转字符串（对齐 JsSourceReview.optContent） */
+function readJsReviewContent(value: unknown): string | null {
+  if (value === null || value === undefined) {
+    return null;
+  }
+
+  if (isRecord(value)) {
+    try {
+      return JSON.stringify(value);
+    } catch {
+      return null;
+    }
+  }
+
+  if (typeof value === 'string') {
+    return value;
+  }
+
+  if (typeof value === 'number' || typeof value === 'boolean') {
+    return String(value);
+  }
+
+  return null;
+}
+
+/** JS 段评 badge 字段：数组逐项取值，单值按一项处理（对齐 JsSourceReview.optStrings） */
+function readJsReviewStringList(value: unknown): string[] {
+  if (value === null || value === undefined) {
+    return [];
+  }
+
+  if (Array.isArray(value)) {
+    return value
+      .map((item) => (item === null || item === undefined ? null : readJsReviewScalarString(item)))
+      .filter((item): item is string => item !== null);
+  }
+
+  const single = readJsReviewScalarString(value);
+  return single === null ? [] : [single];
+}
+
+function parseJsReviewItem(
+  item: Record<string, unknown>,
+  baseUrl: string,
+  replies: LegadoReviewDetailItem[],
+): LegadoReviewDetailItem | null {
+  const rawContent = readJsReviewContent(item.content);
+
+  // 对齐 JsSourceReview.parseDetailItem：content 为空白的条目直接丢弃
+  if (!rawContent || !rawContent.trim()) {
+    return null;
+  }
+
+  const protocol = parseReviewContentProtocol(rawContent, baseUrl);
+  const content = protocol ? (protocol.text ?? '') : rawContent;
+  const avatarRaw = readJsReviewScalarString(item.avatar);
+  // 空白头像按无头像处理，与规则版 legadoReview 的返回口径保持一致
+  const avatar =
+    avatarRaw === null || !avatarRaw.trim() ? null : absolutizeReviewUrl(baseUrl, avatarRaw);
+  const badges = Array.from(
+    new Set(readJsReviewStringList(item.badge).flatMap((value) => splitBadgeValue(value))),
+  );
+
+  return {
+    id: readJsReviewScalarString(item.id),
+    avatar,
+    name: readJsReviewScalarString(item.name),
+    replyToName: protocol?.replyToName ?? null,
+    badges,
+    content,
+    imageUrl: protocol?.imageUrl ?? null,
+    audioUrl: protocol?.audioUrl ?? null,
+    time: protocol?.time ?? null,
+    likeCount: protocol?.likeCount ?? null,
+    replyCount: protocol?.replyCount ?? null,
+    replies,
+  };
+}
+
+/**
+ * 扁平化嵌套 replies（对齐 JsSourceReview.flattenReplies）。
+ * 预序深度优先：父条目被丢弃（content 空白）时仍继续遍历其子回复。
+ */
+function flattenJsReviewReplies(value: unknown, baseUrl: string): LegadoReviewDetailItem[] {
+  if (!Array.isArray(value) || value.length === 0) {
+    return [];
+  }
+
+  const flattened: LegadoReviewDetailItem[] = [];
+
+  const visit = (items: unknown[]): void => {
+    items.forEach((entry) => {
+      if (!isRecord(entry)) {
+        return;
+      }
+
+      const parsed = parseJsReviewItem(entry, baseUrl, []);
+
+      if (parsed) {
+        flattened.push(parsed);
+      }
+
+      if (Array.isArray(entry.replies)) {
+        visit(entry.replies);
+      }
+    });
+  };
+
+  visit(value);
+  return flattened;
+}
+
+/**
+ * 解析 getReviewSummary 返回值（对齐 JsSourceReview.getReviewSummaryAwait）。
+ *
+ * JSON 数组条目按 paraIndex / count / paraData 编组为段落统计；
+ * 非数组、空值和非法条目忽略，只收录段落序号为 -1 或正数且 count > 0 的段落。
+ */
+export function parseJsReviewSummary(value: unknown): ReviewSummaryResult {
+  const parsed = readResponseValue(value);
+  const counts: Record<number, number> = {};
+  const keys: Record<number, string> = {};
+
+  if (!Array.isArray(parsed)) {
+    return { counts, keys };
+  }
+
+  parsed.forEach((entry) => {
+    if (!isRecord(entry)) {
+      return;
+    }
+
+    const paragraphIndex = readJsReviewInt(entry.paraIndex);
+
+    if (paragraphIndex === null) {
+      return;
+    }
+
+    const count = readJsReviewInt(entry.count) ?? 0;
+
+    if ((paragraphIndex === -1 || paragraphIndex > 0) && count > 0) {
+      counts[paragraphIndex] = count;
+      keys[paragraphIndex] = readJsReviewScalarString(entry.paraData) ?? String(paragraphIndex);
+    }
+  });
+
+  return { counts, keys };
+}
+
+/** 解析 getReviewDetail 返回对象（对齐 JsSourceReview.parseDetailObject）；缺少 items 数组返回 null */
+export function parseJsReviewDetail(
+  value: unknown,
+  baseUrl: string,
+): ReviewDetailPageResult | null {
+  const parsed = readResponseValue(value);
+
+  if (!isRecord(parsed) || !Array.isArray(parsed.items)) {
+    return null;
+  }
+
+  const items: LegadoReviewDetailItem[] = [];
+
+  parsed.items.forEach((entry) => {
+    if (!isRecord(entry)) {
+      return;
+    }
+
+    const replies = flattenJsReviewReplies(entry.replies, baseUrl);
+    const item = parseJsReviewItem(entry, baseUrl, replies);
+
+    if (item) {
+      items.push(item);
+    }
+  });
+
+  const nextRaw = readJsReviewScalarString(parsed.nextPageUrl);
+  const nextPageUrl = nextRaw !== null && nextRaw.trim() ? nextRaw : null;
+
+  return { items, nextPageUrl };
+}
+
+/**
+ * 解析 getReviewReplies 返回对象（对齐 JsSourceReview.parseReplyObject）。
+ *
+ * 返回 null/undefined 视为空列表；JSON 解析失败或缺少 items 数组抛出格式错误。
+ */
+export function parseJsReviewReplies(value: unknown, baseUrl: string): LegadoReviewDetailItem[] {
+  if (value === null || value === undefined) {
+    return [];
+  }
+
+  const parsed = readResponseValue(value);
+
+  if (!isRecord(parsed)) {
+    throw new AppError('RULE_UNSUPPORTED', 'JS源 getReviewReplies 返回格式错误');
+  }
+
+  if (!Array.isArray(parsed.items)) {
+    throw new AppError('RULE_UNSUPPORTED', 'JS源 getReviewReplies 返回格式错误,缺少 items 数组');
+  }
+
+  return flattenJsReviewReplies(parsed.items, baseUrl);
 }

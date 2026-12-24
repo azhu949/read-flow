@@ -1,4 +1,4 @@
-import { setAudioModeAsync, setIsAudioActiveAsync, useAudioPlayer } from 'expo-audio';
+import { setIsAudioActiveAsync, useAudioPlayer } from 'expo-audio';
 import * as Speech from 'expo-speech';
 import type { SpeechOptions } from 'expo-speech';
 import { useCallback, useEffect, useRef, useState } from 'react';
@@ -6,6 +6,7 @@ import { Platform } from 'react-native';
 
 import type { SpeechEngine } from '@/stores/readerSettingsStore';
 
+import { holdBackgroundAudioMode, releaseBackgroundAudioMode } from '../audioSession';
 import { cleanupHttpTtsCache, requestHttpTtsAudio, type HttpTtsRequestConfig } from './httpTts';
 import { requestEdgeTtsAudio } from './edgeTts';
 import { DEFAULT_EDGE_VOICE_ID } from './edgeVoices';
@@ -179,6 +180,9 @@ async function resolveSpeechVoice(voiceId: string): Promise<{ language: string; 
   }
 }
 
+/** 朗读在全局音频会话里的持有者标识 */
+const TTS_AUDIO_SESSION_OWNER = 'reader-tts';
+
 /**
  * 朗读期间把音频会话切成后台播放模式并激活：
  * - iOS 需要播放类别与后台音频权限，锁屏/熄屏后才不会中止朗读；
@@ -191,11 +195,7 @@ async function enableBackgroundSpeechAudio(): Promise<void> {
   }
 
   try {
-    await setAudioModeAsync({
-      playsInSilentMode: true,
-      shouldPlayInBackground: true,
-      interruptionMode: 'doNotMix',
-    });
+    await holdBackgroundAudioMode(TTS_AUDIO_SESSION_OWNER);
   } catch {
     // 平台不支持或参数校验失败时忽略，朗读仍按前台模式运行
     return;
@@ -301,6 +301,7 @@ export function useReaderTts(rate: number, options?: UseReaderTtsOptions) {
     audioDoneRef.current = null;
     audioPausedRef.current = false;
     setLockScreenPlayback(false);
+    releaseBackgroundAudioMode(TTS_AUDIO_SESSION_OWNER);
     setCurrent(null);
     setState(initialState);
   }, [clearStartTimer, setLockScreenPlayback]);
@@ -711,6 +712,7 @@ export function useReaderTts(rate: number, options?: UseReaderTtsOptions) {
     }
 
     void Speech.stop();
+    releaseBackgroundAudioMode(TTS_AUDIO_SESSION_OWNER);
     setCurrent(null);
     setState(initialState);
   }, [clearStartTimer, player, setLockScreenPlayback]);
@@ -881,6 +883,7 @@ export function useReaderTts(rate: number, options?: UseReaderTtsOptions) {
       }
 
       void Speech.stop();
+      releaseBackgroundAudioMode(TTS_AUDIO_SESSION_OWNER);
     };
   }, [clearStartTimer, player, setLockScreenPlayback]);
 

@@ -205,7 +205,7 @@ export default function SourceTestScreen() {
             <View style={styles.sectionHeader}>
               <AppText variant="headline">调试结果</AppText>
               <AppText variant="caption1" color="secondaryLabel">
-                {result.elapsedMs} ms
+                总耗时 {result.elapsedMs} ms
               </AppText>
             </View>
 
@@ -221,6 +221,24 @@ export default function SourceTestScreen() {
               {result.error ? (
                 <AppText variant="footnote" color="danger" style={{ marginTop: 6 }}>
                   {result.error}
+                </AppText>
+              ) : null}
+
+              {result.status === 'success' ? (
+                <AppText
+                  variant="caption1"
+                  color="tertiaryLabel"
+                  style={{ marginTop: theme.spacing.sm }}
+                >
+                  响应时间按搜索阶段耗时记录
+                </AppText>
+              ) : result.status === 'failed' ? (
+                <AppText
+                  variant="caption1"
+                  color="tertiaryLabel"
+                  style={{ marginTop: theme.spacing.sm }}
+                >
+                  已把错误信息写回书源注释
                 </AppText>
               ) : null}
             </Card>

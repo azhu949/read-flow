@@ -55,6 +55,9 @@ export interface BookSourceRow {
   raw_config: string;
   last_error: string | null;
   last_error_at: number | null;
+  last_update_time: number | null;
+  respond_time: number | null;
+  book_source_comment: string | null;
   created_at: number;
   updated_at: number;
 }
@@ -173,6 +176,9 @@ export function mapBookSourceRow(row: BookSourceRow): BookSource {
     enabledSearch: row.enabled_search === 1,
     enabledExplore: row.enabled_explore === 1,
     weight: row.weight,
+    lastUpdateTime: row.last_update_time ?? null,
+    respondTime: row.respond_time ?? null,
+    bookSourceComment: row.book_source_comment ?? null,
     rawConfig: row.raw_config,
     lastError: row.last_error,
     lastErrorAt: row.last_error_at,
@@ -203,6 +209,9 @@ export function mapBookSourceToParams(source: BookSource): SqlParams {
     source.rawConfig,
     source.lastError,
     source.lastErrorAt,
+    source.lastUpdateTime ?? null,
+    source.respondTime ?? null,
+    source.bookSourceComment ?? null,
     source.createdAt,
     source.updatedAt,
   ];
