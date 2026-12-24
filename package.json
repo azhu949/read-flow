@@ -1,6 +1,7 @@
 {
   "name": "readflow",
   "version": "0.1.8",
+  "license": "MIT",
   "main": "expo-router/entry",
   "dependencies": {
     "@expo/ui": "~58.1.1",
