@@ -18,9 +18,11 @@ import { SourceIconButton } from '@/features/source/components/SourceIconButton'
 import {
   clearSourceVariables,
   formatSourceVariables,
+  loadSourceLocals,
   loadSourceVariables,
   removeSourceVariable,
   saveSourceVariablesText,
+  type SourceLocalEntry,
   type SourceVariableEntry,
   type SourceVariableType,
 } from '@/services/sourceVariables';
@@ -52,6 +54,7 @@ interface SourceVariablesModalProps {
  * 列出当前书源会话里的 variables，显示类型与格式化取值；
  * 支持以 JSON 对象整体编辑（新增或修改变量，等价于脚本里的 source.setVariable）、
  * 清除单个变量与清空全部变量，不影响登录信息与 Cookie；顶部显示书源的变量说明。
+ * 另有只读的「会话临时变量（locals）」分区，展示 java.put 等写入的临时数据，没有数据时不显示。
  * 由父组件在需要展示时条件挂载，每次打开都会重新读取最新变量。
  */
 export function SourceVariablesModal({
@@ -64,6 +67,8 @@ export function SourceVariablesModal({
   const insets = useSafeAreaInsets();
   const { height: windowHeight } = useWindowDimensions();
   const [entries, setEntries] = useState<SourceVariableEntry[]>([]);
+  /** 会话临时变量（locals）只读条目；为空时不显示该分区 */
+  const [localEntries, setLocalEntries] = useState<SourceLocalEntry[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
@@ -97,6 +102,19 @@ export function SourceVariablesModal({
       .finally(() => {
         if (!cancelled) {
           setLoading(false);
+        }
+      });
+
+    // 临时变量只读展示：读取失败不影响 variables 的展示，按没有数据处理
+    loadSourceLocals(sourceId)
+      .then((data) => {
+        if (!cancelled) {
+          setLocalEntries(data);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setLocalEntries([]);
         }
       });
 
@@ -384,6 +402,73 @@ export function SourceVariablesModal({
             </>
           )}
 
+          {!editing && localEntries.length > 0 ? (
+            <View style={{ marginTop: theme.spacing.lg }}>
+              <View style={styles.localsHeader}>
+                <AppText variant="subheadline" style={{ flex: 1 }}>
+                  会话临时变量（locals）
+                </AppText>
+
+                <AppText variant="caption1" color="tertiaryLabel">
+                  共 {localEntries.length} 项
+                </AppText>
+              </View>
+
+              <AppText
+                variant="caption1"
+                color="tertiaryLabel"
+                style={{ marginTop: theme.spacing.xs }}
+              >
+                脚本通过 java.put / source.put 写入的会话数据，只读展示，不随「清空变量」清除。
+              </AppText>
+
+              <ScrollView
+                style={{
+                  marginTop: theme.spacing.xs,
+                  maxHeight: Math.min(windowHeight * 0.25, 220),
+                }}
+              >
+                {localEntries.map((entry, index) => (
+                  <View
+                    key={entry.key}
+                    style={{
+                      paddingVertical: theme.spacing.md,
+                      borderBottomWidth:
+                        index === localEntries.length - 1 ? 0 : theme.layout.hairline,
+                      borderBottomColor: theme.colors.separator,
+                    }}
+                  >
+                    <View style={styles.localsHeader}>
+                      <AppText variant="footnote" style={{ fontWeight: '600' }}>
+                        {entry.key}
+                      </AppText>
+
+                      <AppText variant="caption1" color="tertiaryLabel">
+                        {TYPE_LABELS[entry.type]}
+                        {entry.truncated ? '，已截断' : ''}
+                      </AppText>
+                    </View>
+
+                    <AppText
+                      selectable
+                      style={[
+                        styles.value,
+                        {
+                          color: entry.displayValue
+                            ? theme.colors.secondaryLabel
+                            : theme.colors.tertiaryLabel,
+                          marginTop: theme.spacing.xs,
+                        },
+                      ]}
+                    >
+                      {entry.displayValue || '（空字符串）'}
+                    </AppText>
+                  </View>
+                ))}
+              </ScrollView>
+            </View>
+          ) : null}
+
           <View style={[styles.actions, { marginTop: theme.spacing.md }]}>
             {editing ? (
               <>
@@ -440,6 +525,12 @@ const styles = StyleSheet.create({
   entryHeader: {
     flexDirection: 'row',
     alignItems: 'flex-start',
+    justifyContent: 'space-between',
+    gap: 12,
+  },
+  localsHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
     justifyContent: 'space-between',
     gap: 12,
   },

@@ -17,7 +17,9 @@ import { SourceNavButton } from '@/features/source/components/SourceNavButton';
 import {
   SOURCE_DEBUG_RESPONSE_LIMIT,
   debugSource,
+  describeSourceProbeProgress,
   type SourceDebugDepth,
+  type SourceDebugProbe,
   type SourceDebugResult,
 } from '@/services/sourceDebug';
 import { useAppTheme } from '@/theme';
@@ -29,7 +31,46 @@ const DEPTH_OPTIONS: readonly SegmentOption<SourceDebugDepth>[] = [
   { value: 'search', label: '仅搜索' },
   { value: 'catalog', label: '含目录' },
   { value: 'content', label: '含正文' },
+  { value: 'explore', label: '发现' },
+  { value: 'review', label: '段评' },
 ];
+
+const PROBE_LABELS: Record<SourceDebugProbe['key'], string> = {
+  explore: '发现',
+  review: '段评',
+};
+
+const PROBE_STATUS_LABELS: Record<SourceDebugProbe['status'], string> = {
+  success: '可用',
+  empty: '无数据',
+  failed: '失败',
+  skipped: '未配置',
+};
+
+function probeStatusColor(
+  status: SourceDebugProbe['status'],
+): 'success' | 'warning' | 'danger' | 'tertiaryLabel' {
+  if (status === 'failed') {
+    return 'danger';
+  }
+
+  if (status === 'empty') {
+    return 'warning';
+  }
+
+  if (status === 'skipped') {
+    return 'tertiaryLabel';
+  }
+
+  return 'success';
+}
+
+/** 探测明细行：条数在前，后接分类 / 章节说明或失败原因 */
+function describeProbeDetail(probe: SourceDebugProbe): string {
+  const message = probe.message ?? '没有说明';
+
+  return probe.count > 0 ? `${probe.count} 条 · ${message}` : message;
+}
 
 function resultStatusMeta(result: SourceDebugResult): {
   title: string;
@@ -49,7 +90,7 @@ function resultStatusMeta(result: SourceDebugResult): {
 function describeResultSummary(result: SourceDebugResult): string {
   const parts = [`搜索 ${result.total} 条`];
 
-  if (result.depth !== 'search') {
+  if (result.depth === 'catalog' || result.depth === 'content' || result.depth === 'review') {
     parts.push(`目录 ${result.chapterCount} 章`);
   }
 
@@ -57,13 +98,18 @@ function describeResultSummary(result: SourceDebugResult): string {
     parts.push(`正文 ${result.contentLength} 字`);
   }
 
+  // 可选能力探测不计入调试结论，只在摘要末尾补充状态
+  result.probes.forEach((probe) => {
+    parts.push(describeSourceProbeProgress(probe));
+  });
+
   return parts.join(' · ');
 }
 
 /**
  * 书源调试。
  *
- * 按书源配置执行搜索，可选继续抓取详情、目录与首个章节正文；
+ * 按书源配置执行搜索，可选继续抓取详情、目录与首个章节正文，或探测发现分类与首章段评；
  * 记录每次请求的请求头/请求体与响应体，并逐步展示规则字段的提取结果，
  * 便于定位搜索地址、请求头或某条规则的问题。不会保存任何书籍。
  */
@@ -157,7 +203,9 @@ export default function SourceTestScreen() {
         </View>
 
         <AppText variant="caption1" color="tertiaryLabel" style={{ marginTop: theme.spacing.sm }}>
-          仅搜索只请求搜索页；含目录会继续抓取详情与目录；含正文再抓首章正文。本页保留每次请求的请求头、响应体与规则步骤，不会保存任何书籍。
+          仅搜索只请求搜索页；含目录会继续抓取详情与目录；含正文再抓首章正文。发现与段评是可选能力探测：搜索（段评还需目录）之后读取发现分类第
+          1
+          页或首章段评，没有配置或请求失败只记录在探测结果里，不改变调试结论。本页保留每次请求的请求头、响应体与规则步骤，不会保存任何书籍。
         </AppText>
 
         <View style={{ marginTop: theme.spacing.md }}>
@@ -243,6 +291,59 @@ export default function SourceTestScreen() {
               ) : null}
             </Card>
           </View>
+
+          {result.probes.length > 0 ? (
+            <View style={{ marginTop: theme.layout.sectionGap }}>
+              <View style={styles.sectionHeader}>
+                <AppText variant="headline">可选能力探测</AppText>
+                <AppText variant="caption1" color="tertiaryLabel">
+                  {result.probes.length} 步
+                </AppText>
+              </View>
+
+              <AppText
+                variant="caption1"
+                color="tertiaryLabel"
+                style={{ marginTop: theme.spacing.xs }}
+              >
+                发现与段评是可选能力：没有配置、没有数据或请求失败都只在这里记录，不改变调试结论，也不会写回书源注释；探测过程发起的请求不计入「请求与响应」列表。
+              </AppText>
+
+              <Card padded={false} style={{ marginTop: theme.spacing.md }}>
+                {result.probes.map((probe, index) => (
+                  <View
+                    key={probe.key}
+                    style={{
+                      paddingVertical: theme.spacing.md,
+                      paddingHorizontal: theme.layout.cardPadding,
+                      borderBottomWidth:
+                        index === result.probes.length - 1 ? 0 : theme.layout.hairline,
+                      borderBottomColor: theme.colors.separator,
+                    }}
+                  >
+                    <View style={styles.sectionHeader}>
+                      <AppText variant="footnote" style={{ flex: 1 }}>
+                        {PROBE_LABELS[probe.key]}
+                      </AppText>
+
+                      <AppText variant="caption1" color={probeStatusColor(probe.status)}>
+                        {PROBE_STATUS_LABELS[probe.status]} · {probe.elapsedMs} ms
+                      </AppText>
+                    </View>
+
+                    <AppText
+                      variant="caption1"
+                      color="secondaryLabel"
+                      selectable
+                      style={{ marginTop: 4 }}
+                    >
+                      {describeProbeDetail(probe)}
+                    </AppText>
+                  </View>
+                ))}
+              </Card>
+            </View>
+          ) : null}
 
           {result.exchanges.length > 0 ? (
             <View style={{ marginTop: theme.layout.sectionGap }}>

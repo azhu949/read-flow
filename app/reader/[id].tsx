@@ -342,6 +342,7 @@ export default function ReaderScreen() {
   const fullJustify = useReaderSettingsStore((state) => state.fullJustify);
   const letterSpacing = useReaderSettingsStore((state) => state.letterSpacing);
   const chineseTypography = useReaderSettingsStore((state) => state.chineseTypography);
+  const readerImageStyle = useReaderSettingsStore((state) => state.imageStyle);
   const titleScale = useReaderSettingsStore((state) => state.titleScale);
   const titleWeight = useReaderSettingsStore((state) => state.titleWeight);
   const readerTheme = useReaderSettingsStore((state) => state.theme);
@@ -1648,13 +1649,26 @@ export default function ReaderScreen() {
   }, [persistReadingProgress]);
 
   const bookName = session?.book.title ?? '';
+  /**
+   * 阅读菜单的图片样式覆盖只作用于在线书源正文：
+   * 本地书籍（EPUB / TXT 等）不传覆盖，保持各自原有的图片渲染。
+   */
+  const imageStyleOverride =
+    session?.book.format === 'online' &&
+    (readerImageStyle === 'FULL' || readerImageStyle === 'SINGLE')
+      ? readerImageStyle
+      : undefined;
 
   const formatted = useMemo(
     () =>
       currentChapter && contentText !== null
-        ? formatChapterContent(currentChapter.title, contentText, { chineseTypography, bookName })
+        ? formatChapterContent(currentChapter.title, contentText, {
+            chineseTypography,
+            bookName,
+            imageStyle: imageStyleOverride,
+          })
         : null,
-    [bookName, chineseTypography, currentChapter, contentText],
+    [bookName, chineseTypography, currentChapter, contentText, imageStyleOverride],
   );
 
   /** 本书停用的替换规则；没有设置时为空 */

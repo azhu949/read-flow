@@ -16,6 +16,7 @@
 import * as Application from 'expo-application';
 
 import { decodeHtmlEntities } from '@/features/local-books/epub/html';
+import { cleanupHttpTtsCache } from '@/features/reader/tts/httpTts';
 import { getNetworkSettings, resolveUserAgent } from '@/services/networkSettings';
 import { encodeTextWithCharset, javaUrlEncode, normalizePostBody } from '@/engine/network/charset';
 import { AppError, getErrorMessage } from '@/utils/errors';
@@ -79,9 +80,16 @@ import { simplifiedToTraditional, traditionalToSimplified } from './chineseTrans
 import {
   createFileBridge,
   deleteCacheFile,
+  FILE_BRIDGE_FILE_SOURCE_MAX_BYTES,
   FILE_BRIDGE_MAX_BYTES,
   readCacheRecordPath,
 } from './fileBridge';
+import {
+  deleteFileCacheRecord,
+  ensureFileCacheLoaded,
+  getFileCacheRecord,
+  setFileCacheRecord,
+} from './fileCacheIndex';
 import { formatKeepImg } from './htmlFormat';
 import { createInfoMapHost } from './infoMap';
 import { queryTTF as queryTtf, replaceFont as replaceFontGlyphs, type QueryTTF } from './queryTTF';
@@ -100,6 +108,7 @@ import {
   bytesToTextWithCharset,
   convertChapterNumber,
   createJavaBridgeGlobals,
+  createLegadoHeaders,
   createLegadoStrResponse,
   createSymmetricCryptoApi,
   formatJavaTime,
@@ -145,6 +154,7 @@ import {
   isEscapeCharset,
   looksLikeUrl,
   parseDnsIpAddresses,
+  parseLooseJson,
   readOptionBody,
   readOptionBodyJs,
   readOptionCharset,
@@ -207,24 +217,12 @@ const hostCryptoGetRandomValues = (() => {
 })();
 
 /**
- * java.cacheFile 的下载缓存索引（md5 键 → 缓存记录 JSON）。
- *
- * 记录只用于命中进程内已下载的文件，放会话 locals 会让书源会话 JSON 无界增长，
- * 并在每次脚本执行时随 cloneSessionState 全量深拷贝；这里改为进程内表，
- * 冷启动后索引为空时按未命中重新下载，与缓存文件被系统清理时的现有行为一致。
- */
-const fileCacheRecords = new Map<string, string>();
-
-/** 缓存索引条数上限，超出后按插入顺序淘汰最旧记录，避免长期运行无界增长 */
-const FILE_CACHE_RECORD_LIMIT = 512;
-
-/**
  * queryTTF 下载字体文件的字节上限。
  *
- * 中文全字库通常 5~20MB，与阅读器自定义字体上限（12MB）保持一致；
- * 超出说明地址多半不是字体文件（整站备份、视频等），必须在读取阶段拒绝。
+ * 中文全字库常见 12~20MB（缺口 109），上限取 20MB；再大说明地址多半不是字体
+ * 文件（整站备份、视频等），必须在读取阶段拒绝。
  */
-const QUERY_TTF_MAX_BYTES = 12 * 1024 * 1024;
+const QUERY_TTF_MAX_BYTES = 20 * 1024 * 1024;
 
 /** 执行期间临时挂到全局的宿主对象，脚本里的 this.java 依赖它们 */
 const HOST_GLOBAL_KEYS = [
@@ -1227,7 +1225,13 @@ interface RequestOverrides {
   method?: LegadoHttpRequest['method'];
   headers?: Record<string, string>;
   body?: string | null;
+  /** 读取超时（毫秒）：java.get / head / post 的 timeout 参数 */
   timeoutMs?: number;
+  /**
+   * 整体调用超时（毫秒）：java.ajax / ajaxTestAll 的超时参数，以及 java.connect 的第三参。
+   * 只设置它时读取超时保持书源 / 全局配置的缺省值（或 URL 选项 timeout）。
+   */
+  callTimeoutMs?: number;
   responseType?: string;
   maxBytes?: number;
   /** 跳过书源限速（ajaxAll / ajaxTestAll 的 skipRateLimit 参数） */
@@ -1236,7 +1240,26 @@ interface RequestOverrides {
   followRedirects?: boolean;
 }
 
-function headersArgument(value: unknown): Record<string, string> {
+/** 字符串请求头不是合法的 JSON 对象：对齐 Legado 抛错，且必须原样上抛，不能被 connect 的失败降级吞成错误文本 */
+class InvalidRequestHeaderError extends Error {
+  constructor(reason: string) {
+    super(`Invalid request header JSON: ${reason}`);
+    this.name = 'InvalidRequestHeaderError';
+  }
+}
+
+/**
+ * 归一化脚本传入的请求头（java.get / head / post / connect 的 headers 参数）。
+ *
+ * 对齐 Legado parseJsRequestHeaders：字符串头必须是 JSON 对象，非法时抛出 InvalidRequestHeaderError，
+ * 让书源脚本自己的 try/catch 能接住，而不是静默丢掉认证头后发出请求。
+ * 严格 JSON.parse 失败后按 Gson lenient 语义宽松解析（单引号、裸键等），与 URL 选项 headers 一致。
+ * 空串与纯空白视为没有请求头；对象（Map）路径只收标量值。
+ */
+function headersArgument(
+  value: unknown,
+  onWarning?: (message: string) => void,
+): Record<string, string> {
   if (typeof value === 'string') {
     const trimmed = value.trim();
 
@@ -1244,11 +1267,27 @@ function headersArgument(value: unknown): Record<string, string> {
       return {};
     }
 
+    let strictError: unknown = null;
+    let parsed: unknown;
+
     try {
-      return toTextMap(JSON.parse(trimmed));
-    } catch {
-      return {};
+      parsed = JSON.parse(trimmed);
+    } catch (error) {
+      strictError = error;
+      // parseLooseJson 解析失败时返回 undefined
+      parsed = parseLooseJson(trimmed);
     }
+
+    if (isRecord(parsed)) {
+      return toTextMap(parsed);
+    }
+
+    // 严格 JSON 解析成功但不是对象（数组、数字等）同样视为非法，与 Gson 映射到 Map 失败一致
+    const reason = strictError === null ? '请求头必须是 JSON 对象' : 'JSON 解析失败';
+
+    // 告警与抛错只保留分类原因与长度，不输出请求头原文或可能回显输入的引擎错误消息
+    onWarning?.(`请求头 JSON 无效（长度 ${trimmed.length} 字符）：${reason}`);
+    throw new InvalidRequestHeaderError(reason);
   }
 
   return toTextMap(value);
@@ -1417,17 +1456,6 @@ export function createResponseObject(
   const urlText = response.url ?? '';
   const headers = response.headers ?? {};
   const callTime = response.callTimeMs ?? 0;
-  const headersObject: Record<string, unknown> = { ...headers };
-
-  Object.defineProperty(headersObject, 'get', {
-    value: (name: unknown) => headerValueOf(headers, String(name ?? '')),
-    enumerable: false,
-  });
-  Object.defineProperty(headersObject, 'getOrDefault', {
-    value: (name: unknown, fallback: unknown) =>
-      headerValueOf(headers, String(name ?? '')) ?? fallback,
-    enumerable: false,
-  });
 
   const base = createLegadoStrResponse({
     url: urlText,
@@ -1438,14 +1466,14 @@ export function createResponseObject(
     callTime,
   });
   const result = base as unknown as Record<string, unknown>;
-  const headersFn = (() => headersObject) as unknown as Record<string, unknown>;
 
-  headersFn.get = (name: unknown) => headerValueOf(headers, String(name ?? ''));
-  headersFn.getOrDefault = (name: unknown, fallback: unknown) =>
-    headerValueOf(headers, String(name ?? '')) ?? fallback;
+  // 缺口 104：headers 带 get / getOrDefault / values / names / toMultimap / size（对齐 okhttp3.Headers），
+  // 调用返回头字段表，也可以按属性直接读头字段
   result.header = (name: unknown) => headerValueOf(headers, String(name ?? ''));
-  result.headers = headersFn;
+  result.headers = createLegadoHeaders(headers);
   result.bodyBytes = () => Array.from(utf8Encode(text));
+  // raw() 返回响应自身：补上 request.url()，与 StrResponse.raw().request 的读法一致
+  result.request = { url: () => urlText };
   result.raw = () => result;
 
   const body = result.body as unknown as Record<string, unknown>;
@@ -2488,7 +2516,8 @@ function readCookie(state: LegadoSessionState, tag: string, key?: string): strin
   const cookie = state.cookies[normalizeCookieTarget(tag)] ?? '';
 
   if (!key) {
-    return cookie;
+    // 整串读取按上限裁剪（兼容升级前已超长的持久化 Cookie），单键读取不受影响
+    return limitCookieValue(cookie);
   }
 
   const found = cookie
@@ -2518,7 +2547,7 @@ function writeCookie(state: LegadoSessionState, tag: string, value: string): voi
     return;
   }
 
-  state.cookies[host] = merged;
+  state.cookies[host] = limitCookieValue(merged);
 }
 
 function removeCookie(state: LegadoSessionState, tag: string, key?: string): void {
@@ -2620,6 +2649,100 @@ function mergeCookieValues(...texts: string[]): string {
   return [...merged.entries()].map(([name, value]) => `${name}=${value}`).join('; ');
 }
 
+/**
+ * 单个域名 Cookie 串的长度上限（字符数，缺口 107）。
+ *
+ * 参考 CookieStore.getCookie 在拼接结果超过 4096 时丢弃字段；参考按随机键删除，
+ * 这里改为确定性：按写入顺序淘汰最早写入的 Cookie，直到不超过上限。
+ */
+export const COOKIE_VALUE_MAX_LENGTH = 4096;
+
+/** Cookie 串超过上限时按写入顺序淘汰最早的字段；单条本身就超限时同样淘汰 */
+export function limitCookieValue(value: string): string {
+  if (value.length <= COOKIE_VALUE_MAX_LENGTH) {
+    return value;
+  }
+
+  const parts = value
+    .split(';')
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0);
+
+  while (parts.length > 0 && parts.join('; ').length > COOKIE_VALUE_MAX_LENGTH) {
+    parts.shift();
+  }
+
+  return parts.join('; ');
+}
+
+/**
+ * Cookie 串转键值表（对齐 Legado CookieStore.cookieToMap）。
+ *
+ * 按分号拆段、只认第一个等号分隔的键值，键值两端去空白；没有等号、键为空或值为空的段丢弃。
+ * 与参考一致不识别响应属性：path / expires 等与普通字段一样保留为条目。
+ */
+export function cookieToMap(cookie: unknown): Record<string, string> {
+  const map: Record<string, string> = {};
+  const text = cookie === null || cookie === undefined ? '' : String(cookie);
+
+  if (!text.trim()) {
+    return map;
+  }
+
+  text.split(';').forEach((rawPair) => {
+    const pair = rawPair.trim();
+    const index = pair.indexOf('=');
+
+    if (index <= 0) {
+      return;
+    }
+
+    const key = pair.slice(0, index).trim();
+    const value = pair.slice(index + 1).trim();
+
+    if (!key || !value) {
+      return;
+    }
+
+    map[key] = value;
+  });
+
+  return map;
+}
+
+/** 键值表拼回 Cookie 串（对齐 Legado CookieStore.mapToCookie）：空表或非对象返回 null */
+export function mapToCookie(map: unknown): string | null {
+  if (!isRecord(map)) {
+    return null;
+  }
+
+  const pairs: string[] = [];
+
+  Object.keys(map).forEach((key) => {
+    const value = map[key];
+    // 对齐 Kotlin 字符串模板：Java 侧的 null 值拼出来是字面量 null
+    pairs.push(`${key}=${value === undefined ? 'null' : String(value)}`);
+  });
+
+  return pairs.length === 0 ? null : pairs.join('; ');
+}
+
+/**
+ * Cookie 的合并写入（对齐 Legado CookieStore.replaceCookie：setCookie(url, mergeCookie(url, cookie))）。
+ *
+ * url 或 cookie 为空时什么都不写并返回空串；否则与该域名已有的 Cookie 合并：已有字段保留，
+ * 同名字段以本次传入的值为准，其它字段追加。返回写入后的完整 Cookie 串。
+ * 现有 setCookie 同样走 writeCookie 的合并逻辑，两者的差别只在空参数的处理。
+ */
+export function replaceCookieValue(state: LegadoSessionState, tag: string, value: string): string {
+  if (!tag.trim() || !value.trim()) {
+    return '';
+  }
+
+  writeCookie(state, tag, value);
+  return readCookie(state, tag);
+}
+
 /** 按域名从宽到窄合并 Cookie，子域里的同名字段优先；兼容旧版按完整主机名保存的条目 */
 export function jarCookieFor(state: LegadoSessionState, host: string): string {
   const trimmed = host.trim();
@@ -2652,7 +2775,7 @@ export function jarCookieFor(state: LegadoSessionState, host: string): string {
     }
   }
 
-  return mergeCookieValues(...texts);
+  return limitCookieValue(mergeCookieValues(...texts));
 }
 
 /** 合并两段 Cookie 串，override 中的同名字段覆盖 base；丢弃响应属性 */
@@ -2679,6 +2802,10 @@ export function compactCookieHeader(value: string): string {
  * 对齐 Legado 的 CookieJar：登录、换线等响应里的 Cookie 会被保存，后续请求
  * 自动带上。书源脚本只写了 qttoken，服务端下发的其它字段（尤其是设备标识）
  * 必须靠这里保存，否则下一次请求会被当成另一台设备。
+ *
+ * 会话 Cookie（没有 Expires / Max-Age）参考实现只放内存、应用重启后失效；这里有
+ * 意保持现状同样写入 state.cookies 并随书源会话持久化：避免重启后登录态丢失，
+ * 且 WebView 回传的 Cookie 没有过期属性，无法区分（缺口 107 记录的偏离）。
  */
 export function applyResponseCookies(
   jar: LegadoSessionState,
@@ -2775,7 +2902,6 @@ function mergeHeaderMaps(...maps: (Record<string, string> | undefined)[]): Recor
 function buildRequest(
   raw: string,
   state: LegadoSessionState,
-  enabledCookieJar: boolean,
   overrides: RequestOverrides = {},
   resolveUrlScript?: (code: string, currentUrl: string) => string | null,
   input?: Pick<LegadoScriptInput, 'sourceHeaders' | 'sourceUrl' | 'values'>,
@@ -2863,23 +2989,16 @@ function buildRequest(
 
   const cookieKey = Object.keys(headers).find((key) => key.toLowerCase() === 'cookie');
 
-  if (enabledCookieJar) {
-    // 对齐 Legado 的 setCookie()：数据库里的 Cookie 与请求自带的临时 Cookie
-    // 合并，临时 Cookie 优先，不能被 CookieJar 里的旧值盖掉。
-    const jarCookie = jarCookieFor(state, hostOfUrl(url));
+  // 对齐 Legado AnalyzeUrl.setCookie()：CookieJar 与请求自带的临时 Cookie 总是合并，
+  // 临时 Cookie 优先，不能被 CookieJar 里的旧值盖掉。enabledCookieJar 只决定是否
+  // 保存响应里的 Set-Cookie，不影响已有 Cookie 的发送（缺口 107）。
+  const jarCookie = jarCookieFor(state, hostOfUrl(url));
 
-    if (jarCookie) {
-      if (cookieKey && headers[cookieKey]) {
-        headers[cookieKey] = mergeCookieStrings(jarCookie, headers[cookieKey]);
-      } else {
-        headers.Cookie = jarCookie;
-      }
-    }
-  } else if (!cookieKey) {
-    const cookie = jarCookieFor(state, hostOfUrl(url));
-
-    if (cookie) {
-      headers.Cookie = cookie;
+  if (jarCookie) {
+    if (cookieKey && headers[cookieKey]) {
+      headers[cookieKey] = mergeCookieStrings(jarCookie, headers[cookieKey]);
+    } else {
+      headers.Cookie = jarCookie;
     }
   }
 
@@ -2908,7 +3027,10 @@ function buildRequest(
     method,
     headers,
     body,
+    // 读取超时：脚本 timeout 参数或 URL 选项 timeout；整体调用超时只在脚本显式传入时携带，
+    // 否则由 transport 从读取超时派生（只传 callTimeoutMs 时读取超时保持默认值）
     timeoutMs: overrides.timeoutMs ?? readOptionTimeout(options) ?? undefined,
+    callTimeoutMs: overrides.callTimeoutMs,
     charset,
     responseType: overrides.responseType ?? readOptionType(options) ?? undefined,
     retry: readOptionRetry(options, method),
@@ -2956,6 +3078,7 @@ function signatureOf(request: LegadoHttpRequest): string {
     request.maxBytes ?? 0,
     // 超时不同可能导致一次失败一次成功，必须参与缓存签名
     request.timeoutMs ?? 0,
+    request.callTimeoutMs ?? 0,
   ]);
 }
 
@@ -3319,14 +3442,7 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
 
   const requestOnce = (raw: string, overrides?: RequestOverrides): LegadoHttpResponse => {
     guard.check();
-    const request = buildRequest(
-      raw,
-      state,
-      options.enabledCookieJar !== false,
-      overrides,
-      resolveUrlScript,
-      input,
-    );
+    const request = buildRequest(raw, state, overrides, resolveUrlScript, input);
     return runRequest(request);
   };
 
@@ -3351,7 +3467,6 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
       const request = buildRequest(
         spec.raw,
         state,
-        options.enabledCookieJar !== false,
         overrides,
         resolveUrlScript,
         input,
@@ -3845,11 +3960,14 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
     headersValue?: unknown,
     bodyValue?: unknown,
     timeoutValue?: unknown,
+    callTimeoutValue?: unknown,
   ): Record<string, unknown> => {
     const overrides: RequestOverrides = {
       method,
-      headers: headersArgument(headersValue),
+      headers: headersArgument(headersValue, options.onWarning),
       timeoutMs: timeoutArgument(timeoutValue),
+      // 仅 java.connect 的第三参传入；get / head / post 的 timeout 是读取超时
+      callTimeoutMs: callTimeoutValue === undefined ? undefined : timeoutArgument(callTimeoutValue),
       // 对齐 Legado java.get/head/post/connect：Jsoup 侧 followRedirects(false)，3xx 原样返回；
       // URL 选项显式 followRedirects:true 可覆盖（见 buildRequest）
       followRedirects: false,
@@ -3930,38 +4048,21 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
     }
   };
 
-  // 文件桥接：Paths.cache 作为书源缓存根，缓存记录存在进程内表（java.cacheFile.<md5>），不进会话状态
+  // 文件桥接：Paths.cache 作为书源缓存根；缓存索引不进会话状态（放 locals 会让书源会话
+  // JSON 无界增长，且每次脚本执行都随 cloneSessionState 全量深拷贝），由 fileCacheIndex
+  // 持久化到文档目录（缺口 106）。缺口 109：文件书源下载 zip / txt 等正文文件，上限放宽
+  // 到 32MB，其它类型保持 8MB；上限在网络层同样生效，先拒绝超大响应，避免完整读成
+  // 十六进制字符串后才发现超限
+  const fileBridgeMaxBytes =
+    input.bookSourceType === 3 ? FILE_BRIDGE_FILE_SOURCE_MAX_BYTES : FILE_BRIDGE_MAX_BYTES;
   const fileBridge = createFileBridge({
-    // 上限在网络层生效：先拒绝超大响应，避免完整读成十六进制字符串后才发现超限
+    maxBytes: fileBridgeMaxBytes,
     requestBinary: (url) =>
-      requestOnce(url, { responseType: 'bin', maxBytes: FILE_BRIDGE_MAX_BYTES }).text,
+      requestOnce(url, { responseType: 'bin', maxBytes: fileBridgeMaxBytes }).text,
     log: (message) => options.onLog?.(message),
-    getCacheRecord: (key) => fileCacheRecords.get(key),
-    setCacheRecord: (key, value) => {
-      // 重写已有记录只刷新插入顺序，不触发淘汰，避免把刚写入的缓存文件删掉
-      if (fileCacheRecords.has(key)) {
-        fileCacheRecords.delete(key);
-        fileCacheRecords.set(key, value);
-        return;
-      }
-
-      if (fileCacheRecords.size >= FILE_CACHE_RECORD_LIMIT) {
-        const oldest = fileCacheRecords.keys().next();
-
-        if (!oldest.done && oldest.value !== key) {
-          // 淘汰记录时同步删掉磁盘文件，否则缓存索引只清 Map、缓存目录会一直膨胀
-          const evictedPath = readCacheRecordPath(fileCacheRecords.get(oldest.value));
-
-          fileCacheRecords.delete(oldest.value);
-
-          if (evictedPath) {
-            deleteCacheFile(evictedPath);
-          }
-        }
-      }
-
-      fileCacheRecords.set(key, value);
-    },
+    getCacheRecord: (key) => getFileCacheRecord(key),
+    setCacheRecord: (key, value) => setFileCacheRecord(key, value),
+    ensureCacheLoaded: ensureFileCacheLoaded,
   });
 
   const queryTtfValue = (data: unknown, useCache?: unknown): unknown => {
@@ -4071,17 +4172,77 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
     return sourceLoginUrl;
   })();
 
+  /**
+   * 缺口 104：java.evalJS / source.evalJS（对齐 Legado BaseSource.evalJS）。
+   *
+   * 在当前已挂载宿主对象的全局作用域里执行代码，返回最后一条语句的值（java / source /
+   * cookie / cache / baseUrl 等沿用外层脚本的绑定）。第二参为对象时，把其中的键临时挂到
+   * 脚本全局（page 与外层脚本一样把字符串数字转成整数），执行结束（含异常）后恢复原属性；
+   * 不支持参考实现的 lambda 形参（bindings 配置回调）。
+   * 递归执行共用同一个 guard 的截止时间，计入外层脚本的超时预算；另限制嵌套层数，
+   * 防止书源自调用把宿主调用栈打穿。
+   */
+  const MAX_EVAL_JS_DEPTH = 16;
+  let evalJsDepth = 0;
+
+  const evalJS = (code: unknown, bindings?: unknown): unknown => {
+    guard.check();
+
+    if (evalJsDepth >= MAX_EVAL_JS_DEPTH) {
+      throw new AppError('RULE_UNSUPPORTED', 'evalJS 嵌套执行层数过深，已中止');
+    }
+
+    const script = code === null || code === undefined ? '' : String(code);
+    const globals = globalThis as unknown as Record<string, unknown>;
+    const entries = isRecord(bindings) ? Object.entries(bindings) : [];
+    const saved = new Map<string, PropertyDescriptor | undefined>();
+
+    entries.forEach(([key, value]) => {
+      saved.set(key, Object.getOwnPropertyDescriptor(globals, key));
+
+      try {
+        globals[key] = key === 'page' ? normalizeInjectedPage(value) : value;
+      } catch {
+        // 忽略宿主锁定全局属性时的绑定失败
+      }
+    });
+
+    evalJsDepth += 1;
+
+    try {
+      return runScriptSource(script, guard);
+    } finally {
+      evalJsDepth -= 1;
+      saved.forEach((descriptor, key) => {
+        try {
+          if (descriptor) {
+            Object.defineProperty(globals, key, descriptor);
+          } else {
+            Reflect.deleteProperty(globals, key);
+          }
+        } catch {
+          // 忽略无法恢复的全局绑定
+        }
+      });
+    }
+  };
+
   const java: Record<string, unknown> = {
     ...(Packages.java as unknown as Record<string, unknown>),
+    // java 与 source 是同一个实现，保持 java.evalJS === source.evalJS
+    evalJS,
     ajax: (raw: unknown, timeout?: unknown) => {
       try {
+        // 对齐 Legado JsExtensions.ajax(url, callTimeout)：第二参是整体调用超时，
+        // 读取超时仍取书源 / 全局配置（或 URL 选项 timeout）
         return requestOnce(
           firstUrlString(raw),
-          timeout === undefined ? undefined : { timeoutMs: timeoutArgument(timeout) },
+          timeout === undefined ? undefined : { callTimeoutMs: timeoutArgument(timeout) },
         ).text;
       } catch (error) {
-        // 对齐 Legado：网络失败返回错误文本，脚本可自行嗅探后换线
-        if (isScriptControlFlowError(error)) {
+        // 对齐 Legado：网络失败返回错误文本，脚本可自行嗅探后换线；
+        // 控制流错误与非法请求头原样上抛
+        if (isScriptControlFlowError(error) || error instanceof InvalidRequestHeaderError) {
           throw error;
         }
 
@@ -4093,12 +4254,13 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
         skipRateLimit: skipRateLimitArgument(skipRateLimit) || undefined,
       }).map((response) => createResponseObject(response)),
     ajaxTestAll: (urls: unknown, timeout?: unknown, skipRateLimit?: unknown) => {
-      const timeoutMs = timeout === undefined ? undefined : timeoutArgument(timeout);
+      // 对齐 Legado ajaxTestAll(urlList, timeout, skipRateLimit)：timeout 是整体调用超时
+      const callTimeoutMs = timeout === undefined ? undefined : timeoutArgument(timeout);
 
       return requestAll(
         urls,
         {
-          timeoutMs,
+          callTimeoutMs,
           skipRateLimit: skipRateLimitArgument(skipRateLimit) || undefined,
         },
         true,
@@ -4108,10 +4270,13 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
       const raw = firstUrlString(url);
 
       try {
-        return requestDirect('GET', raw, header, undefined, timeout);
+        // 对齐 Legado JsExtensions.connect(urlStr, header, callTimeout)：第三参是整体调用超时，
+        // 读取超时仍取书源 / 全局配置（或 URL 选项 timeout）；get / head / post 的 timeout 才是读取超时
+        return requestDirect('GET', raw, header, undefined, undefined, timeout);
       } catch (error) {
-        // 对齐 Legado：connect 失败返回 status=0、body 为错误文本的响应对象
-        if (isScriptControlFlowError(error)) {
+        // 对齐 Legado：connect 失败返回 status=0、body 为错误文本的响应对象；
+        // 控制流错误与非法请求头必须原样上抛，不能被降级成错误文本
+        if (isScriptControlFlowError(error) || error instanceof InvalidRequestHeaderError) {
           throw error;
         }
 
@@ -4346,7 +4511,22 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
     toNumChapter: (value: unknown) => convertChapterNumber(value),
     toURL: (url: unknown, baseUrl?: unknown) => createJsUrl(url, baseUrl),
     openUrl: (url: unknown) => options.onOpenUrl?.(String(url ?? '')),
-    clearTtsCache: () => true,
+    /**
+     * legado-E 兼容接口：LT-E SourceLoginJsExtensions.clearTtsCache 仅在书源为 HttpTTS 时
+     * 清理 cacheDir/httpTTS/ 目录（LT help/JsExtensions.kt 无此方法）。
+     * ReadFlow 没有 HttpTTS 书源类型，朗读音频缓存（HTTP TTS 与 Edge TTS 共用）在
+     * Paths.cache/readflow-tts，这里接到朗读模块的同一清理入口，只清该目录；
+     * 清理入口会吞掉单个文件的删除异常，这里整体抛错时才返回 false。
+     */
+    clearTtsCache: () => {
+      try {
+        cleanupHttpTtsCache();
+        return true;
+      } catch (error) {
+        options.onWarning?.(`清理朗读音频缓存失败：${getErrorMessage(error)}`);
+        return false;
+      }
+    },
     setContent: (content: unknown, baseUrl?: unknown) => {
       ruleContent = content === undefined || content === null ? '' : contentTextOf(content);
 
@@ -4745,8 +4925,14 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
       readCookie(state, String(tag ?? ''), key ? String(key) : undefined),
     setCookie: (tag: unknown, value: unknown) =>
       writeCookie(state, String(tag ?? ''), String(value ?? '')),
+    // 对齐 CookieStore.replaceCookie：空参数不写入，否则与已有 Cookie 合并且同名字段覆盖
+    replaceCookie: (tag: unknown, value: unknown) =>
+      replaceCookieValue(state, String(tag ?? ''), String(value ?? '')),
     removeCookie: (tag: unknown, key?: unknown) =>
       removeCookie(state, String(tag ?? ''), key ? String(key) : undefined),
+    // 对齐 CookieStore.cookieToMap / mapToCookie：Cookie 串与键值表互转
+    cookieToMap: (value: unknown) => cookieToMap(value),
+    mapToCookie: (value: unknown) => mapToCookie(value),
   };
 
   const assignSourceVariables = (value: unknown) => {
@@ -4783,6 +4969,8 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
     loginUrl: sourceLoginUrl || null,
     loginUi: input.loginUi,
     getKey: () => sourceUrlText,
+    // 对齐 BaseSource.evalJS：source 与 java 共用同一个实现
+    evalJS,
     getTag: () => sourceNameText,
     getBookType: () => sourceBookType,
     getLoginJs: () => sourceLoginJs,
@@ -5085,12 +5273,12 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
     delete: (key: unknown) => {
       const name = String(key);
       // 先取路径再删记录：记录删掉后就找不到对应缓存文件了
-      const cachedPath = readCacheRecordPath(fileCacheRecords.get(name));
+      const cachedPath = readCacheRecordPath(getFileCacheRecord(name));
 
       deleteLocal(state, memoryCacheKey(name));
       deleteLocal(state, timedCacheKey(name));
       // cache.delete(java.md5Encode16(url)) 同时让 java.cacheFile 的缓存记录失效
-      fileCacheRecords.delete(name);
+      deleteFileCacheRecord(name);
       deleteLocal(state, `java.cacheFile.${name}`);
 
       if (cachedPath) {
@@ -5433,6 +5621,43 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
     return value;
   };
   book.setUseReplaceRule = () => undefined;
+
+  // 对齐 BaseBook.putCustomVariable / getCustomVariable：读写固定键 custom 的书籍变量
+  book.putCustomVariable = (value: unknown) => {
+    (book.putVariable as (key: unknown, value: unknown) => unknown)('custom', value);
+  };
+  book.getCustomVariable = () =>
+    String((book.getVariable as (key: unknown) => unknown)('custom') ?? '');
+
+  /**
+   * 对齐 BaseBook.getKindList：字数非空时作为第一项，kind 按逗号与换行拆分、去空白、丢弃空项后依次接在后面。
+   * 随 kind / wordCount 的修改实时重算；不参与序列化，避免把派生数组写回书籍数据。
+   */
+  const readBookKindList = (): string[] => {
+    const list: string[] = [];
+    const wordCount =
+      book.wordCount === null || book.wordCount === undefined ? '' : String(book.wordCount);
+    const kind = book.kind === null || book.kind === undefined ? '' : String(book.kind);
+
+    if (wordCount.trim()) {
+      list.push(wordCount);
+    }
+
+    kind
+      .split(/[,\n]/)
+      .map((item) => item.trim())
+      .filter((item) => item.length > 0)
+      .forEach((item) => list.push(item));
+
+    return list;
+  };
+
+  Object.defineProperty(book, 'kindList', {
+    enumerable: false,
+    configurable: true,
+    get: () => readBookKindList(),
+  });
+  book.getKindList = () => readBookKindList();
 
   /**
    * chapter 变量的存储。
@@ -5812,10 +6037,14 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
   chapter.putLyric = (value: unknown) => {
     putChapterTextVariable('lyric', value);
     writeChapterField('lyric', value);
+    // 对齐 Legado BookChapter.putLyric：写入后立即触发章节更新，与 putImgUrl 对称
+    options.onSourceAction?.({ type: 'updateChapter', chapter: chapterUpdateSnapshot() });
   };
   chapter.putDanmaku = (value: unknown) => {
     putChapterTextVariable('danmaku', value);
     writeChapterField('danmaku', value);
+    // 对齐 Legado BookChapter.putDanmaku：写入后立即触发章节更新，与 putImgUrl 对称
+    options.onSourceAction?.({ type: 'updateChapter', chapter: chapterUpdateSnapshot() });
   };
   chapter.putImgUrl = (value: unknown) => {
     writeChapterField('imgUrl', value);

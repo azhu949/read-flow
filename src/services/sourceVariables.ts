@@ -9,6 +9,7 @@ import { loadSourceSession, updateSourceSession } from './sourceSession';
  * 存在会话状态的 variables 字段里（app_settings 的 source.session.<书源 id>）。
  * 这里提供界面需要的查看、JSON 整体编辑、单项清除与清空全部，只改动 variables，
  * 不改动登录信息、Cookie 与 java.put 的临时数据。
+ * java.put / source.put 写入的会话临时变量（locals）只读展示，见 loadSourceLocals。
  */
 
 export type SourceVariableType = 'string' | 'number' | 'boolean' | 'object' | 'array' | 'null';
@@ -123,6 +124,65 @@ export async function loadSourceVariables(sourceId: string): Promise<SourceVaria
     return toEntries(state.variables);
   } catch (error) {
     throw new AppError('DATABASE_QUERY_FAILED', '读取书源变量失败', error);
+  }
+}
+
+/** 会话临时变量里不在面板展示的键前缀：登录请求头可能带有凭据 */
+const LOCALS_HIDDEN_PREFIXES = ['loginHeader.'];
+
+/** 会话临时变量单个值的展示上限（字符数），超出部分截断 */
+export const SOURCE_LOCALS_DISPLAY_MAX_CHARS = 300;
+
+/** 会话临时变量（locals）的只读条目：只有键与展示文本，不提供编辑 */
+export interface SourceLocalEntry {
+  key: string;
+  type: SourceVariableType;
+  /** 展示文本；超长时已截断并以省略号结尾 */
+  displayValue: string;
+  /** 展示文本是否因超长被截断 */
+  truncated: boolean;
+}
+
+/**
+ * 把会话 locals 整理成只读条目：按键名排序，跳过登录请求头等敏感前缀，
+ * 展示文本超长时截断，避免单个超大对象撑满变量面板。
+ */
+export function buildSourceLocalEntries(locals: Record<string, unknown>): SourceLocalEntry[] {
+  const entries: SourceLocalEntry[] = [];
+
+  Object.keys(locals)
+    .sort()
+    .forEach((key) => {
+      if (LOCALS_HIDDEN_PREFIXES.some((prefix) => key.startsWith(prefix))) {
+        return;
+      }
+
+      const described = describeValue(locals[key]);
+      const text = described.displayValue;
+      const truncated = text.length > SOURCE_LOCALS_DISPLAY_MAX_CHARS;
+
+      entries.push({
+        key,
+        type: described.type,
+        displayValue: truncated ? `${text.slice(0, SOURCE_LOCALS_DISPLAY_MAX_CHARS)}...` : text,
+        truncated,
+      });
+    });
+
+  return entries;
+}
+
+/**
+ * 读取书源会话的临时变量（java.put / source.put / @put 写入的 locals），只读展示用。
+ * 与 variables 相互独立：这里不提供写入、清除入口，也不改动会话状态。
+ */
+export async function loadSourceLocals(sourceId: string): Promise<SourceLocalEntry[]> {
+  try {
+    const state = await loadSourceSession(sourceId);
+
+    return buildSourceLocalEntries(state.locals);
+  } catch (error) {
+    throw new AppError('DATABASE_QUERY_FAILED', '读取会话临时变量失败', error);
   }
 }
 

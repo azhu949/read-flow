@@ -42,8 +42,8 @@ function toStringMap(value: unknown): Record<string, string> {
 }
 
 /**
- * 旧版本把 java.cacheFile 的缓存索引写进会话 locals，也把章节变量逐章写进会话，
- * 读取时按前缀剔除以缩小会话体积。
+ * 旧版本把 java.cacheFile 的缓存索引写进会话 locals（现由 legado-js/fileCacheIndex
+ * 独立持久化），也把章节变量逐章写进会话，读取时按前缀剔除以缩小会话体积。
  */
 function dropStaleLocals(value: unknown): Record<string, unknown> {
   if (!isRecord(value)) {
@@ -83,7 +83,7 @@ export function parseSessionState(text: string | null): LegadoSessionState {
       variables: isRecord(parsed.variables) ? parsed.variables : {},
       loginInfo: toStringMap(parsed.loginInfo),
       cookies: toStringMap(parsed.cookies),
-      // java.cacheFile 的缓存索引已改为进程内表，旧版本写入的前缀记录在读取时丢弃
+      // java.cacheFile 的缓存索引已改为独立的索引文件，旧版本写入的前缀记录在读取时丢弃
       locals: dropStaleLocals(parsed.locals),
       infoMap: toStringMap(parsed.infoMap),
       deviceId:

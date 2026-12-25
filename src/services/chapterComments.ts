@@ -110,6 +110,8 @@ export interface ChapterCommentRequest {
   page?: number | null;
   /** 回复列表对应的段评 ID（reviewQuoteUrl 模板变量 {{reviewId}}） */
   reviewId?: string | null;
+  /** 批量测源停止时中止在途请求与脚本执行 */
+  signal?: AbortSignal;
 }
 
 export interface ChapterCommentItem {
@@ -152,6 +154,8 @@ export interface ChapterCommentBootstrapInput {
   page?: number | null;
   /** 正文段评/本章说气泡给出的评论地址，没有书源规则时直接打开它 */
   uri: string | null;
+  /** 批量测源停止时中止在途请求与脚本执行 */
+  signal?: AbortSignal;
 }
 
 export interface ChapterCommentBootstrap {
@@ -553,7 +557,11 @@ async function buildReviewRequest(
           url = next;
         }
       }
-    } catch {
+    } catch (error) {
+      if (input.signal?.aborted) {
+        throw error;
+      }
+
       // js 选项执行失败时保留原地址
     }
   }
@@ -620,6 +628,7 @@ async function sendReviewRequest(
     scriptValues: buildScriptValues(input, options),
     sourceUrl: runtime.source.url,
     concurrentRate: runtime.config.concurrentRate,
+    signal: input.signal,
   });
 }
 
@@ -629,7 +638,7 @@ async function loadCommentPage(
   rule: LegadoReviewRule,
   nextPageUrl: string | null,
 ): Promise<{ page: ChapterCommentPage; pageUrl: string }> {
-  const runner = createRuleRunner(runtime);
+  const runner = createRuleRunner(runtime, { signal: input.signal });
   const values = buildScriptValues(input);
   const firstRequest = await buildReviewRequest(runtime, input, runner, rule.reviewUrl);
   let request = firstRequest;
@@ -757,7 +766,7 @@ async function loadDetailCommentPage(
     throw new AppError('VALIDATION_FAILED', '段评详情缺少段落序号 paraIndex');
   }
 
-  const runner = createRuleRunner(runtime);
+  const runner = createRuleRunner(runtime, { signal: input.signal });
   const firstPage = resolveCommentPage(input, 1);
   const firstRequest = await buildReviewRequest(runtime, input, runner, rule.reviewDetailUrl, {
     page: firstPage,
@@ -870,13 +879,17 @@ async function loadJsSourceDetailPage(
   const pageNumber = nextPageUrl ? resolveCommentPage(input, 2) : resolveCommentPage(input, 1);
   const { book, chapter } = buildJsReviewContexts(input);
   const baseUrl = (input.chapter?.url ?? '').trim() || runtime.source.url;
-  const result = await runJsSourceReviewDetail(runtime, {
-    book,
-    chapter,
-    paraIndex,
-    paraData,
-    page: pageNumber,
-  });
+  const result = await runJsSourceReviewDetail(
+    runtime,
+    {
+      book,
+      chapter,
+      paraIndex,
+      paraData,
+      page: pageNumber,
+    },
+    { signal: input.signal },
+  );
 
   if (!result) {
     return { page: { comments: [], nextPageUrl: null }, pageUrl: baseUrl };
@@ -1014,6 +1027,10 @@ async function parseReviewResponse(params: {
 export async function loadChapterCommentBootstrap(
   input: ChapterCommentBootstrapInput,
 ): Promise<ChapterCommentBootstrap> {
+  if (input.signal?.aborted) {
+    throw new AppError('CANCELLED', '已停止测试');
+  }
+
   const fallbackUrl = normalizeHttpUrl(input.uri ?? '');
 
   if (!input.sourceId) {
@@ -1031,12 +1048,17 @@ export async function loadChapterCommentBootstrap(
     paraIndex: input.paraIndex,
     paraData: input.paraData,
     page: input.page,
+    signal: input.signal,
   };
   let runtime: SourceRuntime;
 
   try {
     runtime = await loadSourceRuntime(input.sourceId);
   } catch (error) {
+    if (input.signal?.aborted) {
+      throw error;
+    }
+
     if (fallbackUrl) {
       return { mode: 'web', pageUrl: fallbackUrl, page: null, supportsReplies: false };
     }
@@ -1048,7 +1070,7 @@ export async function loadChapterCommentBootstrap(
 
   if (isJsSource(runtime.config)) {
     try {
-      const meta = await loadJsSourceMeta(runtime);
+      const meta = await loadJsSourceMeta(runtime, { signal: input.signal });
 
       if (meta.functions.getReviewDetail) {
         if (!readParaIndex(request).trim()) {
@@ -1069,6 +1091,10 @@ export async function loadChapterCommentBootstrap(
         };
       }
     } catch (error) {
+      if (input.signal?.aborted) {
+        throw error;
+      }
+
       if (fallbackUrl) {
         return { mode: 'web', pageUrl: fallbackUrl, page: null, supportsReplies: false };
       }
@@ -1111,11 +1137,15 @@ export async function loadChapterCommentBootstrap(
 
   if (rule.reviewUrl) {
     try {
-      const runner = createRuleRunner(runtime);
+      const runner = createRuleRunner(runtime, { signal: input.signal });
       const built = await buildReviewRequest(runtime, request, runner, rule.reviewUrl);
 
       return { mode: 'page', pageUrl: built.url, page: null, supportsReplies: false };
     } catch (error) {
+      if (input.signal?.aborted) {
+        throw error;
+      }
+
       if (fallbackUrl) {
         return { mode: 'web', pageUrl: fallbackUrl, page: null, supportsReplies: false };
       }
@@ -1177,15 +1207,23 @@ function emptyCommentSummary(): ChapterCommentSummary {
 export async function loadChapterCommentSummary(
   input: ChapterCommentRequest,
 ): Promise<ChapterCommentSummary> {
+  if (input.signal?.aborted) {
+    throw new AppError('CANCELLED', '已停止测试');
+  }
+
   const runtime = await loadSourceRuntime(input.sourceId);
 
   if (isJsSource(runtime.config)) {
     try {
-      const meta = await loadJsSourceMeta(runtime);
+      const meta = await loadJsSourceMeta(runtime, { signal: input.signal });
 
       if (meta.functions.getReviewSummary) {
         const { book, chapter } = buildJsReviewContexts(input);
-        const summary = await runJsSourceReviewSummary(runtime, { book, chapter });
+        const summary = await runJsSourceReviewSummary(
+          runtime,
+          { book, chapter },
+          { signal: input.signal },
+        );
 
         return summary;
       }
@@ -1200,7 +1238,7 @@ export async function loadChapterCommentSummary(
     return emptyCommentSummary();
   }
 
-  const runner = createRuleRunner(runtime);
+  const runner = createRuleRunner(runtime, { signal: input.signal });
   const request = await buildReviewRequest(runtime, input, runner, rule.reviewSummaryUrl);
   const response = await sendReviewRequest(runtime, input, request, runner);
 

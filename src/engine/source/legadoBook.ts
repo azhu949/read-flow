@@ -46,6 +46,7 @@ import {
 } from './legadoConfig';
 import { isScriptHeader, resolveSourceHeaders, withSessionCookies } from './legadoHeader';
 import { splitLegadoImageSrc } from './legadoImageParams';
+import { resolveMediaSourceText } from './legadoMediaSource';
 import {
   formatBookAuthor,
   formatBookName,
@@ -625,11 +626,12 @@ export async function parseBookDetail(
   const existingBook = context.values?.book;
   const existingName = typeof existingBook?.name === 'string' ? existingBook.name.trim() : '';
   const existingAuthor = typeof existingBook?.author === 'string' ? existingBook.author.trim() : '';
-  // 对齐 Android BookInfo.analyzeBookInfo：配置非空且调用方允许时视为允许改名（原字段为空时总会填入）；
-  // 书源显式声明的 "false" 视为不允许改名
+  // 对齐 Android BookInfo.analyzeBookInfo（BookInfo.kt：canReName && !infoRule.canReName.isNullOrBlank()）：
+  // 规则配置非空且调用方允许时视为允许改名（原字段为空时总会填入）。
+  // 规则文本不做布尔求值，导出成 "false" 的开关同样按非空视为允许；
+  // 刷新书籍信息等调用方通过 options.canReName=false 关闭覆盖，保留用户已有的书名 / 作者
   const canReNameRule = (rules.canReName ?? '').trim();
-  const allowReName =
-    options.canReName !== false && canReNameRule !== '' && canReNameRule.toLowerCase() !== 'false';
+  const allowReName = options.canReName !== false && canReNameRule !== '';
 
   // 按 Legado BookInfo 的提取顺序逐项写入 book，后续字段的脚本能读到前面的结果
   const parsedName = formatBookName(await field('name', rules.name ?? ''));
@@ -1767,53 +1769,193 @@ function isSameStopUrl(candidate: string, stopUrl: string): boolean {
   return normalizeStopUrl(candidate) === stopUrl;
 }
 
-/** `<usehtml>...</usehtml>` 片段先占位保护，格式化后原样还原，供阅读页按 HTML 块解析 */
+/**
+ * `<usehtml>...</usehtml>` 片段先占位保护，全章归一化与图片解密之后再原样还原，供阅读页按 HTML 块解析。
+ *
+ * 占位符由两个 Unicode 私有区（U+E000..U+F8FF）码位夹住片段序号：旧的 `{usehtml_N}` 文本
+ * 会与正文自带的内容撞名而被误替换；私有区码位先在原文里检测，已出现的码位不再使用，
+ * 并避开 htmlToTextWithTagMarks 写入正文的行内标签标记（U+E000..U+E002）。
+ */
 const USEHTML_BLOCK_PATTERN = /<usehtml>[\s\S]*?<\/usehtml>/gi;
 
-function protectUseHtmlBlocks(raw: string): { text: string; blocks: string[] } {
-  if (!/<usehtml>/i.test(raw)) {
-    return { text: raw, blocks: [] };
-  }
+/** 行内标签标记占用的私有区码位上界（U+E000..U+E002），不能用作占位符边界 */
+const USEHTML_RESERVED_CODE_POINTS = [0xe000, 0xe001, 0xe002];
 
-  const blocks: string[] = [];
-  const text = raw.replace(USEHTML_BLOCK_PATTERN, (block) => {
-    const placeholder = `{usehtml_${blocks.length}}`;
-    blocks.push(block);
-    return placeholder;
-  });
-
-  return { text, blocks };
+/** 占位符边界码位 */
+interface UseHtmlPlaceholderMarks {
+  open: string;
+  close: string;
 }
 
-function restoreUseHtmlBlocks(text: string, blocks: readonly string[]): string {
-  if (blocks.length === 0) {
+/** 全章 `<usehtml>` 片段保护状态：各页共用，占位符序号即 blocks 下标 */
+interface UseHtmlProtection {
+  /** 占位符边界：首次遇到 usehtml 片段时按该页原文挑选空闲码位 */
+  marks: UseHtmlPlaceholderMarks | null;
+  /** 全章的 usehtml 片段原文 */
+  blocks: string[];
+}
+
+function createUseHtmlProtection(): UseHtmlProtection {
+  return { marks: null, blocks: [] };
+}
+
+/** 在私有区里挑两个原文未出现、且不与行内标签标记冲突的码位作为占位符边界 */
+function pickUseHtmlPlaceholderMarks(raw: string): UseHtmlPlaceholderMarks {
+  const used = new Set<number>(USEHTML_RESERVED_CODE_POINTS);
+
+  for (const char of raw) {
+    const code = char.codePointAt(0) ?? 0;
+
+    if (code >= 0xe000) {
+      used.add(code);
+    }
+  }
+
+  let open = '';
+
+  for (let code = 0xe003; code <= 0xf8ff; code += 1) {
+    if (used.has(code)) {
+      continue;
+    }
+
+    if (!open) {
+      open = String.fromCodePoint(code);
+      continue;
+    }
+
+    return { open, close: String.fromCodePoint(code) };
+  }
+
+  throw new AppError('RULE_UNSUPPORTED', '正文占用了过多私有区码位，无法保护 usehtml 片段');
+}
+
+/** 把 `<usehtml>` 片段替换成占位符，片段原文按顺序追加到全章共用的 blocks */
+function protectUseHtmlBlocks(raw: string, protection: UseHtmlProtection): string {
+  if (!/<usehtml>/i.test(raw)) {
+    return raw;
+  }
+
+  const marks = protection.marks ?? (protection.marks = pickUseHtmlPlaceholderMarks(raw));
+  const blocks = protection.blocks;
+
+  return raw.replace(USEHTML_BLOCK_PATTERN, (block) => {
+    blocks.push(block);
+    return `${marks.open}${blocks.length - 1}${marks.close}`;
+  });
+}
+
+/**
+ * 让每个占位符独立成行：占位符前后的普通文本各成一行（空白片段丢弃）。
+ * 对齐 Android ContentProcessor 渲染时用换行把 usehtml 块包成独立段落的做法，
+ * 这样块最终独立成行，前后保留段落换行。
+ */
+function isolateUseHtmlPlaceholders(text: string, marks: UseHtmlPlaceholderMarks): string {
+  const lines: string[] = [];
+
+  for (const line of text.split('\n')) {
+    let cursor = 0;
+    let position = line.indexOf(marks.open, cursor);
+
+    if (position < 0) {
+      lines.push(line);
+      continue;
+    }
+
+    while (position >= 0) {
+      const end = line.indexOf(marks.close, position + marks.open.length);
+
+      if (end < 0) {
+        break;
+      }
+
+      const before = line.slice(cursor, position).trim();
+
+      if (before) {
+        lines.push(before);
+      }
+
+      lines.push(line.slice(position, end + marks.close.length));
+      cursor = end + marks.close.length;
+      position = line.indexOf(marks.open, cursor);
+    }
+
+    const after = line.slice(cursor).trim();
+
+    if (after) {
+      lines.push(after);
+    }
+  }
+
+  return lines.join('\n');
+}
+
+/** 按序号把占位符换回片段原文；找不到对应片段的占位文本原样保留 */
+function restoreUseHtmlBlocks(
+  text: string,
+  marks: UseHtmlPlaceholderMarks,
+  blocks: readonly string[],
+): string {
+  if (blocks.length === 0 || !text.includes(marks.open)) {
     return text;
   }
 
-  let restored = text;
+  let restored = '';
+  let cursor = 0;
+  let position = text.indexOf(marks.open, cursor);
 
-  blocks.forEach((block, index) => {
-    restored = restored.split(`{usehtml_${index}}`).join(block);
-  });
+  while (position >= 0) {
+    const end = text.indexOf(marks.close, position + marks.open.length);
 
-  return restored;
+    if (end < 0) {
+      break;
+    }
+
+    const digits = text.slice(position + marks.open.length, end);
+    const index = /^\d+$/.test(digits) ? Number(digits) : -1;
+
+    if (index >= 0 && index < blocks.length) {
+      restored += text.slice(cursor, position) + blocks[index];
+      cursor = end + marks.close.length;
+    }
+
+    position = text.indexOf(marks.open, position + marks.open.length);
+  }
+
+  return restored + text.slice(cursor);
+}
+
+/**
+ * 全章归一化之后还原 usehtml 片段：块内不逐行 trim、不去内部空行，块整体独立成行。
+ */
+function finishUseHtmlBlocks(text: string, protection: UseHtmlProtection): string {
+  const marks = protection.marks;
+
+  if (!marks || protection.blocks.length === 0) {
+    return text;
+  }
+
+  return restoreUseHtmlBlocks(isolateUseHtmlPlaceholders(text, marks), marks, protection.blocks);
 }
 
 function renderContentPage(
   raw: string,
   baseUrl: string,
-  imageStyle: ContentImageStyle | null = null,
+  imageStyle: ContentImageStyle | null,
+  useHtml: UseHtmlProtection,
 ): string {
   // <usehtml> 片段内部保留完整 HTML，先占位保护，避免被 htmlToText 剥标签，
-  // 也避免内部的 <img> 被 extractBubbles 当成正文图片提前转换
-  const protectedHtml = protectUseHtmlBlocks(raw);
+  // 也避免内部的 <img> 被 extractBubbles 当成正文图片提前转换。
+  // 占位符一直保留到全章归一化与图片解密之后才还原：逐行 trim 与去空行只作用于普通文本，
+  // 块内缩进与空行原样保留；imageDecode 只处理正文图片占位符，块内 <img> 不参与解密
+  // （与 Android 在 HtmlFormatter.formatKeepImg 之前占位、之后还原一致）
+  const protectedText = protectUseHtmlBlocks(raw, useHtml);
   // 先把段评气泡与正文图片替换成占位符，再由 htmlToText 去掉其余标签，
   // 否则图片会随 <img> 一起被剥掉。内联标签转成不可见标记，
   // 阅读页据此按高亮标签规则给指定内容着色。
-  const marked = extractBubbles(protectedHtml.text, baseUrl, imageStyle);
+  const marked = extractBubbles(protectedText, baseUrl, imageStyle);
   const rendered = marked.includes('<') ? htmlToTextWithTagMarks(marked) : marked;
 
-  return restoreUseHtmlBlocks(rendered, protectedHtml.blocks);
+  return rendered;
 }
 
 /** 图片书源（bookSourceType=2）的正文常按行给出图片地址 */
@@ -1861,22 +2003,39 @@ function convertBareImageLines(
 
 /**
  * 按 bookSourceType 渲染单页正文：
- * 音频 / 视频书源的正文就是播放地址，不做 HTML 格式化；
+ * 音频 / 视频书源的正文就是播放地址，不做 HTML 格式化，但按 Legado 播放侧的做法
+ * 把地址再分析一次（{{...}} 模板 / <js> 片段求值、相对地址绝对化、`,{...}` 选项原样保留）；
  * 图片书源未配置 imageStyle 时按铺满宽度展示（对齐 Android 漫画默认样式）。
  */
-function renderSourcePage(
+async function renderSourcePage(
   raw: string,
   baseUrl: string,
   imageStyle: ContentImageStyle | null,
   bookKind: LegadoBookKind,
-): string {
+  context: RuleEvaluationContext,
+  config: LegadoSourceConfig,
+  useHtml: UseHtmlProtection,
+): Promise<string> {
   if (bookKind === 'audio' || bookKind === 'video') {
-    return raw.trim();
+    return resolveMediaSourceText(raw, {
+      baseUrl,
+      runner: context.runner,
+      values: context.values,
+      charset: config.charset ?? null,
+      onError: (message) => {
+        context.trace?.({
+          field: 'ruleContent.content',
+          rule: '',
+          status: 'error',
+          error: message,
+        });
+      },
+    });
   }
 
   const renderedImageStyle: ContentImageStyle | null =
     bookKind === 'image' ? (imageStyle ?? 'FULL') : imageStyle;
-  const rendered = renderContentPage(raw, baseUrl, renderedImageStyle);
+  const rendered = renderContentPage(raw, baseUrl, renderedImageStyle, useHtml);
 
   return bookKind === 'image'
     ? convertBareImageLines(rendered, baseUrl, renderedImageStyle)
@@ -3111,6 +3270,8 @@ export async function parseContentResult(
   }
 
   const pageTexts: string[] = [];
+  // <usehtml> 片段在各页渲染时换成私有区占位符，全章归一化与图片解密之后再统一还原
+  const useHtml = createUseHtmlProtection();
   let pageIndex = 0;
 
   while (queue.length > 0 && pageIndex < maxPages) {
@@ -3158,7 +3319,17 @@ export async function parseContentResult(
     }
 
     if (raw) {
-      pageTexts.push(renderSourcePage(raw, page.contentBaseUrl, imageStyle, bookKind));
+      pageTexts.push(
+        await renderSourcePage(
+          raw,
+          page.contentBaseUrl,
+          imageStyle,
+          bookKind,
+          context,
+          config,
+          useHtml,
+        ),
+      );
     }
 
     pageIndex += 1;
@@ -3309,7 +3480,15 @@ export async function parseContentResult(
         } else {
           pageTexts.push(
             subContent.includes('<')
-              ? renderSourcePage(subContent, baseUrl, imageStyle, bookKind)
+              ? await renderSourcePage(
+                  subContent,
+                  baseUrl,
+                  imageStyle,
+                  bookKind,
+                  context,
+                  config,
+                  useHtml,
+                )
               : subContent,
           );
         }
@@ -3366,6 +3545,7 @@ export async function parseContentResult(
 
   // 纯文本与 HTML 两条路径都做同样的尾部清理：清理零宽字符、统一换行，
   // 逐行 trim 并丢弃空行；替换规则可能删掉整行或留下额外空白，这里一并收敛。
+  // <usehtml> 片段此时仍是私有区占位符，逐行 trim 只作用于普通文本
   let normalized = replacedText
     .replace(/\r\n?/g, '\n')
     .replace(/[\u200b-\u200d\u2060\ufeff]/g, '')
@@ -3387,6 +3567,10 @@ export async function parseContentResult(
   if (!normalized) {
     throw new AppError('VALIDATION_FAILED', '正文内容为空');
   }
+
+  // 归一化与图片解密之后再还原 usehtml 片段：块内缩进与空行原样保留，块整体独立成行；
+  // imageDecode 只处理正文图片占位符，块内 <img> 由阅读页按 HTML 块解析
+  normalized = finishUseHtmlBlocks(normalized, useHtml);
 
   const { title, imgUrl } = await resolveContentTitle(
     content,

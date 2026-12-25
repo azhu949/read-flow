@@ -45,6 +45,8 @@ import {
   LINE_HEIGHT_RANGE,
   PADDING_HORIZONTAL_RANGE,
   PARAGRAPH_SPACING_RANGE,
+  READER_IMAGE_STYLE_LABELS,
+  READER_IMAGE_STYLE_ORDER,
   READER_MODE_LABELS,
   READER_MODE_ORDER,
   READER_THEME_LABELS,
@@ -158,6 +160,11 @@ const TITLE_WEIGHT_SEGMENTS = TITLE_WEIGHT_OPTIONS.map((value) => ({
   label: TITLE_WEIGHT_LABELS[value],
 }));
 
+const IMAGE_STYLE_SEGMENTS = READER_IMAGE_STYLE_ORDER.map((value) => ({
+  value,
+  label: READER_IMAGE_STYLE_LABELS[value],
+}));
+
 /** 九宫格的行、列下标 */
 const CLICK_GRID_INDEXES = [0, 1, 2] as const;
 
@@ -183,6 +190,8 @@ const CATEGORY_SEPARATOR_INSET = 16 + CATEGORY_ICON_SLOT + 10;
 
 const CHINESE_TYPOGRAPHY_FOOTER =
   '中文排版优化：规范中文标点、避免标点落在行首，并识别 [newpage] 分页与 <usehtml> 片段';
+const IMAGE_STYLE_FOOTER =
+  '只作用于在线书源正文的图片：铺满让图片占满正文宽度，单图让每张图片独占一页；跟随书源时按书源规则与图片参数显示，本地书籍不受影响';
 const DISPLAY_FOOTER = '状态栏与底部横条只在收起工具栏时隐藏';
 const VOLUME_KEY_FOOTER = '音量键翻页：加键上一页、减键下一页，开启期间系统音量固定在中档';
 const SWIPE_FOOTER = '横向滑动松手时，位移超过屏宽比例或速度超过阈值即翻页；仅作用于分页模式';
@@ -300,6 +309,8 @@ export function ReaderSettingsPanel({
   const setChineseTypography = useReaderSettingsStore((state) => state.setChineseTypography);
   const setTitleScale = useReaderSettingsStore((state) => state.setTitleScale);
   const setTitleWeight = useReaderSettingsStore((state) => state.setTitleWeight);
+  const imageStyle = useReaderSettingsStore((state) => state.imageStyle);
+  const setImageStyle = useReaderSettingsStore((state) => state.setImageStyle);
 
   const customThemes = useReaderSettingsStore((state) => state.customThemes);
   const activeCustomThemeId = useReaderSettingsStore((state) => state.activeCustomThemeId);
@@ -908,6 +919,17 @@ export function ReaderSettingsPanel({
           label="中文排版优化"
           value={chineseTypography}
           onValueChange={setChineseTypography}
+        />
+      </SettingsGroup>
+
+      <SettingsGroup colors={colors} header="图片" footer={IMAGE_STYLE_FOOTER}>
+        <SettingsSegmentedRow
+          colors={colors}
+          label="图片样式"
+          stacked
+          options={IMAGE_STYLE_SEGMENTS}
+          value={imageStyle}
+          onChange={setImageStyle}
         />
       </SettingsGroup>
 

@@ -41,6 +41,7 @@ import {
 } from '@/services/bookSources';
 import { getNetworkSettings } from '@/services/networkSettings';
 import {
+  SOURCE_BATCH_DEPTH_STEPS,
   testSourcesBatch,
   type SourceBatchStepResult,
   type SourceBatchTestDepth,
@@ -61,8 +62,9 @@ type SystemImageName = NonNullable<ComponentProps<typeof Image>['systemName']>;
 /**
  * 批量测源。
  *
- * 关键词留空时使用各书源自带的测试关键词（缺省为「我的」），测试深度可选仅搜索 / 含目录 / 含正文；
+ * 关键词留空时使用各书源自带的测试关键词（缺省为「我的」），测试深度可选仅搜索 / 含目录 / 含正文 / 发现 / 段评；
  * 搜索成功后按需抓取详情、目录与首个非分卷章节正文，按步展示数量、耗时与失败原因。
+ * 发现与段评是可选能力探测：未配置、无数据或失败只记录在该步，不改变书源的测试结论。
  * 首个未通过步骤失败或为空的书源可以一键停用。
  *
  * 选择列表只读 id / name / url / enabled 的轻量投影，并用 FlatList 虚拟化渲染，
@@ -112,18 +114,35 @@ const DEPTH_OPTIONS: readonly { value: SourceBatchTestDepth; label: string }[] =
   { value: 'search', label: '仅搜索' },
   { value: 'catalog', label: '含目录' },
   { value: 'content', label: '含正文' },
+  { value: 'explore', label: '发现' },
+  { value: 'review', label: '段评' },
 ];
 
 const STEP_LABELS: Record<SourceBatchStepResult['key'], string> = {
   search: '搜索',
   catalog: '目录',
   content: '正文',
+  explore: '发现',
+  review: '段评',
 };
 
 const STEP_UNITS: Record<SourceBatchStepResult['key'], string> = {
   search: '条',
   catalog: '章',
   content: '字',
+  explore: '条',
+  review: '条',
+};
+
+/** 各测试深度的步骤说明，展示在深度选择下方 */
+const DEPTH_DESCRIPTIONS: Record<SourceBatchTestDepth, string> = {
+  search: '只请求搜索规则并统计解析条数。',
+  catalog: '搜索成功后用第一个可用的结果抓取详情与目录，统计章节数。',
+  content: '搜索与目录通过后，再抓取首个非分卷章节的正文并统计字数。',
+  explore:
+    '搜索之后读取发现分类，取第一个带地址的分类加载第 1 页并统计书籍条数；发现未配置或失败不影响测试结论。',
+  review:
+    '搜索与目录通过后，取目录首章调用段评接口并统计评论条数；段评未配置或失败不影响测试结论。',
 };
 
 /** 单步测试结果的说明文案 */
@@ -144,6 +163,16 @@ function describeStep(step: SourceBatchStepResult): string {
 
   const extra = step.message ? ` · ${step.message}` : '';
   return `${label}：${step.count} ${STEP_UNITS[step.key]}${extra} · ${step.elapsedMs} ms`;
+}
+
+/** 汇总行文案：按当前深度的步骤顺序列出各步通过的书源数 */
+function describeStepPassCounts(
+  depth: SourceBatchTestDepth,
+  counts: Record<SourceBatchStepResult['key'], number>,
+): string {
+  return SOURCE_BATCH_DEPTH_STEPS[depth]
+    .map((key) => `${STEP_LABELS[key]}通过 ${counts[key]}`)
+    .join(' · ');
 }
 
 function stepColor(
@@ -307,6 +336,8 @@ export default function SourceBatchTestScreen() {
       search: 0,
       catalog: 0,
       content: 0,
+      explore: 0,
+      review: 0,
     };
 
     resultList.forEach(({ result }) => {
@@ -653,11 +684,7 @@ export default function SourceBatchTestScreen() {
           />
 
           <AppText variant="caption1" color="tertiaryLabel">
-            {depth === 'search'
-              ? '只请求搜索规则并统计解析条数。'
-              : depth === 'catalog'
-                ? '搜索成功后用第一个可用的结果抓取详情与目录，统计章节数。'
-                : '搜索与目录通过后，再抓取首个非分卷章节的正文并统计字数。'}
+            {DEPTH_DESCRIPTIONS[depth]}
           </AppText>
         </View>
       </Card>
@@ -677,11 +704,7 @@ export default function SourceBatchTestScreen() {
           </View>
 
           <AppText variant="caption1" color="tertiaryLabel">
-            {depth === 'search'
-              ? `搜索通过 ${stepPassCounts.search}`
-              : depth === 'catalog'
-                ? `搜索通过 ${stepPassCounts.search} · 目录通过 ${stepPassCounts.catalog}`
-                : `搜索通过 ${stepPassCounts.search} · 目录通过 ${stepPassCounts.catalog} · 正文通过 ${stepPassCounts.content}`}
+            {describeStepPassCounts(depth, stepPassCounts)}
           </AppText>
 
           <ProgressBar ratio={total === 0 ? 0 : done / total} />

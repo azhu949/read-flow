@@ -13,6 +13,7 @@ import {
   type SourceChapter,
 } from '@/engine/source/legadoBook';
 import { getLegadoBookKind, isJsSource, legadoBookTypeOf } from '@/engine/source/legadoConfig';
+import { resolveMediaSourceText } from '@/engine/source/legadoMediaSource';
 import { jsSourceBatchSize } from '@/engine/source/jsSource';
 import {
   contentBatchSize,
@@ -1824,8 +1825,16 @@ export async function fetchOnlineChapter(
         { onSourceAction: collectAction },
       );
 
+      // 音频 / 视频书源的正文是播放地址：与规则书源一致地把相对地址绝对化并保留 `,{...}` 选项；
+      // JS 源没有规则脚本执行器，不做模板 / 脚本片段求值
+      const jsBookKind = getLegadoBookKind(runtime.config.bookSourceType);
+      const jsContent =
+        jsBookKind === 'audio' || jsBookKind === 'video'
+          ? await resolveMediaSourceText(parsedJsContent.content, { baseUrl: chapterUrl })
+          : parsedJsContent.content;
+
       return {
-        content: parsedJsContent.content,
+        content: jsContent,
         title: parsedJsContent.title,
         imgUrl: parsedJsContent.imgUrl,
         variables: parsedJsContent.variables,

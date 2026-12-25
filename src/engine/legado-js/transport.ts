@@ -398,9 +398,11 @@ async function sendHttpRequest(
   request: LegadoHttpRequest,
   options?: { signal?: AbortSignal },
 ): Promise<LegadoHttpResponse> {
-  // URL 选项或脚本传入 timeout 时派生整体调用超时，未配置时由网络层沿用默认值
+  // 整体调用超时：请求显式携带的 callTimeoutMs（java.ajax / ajaxTestAll / connect 的超时参数）优先；
+  // 没有时由读取超时派生，两者都未配置时由网络层沿用默认值
   const callTimeoutMs =
-    request.timeoutMs === undefined ? undefined : derivedCallTimeoutMillis(request.timeoutMs);
+    request.callTimeoutMs ??
+    (request.timeoutMs === undefined ? undefined : derivedCallTimeoutMillis(request.timeoutMs));
 
   // type 选项对齐 Legado 的 getByteArray 分支：跳过 WebView，直接按原始字节转十六进制
   if (request.responseType) {

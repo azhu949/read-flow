@@ -3,10 +3,12 @@ import { create } from 'zustand';
 import {
   DEFAULT_HTTP_TTS_BODY,
   HTTP_TTS_ENGINE_LIMIT,
+  normalizeReaderImageStyle,
   queueReaderSettingsSave,
   type HttpTtsEngineDraft,
   type PersistedHttpTtsEngine,
   type PersistedHttpTtsMethod,
+  type PersistedReaderImageStyle,
   type PersistedSpeechEngine,
 } from '@/services/preferences';
 import { createId } from '@/utils/id';
@@ -119,6 +121,17 @@ export type HttpTtsMethod = PersistedHttpTtsMethod;
 export type HttpTtsEngineRecord = PersistedHttpTtsEngine;
 export type HttpTtsEngineInput = HttpTtsEngineDraft;
 
+/** 阅读菜单的图片样式：跟随书源 / 铺满 / 单图 */
+export type ReaderImageStyle = PersistedReaderImageStyle;
+
+export const READER_IMAGE_STYLE_ORDER: readonly ReaderImageStyle[] = ['source', 'FULL', 'SINGLE'];
+
+export const READER_IMAGE_STYLE_LABELS: Record<ReaderImageStyle, string> = {
+  source: '跟随书源',
+  FULL: '铺满',
+  SINGLE: '单图',
+};
+
 export const SPEECH_ENGINE_ORDER: readonly SpeechEngine[] = ['system', 'edge', 'http'];
 
 export const SPEECH_ENGINE_LABELS: Record<SpeechEngine, string> = {
@@ -200,6 +213,11 @@ export interface ReaderSettingsState {
   followSystemAppearance: boolean;
   /** 阅读背景图本地地址，空串表示未设置 */
   backgroundImageUri: string;
+  /**
+   * 阅读菜单的图片样式：source 跟随书源（按 ruleContent.imageStyle 与图片参数渲染）、
+   * FULL 铺满、SINGLE 单图；只作用于在线书源正文的图片块，本地书籍不受影响
+   */
+  imageStyle: ReaderImageStyle;
   speechRate: number;
   /** 分页模式下按页切分朗读，读完当前页自动翻页并停顿一下 */
   readAloudByPage: boolean;
@@ -295,6 +313,8 @@ export interface ReaderSettingsState {
   renameCustomTheme: (id: string, name: string) => void;
   setFollowSystemAppearance: (enabled: boolean) => void;
   setBackgroundImageUri: (uri: string) => void;
+  /** 设置阅读菜单的图片样式（跟随书源 / 铺满 / 单图） */
+  setImageStyle: (style: ReaderImageStyle) => void;
   setSpeechRate: (rate: number) => void;
   setReadAloudByPage: (enabled: boolean) => void;
   setBgmEnabled: (enabled: boolean) => void;
@@ -364,6 +384,7 @@ const defaultSettings = {
   activeCustomThemeId: READER_CUSTOM_THEMES_DEFAULT[0].id,
   followSystemAppearance: false,
   backgroundImageUri: '',
+  imageStyle: 'source' as ReaderImageStyle,
   speechRate: 1,
   readAloudByPage: false,
   bgmEnabled: false,
@@ -619,6 +640,8 @@ export const useReaderSettingsStore = create<ReaderSettingsState>((set) => ({
   setFollowSystemAppearance: (followSystemAppearance) => set({ followSystemAppearance }),
 
   setBackgroundImageUri: (backgroundImageUri) => set({ backgroundImageUri }),
+
+  setImageStyle: (imageStyle) => set({ imageStyle: normalizeReaderImageStyle(imageStyle) }),
 
   setSpeechRate: (speechRate) =>
     set({
@@ -935,6 +958,7 @@ useReaderSettingsStore.subscribe((state, previous) => {
     state.activeCustomThemeId === previous.activeCustomThemeId &&
     state.followSystemAppearance === previous.followSystemAppearance &&
     state.backgroundImageUri === previous.backgroundImageUri &&
+    state.imageStyle === previous.imageStyle &&
     state.customFonts === previous.customFonts &&
     state.speechRate === previous.speechRate &&
     state.readAloudByPage === previous.readAloudByPage &&
@@ -990,6 +1014,7 @@ useReaderSettingsStore.subscribe((state, previous) => {
     activeCustomThemeId: state.activeCustomThemeId,
     followSystemAppearance: state.followSystemAppearance,
     backgroundImageUri: state.backgroundImageUri,
+    imageStyle: state.imageStyle,
     customFonts: state.customFonts,
     speechRate: state.speechRate,
     readAloudByPage: state.readAloudByPage,

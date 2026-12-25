@@ -440,8 +440,13 @@ export default function SourceLoginScreen() {
     [busy, handleV2ActionResult, openBrowser, openUrl, sourceId, status?.loginUiV2, values],
   );
 
+  /**
+   * 执行 loginUi 按钮声明的动作。
+   * isLongClick 为 true 表示由长按触发（对应 Legado 的 isLongClick），普通点击为 false；
+   * 登录 UI v2 的 loginAction 协议没有长按维度，不区分。
+   */
   const handleAction = useCallback(
-    async (label: string, action: string) => {
+    async (label: string, action: string, isLongClick = false) => {
       if (!sourceId || busy) {
         return;
       }
@@ -472,6 +477,7 @@ export default function SourceLoginScreen() {
           onOpenUrl: openUrl,
           openBrowser,
           values,
+          isLongClick,
         });
 
         // 打开过网页的操作，页面本身就是反馈，关闭后不再补一层弹窗
@@ -839,6 +845,16 @@ export default function SourceLoginScreen() {
                     onPress={() => {
                       if (field.action) {
                         void handleAction(plainLabel(field.label ?? field.name), field.action);
+                      }
+                    }}
+                    // 长按与普通点击执行同一个动作，脚本通过 isLongClick 区分触发方式
+                    onLongPress={() => {
+                      if (field.action) {
+                        void handleAction(
+                          plainLabel(field.label ?? field.name),
+                          field.action,
+                          true,
+                        );
                       }
                     }}
                     disabled={busy}

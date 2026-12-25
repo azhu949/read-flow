@@ -59,6 +59,21 @@ export type PersistedHttpTtsMethod = 'GET' | 'POST';
 export type PersistedFirstLineIndent = 0 | 2 | 4;
 export type PersistedTitleWeight = 400 | 500 | 600 | 700;
 
+/**
+ * 阅读菜单的图片样式三档。
+ * source：跟随书源（按 ruleContent.imageStyle 与图片参数渲染，行为与旧版本一致）；
+ * FULL：铺满；SINGLE：单图独占一页。只作用于在线书源正文的图片块。
+ */
+export const READER_IMAGE_STYLES = ['source', 'FULL', 'SINGLE'] as const;
+export type PersistedReaderImageStyle = (typeof READER_IMAGE_STYLES)[number];
+
+/** 兼容旧数据与外部导入：无效图片样式回退为跟随书源 */
+export function normalizeReaderImageStyle(value: unknown): PersistedReaderImageStyle {
+  return typeof value === 'string' && (READER_IMAGE_STYLES as readonly string[]).includes(value)
+    ? (value as PersistedReaderImageStyle)
+    : 'source';
+}
+
 /** HTTP TTS 请求体默认模板：JSON 文本与语速 */
 export const DEFAULT_HTTP_TTS_BODY = '{"text":"{jsonText}","speed":{speed}}';
 
@@ -118,6 +133,8 @@ export interface PersistedReaderSettings {
   followSystemAppearance: boolean;
   /** 阅读背景图本地地址（持久化时仅保存文件名），空串表示未设置 */
   backgroundImageUri: string;
+  /** 阅读菜单的图片样式：跟随书源 / 铺满 / 单图，只作用于在线书源正文 */
+  imageStyle: PersistedReaderImageStyle;
   speechRate: number;
   /** 分页模式下按页切分朗读，读完当前页自动翻页并停顿一下 */
   readAloudByPage: boolean;
@@ -486,6 +503,8 @@ export async function loadReaderSettings(): Promise<PersistedReaderSettings | nu
       activeCustomThemeId,
       followSystemAppearance: value.followSystemAppearance === true,
       backgroundImageUri: parseBackgroundImageUri(value.backgroundImageUri),
+      // 旧记录没有该字段：回退跟随书源，不影响已有设置
+      imageStyle: normalizeReaderImageStyle(value.imageStyle),
       speechRate: clampNumber(value.speechRate, 0.5, 2, 1),
       readAloudByPage: value.readAloudByPage === true,
       bgmEnabled: value.bgmEnabled === true,

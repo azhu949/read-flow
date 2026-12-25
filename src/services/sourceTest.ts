@@ -16,8 +16,15 @@ import {
   recordSourceRespondTime,
   removeSourceErrorComment,
 } from '@/services/bookSources';
+import {
+  loadChapterCommentBootstrap,
+  loadChapterCommentSummary,
+  type ChapterCommentBookInfo,
+  type ChapterCommentChapterInfo,
+} from '@/services/chapterComments';
 import { runJsSourceSearch } from '@/services/jsSource';
 import { getNetworkSettings } from '@/services/networkSettings';
+import { loadExploreBooks, loadExploreEntries } from '@/services/sourceExplore';
 import { loadSourceCatalog, loadSourceContent } from '@/services/sourcePreview';
 import {
   createRuleRunner,
@@ -175,18 +182,21 @@ export async function testSourceSearch(
   }
 }
 
-/** 批量测源的检查深度：越深越能发现目录与正文规则问题，耗时也越长 */
-export type SourceBatchTestDepth = 'search' | 'catalog' | 'content';
+/**
+ * 批量测源的检查深度：search / catalog / content 沿主链路逐级加深，越深越能发现目录与正文规则问题，耗时也越长；
+ * explore（发现）与 review（段评）是可选能力探测，不判书源可用性
+ */
+export type SourceBatchTestDepth = 'search' | 'catalog' | 'content' | 'explore' | 'review';
 
-export type SourceBatchStepKey = 'search' | 'catalog' | 'content';
+export type SourceBatchStepKey = 'search' | 'catalog' | 'content' | 'explore' | 'review';
 
 export type SourceBatchStepStatus = 'success' | 'empty' | 'failed' | 'skipped';
 
 export interface SourceBatchStepResult {
   key: SourceBatchStepKey;
-  /** skipped 表示前置步骤未通过、本步没有执行 */
+  /** skipped 表示前置步骤未通过、本步没有执行；发现 / 段评规则未配置时同样记为 skipped */
   status: SourceBatchStepStatus;
-  /** 搜索条数 / 目录章节数 / 正文字数，未执行或失败为 0 */
+  /** 搜索条数 / 目录章节数 / 正文字数 / 发现或段评条数，未执行或失败为 0 */
   count: number;
   elapsedMs: number;
   /** 失败原因、空结果说明，成功时为目标书名或章节名 */
@@ -216,6 +226,192 @@ export interface SourceBatchTestOptions {
   shouldStop?: () => boolean;
 }
 
+/** 可选能力探测的探测项：发现（explore）与段评（review） */
+export type SourceProbeKey = 'explore' | 'review';
+
+export type SourceProbeStatus = 'success' | 'empty' | 'failed' | 'skipped';
+
+/**
+ * 单次可选能力探测的结果。
+ *
+ * 探测只说明该能力当前是否可用，不参与书源可用性判定：
+ * success 取到数据；skipped 规则未配置或前置条件不满足，没有发起列表请求；
+ * empty 已请求但没有解析到数据；failed 请求或解析失败。
+ */
+export interface SourceProbeOutcome {
+  status: SourceProbeStatus;
+  /** 发现：分类第 1 页的书籍条数；段评：首章首页的评论条数；没有取到数据为 0 */
+  count: number;
+  elapsedMs: number;
+  /** 未配置说明、失败原因；成功时为分类与首条书名 / 章节名与回复支持情况 */
+  message: string | null;
+}
+
+/** 段评探测使用的书籍与章节信息（与阅读页传给段评接口的上下文一致） */
+export interface SourceReviewProbeContext {
+  book: ChapterCommentBookInfo;
+  chapter: ChapterCommentChapterInfo;
+}
+
+function skippedProbe(message: string): SourceProbeOutcome {
+  return { status: 'skipped', count: 0, elapsedMs: 0, message };
+}
+
+/**
+ * 发现有无配置的探测。
+ *
+ * 读取发现分类，没有分类记为未配置；否则取第一个带地址的分类加载第 1 页，
+ * 记录书籍条数、能否翻页与首条书名。请求或解析失败只记录原因，由调用方继续后续步骤。
+ */
+export async function probeSourceExplore(
+  sourceId: string,
+  options: { signal?: AbortSignal } = {},
+): Promise<SourceProbeOutcome> {
+  if (options.signal?.aborted) {
+    throw new AppError('CANCELLED', '已停止测试');
+  }
+
+  const startedAt = Date.now();
+
+  try {
+    const entries = await loadExploreEntries(sourceId, { signal: options.signal });
+
+    if (entries.length === 0) {
+      return skippedProbe('书源未配置发现规则');
+    }
+
+    const entry = entries.find((item) => typeof item.url === 'string' && item.url.trim() !== '');
+
+    if (!entry?.url) {
+      return skippedProbe('发现分类都没有可用地址');
+    }
+
+    const result = await loadExploreBooks(sourceId, entry.url, options.signal, 1);
+    const count = result.books.length;
+    const entryName = entry.title.trim() || entry.url;
+
+    if (count === 0) {
+      return {
+        status: 'empty',
+        count: 0,
+        elapsedMs: Date.now() - startedAt,
+        message: `分类「${entryName}」第 1 页没有解析到书籍`,
+      };
+    }
+
+    return {
+      status: 'success',
+      count,
+      elapsedMs: Date.now() - startedAt,
+      message: `分类「${entryName}」· 首条「${result.books[0]?.name ?? ''}」· ${
+        result.canPaginate ? '可翻页' : '不支持翻页'
+      }`,
+    };
+  } catch (error) {
+    // 停止测试引起的中止不记为探测失败，原样上抛交给调用方按取消收尾
+    if (options.signal?.aborted || isCancelledError(error)) {
+      throw error;
+    }
+
+    return {
+      status: 'failed',
+      count: 0,
+      elapsedMs: Date.now() - startedAt,
+      message: getErrorMessage(error),
+    };
+  }
+}
+
+/**
+ * 段评有无配置的探测。
+ *
+ * 取目录首章调用段评接口：书源没有评论规则记为未配置；只提供评论网页地址、
+ * 或列表为空同样按未配置处理，不判失败。请求或解析失败只记录原因。
+ * 新版段评协议需要段落序号，先用段落统计挑第一个有评论的段落，没有统计规则时取第 1 段。
+ */
+export async function probeSourceReview(
+  sourceId: string,
+  context: SourceReviewProbeContext,
+  options: { signal?: AbortSignal } = {},
+): Promise<SourceProbeOutcome> {
+  if (options.signal?.aborted) {
+    throw new AppError('CANCELLED', '已停止测试');
+  }
+
+  const startedAt = Date.now();
+  const request = {
+    sourceId,
+    book: context.book,
+    chapter: context.chapter,
+    signal: options.signal,
+  };
+
+  try {
+    // 段落统计失败不影响探测，退回第 1 段；停止测试引起的中止照常上抛
+    const summary = await loadChapterCommentSummary(request).catch((error: unknown) => {
+      if (options.signal?.aborted || isCancelledError(error)) {
+        throw error;
+      }
+
+      return null;
+    });
+    const paraWithComments = summary
+      ? Object.entries(summary.counts).find(([, count]) => count > 0)?.[0]
+      : undefined;
+    const bootstrap = await loadChapterCommentBootstrap({
+      ...request,
+      paraIndex: paraWithComments ?? '1',
+      uri: null,
+    });
+
+    if (bootstrap.mode !== 'list' || !bootstrap.page) {
+      return skippedProbe(
+        bootstrap.mode === 'page'
+          ? '书源只配置了评论网页地址，没有段评列表规则'
+          : '书源未配置段评列表规则',
+      );
+    }
+
+    const count = bootstrap.page.comments.length;
+    const chapterName = context.chapter.title?.trim() || context.chapter.url?.trim() || '目录首章';
+
+    if (count === 0) {
+      return {
+        status: 'empty',
+        count: 0,
+        elapsedMs: Date.now() - startedAt,
+        message: `段评规则已启用，「${chapterName}」没有解析到评论`,
+      };
+    }
+
+    return {
+      status: 'success',
+      count,
+      elapsedMs: Date.now() - startedAt,
+      message: `段评规则已启用 ·「${chapterName}」· ${
+        bootstrap.supportsReplies ? '支持回复' : '不支持回复'
+      }`,
+    };
+  } catch (error) {
+    // 停止测试引起的中止不按失败或未配置处理，原样上抛交给调用方按取消收尾
+    if (options.signal?.aborted || isCancelledError(error)) {
+      throw error;
+    }
+
+    // 引导接口只有在书源没有任何评论规则时才抛 RULE_UNSUPPORTED，等价于「规则未启用」
+    if (error instanceof AppError && error.code === 'RULE_UNSUPPORTED') {
+      return skippedProbe(getErrorMessage(error));
+    }
+
+    return {
+      status: 'failed',
+      count: 0,
+      elapsedMs: Date.now() - startedAt,
+      message: getErrorMessage(error),
+    };
+  }
+}
+
 function skippedStep(key: SourceBatchStepKey, message: string): SourceBatchStepResult {
   return { key, status: 'skipped', count: 0, elapsedMs: 0, message };
 }
@@ -228,6 +424,22 @@ interface BatchItemCancel {
 function isCancelledError(error: unknown): boolean {
   return error instanceof AppError && error.code === 'CANCELLED';
 }
+
+/** 各测试深度依次执行的步骤：发现探测不依赖搜索结果，段评探测依赖目录首章；页面汇总文案也按此顺序展示 */
+export const SOURCE_BATCH_DEPTH_STEPS: Record<SourceBatchTestDepth, readonly SourceBatchStepKey[]> =
+  {
+    search: ['search'],
+    catalog: ['search', 'catalog'],
+    content: ['search', 'catalog', 'content'],
+    explore: ['search', 'explore'],
+    review: ['search', 'catalog', 'review'],
+  };
+
+/** 可选能力探测步骤：未配置、无数据或失败都只记录在该步，不改变书源的测试结论 */
+const OPTIONAL_PROBE_KEYS: ReadonlySet<SourceBatchStepKey> = new Set<SourceBatchStepKey>([
+  'explore',
+  'review',
+]);
 
 async function runBatchItem(
   sourceId: string,
@@ -248,10 +460,22 @@ async function runBatchItem(
   const addStep = (step: SourceBatchStepResult) => {
     steps.push(step);
 
-    if (status === 'success' && step.status !== 'success' && step.status !== 'skipped') {
+    if (
+      status === 'success' &&
+      !OPTIONAL_PROBE_KEYS.has(step.key) &&
+      step.status !== 'success' &&
+      step.status !== 'skipped'
+    ) {
       status = step.status === 'failed' ? 'failed' : 'empty';
       failureMessage = step.message;
     }
+  };
+
+  /** 把本档里排在 after 之后、尚未执行的步骤统一标记为跳过，保证步骤序列完整 */
+  const addSkippedRemainder = (after: SourceBatchStepKey, message: string) => {
+    const order = SOURCE_BATCH_DEPTH_STEPS[depth];
+
+    order.slice(order.indexOf(after) + 1).forEach((key) => addStep(skippedStep(key, message)));
   };
 
   const finish = async (recordResult = true): Promise<SourceBatchTestItem> => {
@@ -290,14 +514,7 @@ async function runBatchItem(
 
   if (stopped()) {
     addStep(skippedByStop('search'));
-
-    if (depth !== 'search') {
-      addStep(skippedByStop('catalog'));
-    }
-
-    if (depth === 'content') {
-      addStep(skippedByStop('content'));
-    }
+    addSkippedRemainder('search', '已停止测试');
 
     return finishCancelled();
   }
@@ -336,14 +553,7 @@ async function runBatchItem(
   } catch (error) {
     if (stopped() || isCancelledError(error)) {
       addStep(skippedByStop('search'));
-
-      if (depth !== 'search') {
-        addStep(skippedByStop('catalog'));
-      }
-
-      if (depth === 'content') {
-        addStep(skippedByStop('content'));
-      }
+      addSkippedRemainder('search', '已停止测试');
 
       return finishCancelled();
     }
@@ -357,26 +567,57 @@ async function runBatchItem(
     });
   }
 
+  // 发现探测不依赖搜索结果：搜索未通过也照常探测，结果只记录在该步
+  if (depth === 'explore') {
+    if (stopped()) {
+      addStep(skippedByStop('explore'));
+      return finishCancelled();
+    }
+
+    const probeStartedAt = Date.now();
+
+    try {
+      const outcome = await probeSourceExplore(sourceId, { signal: cancel.signal });
+
+      // 探测期间被停止：不按成功收尾，也不写回书源健康状态
+      if (stopped()) {
+        addStep(skippedByStop('explore'));
+        return finishCancelled();
+      }
+
+      addStep({ key: 'explore', ...outcome });
+    } catch (error) {
+      if (stopped() || isCancelledError(error)) {
+        addStep(skippedByStop('explore'));
+        return finishCancelled();
+      }
+
+      addStep({
+        key: 'explore',
+        status: 'failed',
+        count: 0,
+        elapsedMs: Date.now() - probeStartedAt,
+        message: getErrorMessage(error),
+      });
+    }
+
+    return finish();
+  }
+
   if (depth === 'search') {
     return finish();
   }
 
   if (stopped()) {
     addStep(skippedByStop('catalog'));
-
-    if (depth === 'content') {
-      addStep(skippedByStop('content'));
-    }
+    addSkippedRemainder('catalog', '已停止测试');
 
     return finishCancelled();
   }
 
   if (status !== 'success') {
     addStep(skippedStep('catalog', '前置搜索未通过'));
-
-    if (depth === 'content') {
-      addStep(skippedStep('content', '前置搜索未通过'));
-    }
+    addSkippedRemainder('catalog', '前置搜索未通过');
 
     return finish();
   }
@@ -389,10 +630,7 @@ async function runBatchItem(
       elapsedMs: 0,
       message: '搜索结果缺少可用的书籍地址',
     });
-
-    if (depth === 'content') {
-      addStep(skippedStep('content', '前置目录未通过'));
-    }
+    addSkippedRemainder('catalog', '前置目录未通过');
 
     return finish();
   }
@@ -400,6 +638,8 @@ async function runBatchItem(
   const catalogStartedAt = Date.now();
   let chapterUrl: string | null = null;
   let chapterName: string | null = null;
+  let bookName: string | null = null;
+  let bookAuthor: string | null = null;
   let bookContext: Record<string, unknown> | undefined;
   let chapterContext: Record<string, unknown> | undefined;
   let nextChapterUrl = '';
@@ -428,6 +668,8 @@ async function runBatchItem(
     const firstChapter = readableChapters[0];
     chapterUrl = firstChapter?.url.trim() ?? null;
     chapterName = firstChapter?.name ?? null;
+    bookName = catalog.detail.name;
+    bookAuthor = catalog.detail.author;
     bookContext = createLegadoBookContext(
       {
         bookUrl,
@@ -478,10 +720,7 @@ async function runBatchItem(
   } catch (error) {
     if (stopped() || isCancelledError(error)) {
       addStep(skippedByStop('catalog'));
-
-      if (depth === 'content') {
-        addStep(skippedByStop('content'));
-      }
+      addSkippedRemainder('catalog', '已停止测试');
 
       return finishCancelled();
     }
@@ -503,6 +742,60 @@ async function runBatchItem(
         message: getErrorMessage(error),
       });
     }
+  }
+
+  // 段评探测依赖目录首章：目录未通过时记为未执行，探测结果不改变测试结论
+  if (depth === 'review') {
+    if (stopped()) {
+      addStep(skippedByStop('review'));
+      return finishCancelled();
+    }
+
+    if (status !== 'success') {
+      addStep(skippedStep('review', '前置目录未通过'));
+      return finish();
+    }
+
+    if (!chapterUrl) {
+      addStep(skippedStep('review', '目录中没有可用的章节地址'));
+      return finish();
+    }
+
+    const probeStartedAt = Date.now();
+
+    try {
+      const outcome = await probeSourceReview(
+        sourceId,
+        {
+          book: { title: bookName, author: bookAuthor, url: bookUrl },
+          chapter: { title: chapterName, url: chapterUrl, index: 0 },
+        },
+        { signal: cancel.signal },
+      );
+
+      // 探测期间被停止：不按成功收尾，也不写回书源健康状态
+      if (stopped()) {
+        addStep(skippedByStop('review'));
+        return finishCancelled();
+      }
+
+      addStep({ key: 'review', ...outcome });
+    } catch (error) {
+      if (stopped() || isCancelledError(error)) {
+        addStep(skippedByStop('review'));
+        return finishCancelled();
+      }
+
+      addStep({
+        key: 'review',
+        status: 'failed',
+        count: 0,
+        elapsedMs: Date.now() - probeStartedAt,
+        message: getErrorMessage(error),
+      });
+    }
+
+    return finish();
   }
 
   if (depth !== 'content') {
@@ -595,6 +888,8 @@ async function runBatchItem(
  *
  * 测试深度为 catalog / content 时，搜索成功后继续用第一个可用的搜索结果
  * 抓详情与目录，再取首个非分卷章节抓正文，每一步单独记录耗时与结果。
+ * 深度为 explore 时在搜索之后探测发现分类第 1 页，为 review 时在目录之后探测首章段评；
+ * 这两步是可选能力探测，未配置、无数据或失败只记录在该步，不改变书源的测试结论。
  */
 export async function testSourcesBatch(
   sourceIds: readonly string[],

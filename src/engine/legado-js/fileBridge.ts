@@ -14,13 +14,26 @@ import { hexToBytes } from './encoding';
 import { readOptionType, splitUrlOptions } from './urlOptions';
 
 /**
- * 单个缓存文件的字节上限。
+ * 普通书源单个缓存文件的字节上限（缺口 109）。
  *
  * 脚本可以任意调用 java.downloadFile / java.cacheFile，缓存目录落在 Paths.cache，
  * 若不加限制，一本书的字体或图片资源就能把应用缓存撑到几十 MB 且用户无感知；
  * 超限按下载失败抛错，交给书源脚本自己的 try/catch 处理。
  */
 export const FILE_BRIDGE_MAX_BYTES = 8 * 1024 * 1024;
+
+/**
+ * 文件书源（bookSourceType 为 3）的文件桥上限。
+ *
+ * 文件书源下载的是 zip / txt 等正文文件，8MB 会直接失败；参考实现下载无上限，
+ * 这里放宽到 32MB，由解释器按书源类型经 deps.maxBytes 传入，其它类型保持 8MB。
+ */
+export const FILE_BRIDGE_FILE_SOURCE_MAX_BYTES = 32 * 1024 * 1024;
+
+/** 字节上限写成 MB，供错误信息展示实际上限 */
+function describeByteLimit(bytes: number): string {
+  return `${Math.round(bytes / (1024 * 1024))}MB`;
+}
 
 /**
  * 宿主真实时钟（缺口 62）：脚本执行窗口内 globalThis.Date 会被冻结为确定性版本，
@@ -34,6 +47,10 @@ export interface FileBridgeDeps {
   log?: (message: string) => void;
   getCacheRecord: (key: string) => unknown;
   setCacheRecord: (key: string, value: string) => void;
+  /** 触发缓存索引加载（含孤儿清理），必须在写出新缓存文件之前调用 */
+  ensureCacheLoaded: () => void;
+  /** 单个文件的写入上限（字节），缺省 FILE_BRIDGE_MAX_BYTES；解释器按书源类型解析后传入 */
+  maxBytes?: number;
 }
 
 export interface FileBridge {
@@ -104,6 +121,15 @@ export function deleteCacheFile(relativePath: string): void {
   }
 }
 
+/** 缓存文件是否仍然存在；缓存目录可能被系统清理，命中索引前必须重新校验 */
+export function cacheFileExists(relativePath: string): boolean {
+  try {
+    return resolveCacheFile(relativePath).exists;
+  } catch {
+    return false;
+  }
+}
+
 /** 从缓存记录 JSON 中取出文件相对路径，供淘汰时同步删除磁盘文件 */
 export function readCacheRecordPath(value: unknown): string | null {
   const record = parseCacheRecord(value);
@@ -111,11 +137,9 @@ export function readCacheRecordPath(value: unknown): string | null {
   return record ? record.path : null;
 }
 
-function writeCacheBytes(relativePath: string, bytes: Uint8Array): void {
-  if (bytes.length > FILE_BRIDGE_MAX_BYTES) {
-    throw new Error(
-      `下载内容超过上限 ${Math.round(FILE_BRIDGE_MAX_BYTES / (1024 * 1024))}MB，已放弃缓存`,
-    );
+function writeCacheBytes(relativePath: string, bytes: Uint8Array, maxBytes: number): void {
+  if (bytes.length > maxBytes) {
+    throw new Error(`下载内容超过上限 ${describeByteLimit(maxBytes)}，已放弃缓存`);
   }
 
   const file = resolveCacheFile(relativePath);
@@ -180,8 +204,35 @@ function parseCacheRecord(value: unknown): CacheRecord | null {
   return null;
 }
 
+/** java.downloadFile 产物的索引键：与 cacheFile 的 md5 键区分，避免影响 cacheFile 的过期判断 */
+function downloadRecordKey(filename: string): string {
+  return `file:${filename}`;
+}
+
 export function createFileBridge(deps: FileBridgeDeps): FileBridge {
+  const maxBytes = deps.maxBytes ?? FILE_BRIDGE_MAX_BYTES;
   const cacheText = (path: unknown): string => readCacheText(String(path ?? ''));
+
+  /** 登记 downloadFile 产物，供孤儿清理识别；键与 cacheFile 的 md5 键区分，不影响其过期语义 */
+  const registerDownloadedFile = (filename: string): void => {
+    deps.setCacheRecord(
+      downloadRecordKey(filename),
+      JSON.stringify({ path: `/${filename}`, expireAt: 0 }),
+    );
+  };
+
+  /** 请求并写入缓存文件，返回文件名；不读写索引，调用方负责在写前加载索引 */
+  const writeUrlFile = (urlText: string): string => {
+    const { options } = splitUrlOptions(urlText);
+    const optionType = readOptionType(options);
+    const type = optionType && /^[a-zA-Z0-9]+$/.test(optionType) ? optionType : getSuffix(urlText);
+    const filename = `${md5Hex16(urlText)}.${type}`;
+    const bytes = hexToBytes(deps.requestBinary(urlText));
+
+    writeCacheBytes(`/${filename}`, bytes, maxBytes);
+
+    return filename;
+  };
 
   const downloadFile = (url: unknown): string => {
     const urlText = String(url ?? '');
@@ -190,13 +241,10 @@ export function createFileBridge(deps: FileBridgeDeps): FileBridge {
       return '';
     }
 
-    const { options } = splitUrlOptions(urlText);
-    const optionType = readOptionType(options);
-    const type = optionType && /^[a-zA-Z0-9]+$/.test(optionType) ? optionType : getSuffix(urlText);
-    const filename = `${md5Hex16(urlText)}.${type}`;
-    const bytes = hexToBytes(deps.requestBinary(urlText));
-
-    writeCacheBytes(`/${filename}`, bytes);
+    // 写新文件前先加载索引并完成孤儿清理，否则写出后登记时触发的清理会误删刚写出的文件
+    deps.ensureCacheLoaded();
+    const filename = writeUrlFile(urlText);
+    registerDownloadedFile(filename);
 
     return `/${filename}`;
   };
@@ -213,7 +261,10 @@ export function createFileBridge(deps: FileBridgeDeps): FileBridge {
     const filename = `${md5Hex16(urlText)}.${optionType}`;
     const bytes = hexToBytes(String(content ?? ''));
 
-    writeCacheBytes(`/${filename}`, bytes);
+    // 写新文件前先加载索引并完成孤儿清理，与 downloadFile 保持一致
+    deps.ensureCacheLoaded();
+    writeCacheBytes(`/${filename}`, bytes, maxBytes);
+    registerDownloadedFile(filename);
 
     return `/${filename}`;
   };
@@ -236,7 +287,8 @@ export function createFileBridge(deps: FileBridgeDeps): FileBridge {
       }
     }
 
-    const path = downloadFile(urlText);
+    // 上方 getCacheRecord 已触发索引加载与孤儿清理，这里直接写文件再登记 cacheFile 记录
+    const path = `/${writeUrlFile(urlText)}`;
 
     deps.log?.(`首次下载 ${urlText} >> ${path}`);
 

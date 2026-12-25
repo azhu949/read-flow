@@ -90,11 +90,20 @@ export interface FormattedChapterText {
   blocks: ChapterBlock[];
 }
 
+/** 阅读菜单可指定的图片样式：铺满或单图（书源的 TEXT 文本标签样式不在选择范围内） */
+export type ChapterImageStyleOverride = Exclude<ChapterImageStyle, 'TEXT'>;
+
 export interface FormatChapterOptions {
   /** 中文排版优化：标点规范化、[newpage] 分页与 <usehtml> HTML 片段 */
   chineseTypography?: boolean;
   /** 书名，用于识别正文首行里重复出现的「书名 + 章节名」 */
   bookName?: string;
+  /**
+   * 阅读菜单的图片样式覆盖（铺满 / 单图），不传表示跟随书源。
+   * 只覆盖书源 ruleContent.imageStyle 写在占位符上的默认样式：图片参数里单张图片显式写的 style 仍然优先；
+   * 仅作用于在线正文，EPUB 的结构化块不受影响。
+   */
+  imageStyle?: ChapterImageStyleOverride;
 }
 
 export const PARAGRAPH_INDENT = '　　';
@@ -662,7 +671,8 @@ export function formatChapterContent(
           paramText ? `${rawImageSrc},${paramText}` : rawImageSrc,
         );
         const imageSrc = parsedImage ? parsedImage.url : rawImageSrc;
-        let imageStyle = markerStyle;
+        // 阅读菜单的「铺满 / 单图」优先于书源写在占位符上的默认样式
+        let imageStyle: ChapterImageStyle | undefined = options.imageStyle ?? markerStyle;
         let imageAlign: EpubImageAlign | undefined;
         const optionStyle = parsedImage?.style?.trim().toLowerCase() ?? '';
 

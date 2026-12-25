@@ -36,7 +36,14 @@ import { appendSourceDebugLog } from './sourceDebugLogs';
  * 点击带地址的入口后再用 ruleExplore 解析书籍列表。
  */
 
-export async function loadExploreEntries(sourceId: string): Promise<ExploreEntry[]> {
+export async function loadExploreEntries(
+  sourceId: string,
+  options: { signal?: AbortSignal } = {},
+): Promise<ExploreEntry[]> {
+  if (options.signal?.aborted) {
+    throw new AppError('CANCELLED', '已停止测试');
+  }
+
   const runtime = await loadSourceRuntime(sourceId);
   const config = readLegadoExploreConfig(runtime.source.rawConfig);
   let exploreUrlText = config.exploreUrl;
@@ -44,10 +51,14 @@ export async function loadExploreEntries(sourceId: string): Promise<ExploreEntry
   // 纯 JS 单文件书源的 exploreUrl 通常写在 mainJs 的 config 对象里，原始配置缺失时从元数据补齐
   if (isJsSource(runtime.config) && !exploreUrlText.trim()) {
     try {
-      const meta = await loadJsSourceMeta(runtime);
+      const meta = await loadJsSourceMeta(runtime, { signal: options.signal });
 
       exploreUrlText = meta.config.exploreUrl;
-    } catch {
+    } catch (error) {
+      if (options.signal?.aborted) {
+        throw error;
+      }
+
       exploreUrlText = '';
     }
   }
@@ -58,6 +69,7 @@ export async function loadExploreEntries(sourceId: string): Promise<ExploreEntry
 
   const refreshRequest: { requested: boolean } = { requested: false };
   const runner = createRuleRunner(runtime, {
+    signal: options.signal,
     onSourceAction: (action) => {
       if (action.type === 'refreshExplore') {
         refreshRequest.requested = true;
@@ -80,6 +92,11 @@ export async function loadExploreEntries(sourceId: string): Promise<ExploreEntry
 
     return entries;
   } catch (error) {
+    // 取消信号不包装成规则不支持，原样上抛交给调用方按停止处理
+    if (options.signal?.aborted || (error instanceof AppError && error.code === 'CANCELLED')) {
+      throw error;
+    }
+
     // JSON 数组格式错误时把脚本求值后的完整文本带进调试日志，便于定位是哪段脚本结果破坏了结构
     const resolvedText = error instanceof ExploreUrlFormatError ? error.resolvedText.trim() : '';
 
@@ -110,7 +127,7 @@ export async function loadExploreBooks(
 ): Promise<ExploreBooksResult> {
   const runtime = await loadSourceRuntime(sourceId);
   const config = readLegadoExploreConfig(runtime.source.rawConfig);
-  const runner = createRuleRunner(runtime);
+  const runner = createRuleRunner(runtime, { signal });
   const safePage = Number.isFinite(page) && page >= 1 ? Math.floor(page) : 1;
   const canPaginate = canExplorePagePaginate(entryUrl, config.pageParam);
 

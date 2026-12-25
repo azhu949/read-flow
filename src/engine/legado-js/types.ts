@@ -13,8 +13,13 @@ export interface LegadoHttpRequest {
   method: 'GET' | 'POST' | 'HEAD';
   headers: Record<string, string>;
   body: string | null;
-  /** 脚本传入的超时时间（毫秒），未传时跟随网络设置 */
+  /** 读取超时（毫秒）：java.get / head / post 的 timeout 参数或 URL 选项 timeout，未传时跟随网络设置 */
   timeoutMs?: number;
+  /**
+   * 整体调用超时（毫秒）：java.ajax(url, callTimeout)、ajaxTestAll 与 connect(url, header, callTimeout)
+   * 显式传入时生效；未传时由 timeoutMs 派生（见 transport），再没有则跟随网络设置。
+   */
+  callTimeoutMs?: number;
   /** 规则 URL 选项（,{...}）里声明的字符集，用于请求参数编码与响应解码（可为 escape） */
   charset?: string;
   /** 规则 URL 选项 type：非空时响应体按原始字节的十六进制字符串返回 */

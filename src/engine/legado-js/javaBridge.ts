@@ -987,6 +987,98 @@ function createCallableString(value: string): CallableString {
   return callable;
 }
 
+/** okhttp3.Headers 的脚本可见形态：可调用返回头字段表，头字段与方法都挂在同一个对象上 */
+export type LegadoHeaders = (() => Record<string, string>) & Record<string, unknown>;
+
+/**
+ * 复刻 okhttp3.Headers 的脚本可见形态（Legado StrResponse.headers() 的返回值）。
+ *
+ * 调用返回头字段表（保持可 JSON 序列化），头字段可按属性直接读取；
+ * get / getOrDefault / values 按头名不区分大小写匹配，get 取最后一个同名值；
+ * names / size 保留写入顺序，toMultimap 与 okhttp 一致把头名转小写、值收成数组。
+ * 网络层已把同名响应头压成单条，values 对某个头名最多返回一项。
+ */
+export function createLegadoHeaders(headers?: Record<string, string> | null): LegadoHeaders {
+  const entries = Object.entries(headers ?? {});
+
+  const matches = (name: unknown, key: string): boolean =>
+    key.toLowerCase() === String(name ?? '').toLowerCase();
+
+  const findValue = (name: unknown): string | null => {
+    let found: string | null = null;
+
+    entries.forEach(([key, value]) => {
+      if (matches(name, key)) {
+        found = value;
+      }
+    });
+
+    return found;
+  };
+
+  const methods: Record<string, (...args: unknown[]) => unknown> = {
+    get: (name: unknown) => findValue(name),
+    getOrDefault: (name: unknown, fallback: unknown) => findValue(name) ?? fallback,
+    values: (name: unknown) =>
+      entries.filter(([key]) => matches(name, key)).map(([, value]) => value),
+    names: () => entries.map(([name]) => name),
+    toMultimap: () => {
+      const multimap: Record<string, string[]> = {};
+
+      entries.forEach(([name, value]) => {
+        const lowerName = name.toLowerCase();
+
+        if (Object.prototype.hasOwnProperty.call(multimap, lowerName)) {
+          multimap[lowerName].push(value);
+        } else {
+          multimap[lowerName] = [value];
+        }
+      });
+
+      return multimap;
+    },
+    size: () => entries.length,
+  };
+
+  // 方法挂在不可枚举属性上：头字段表与属性读法都不受影响
+  const attachMethods = (target: Record<string, unknown>) => {
+    Object.entries(methods).forEach(([name, method]) => {
+      Object.defineProperty(target, name, {
+        value: method,
+        enumerable: false,
+        writable: true,
+        configurable: true,
+      });
+    });
+  };
+
+  // 函数自身的 name / length 是只读属性，严格模式下普通赋值会抛 TypeError；
+  // 头字段统一用 defineProperty 写入并逐个兜底，无法覆盖的头名跳过，不中断响应构造
+  const defineHeaders = (target: Record<string, unknown>) => {
+    entries.forEach(([name, value]) => {
+      try {
+        Object.defineProperty(target, name, {
+          value,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      } catch {
+        // 目标对象无法覆盖该属性时保留原有值，其余头字段照常写入
+      }
+    });
+  };
+
+  const view: Record<string, string> = {};
+  defineHeaders(view as Record<string, unknown>);
+  attachMethods(view as Record<string, unknown>);
+
+  const callable = (() => view) as unknown as LegadoHeaders;
+  defineHeaders(callable as unknown as Record<string, unknown>);
+  attachMethods(callable as Record<string, unknown>);
+  return callable;
+}
+
 export interface LegadoStrResponseSeed {
   url?: string | null;
   body?: string | null;
@@ -1003,6 +1095,7 @@ export function createLegadoStrResponse(seed: LegadoStrResponseSeed = {}): Calla
   const code = typeof seed.code === 'number' ? seed.code : 200;
   const message = seed.message === undefined || seed.message === null ? 'OK' : String(seed.message);
   const headers = seed.headers ?? {};
+  const headersHost = createLegadoHeaders(headers);
   const callTime = typeof seed.callTime === 'number' ? seed.callTime : 0;
   const self = (() => body) as unknown as CallableString;
 
@@ -1025,14 +1118,26 @@ export function createLegadoStrResponse(seed: LegadoStrResponseSeed = {}): Calla
   define('statusCode', createCallableScalar(code));
   define('message', createCallableString(message));
   define('msg', createCallableString(message));
-  define('headers', createCallableScalar(headers));
+  // headers 保持「可调用 + 属性」两种用法，并带 get / getOrDefault / values / names / toMultimap / size
+  define('headers', headersHost);
   define('callTime', createCallableScalar(callTime));
   define('isSuccessful', createCallableScalar(code >= 200 && code < 300));
   define('errorBody', createCallableScalar(null));
   define('urlWithDefault', () => url, false);
+  // raw() 对应 okhttp3.Response：code / message / headers / request.url() 都可读，headers 与 headers() 是同一个对象
   define(
     'raw',
-    createCallableScalar({ url, body, code, message, headers, callTime, priorResponse: null }),
+    createCallableScalar({
+      url,
+      body,
+      code,
+      message,
+      headers: headersHost,
+      callTime,
+      priorResponse: null,
+      request: { url: () => url },
+      isSuccessful: () => code >= 200 && code < 300,
+    }),
     false,
   );
   define('toJSON', () => ({ url, body, code, message, headers, callTime }), false);
