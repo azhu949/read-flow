@@ -149,13 +149,17 @@ export async function resolveSourceHeaders(
   values: LegadoScriptValues = {},
 ): Promise<Record<string, string>> {
   const script = parseScriptRule(headerText);
+  // 请求头脚本可以读取字段上下文，但它的 java.setContent 只影响请求头求值。
+  const headerValues = values.ruleContent
+    ? { ...values, ruleContent: { ...values.ruleContent } }
+    : values;
 
   if (script) {
     if (!runner) {
       return withDefaultUserAgent(staticHeaders);
     }
 
-    const result = await runner(script.code, values);
+    const result = await runner(script.code, headerValues);
     const parsed = typeof result === 'string' ? parseLooseJson(result) : result;
 
     if (!isHeaderObject(parsed)) {
@@ -170,7 +174,7 @@ export async function resolveSourceHeaders(
   }
 
   if (runner && hasUrlScriptSegments(headerText)) {
-    const resolved = await evaluateHeaderInlineScripts(headerText, runner, values);
+    const resolved = await evaluateHeaderInlineScripts(headerText, runner, headerValues);
 
     if (resolved.matched) {
       const parsed = parseLooseJson(resolved.text);

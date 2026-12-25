@@ -1773,6 +1773,12 @@ function renderEmbeddedPaths(
   return output;
 }
 
+/** 与 renderEmbeddedPaths 共用模板边界，允许空白、下标及带引号的属性名。 */
+export function hasJsonPathTemplate(expression: string): boolean {
+  const open = findNextTemplateStart(expression, 0);
+  return open !== -1 && findTemplateEnd(expression, open) !== -1;
+}
+
 export function queryJsonPath(
   value: unknown,
   path: string,

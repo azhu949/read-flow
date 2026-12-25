@@ -45,7 +45,11 @@ import {
   type LegadoSourceConfig,
 } from './legadoConfig';
 import { isScriptHeader, resolveSourceHeaders, withSessionCookies } from './legadoHeader';
-import { splitLegadoImageSrc } from './legadoImageParams';
+import {
+  parseLegadoImageParams,
+  protectImageOptionQuotes,
+  splitLegadoImageSrc,
+} from './legadoImageParams';
 import { resolveMediaSourceText } from './legadoMediaSource';
 import {
   formatBookAuthor,
@@ -390,7 +394,7 @@ export function createPageItem(content: string): RuleItem {
 
   if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
     try {
-      return { kind: 'json', value: parseRuleJson(trimmed) };
+      return { kind: 'json', value: parseRuleJson(trimmed), raw: content };
     } catch {
       // 落到 HTML 分支
     }
@@ -1433,7 +1437,7 @@ function extractContentImages(
     .replace(/<!--[\s\S]*?-->/g, ' ')
     .replace(/<(script|style|head|noscript|template)\b[\s\S]*?<\/\1\s*>/gi, ' ');
 
-  return cleaned.replace(CONTENT_IMAGE_TAG, (tag: string) => {
+  return protectImageOptionQuotes(cleaned).replace(CONTENT_IMAGE_TAG, (tag: string) => {
     const width = Number.parseFloat(readImageAttribute(tag, 'width'));
     const height = Number.parseFloat(readImageAttribute(tag, 'height'));
 
@@ -1476,7 +1480,12 @@ function extractContentImages(
     }
 
     // 标记格式：{{IMG|enc(url)|enc(alt)[|style[|enc(rawOption)]]}}
-    return `\n{{IMG|${segments.join('|')}}}\n`;
+    const marker = `{{IMG|${segments.join('|')}}}`;
+    const params = rawOption ? parseLegadoImageParams(rawSrc) : null;
+    if (params?.style?.toLowerCase() === 'text' && (params.click || params.js)) {
+      return marker;
+    }
+    return `\n${marker}\n`;
   });
 }
 
@@ -1523,8 +1532,7 @@ function extractBubbles(
 /**
  * 应用书源级 `ruleContent.replaceRegex`。
  *
- * 兼容三种 Legado 写法：`##正则##替换`（`###` 结尾只替换首个匹配）、
- * `@js:` / `<js>` 脚本与 `{{ }}` 模板；执行前保护图片、段评占位符与分页标记。
+ * 支持净化、脚本与模板混排，执行前保护图片、段评占位符与分页标记。
  */
 async function applySourceReplaceRegex(
   text: string,
@@ -1537,7 +1545,9 @@ async function applySourceReplaceRegex(
     return text;
   }
 
-  if (trimmed.startsWith('##')) {
+  const script = parseScriptRule(trimmed);
+
+  if (!script && trimmed.startsWith('##')) {
     const parsed = parseReplaceRegexRule(trimmed);
 
     if (!parsed) {
@@ -1549,19 +1559,11 @@ async function applySourceReplaceRegex(
     return protectedContent.restore(applyReplaceRegex(protectedContent.text, parsed));
   }
 
-  if (trimmed.startsWith('@js:') || trimmed.includes('<js>')) {
+  if (script || trimmed.includes('{{')) {
     const protectedContent = protectSpecialContent(text);
     const output = await evaluateContentAsync(protectedContent.text, trimmed, context);
 
-    // 脚本执行失败会被容错为空串；空输出回退原文，避免把整章正文替换为空
-    return protectedContent.restore(output.trim() ? output : text);
-  }
-
-  if (trimmed.includes('{{')) {
-    const protectedContent = protectSpecialContent(text);
-    const output = await evaluateContentAsync(protectedContent.text, trimmed, context);
-
-    // 模板未命中时求值为空串，同样回退原文
+    // 脚本失败或模板未命中时回退原文，避免丢失整章正文。
     return protectedContent.restore(output.trim() ? output : text);
   }
 
@@ -2328,7 +2330,10 @@ function findContentTitleRelativeStart(value: string, tailStart: number): number
 }
 
 /** 拆分「标题 + 尾部图片地址」，无匹配时返回 null */
-function splitContentTitleImage(value: string): { title: string; imgUrl: string } | null {
+function splitContentTitleImage(raw: string): { title: string; imgUrl: string } | null {
+  // URL 后面的图片动作不是标题的一部分，也不参与尾部 URL 字符匹配。
+  const params = parseLegadoImageParams(raw);
+  const value = params?.option ? params.url : raw;
   const length = value.length;
 
   if (length === 0) {
@@ -2367,7 +2372,7 @@ function splitContentTitleImage(value: string): { title: string; imgUrl: string 
     return null;
   }
 
-  return { title: value.slice(0, start), imgUrl: value.slice(start) };
+  return { title: value.slice(0, start), imgUrl: raw.slice(start) };
 }
 
 /** 正文标题候选的长度上限：超过即视为规则抽到了正文，回退目录原标题 */
@@ -2415,7 +2420,9 @@ function resolveTitleImageUrl(raw: string, baseUrl: string): string | null {
     return null;
   }
 
-  return resolveContentImageUrl(trimmed, baseUrl);
+  const url = resolveContentImageUrl(trimmed, baseUrl);
+  const params = parseLegadoImageParams(trimmed);
+  return url && params?.option ? `${url},${params.rawOption}` : url;
 }
 
 async function resolveContentTitle(
@@ -2925,7 +2932,8 @@ async function applyContentImageDecode(
       throw new AppError('CANCELLED', '已停止测试');
     }
 
-    if (bytes.length > CONTENT_IMAGE_DECODE_MAX_BYTES) {
+    // 位图脚本先裁切长图，原图受下载上限约束，裁切输出仍按单图及单章预算检查。
+    if (bytes.length > CONTENT_IMAGE_DECODE_MAX_BYTES && !/\bBitmapFactory\b/.test(code)) {
       skippedBySize += 1;
       return;
     }

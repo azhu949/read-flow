@@ -56,6 +56,7 @@ export interface ReaderImageInfo {
   src: string;
   alt: string;
   block: number;
+  titleIcon?: boolean;
 }
 
 export interface ReaderLayoutInfo {
@@ -958,6 +959,7 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
 
       if (type === 'image') {
         onOpenImage?.({
+          titleIcon: payload.titleIcon === true,
           src: typeof payload.src === 'string' ? payload.src : '',
           alt: typeof payload.alt === 'string' ? payload.alt : '',
           block: typeof payload.block === 'number' ? payload.block : -1,

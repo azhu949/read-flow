@@ -10,6 +10,7 @@
  * 因此搜索、划线与朗读使用的字符偏移仍然对得上。
  */
 
+import { parseLegadoImageParams } from '@/engine/source/legadoImageParams';
 import type { EpubInlineRange, EpubInlineStyle } from '@/features/local-books/epub/styles';
 import type { ChapterBubble, ChapterBlock } from '@/features/reader/utils/formatChapter';
 import { splitParagraphIndent } from '@/features/reader/utils/formatChapter';
@@ -213,8 +214,11 @@ export function buildBlocksHtml(
 
   if (title) {
     const titleImgUrl = options.titleImgUrl?.trim() ?? '';
+    const icon = parseLegadoImageParams(titleImgUrl);
+    const iconClass =
+      icon?.click || icon?.js ? 'chapter-title-icon actionable' : 'chapter-title-icon';
     const iconHtml = titleImgUrl
-      ? `<img class="chapter-title-icon" src="${escapeAttribute(titleImgUrl)}" alt="" referrerpolicy="no-referrer" draggable="false">`
+      ? `<img class="${iconClass}" src="${escapeAttribute(icon?.url ?? titleImgUrl)}" alt="" referrerpolicy="no-referrer" draggable="false">`
       : '';
 
     parts.push(`<h1 class="chapter-title">${iconHtml}${escapeHtml(title)}</h1>`);
@@ -306,7 +310,11 @@ export function buildBlocksHtml(
       return;
     }
 
-    const bubbles = block.bubbles.map(renderBubble).join('');
+    const inlineImage =
+      block.imageStyle === 'TEXT' && block.imageSrc && (block.imageClick || block.imageJs)
+        ? `<span class="bubble inline-image" data-block-index="${index}"><img src="${escapeAttribute(block.imageSrc)}" alt="${escapeAttribute(block.imageAlt ?? '')}" referrerpolicy="no-referrer" draggable="false"></span>`
+        : '';
+    const bubbles = block.bubbles.map(renderBubble).join('') + inlineImage;
     const paraIndex = block.paraIndex;
     const reviewCount = paraIndex !== undefined ? (options.reviewCounts?.[paraIndex] ?? 0) : 0;
     const reviewBubble =

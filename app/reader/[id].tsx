@@ -45,6 +45,7 @@ import { AppText } from '@/components/ui/AppText';
 import { SegmentedControl } from '@/components/ui/SegmentedControl';
 import type { Bookmark, Chapter, ChapterHighlight } from '@/domain';
 import type { LegadoChapterUpdate, LegadoJsAction } from '@/engine/legado-js/types';
+import { parseLegadoImageParams } from '@/engine/source/legadoImageParams';
 import { isMediaManifestText } from '@/engine/source/legadoMediaSource';
 import { BookCover } from '@/features/bookshelf/components/BookCover';
 import { coverToneIndex } from '@/features/bookshelf/utils/coverTone';
@@ -4884,7 +4885,21 @@ export default function ReaderScreen() {
                 setReviewState({ uri: url, kind, ...context })
               }
               onOpenImage={(info) => {
-                const block = info.block >= 0 ? displayFormatted?.blocks[info.block] : undefined;
+                // 点击脚本只从本地章节或正文块取，WebView 仅回传点击位置。
+                const titleIcon = info.titleIcon
+                  ? parseLegadoImageParams(currentChapter?.imgUrl ?? '')
+                  : null;
+                const block = titleIcon
+                  ? {
+                      imageSrc: titleIcon.url,
+                      imageParams: titleIcon.rawOption,
+                      imageClick: titleIcon.click,
+                      imageJs: titleIcon.js,
+                      imageAlt: currentChapter?.title,
+                    }
+                  : info.block >= 0
+                    ? displayFormatted?.blocks[info.block]
+                    : undefined;
                 const uri = block?.imageSrc ?? info.src;
 
                 if (!uri) {

@@ -76,7 +76,8 @@ function buildResultScript(code: string, request: SourceWebViewRequest): string 
     'var __p={type:"' +
     RESULT_TYPE +
     '",value:__t,url:location.href};' +
-    '__p["cookie"]=document.cookie;' +
+    // 纯 HTML 位图页面可能没有可读 Cookie 的源，仍需返回画布执行结果。
+    'try{__p["cookie"]=document.cookie;}catch(_){}' +
     'window.ReactNativeWebView.postMessage(JSON.stringify(__p));' +
     '}catch(e){window.ReactNativeWebView.postMessage(JSON.stringify({type:"' +
     ERROR_TYPE +

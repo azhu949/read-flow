@@ -2544,7 +2544,10 @@ body {
       if (current.tagName === 'IMG') {
         var parent = current.parentNode;
 
-        if (parent && parent.classList && parent.classList.contains('block-image')) {
+        if (current.classList.contains('chapter-title-icon') && current.classList.contains('actionable')) {
+          return current;
+        }
+        if (parent && parent.classList && (parent.classList.contains('block-image') || parent.classList.contains('inline-image'))) {
           return current;
         }
 
@@ -2896,6 +2899,7 @@ body {
 
         post({
           type: 'image',
+          titleIcon: image.classList.contains('chapter-title-icon'),
           // data URL 体积大，不跨桥传递，RN 侧按 block 下标回查原图地址
           src: rawSrc.indexOf('data:') === 0 ? '' : rawSrc,
           alt: image.getAttribute('alt') || '',

@@ -18,7 +18,7 @@ import {
   type HtmlNode,
 } from './html';
 import { tryCompileJavaRegex } from './javaRegex';
-import { jsonValueToText, queryJsonPath } from './jsonpath';
+import { hasJsonPathTemplate, jsonValueToText, queryJsonPath } from './jsonpath';
 import {
   parseCssFieldRule,
   parseFieldRule,
@@ -32,6 +32,7 @@ import {
   containsRuleTemplate,
   EVAL_TOKEN_PATTERN,
   extractPutRules,
+  findCleanSeparator,
   getRuleVariableKey,
   hasGroupReference,
   isRuleExpression,
@@ -68,9 +69,9 @@ export type RuleItem =
   | {
       kind: 'html';
       node: HtmlNode;
-      /** 整段字符串解析时的原文，仅 XPath 求值按需重新包裹表格片段 */ raw?: string;
+      /** 整段字符串原文，供纯净化及 XPath 表格片段求值使用 */ raw?: string;
     }
-  | { kind: 'json'; value: unknown }
+  | { kind: 'json'; value: unknown; raw?: string }
   /** `:` 前缀正则列表产生的分组数组，索引 0 是整段匹配 */
   | { kind: 'regex'; groups: string[] };
 
@@ -82,13 +83,29 @@ function stripPrefix(prefix: string, value: string): string {
   return startsWithPrefix(value, prefix) ? value.slice(prefix.length) : value;
 }
 
-function isXPathRule(value: string): boolean {
-  return (
-    startsWithPrefix(value, XPATH_PREFIX) ||
-    value.startsWith('/') ||
-    value.startsWith('./') ||
-    value.startsWith('../')
-  );
+function isXPathRule(value: string, input: RuleItem | string): boolean {
+  if (startsWithPrefix(value, XPATH_PREFIX)) {
+    return true;
+  }
+
+  if (!value.startsWith('/') && !value.startsWith('./') && !value.startsWith('../')) {
+    return false;
+  }
+
+  // JSON 上下文中的 /book/{$.id} 交给 JSONPath 模板渲染，显式 XPath 始终优先。
+  if (!hasJsonPathTemplate(value)) {
+    return true;
+  }
+
+  if (typeof input === 'string') {
+    return !isJsonContent(input);
+  }
+
+  if (input.kind === 'html') {
+    return !looksLikeJsonText(input.node) || !isJsonContent(textOf(input.node));
+  }
+
+  return input.kind !== 'json';
 }
 
 function xpathExpression(value: string): string {
@@ -115,12 +132,12 @@ function normalizeEvalOptions(options?: RuleEvalOptions): RuleEvalOptions {
 }
 
 /** 把整段响应按内容判断为 JSON 或 HTML，供 @put 与规则模板求值 */
-function createContentItem(content: string): RuleItem {
+export function createContentItem(content: string): RuleItem {
   const trimmed = content.trim();
 
   if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
     try {
-      return { kind: 'json', value: JSON.parse(trimmed) };
+      return { kind: 'json', value: JSON.parse(trimmed), raw: content };
     } catch {
       // 落到 HTML 分支
     }
@@ -570,19 +587,11 @@ function readNodeValue(node: HtmlNode, extractor: string, paragraphText = false)
 function readHtmlValues(nodes: HtmlNode[], extractor: string, paragraphText = false): string[] {
   const key = extractor.toLowerCase();
 
-  if (key === 'html') {
+  if (key === 'html' || key === 'all') {
+    // 正文按节点保留行界，避免匹配广告整行的净化规则一并删掉相邻段落。
     const html = nodes
-      .map((node) => htmlOf(node))
-      .join('')
-      .trim();
-
-    return html ? [html] : [];
-  }
-
-  if (key === 'all') {
-    const html = nodes
-      .map((node) => outerHtmlOf(node))
-      .join('')
+      .map(key === 'html' ? htmlOf : outerHtmlOf)
+      .join(paragraphText ? '\n' : '')
       .trim();
 
     return html ? [html] : [];
@@ -740,7 +749,10 @@ function jsonItemsFromPath(data: unknown, rule: string, options?: RuleEvalOption
     options?.jsonPathError,
     options?.jsonPathRunner,
   );
-  const items = values.length === 1 && Array.isArray(values[0]) ? values[0] : values;
+  const items =
+    !options?.preserveJsonArray && values.length === 1 && Array.isArray(values[0])
+      ? values[0]
+      : values;
 
   return items.map((item) => ({ kind: 'json', value: item }));
 }
@@ -923,7 +935,7 @@ function selectItemsCore(content: string, value: string, effective: RuleEvalOpti
     );
   }
 
-  if (isXPathRule(value)) {
+  if (isXPathRule(value, content)) {
     const expression = xpathExpression(value);
 
     return expression
@@ -1071,7 +1083,7 @@ function extractFieldRaw(
     return { value: readHtmlFieldValue(nodes, parsed.extractor, options), htmlDerived: true };
   }
 
-  if (isXPathRule(value)) {
+  if (isXPathRule(value, item)) {
     const root = xpathRootOf(item);
     const expression = xpathExpression(value);
 
@@ -1247,7 +1259,7 @@ function extractAllRawFromItem(
     return contentRuleValues(readHtmlValues(nodes, parsed.extractor, options.paragraphText), true);
   }
 
-  if (isXPathRule(value)) {
+  if (isXPathRule(value, item)) {
     const root = xpathRootOf(item);
     const expression = xpathExpression(value);
 
@@ -1367,7 +1379,10 @@ export function extractAllFromItem(
   }
 
   const cleaned = splitCleanRule(activeRule, item.kind === 'regex');
-  const values = extractAllRawFromItem(item, cleaned.rule, baseUrl, effective);
+  const values =
+    !cleaned.rule && cleaned.cleans.length > 0
+      ? contentRuleValues([cleanInputOf(item)], false)
+      : extractAllRawFromItem(item, cleaned.rule, baseUrl, effective);
   const output = values.map((entry) => ({
     value: cleaned.cleans.length > 0 ? applyCleanRules(entry.value, cleaned.cleans) : entry.value,
     htmlDerived: entry.htmlDerived,
@@ -1437,7 +1452,7 @@ function extractAllRaw(
     );
   }
 
-  if (isXPathRule(value)) {
+  if (isXPathRule(value, content)) {
     const expression = xpathExpression(value);
 
     return contentRuleValues(
@@ -1512,8 +1527,17 @@ function extractAllRaw(
 export interface CleanRule {
   pattern: string;
   replacement: string;
-  /** 出现第三段（如 `##正则##替换###`）时只替换首个匹配 */
+  /** 出现第三段（如 `##正则##替换###`）时仅返回首个匹配的替换结果 */
   replaceFirst: boolean;
+}
+
+/** 省略选择器时直接净化当前输入。HTML 条目的属性也可能是待提取的内容。 */
+function cleanInputOf(item: RuleItem): string {
+  if (item.kind === 'html') {
+    return item.raw ?? outerHtmlOf(item.node);
+  }
+
+  return item.kind === 'regex' ? (item.groups[0] ?? '') : (item.raw ?? jsonValueToText(item.value));
 }
 
 /** 统计规则里 `##` 分隔符的出现次数，用于区分正则替换写法与净化段写法 */
@@ -1526,7 +1550,7 @@ function countCleanSeparators(rule: string): number {
  *
  * Legado 用这种写法清理书名里的别名、站点后缀等噪音，
  * 替换内容为空表示删除匹配内容；`##` 之后只取前两段（模式、替换），
- * 出现第三段（例如末尾 `###` 或 `##正则##替换##多余`）时只替换首个匹配。
+ * 出现第三段（例如末尾 `###`）时仅返回首个匹配的替换结果。
  *
  * `regexItem` 表示这条规则作用在正则列表条目（`:` / `@regex:` 列表产出）上：
  * 列表阶段已经完成正则匹配，此处的 `##` 只可能是字段规则的净化段，
@@ -1543,48 +1567,29 @@ export function splitCleanRule(
     return { rule, cleans: [] };
   }
 
-  const index = rule.indexOf('##');
+  const index = findCleanSeparator(rule);
 
   if (index < 0) {
     return { rule, cleans: [] };
   }
 
   const base = rule.slice(0, index).trim();
-  const segments = rule.slice(index + 2).split('##');
-  const pattern = segments[0] ?? '';
-  const replacement = segments[1] ?? '';
-  const replaceFirst = segments.length > 2;
-  const cleans: CleanRule[] = pattern.trim() ? [{ pattern, replacement, replaceFirst }] : [];
+  const clean = parseReplaceRegexRule(rule.slice(index));
 
-  return { rule: base || rule, cleans };
+  return { rule: base, cleans: clean ? [clean] : [] };
 }
 
 export function applyCleanRules(text: string, cleans: readonly CleanRule[]): string {
-  let result = text;
-
-  cleans.forEach(({ pattern, replacement, replaceFirst }) => {
-    const regex = tryCompileJavaRegex(pattern, replaceFirst ? '' : 'g');
-
-    if (regex) {
-      result = result.replace(regex, replacement);
-    }
-  });
-
-  return result;
+  return cleans.reduce(applyReplaceRegex, text);
 }
 
-export interface ReplaceRegexRule {
-  pattern: string;
-  replacement: string;
-  /** 只替换首个匹配（`##正则##替换###`） */
-  replaceFirst: boolean;
-}
+export type ReplaceRegexRule = CleanRule;
 
 /**
  * 解析 Legado 的 `##正则##替换` 替换规则。
  *
  * 替换内容可省略，表示删除匹配内容；末尾多带一组 `##`
- * （`##正则##替换###`）表示只替换首个匹配。
+ * （`##正则##替换###`）表示只提取首个匹配并替换。
  */
 export function parseReplaceRegexRule(rule: string): ReplaceRegexRule | null {
   const trimmed = rule.trim();
@@ -1611,7 +1616,25 @@ export function parseReplaceRegexRule(rule: string): ReplaceRegexRule | null {
 export function applyReplaceRegex(text: string, rule: ReplaceRegexRule): string {
   const regex = tryCompileJavaRegex(rule.pattern, rule.replaceFirst ? '' : 'g');
 
-  return regex ? text.replace(regex, rule.replacement) : text;
+  if (!regex) {
+    return text;
+  }
+
+  if (!rule.replaceFirst) {
+    return text.replace(regex, rule.replacement);
+  }
+
+  const match = regex.exec(text);
+
+  if (!match) {
+    return '';
+  }
+
+  // 在原文上展开捕获组，保留前后查找的上下文，再截掉首个匹配之外的文本。
+  regex.lastIndex = 0;
+  const replaced = text.replace(regex, rule.replacement);
+  const suffixLength = text.length - match.index - match[0].length;
+  return replaced.slice(match.index, replaced.length - suffixLength);
 }
 
 /** 字段结果统一 HTML 实体反转义（对应 Legado AnalyzeRule.getString 的 unescape=true） */
@@ -1696,7 +1719,10 @@ export function extractField(
   }
 
   const cleaned = splitCleanRule(activeRule, item.kind === 'regex');
-  const raw = extractFieldRaw(item, cleaned.rule, baseUrl, effective);
+  const raw =
+    !cleaned.rule && cleaned.cleans.length > 0
+      ? { value: cleanInputOf(item), htmlDerived: false }
+      : extractFieldRaw(item, cleaned.rule, baseUrl, effective);
 
   if (raw.value === null) {
     return null;
@@ -1761,7 +1787,10 @@ export function extractAll(
   }
 
   const cleaned = splitCleanRule(activeRule);
-  const values = extractAllRaw(content, cleaned.rule, baseUrl, effective);
+  const values =
+    !cleaned.rule && cleaned.cleans.length > 0
+      ? contentRuleValues([content], false)
+      : extractAllRaw(content, cleaned.rule, baseUrl, effective);
   const output = values.map((entry) => ({
     value: cleaned.cleans.length > 0 ? applyCleanRules(entry.value, cleaned.cleans) : entry.value,
     htmlDerived: entry.htmlDerived,

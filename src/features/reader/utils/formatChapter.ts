@@ -689,7 +689,23 @@ export function formatChapterContent(
         const imageJs = parsedImage?.js?.trim() ? parsedImage.js : undefined;
         const imageParams = parsedImage?.rawOption?.trim() || undefined;
 
-        if (imageStyle === 'TEXT') {
+        if (imageStyle === 'TEXT' && imageSrc && (imageClick || imageJs)) {
+          // 段末的可点击小图沿用图片动作通道，和所属文字共用段落序号。
+          const previous = blocks[blocks.length - 1];
+          const target =
+            previous?.paraIndex === currentParaIndex && !previous.imageSrc
+              ? previous
+              : { text: '', bubbles: [], paraIndex: currentParaIndex };
+          Object.assign(target, {
+            imageSrc,
+            imageAlt,
+            imageStyle,
+            imageClick,
+            imageJs,
+            imageParams,
+          });
+          if (target !== previous) blocks.push(target);
+        } else if (imageStyle === 'TEXT') {
           if (imageSrc.length > 0 || imageAlt.trim().length > 0) {
             const label = imageAlt.trim() || '图片';
             blocks.push({

@@ -10,6 +10,109 @@ import type { JsonPathErrorHandler, JsonPathScriptRunner } from './jsonpath';
 
 export type RuleVariables = Record<string, unknown>;
 
+/** 只在规则顶层查找脚本和净化标记，跳过选择器引号、嵌套模板和正则字符类。 */
+export function* topLevelRuleMarkers(rule: string): Generator<number> {
+  let quote: string | null = null;
+  let escaped = false;
+  let square = 0;
+  let round = 0;
+  let brace = 0;
+  let patternStart = -1;
+
+  for (let index = 0; index < rule.length; index += 1) {
+    const ch = rule[index] ?? '';
+
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+
+    if (ch === '\\') {
+      escaped = true;
+      continue;
+    }
+
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+      }
+
+      continue;
+    }
+
+    if (patternStart < 0 && (ch === '"' || ch === "'")) {
+      quote = ch;
+      continue;
+    }
+
+    if (patternStart >= 0 && square > 0) {
+      if (ch === ']') {
+        square -= 1;
+      }
+      continue;
+    }
+
+    if (ch === '[') {
+      square += 1;
+      continue;
+    }
+
+    if (ch === ']') {
+      square = Math.max(0, square - 1);
+      continue;
+    }
+
+    if (ch === '(') {
+      round += 1;
+      continue;
+    }
+
+    if (ch === ')') {
+      round = Math.max(0, round - 1);
+      continue;
+    }
+
+    if (ch === '{') {
+      brace += 1;
+      continue;
+    }
+
+    if (ch === '}') {
+      brace = Math.max(0, brace - 1);
+      continue;
+    }
+
+    if (square !== 0 || round !== 0 || brace !== 0) {
+      continue;
+    }
+
+    if (rule.startsWith('##', index)) {
+      yield index;
+      if (patternStart < 0) {
+        patternStart = index + 2;
+      }
+      index += 1;
+    } else if (index !== patternStart && (ch === '@' || ch === '<')) {
+      // 紧跟第一个 ## 的标记属于正则本身，例如 ##<js>.*?</js>##。
+      yield index;
+    }
+  }
+}
+
+export function findCleanSeparator(rule: string): number {
+  if (!rule.includes('##')) {
+    return -1;
+  }
+
+  for (const index of topLevelRuleMarkers(rule)) {
+    if (rule[index] === '#') {
+      return index;
+    }
+  }
+
+  return -1;
+}
+
 /** 字段取值行为选项（extractField / extractFieldAsync 可传） */
 export interface RuleFieldOptions {
   /**
@@ -26,6 +129,8 @@ export interface RuleFieldOptions {
 }
 
 export interface RuleEvalOptions extends RuleFieldOptions {
+  /** getElement 取 JSONPath 指向的值本身，列表入口则展开匹配到的数组。 */
+  preserveJsonArray?: boolean;
   /** 规则变量表（@put 写入 / @get 读取） */
   variables?: RuleVariables;
   /** 正文规则：`@text`/默认 text 按块级标签保留段落换行（默认按 Element.text 折叠空白） */

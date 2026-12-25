@@ -7,6 +7,7 @@
  * 网络、变量等需要宿主能力的对象仍由 interpreter.ts 注入。
  */
 
+import { createBitmapBridge, type BitmapWebView } from './bitmap';
 import {
   base64DecodeToBytes,
   base64EncodeBytes,
@@ -4479,9 +4480,27 @@ export interface JavaBridgeGlobals {
   org: typeof OrgPackage;
 }
 
-export function createJavaBridgeGlobals(): JavaBridgeGlobals {
+export function createJavaBridgeGlobals(runWebView?: BitmapWebView): JavaBridgeGlobals {
+  // 每次执行独立绑定绘图上下文，不能把当前请求的重放缓存挂到全局 Packages。
+  let graphics: ReturnType<typeof createBitmapBridge> | undefined;
+  const android = runWebView
+    ? markJavaPackage(
+        {
+          ...Android,
+          get graphics() {
+            if (!graphics) {
+              graphics = markJavaPackage(createBitmapBridge(runWebView), 'android.graphics');
+              markJavaClass(graphics.BitmapFactory, 'BitmapFactory');
+              markJavaClass(graphics.Bitmap, 'Bitmap');
+            }
+            return graphics;
+          },
+        },
+        'android',
+      )
+    : Android;
   return {
-    Packages,
+    Packages: Object.freeze({ ...Packages, android }),
     JavaImporter: createJavaImporter,
     importClass: globalImportClass,
     importPackage: globalImportPackage,

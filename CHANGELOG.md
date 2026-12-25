@@ -4,6 +4,26 @@
 段落标题使用 `## [x.y.z] - YYYY-MM-DD`，小节固定为 New Features、Improvements、
 Bug Fixes、What's Changed。
 
+## [0.1.10] - 2026-12-25
+
+### New Features
+
+- 支持将长图分段裁切，末段按剩余高度显示
+
+### Improvements
+
+- 改进目录列表和字段提取，连续执行脚本时保留当前条目和请求上下文
+- 图片裁切失败时保留原图，避免影响正文阅读
+
+### Bug Fixes
+
+- 修复部分目录无法加载或章节信息缺失的问题
+- 修复段落评论图标无法点击、章名评论图标不显示的问题
+
+### What's Changed
+
+- 完整变更对比：https://github.com/azhu949/read-flow/compare/v0.1.9...v0.1.10
+
 ## [0.1.9] - 2026-12-25
 
 ### New Features

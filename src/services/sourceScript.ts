@@ -14,8 +14,11 @@ import {
   maskSensitiveBody,
   maskSensitiveResponse,
   maskSensitiveUrl,
+  prepareSourceContentRequest,
   requestSourceContent,
   sanitizeRequestHeaders,
+  sendSourceContentRequest,
+  type PreparedSourceContentRequest,
   type SourceContentRequestOptions,
   type SourceContentResponse,
 } from '@/engine/legado-js/transport';
@@ -23,6 +26,7 @@ import type {
   LegadoBrowserHandler,
   LegadoHttpSender,
   LegadoJsAction,
+  LegadoLoginRequest,
   LegadoScriptOptions,
   LegadoScriptValues,
   LegadoSessionState,
@@ -31,6 +35,7 @@ import { isLegadoStrResponse } from '@/engine/legado-js/javaBridge';
 import {
   readOptionCharset,
   readOptionHeaders,
+  readOptionJs,
   splitUrlOptions,
 } from '@/engine/legado-js/urlOptions';
 import {
@@ -147,6 +152,11 @@ function throwIfCancelled(signal?: AbortSignal): void {
   }
 }
 
+interface RuntimeRuleRunner extends RuleScriptRunner {
+  /** 登录检查重算地址时，沿用原调用方的脚本钩子，读写当前重放轮的会话。 */
+  withRuntime?: (runtime: SourceRuntime, signal?: AbortSignal) => RuleScriptRunner;
+}
+
 /** 把运行时包装成规则层可直接调用的脚本执行器 */
 export function createRuleRunner(
   runtime: SourceRuntime,
@@ -168,7 +178,7 @@ export function createRuleRunner(
     return '';
   };
 
-  const runner: RuleScriptRunner = async (code, values) => {
+  const runner: RuntimeRuleRunner = async (code, values) => {
     throwIfCancelled(hooks?.signal);
 
     // 一次搜索会连续执行多条规则，过程中只更新内存状态，由调用方在流程结束时统一写回。
@@ -215,6 +225,8 @@ export function createRuleRunner(
     }
   };
 
+  runner.withRuntime = (local, signal) =>
+    createRuleRunner(local, { ...hooks, signal: signal ?? hooks?.signal });
   // 规则按顺序串行求值，这里按调用边界缓存错误，由调试轨迹在 traced* 中消费。
   runner.takeErrors = () => pendingErrors.splice(0, pendingErrors.length);
   runner.jsonPathRunner = createJsonPathScriptRunner(hooks);
@@ -487,6 +499,8 @@ function createLoggedSender(
 
 export interface RunSourceScriptOptions {
   values?: LegadoScriptValues;
+  /** 只有请求返回后的登录检查脚本持有本次请求。 */
+  loginRequest?: LegadoLoginRequest;
   onLog?: (message: string) => void;
   onToast?: (message: string) => void;
   onOpenUrl?: (url: string, title?: string, html?: string) => void;
@@ -633,6 +647,7 @@ export async function runSourceScript(
     },
     state: baseState,
     stateSink,
+    loginRequest: options.loginRequest,
     send: createLoggedSender(runtime.source.id, options.onHttpExchange, options.signal, {
       sourceUrl: runtime.source.url,
       getConcurrentRate: () => runtime.config.concurrentRate,
@@ -700,6 +715,8 @@ export async function runSourceScript(
 export interface RuntimeRequestHooks {
   onSourceAction?: RuleRunnerHooks['onSourceAction'];
   onHttpExchange?: (exchange: SourceScriptHttpExchange) => void;
+  /** 登录检查脚本的总超时，独立于每次 HTTP 请求的读取超时。 */
+  timeoutMs?: number;
 }
 
 function readStrResponseField(value: unknown): unknown {
@@ -746,15 +763,19 @@ async function evaluateLoginCheck(
   baseUrl: string,
   options: SourceContentRequestOptions,
   hooks: RuntimeRequestHooks,
+  loginRequest: LegadoLoginRequest,
 ): Promise<unknown> {
   const outcome = await runSourceScript(runtime, code, {
+    loginRequest,
     values: {
       ...(options.scriptValues ?? {}),
+      ruleContext: true,
       result,
       baseUrl: baseUrl || options.scriptValues?.baseUrl || '',
     },
     persist: false,
     signal: options.signal,
+    timeoutMs: hooks.timeoutMs,
     onSourceAction: hooks.onSourceAction,
     onHttpExchange: hooks.onHttpExchange,
   });
@@ -806,32 +827,80 @@ export async function requestRuntimeSourceContent(
   options: SourceContentRequestOptions = {},
   hooks: RuntimeRequestHooks = {},
 ): Promise<SourceContentResponse> {
+  throwIfCancelled(options.signal);
   // 规则地址里的 {{...}} 模板统一在请求入口求值（发现、详情、目录、正文分页等）；
   // infoMap 由脚本执行器从其会话状态绑定，这里不覆盖调用方显式传入的 scriptValues。
   const needsTemplate = !options.urlTemplateEvaluated && hasUrlTemplate(url);
   const requestUrl = needsTemplate ? await resolveRuntimeRequestUrl(runtime, url, options) : url;
-  const activeOptions: SourceContentRequestOptions = needsTemplate
-    ? { ...options, urlTemplateEvaluated: true }
-    : options;
-  const enabledCookieJar = runtime.config.enabledCookieJar !== false;
   const checkScript = runtime.config.loginCheckJs.trim();
-  const requestOptions: SourceContentRequestOptions = {
-    ...activeOptions,
-    // loginCheckJs 需要看到真实非 2xx 状态与响应正文，仅在配置了检查脚本时开启
+  const parentRunner: RuntimeRuleRunner | undefined = options.runScript;
+  const requestOptionsFor = (local: SourceRuntime): SourceContentRequestOptions => ({
+    ...options,
+    urlTemplateEvaluated: needsTemplate || options.urlTemplateEvaluated,
+    runScript:
+      local === runtime
+        ? parentRunner
+        : (parentRunner?.withRuntime?.(local, options.signal) ?? parentRunner),
+    // 检查脚本需要看到真实非 2xx 状态与响应正文。
     ...(checkScript ? { allowNon2xxResponse: true } : {}),
     applyCookies: (headers, targetUrl) =>
-      withSessionCookies(headers, (cookieUrl) => jarCookieFor(runtime.state, cookieUrl), targetUrl),
-    onSetCookie: enabledCookieJar
-      ? (targetUrl, setCookie) => applyResponseCookies(runtime.state, targetUrl, setCookie)
-      : undefined,
-  };
-  const requestTarget = requestUrl;
-
+      withSessionCookies(headers, (cookieUrl) => jarCookieFor(local.state, cookieUrl), targetUrl),
+    onSetCookie:
+      local.config.enabledCookieJar !== false
+        ? (targetUrl, setCookie) => applyResponseCookies(local.state, targetUrl, setCookie)
+        : undefined,
+  });
+  const requestOptions = requestOptionsFor(runtime);
   if (!checkScript) {
-    return requestSourceContent(requestTarget, requestOptions);
+    return requestSourceContent(requestUrl, requestOptions);
   }
 
-  const baseRequestUrl = splitUrlOptions(requestTarget).url || requestTarget;
+  const parsed = splitUrlOptions(requestUrl);
+  const baseRequestUrl = parsed.url || requestUrl;
+  const request = await prepareSourceContentRequest(requestUrl, requestOptions);
+  const dynamicUrl = needsTemplate || (options.runScript && readOptionJs(parsed.options));
+  let retried = false;
+
+  // 异步求值使用调用点的独立会话。脚本执行器可能替换 local.state，完成后交回重放引擎。
+  const initUrl = async (state: LegadoSessionState): Promise<LegadoLoginRequest> => {
+    const local = { ...runtime, state };
+    const scoped = requestOptionsFor(local);
+    const ruleUrl = needsTemplate ? await resolveRuntimeRequestUrl(local, url, scoped) : requestUrl;
+    const next = await prepareSourceContentRequest(ruleUrl, scoped);
+    Object.assign(state, local.state);
+    return createLoginRequest(ruleUrl, next);
+  };
+
+  function createLoginRequest(
+    ruleUrl: string,
+    prepared: PreparedSourceContentRequest,
+  ): LegadoLoginRequest {
+    return {
+      ruleUrl,
+      initUrl: dynamicUrl ? initUrl : undefined,
+      async getStrResponse(state, send, webViewJs, sourceRegex, useWebView = true) {
+        retried = true;
+        const local = { ...runtime, state };
+        // 直接发送解析后的请求，重试响应交给当前脚本，避免再次进入 loginCheckJs。
+        try {
+          return await sendSourceContentRequest(
+            {
+              ...prepared,
+              webView: prepared.webView && useWebView,
+              webViewJs: prepared.webViewJs || webViewJs,
+              sourceRegex: sourceRegex ?? prepared.sourceRegex,
+            },
+            requestOptionsFor(local),
+            send,
+          );
+        } finally {
+          Object.assign(state, local.state);
+        }
+      },
+    };
+  }
+
+  const loginRequest = createLoginRequest(requestUrl, request);
 
   const runCheck = async (
     resultResponse: Record<string, unknown>,
@@ -844,6 +913,7 @@ export async function requestRuntimeSourceContent(
       baseUrl,
       options,
       hooks,
+      loginRequest,
     );
 
     return isLegadoStrResponse(replaced) ? strResponseToSourceContent(replaced, baseUrl) : null;
@@ -893,7 +963,7 @@ export async function requestRuntimeSourceContent(
   let response: SourceContentResponse;
 
   try {
-    response = await requestSourceContent(requestTarget, requestOptions);
+    response = await sendSourceContentRequest(request, requestOptions);
   } catch (error) {
     return handleFailure(error);
   }
@@ -905,6 +975,10 @@ export async function requestRuntimeSourceContent(
   try {
     replaced = await runCheck(responseObject, response.url);
   } catch (error) {
+    // getStrResponse 已按请求的 retry 配置尝试过，不能再用同一脚本发起一轮重试。
+    if (retried) {
+      throw error;
+    }
     return handleFailure(error);
   }
 

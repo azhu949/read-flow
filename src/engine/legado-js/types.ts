@@ -8,6 +8,7 @@
 
 import type { SourceResponseHeaders } from '../network/client';
 import type { SourceWebViewRequest, SourceWebViewResult } from '../network/webView';
+import type { RuleItem } from '../rule';
 
 export interface LegadoHttpRequest {
   url: string;
@@ -130,6 +131,14 @@ export interface LegadoRssArticleState {
   variables: Record<string, unknown>;
 }
 
+/** 同一条规则的各脚本阶段共用，java.setContent 可更新后续阶段的取值范围。 */
+export interface LegadoRuleContent {
+  src: string;
+  /** 文本无法保留 HTML 条目自身的属性作用域和 JS 对象的原键访问语义。 */
+  item?: Exclude<RuleItem, { kind: 'regex' }>;
+  baseUrl?: string;
+}
+
 export interface LegadoScriptValues {
   /** 上一步结果，对应脚本里的 result */
   result?: unknown;
@@ -157,6 +166,8 @@ export interface LegadoScriptValues {
   title?: string;
   /** 当前规则内容原文，对应 src */
   src?: string;
+  /** 规则内部共享的内容，独立于本次脚本可见的 src 快照。 */
+  ruleContent?: LegadoRuleContent;
   /** 当前章节的下一章地址，对应 nextChapterUrl */
   nextChapterUrl?: string;
   /** 当前处于 preUpdateJs 上下文（java.reGetBook / java.refreshTocUrl 只能在此调用） */
@@ -275,6 +286,20 @@ export type LegadoJsAction =
 /** 重放时按章节暂存写入操作，脚本仍同步得到校验结果。 */
 export type StageChapterWrite = (index: number, write: () => void) => void;
 
+/** 登录检查持有本次规则地址和解析后的请求，重定向后的响应地址只属于 result。 */
+export interface LegadoLoginRequest {
+  ruleUrl: string;
+  /** 动态地址在 initUrl 调用点按当前会话重新解析。 */
+  initUrl?: (state: LegadoSessionState) => Promise<LegadoLoginRequest>;
+  getStrResponse: (
+    state: LegadoSessionState,
+    send: LegadoHttpSender,
+    webViewJs?: string,
+    sourceRegex?: string,
+    useWebView?: boolean,
+  ) => Promise<LegadoHttpResponse>;
+}
+
 export interface LegadoScriptOptions {
   input: LegadoScriptInput;
   state: LegadoSessionState;
@@ -287,6 +312,8 @@ export interface LegadoScriptOptions {
    */
   stateSink?: { current: LegadoSessionState | null };
   send: LegadoHttpSender;
+  /** 仅在规则请求的 loginCheckJs 中绑定。 */
+  loginRequest?: LegadoLoginRequest;
   /**
    * 打开网页并返回用户完成后的 HTML。
    *

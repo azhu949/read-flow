@@ -19,7 +19,7 @@ import { decodeHtmlEntities } from '@/features/local-books/epub/html';
 import { cleanupHttpTtsCache } from '@/features/reader/tts/httpTts';
 import { getNetworkSettings, resolveUserAgent } from '@/services/networkSettings';
 import { encodeTextWithCharset, javaUrlEncode, normalizePostBody } from '@/engine/network/charset';
-import { AppError, getErrorMessage } from '@/utils/errors';
+import { AppError, getErrorMessage, isScriptAbortError } from '@/utils/errors';
 import { lengthIndex, type JsonPathScriptRunner } from '@/engine/rule/jsonpath';
 
 import {
@@ -30,7 +30,6 @@ import {
   parseHtml,
   selectItems,
   splitCleanRule,
-  type HtmlNode,
   type RuleItem,
 } from '@/engine/rule';
 import {
@@ -39,18 +38,20 @@ import {
   extractValuesSyncScripts,
   parsePutStrippedScriptRule,
   ruleRequiresSyncScripts,
+  scriptValueToText,
   selectItemsSyncScripts,
   toRuleItem,
   type SyncRuleEvaluationContext,
 } from '@/engine/rule/script';
+import { outerHtmlOf, selectNodes } from '@/engine/rule/html';
 import {
-  attributeOf,
-  innerHtmlOf,
-  outerHtmlOf,
-  ownTextOf,
-  selectNodes,
-  textOf,
-} from '@/engine/rule/html';
+  contentNodeOf,
+  decorateList,
+  isCaptureRow,
+  wrapElement,
+  wrapRuleElement,
+  wrapRuleItems,
+} from '@/engine/rule/scriptItems';
 import {
   getSubDomain,
   hostNameOf,
@@ -139,6 +140,7 @@ import type {
   LegadoHttpRequest,
   LegadoHttpResponse,
   LegadoHttpSender,
+  LegadoLoginRequest,
   LegadoRssArticleState,
   LegadoScriptEngine,
   LegadoScriptInput,
@@ -266,6 +268,21 @@ const HOST_GLOBAL_KEYS = [
   'importPackage',
 ] as const;
 
+class PendingLoginCall extends Error {
+  constructor() {
+    super('LEGADO_LOGIN_PENDING');
+  }
+}
+
+type LoginCallResult<T> = { state: LegadoSessionState } & ({ value: T } | { error: unknown });
+
+interface LoginReplay {
+  request: LegadoLoginRequest;
+  urls: LoginCallResult<LegadoLoginRequest>[];
+  responses: LoginCallResult<LegadoHttpResponse>[];
+  pending?: () => Promise<void>;
+}
+
 class PendingHttpError extends Error {
   readonly key: string;
   readonly request: LegadoHttpRequest;
@@ -378,13 +395,12 @@ function createScriptRuntimeGuard(
 /** 宿主不能把挂起、取消、超时或请求头配置错误降级为普通网络失败。 */
 function shouldRethrowScriptError(error: unknown): boolean {
   return (
-    error instanceof InvalidRequestHeaderError ||
+    isScriptAbortError(error) ||
+    error instanceof PendingLoginCall ||
     error instanceof PendingHttpError ||
     error instanceof PendingBrowserError ||
     error instanceof PendingWebViewError ||
-    error instanceof PendingVerificationError ||
-    error instanceof ScriptTimeoutError ||
-    (error instanceof AppError && error.code === 'CANCELLED')
+    error instanceof PendingVerificationError
   );
 }
 
@@ -1500,16 +1516,6 @@ export function createResponseObject(
   }
 
   return result;
-}
-
-function decorateList<T>(items: T[]): T[] {
-  Object.defineProperties(items, {
-    get: { value: (index: number) => items[index], enumerable: false },
-    size: { value: () => items.length, enumerable: false },
-    isEmpty: { value: () => items.length === 0, enumerable: false },
-  });
-
-  return items;
 }
 
 function isJsonContent(text: string): boolean {
@@ -2794,6 +2800,14 @@ export function compactCookieHeader(value: string): string {
     .join('; ');
 }
 
+/** 网页回传的 document.cookie 每一项都是独立的 name=value。 */
+export function toSetCookieList(cookie: string | undefined): string[] {
+  return (cookie ?? '')
+    .split(';')
+    .map((part) => part.trim())
+    .filter((part) => part.includes('='));
+}
+
 /**
  * 保存响应下发的 Set-Cookie。
  *
@@ -3154,6 +3168,7 @@ interface ExecutionContext {
    * 所以不仅要靠异常中断，还要记录请求本身，执行结束后补发并重放。
    */
   pending: PendingHttpError[];
+  login?: LoginReplay;
   /** 网页弹层的最终内容与 Cookie，按调用序号区分，跨重放轮次复用 */
   browserCache: Map<string, LegadoHttpResponse>;
   browserCounters: Map<string, number>;
@@ -3313,6 +3328,74 @@ function createRssArticleHost(article: LegadoRssArticleState): Record<string, un
   });
 
   return host;
+}
+
+/** 将 AnalyzeUrl 的同步接口绑定到当前登录检查。每轮从初始地址开始，重用已完成的调用。 */
+function bindLoginRequest(java: Record<string, unknown>, context: ExecutionContext): void {
+  const { login, state, options, pending, pendingWebViews, pendingBrowsers, pendingVerifications } =
+    context;
+  if (!login) {
+    return;
+  }
+
+  const original = login.request;
+  let current = original;
+  let urlIndex = 0;
+  let responseIndex = 0;
+
+  // 地址模板和 bodyJs 也可以运行脚本。离开同步执行区后才调用宿主，按调用序号重放结果。
+  const invoke = <T>(
+    cache: LoginCallResult<T>[],
+    index: number,
+    execute: (snapshot: LegadoSessionState) => Promise<T>,
+  ): T => {
+    // 脚本可能捕获挂起信号。先完成前一项操作，避免用旧会话提前发送请求。
+    const waiting =
+      pending[0] ?? pendingWebViews[0] ?? pendingBrowsers[0] ?? pendingVerifications[0];
+    if (waiting) {
+      throw waiting;
+    }
+
+    const hit = cache[index];
+    if (hit) {
+      Object.assign(state, cloneSessionState(hit.state));
+      if ('error' in hit) {
+        throw hit.error;
+      }
+      return hit.value;
+    }
+
+    if (!login.pending) {
+      const snapshot = cloneSessionState(state);
+      login.pending = async () => {
+        try {
+          const value = await execute(snapshot);
+          cache[index] = { state: snapshot, value };
+        } catch (error) {
+          if (isScriptAbortError(error)) {
+            throw error;
+          }
+          // 在原调用点抛出网络错误，让脚本自行捕获。
+          cache[index] = { state: snapshot, error };
+        }
+      };
+    }
+    throw new PendingLoginCall();
+  };
+
+  Object.defineProperty(java, 'ruleUrl', { get: () => current.ruleUrl, enumerable: true });
+  java.initUrl = () => {
+    current = original.initUrl ? invoke(login.urls, urlIndex++, original.initUrl) : original;
+  };
+  java.getStrResponse = (js?: unknown, sourceRegex?: unknown, useWebView = true) => {
+    const request = current;
+    const webJs = js == null ? undefined : String(js);
+    const regex = sourceRegex == null ? undefined : String(sourceRegex);
+    const response = invoke(login.responses, responseIndex++, (snapshot) =>
+      request.getStrResponse(snapshot, options.send, webJs, regex, useWebView),
+    );
+    return createResponseObject(response);
+  };
 }
 
 function createHostObjects(context: ExecutionContext): Record<string, unknown> {
@@ -3628,7 +3711,12 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
     throw pendingError;
   };
 
-  let ruleContent: string | null = null;
+  // AnalyzeRule.content 是当前条目。result 随规则阶段变化，仅在调用方未提供 src 时兜底。
+  const src = input.values.src ?? input.values.result ?? '';
+  const ruleScope = input.values.ruleContent;
+  const originalItem = ruleScope?.item;
+  let ruleContent: unknown =
+    originalItem?.kind === 'html' ? wrapElement(originalItem.node) : (originalItem?.value ?? src);
   let ruleBaseUrl: string | undefined;
 
   const ruleBase = (): string => ruleBaseUrl || input.values.baseUrl || input.sourceUrl || '';
@@ -3658,58 +3746,9 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
     return String(value);
   };
 
-  const contentTextOf = (content?: unknown): string => {
-    if (content === undefined || content === null) {
-      if (ruleContent !== null) {
-        return ruleContent;
-      }
-
-      const result = input.values.result;
-
-      if (typeof result === 'string') {
-        return result;
-      }
-
-      if (result === undefined || result === null) {
-        return '';
-      }
-
-      try {
-        return JSON.stringify(result);
-      } catch {
-        return String(result);
-      }
-    }
-
-    if (typeof content === 'string') {
-      return content;
-    }
-
-    if (isRecord(content)) {
-      const node = (content as { __legadoNode?: unknown }).__legadoNode;
-
-      if (node && typeof node === 'object') {
-        return outerHtmlOf(node as HtmlNode);
-      }
-    }
-
-    try {
-      return JSON.stringify(content);
-    } catch {
-      return String(content);
-    }
-  };
-
-  const contentNodeOf = (content: unknown): HtmlNode | null => {
-    if (isRecord(content)) {
-      const node = (content as { __legadoNode?: unknown }).__legadoNode;
-
-      if (node && typeof node === 'object') {
-        return node as HtmlNode;
-      }
-    }
-
-    return null;
+  const contentTextOf = (content: unknown): string => {
+    const node = contentNodeOf(content);
+    return node ? outerHtmlOf(node) : scriptValueToText(content);
   };
 
   const normalizeRuleForContent = (rule: string, content: string): string => {
@@ -3762,7 +3801,7 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
     return { matched: true, value: content[trimmed] };
   };
 
-  const extractRuleValues = (rule: string, content?: unknown): string[] => {
+  const extractRuleValues = (rule: string, content: unknown): string[] => {
     const trimmed = rule.trim();
 
     if (!trimmed) {
@@ -3804,7 +3843,7 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
   };
 
   /** 缺口 66：getStringList 的同步脚本多值求值（脚本数组逐项展开、字符串按行拆分） */
-  const extractScriptRuleValues = (rule: string, content?: unknown): string[] => {
+  const extractScriptRuleValues = (rule: string, content: unknown): string[] => {
     const trimmed = rule.trim();
 
     if (!trimmed) {
@@ -3841,102 +3880,52 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
 
   const isTemplateRule = (rule: string): boolean => /@get:\{|{{/.test(rule);
 
-  const selectRuleNodes = (rule: string, content?: unknown): HtmlNode[] => {
-    const trimmed = rule.trim();
-
-    if (!trimmed) {
+  const selectRuleItems = (rule: string, content: unknown, single = false): RuleItem[] => {
+    const ruleText = rule.trim();
+    if (!ruleText) {
+      return [];
+    }
+    const text = contentTextOf(content);
+    const syncScripts = ruleRequiresSyncScripts(ruleText);
+    if (syncScripts && parsePutStrippedScriptRule(ruleText)) {
+      return selectItemsSyncScripts(text, ruleText, createSyncRuleContext());
+    }
+    const options = {
+      variables: scriptVariableView,
+      jsonPathRunner: runInlinedJsonPathScript,
+      preserveJsonArray: single,
+    };
+    const resolved = syncScripts
+      ? applyRuleTemplatesSyncScripts(text, ruleText, createSyncRuleContext())
+      : applyRuleTemplatesToRuleText(text, ruleText, ruleBase(), options);
+    const cleaned = splitCleanRule(resolved, false);
+    if (!cleaned.rule.trim()) {
       return [];
     }
 
     const node = contentNodeOf(content);
-
+    let items: RuleItem[] = [];
     if (node) {
       try {
-        const direct = selectNodes(node, trimmed);
-
-        if (direct.length > 0) {
-          return direct;
-        }
+        items = selectNodes(node, cleaned.rule).map((node) => ({ kind: 'html', node }));
       } catch {
-        // 非 CSS 规则交给完整规则引擎处理
+        // 非 CSS 规则交给完整规则引擎处理。
       }
     }
+    if (!items.length) {
+      items = selectItems(text, normalizeRuleForContent(cleaned.rule, text), options);
+    }
 
-    const text = contentTextOf(content);
-    const normalized = normalizeRuleForContent(trimmed, text);
-    const items = selectItems(text, normalized, {
-      variables: scriptVariableView,
-      jsonPathRunner: runInlinedJsonPathScript,
-    });
-
-    return items
-      .filter((item): item is { kind: 'html'; node: HtmlNode } => item.kind === 'html')
-      .map((item) => item.node);
+    const first = items[0];
+    if (single && first?.kind === 'html' && cleaned.cleans.length) {
+      // 单元素净化沿用首节点的 outerHTML，集合查询保留原节点。
+      const element = parseHtml(
+        applyCleanRules(outerHtmlOf(first.node), cleaned.cleans),
+      ).firstElementChild;
+      return element ? [{ kind: 'html', node: element }] : [];
+    }
+    return items;
   };
-
-  function wrapElements(nodes: HtmlNode[]): Record<string, unknown>[] {
-    const wrapped = decorateList(nodes.map((item) => wrapElement(item)));
-
-    Object.defineProperties(wrapped, {
-      text: {
-        value: () =>
-          nodes
-            .map((item) => textOf(item))
-            .filter((item) => item.length > 0)
-            .join(' '),
-        enumerable: false,
-      },
-      eachText: {
-        value: () => nodes.map((item) => textOf(item)),
-        enumerable: false,
-      },
-      attr: {
-        value: (name: unknown) =>
-          nodes.map((item) => attributeOf(item, String(name ?? '')) ?? '')[0] ?? '',
-        enumerable: false,
-      },
-      html: {
-        value: () => (nodes[0] ? innerHtmlOf(nodes[0]) : ''),
-        enumerable: false,
-      },
-      outerHtml: {
-        value: () => (nodes[0] ? outerHtmlOf(nodes[0]) : ''),
-        enumerable: false,
-      },
-      tagName: {
-        value: () => (nodes[0] ? (nodes[0].rawTagName ?? '').toLowerCase() : ''),
-        enumerable: false,
-      },
-      select: {
-        value: (selector: unknown) =>
-          wrapElements(nodes.flatMap((item) => selectNodes(item, String(selector ?? '')))),
-        enumerable: false,
-      },
-      first: { value: () => (nodes[0] ? wrapElement(nodes[0]) : null), enumerable: false },
-      last: {
-        value: () => (nodes.length > 0 ? wrapElement(nodes[nodes.length - 1]!) : null),
-        enumerable: false,
-      },
-    });
-
-    return wrapped;
-  }
-
-  function wrapElement(node: HtmlNode): Record<string, unknown> {
-    return {
-      __legadoNode: node,
-      text: () => textOf(node),
-      ownText: () => ownTextOf(node),
-      attr: (name: unknown) => attributeOf(node, String(name ?? '')) ?? '',
-      select: (selector: unknown) => wrapElements(selectNodes(node, String(selector ?? ''))),
-      outerHtml: () => outerHtmlOf(node),
-      html: () => innerHtmlOf(node),
-      tagName: () => (node.rawTagName ?? '').toLowerCase(),
-      children: () => wrapElements((node.children ?? []) as unknown as HtmlNode[]),
-      toString: () => textOf(node),
-      valueOf: () => textOf(node),
-    };
-  }
 
   const isHttpUrlTarget = (value: unknown): boolean => {
     if (typeof value !== 'string') {
@@ -4406,6 +4395,11 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
         cacheFirst: cacheFirst === true || cacheFirst === 'true',
       });
 
+      // 重放到 webView 后才更新本轮会话，保证后面的 getStrResponse 能读到页面的修改。
+      if (options.loginRequest && options.enabledCookieJar !== false && result.cookie) {
+        applyResponseCookies(state, result.url || targetUrl, toSetCookieList(result.cookie));
+      }
+
       return result.body;
     },
     // @webjs 规则专用：规则模式 WebView（注入 java/source/cache 与 window.result）
@@ -4528,25 +4522,33 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
       }
     },
     setContent: (content: unknown, baseUrl?: unknown) => {
-      ruleContent = content === undefined || content === null ? '' : contentTextOf(content);
+      ruleContent = content ?? '';
 
       if (baseUrl !== undefined && baseUrl !== null && baseUrl !== '') {
         ruleBaseUrl = String(baseUrl);
+      }
+
+      if (ruleScope) {
+        const node = contentNodeOf(ruleContent);
+        ruleScope.src = contentTextOf(ruleContent);
+        if (node) {
+          ruleScope.item = { kind: 'html', node };
+        } else {
+          ruleScope.item = isPlainObjectContent(ruleContent)
+            ? { kind: 'json', value: ruleContent }
+            : undefined;
+        }
+        ruleScope.baseUrl = ruleBaseUrl ?? ruleScope.baseUrl;
       }
 
       return java;
     },
     getString: (rule: unknown, content?: unknown, isUrl?: unknown, unescape?: unknown) => {
       const ruleText = String(rule ?? '');
-      let actualContent = content;
-      let actualIsUrl = isUrl === true;
-      let actualUnescape = unescape !== false;
-
-      if (typeof content === 'boolean') {
-        actualContent = undefined;
-        actualIsUrl = false;
-        actualUnescape = content;
-      }
+      const booleanOverload = typeof content === 'boolean';
+      const actualContent = booleanOverload ? ruleContent : (content ?? ruleContent);
+      const actualIsUrl = !booleanOverload && isUrl === true;
+      const actualUnescape = booleanOverload ? content : unescape !== false;
 
       if (!ruleText.trim()) {
         return '';
@@ -4580,13 +4582,9 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
     },
     getStringList: (rule: unknown, content?: unknown, isUrl?: unknown) => {
       const ruleText = String(rule ?? '');
-      let actualContent = content;
-      let actualIsUrl = isUrl === true;
-
-      if (typeof content === 'boolean') {
-        actualContent = undefined;
-        actualIsUrl = false;
-      }
+      const booleanOverload = typeof content === 'boolean';
+      const actualContent = booleanOverload ? ruleContent : (content ?? ruleContent);
+      const actualIsUrl = !booleanOverload && isUrl === true;
 
       if (!ruleText.trim()) {
         return decorateList([]);
@@ -4641,93 +4639,10 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
 
       return decorateList(urls);
     },
-    getElement: (rule: unknown, content?: unknown) => {
-      const ruleText = String(rule ?? '');
-
-      if (!ruleText.trim()) {
-        return null;
-      }
-
-      const text = contentTextOf(content);
-      const syncScripts = ruleRequiresSyncScripts(ruleText);
-
-      // 缺口 66：脚本规则在同步管线内联求值，再按 HTML 取首个元素节点
-      if (syncScripts && parsePutStrippedScriptRule(ruleText)) {
-        const items = selectItemsSyncScripts(text, ruleText, createSyncRuleContext());
-        const firstItem = items.find(
-          (item): item is { kind: 'html'; node: HtmlNode } => item.kind === 'html',
-        );
-
-        return firstItem ? wrapElement(firstItem.node) : null;
-      }
-
-      const resolved = syncScripts
-        ? applyRuleTemplatesSyncScripts(text, ruleText, createSyncRuleContext())
-        : applyRuleTemplatesToRuleText(text, ruleText, ruleBase(), {
-            variables: scriptVariableView,
-            jsonPathRunner: runInlinedJsonPathScript,
-          });
-
-      if (!resolved.trim()) {
-        return null;
-      }
-
-      const cleaned = splitCleanRule(resolved, false);
-      const [first] = selectRuleNodes(cleaned.rule, content);
-
-      if (!first) {
-        return null;
-      }
-
-      if (cleaned.cleans.length === 0) {
-        return wrapElement(first);
-      }
-
-      // getElement 保持单元素语义：净化只作用于首元素自身的 outerHtml，
-      // 再重新解析取首元素；集合语义只留给 getElements。
-      const reparsed = parseHtml(
-        applyCleanRules(outerHtmlOf(first), cleaned.cleans),
-      ).firstElementChild;
-
-      return reparsed ? wrapElement(reparsed) : null;
-    },
-    getElements: (rule: unknown, content?: unknown) => {
-      const ruleText = String(rule ?? '');
-
-      if (!ruleText.trim()) {
-        return wrapElements([]);
-      }
-
-      const text = contentTextOf(content);
-      const syncScripts = ruleRequiresSyncScripts(ruleText);
-
-      // 缺口 66：脚本规则在同步管线内联求值，结果按 HTML 顶层元素节点返回
-      if (syncScripts && parsePutStrippedScriptRule(ruleText)) {
-        const items = selectItemsSyncScripts(text, ruleText, createSyncRuleContext());
-
-        return wrapElements(
-          items
-            .filter((item): item is { kind: 'html'; node: HtmlNode } => item.kind === 'html')
-            .map((item) => item.node),
-        );
-      }
-
-      const resolved = syncScripts
-        ? applyRuleTemplatesSyncScripts(text, ruleText, createSyncRuleContext())
-        : applyRuleTemplatesToRuleText(text, ruleText, ruleBase(), {
-            variables: scriptVariableView,
-            jsonPathRunner: runInlinedJsonPathScript,
-          });
-
-      if (!resolved.trim()) {
-        return wrapElements([]);
-      }
-
-      // 集合结果无法应用净化：只剥离 ## 净化段，避免尾部把整条规则变成非法选择器后返回空集合
-      const cleaned = splitCleanRule(resolved, false);
-
-      return wrapElements(selectRuleNodes(cleaned.rule, content));
-    },
+    getElement: (rule: unknown, content?: unknown) =>
+      wrapRuleElement(selectRuleItems(String(rule ?? ''), content ?? ruleContent, true)),
+    getElements: (rule: unknown, content?: unknown) =>
+      wrapRuleItems(selectRuleItems(String(rule ?? ''), content ?? ruleContent)),
     startBrowser: (url: unknown, title?: unknown, html?: unknown) => {
       const initialHtml =
         html === undefined || html === null || html === '' ? undefined : String(html);
@@ -4937,6 +4852,8 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
     cookieToMap: (value: unknown) => cookieToMap(value),
     mapToCookie: (value: unknown) => mapToCookie(value),
   };
+
+  bindLoginRequest(java, context);
 
   const assignSourceVariables = (value: unknown) => {
     try {
@@ -5816,22 +5733,18 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
   const MAX_INLINE_RULE_SCRIPT_DEPTH = 16;
   let inlineRuleScriptDepth = 0;
 
-  const runInlinedRuleScript = (
-    code: string,
-    resultValue: unknown,
-    srcText: string,
-    baseUrl: string,
-  ): unknown => {
+  const runInlinedRuleScript = (code: string, scriptValues: LegadoScriptValues): unknown => {
     if (inlineRuleScriptDepth >= MAX_INLINE_RULE_SCRIPT_DEPTH) {
       throw new AppError('RULE_UNSUPPORTED', '规则脚本嵌套求值层数过深，已中止');
     }
 
     guard.check();
     const globals = globalThis as unknown as Record<string, unknown>;
+    // 显式内容只作为本次提取的输入。嵌套 evalJS 的 src 和默认取值仍指向 AnalyzeRule.content。
     const bindings: Record<string, unknown> = {
-      result: resultValue,
-      src: srcText,
-      baseUrl,
+      result: scriptValues.result,
+      src: ruleScope?.src ?? ruleContent,
+      baseUrl: ruleBase(),
     };
     const saved = new Map<string, PropertyDescriptor | undefined>();
 
@@ -5917,13 +5830,7 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
   };
 
   const createSyncRuleContext = (): SyncRuleEvaluationContext => ({
-    runner: (code, values) =>
-      runInlinedRuleScript(
-        code,
-        values.result,
-        String(values.src ?? ''),
-        values.baseUrl ?? ruleBase(),
-      ),
+    runner: runInlinedRuleScript,
     jsonPathRunner: runInlinedJsonPathScript,
     values: input.values,
     baseUrl: ruleBase(),
@@ -6109,7 +6016,9 @@ function createHostObjects(context: ExecutionContext): Record<string, unknown> {
   };
 
   return {
+    ...createJavaBridgeGlobals(runWebView),
     java,
+    src,
     cookie,
     source,
     sourceApi: source,
@@ -7224,7 +7133,6 @@ function executeOnce(context: ExecutionContext): { value: unknown; gInt: unknown
   };
   const injected: Record<string, unknown> = {
     ...host,
-    ...createJavaBridgeGlobals(),
     // CryptoJS 与 Legado SharedJsScope 一致：jsLib 与所有规则脚本都要能看到，
     // 改为执行期间的按需访问器，未访问的脚本不初始化也不恢复整棵对象图。
     result: input.values.result,
@@ -7242,7 +7150,6 @@ function executeOnce(context: ExecutionContext): { value: unknown; gInt: unknown
     index: input.values.index ?? 0,
     gInt: input.values.gInt ?? 0,
     title: input.values.title ?? (typeof chapterTitle === 'string' ? chapterTitle : ''),
-    src: input.values.src ?? input.values.result ?? '',
     nextChapterUrl: input.values.nextChapterUrl ?? '',
     fromBookInfo: input.values.fromBookInfo === true,
     isLongClick: input.values.isLongClick === true,
@@ -7578,7 +7485,7 @@ function normalizeValue(value: unknown): unknown {
     return '';
   }
 
-  if (Array.isArray(value)) {
+  if (Array.isArray(value) && !isCaptureRow(value)) {
     return value.map((item) => (item === undefined || item === null ? '' : item));
   }
 
@@ -7637,10 +7544,7 @@ async function openPendingBrowsers(
 
     // 弹层 Cookie 供本轮重新请求使用，同时缓存到重放调用点；不冒充 HTTP 响应头。
     if (context && context.enabledCookieJar !== false && result.cookie) {
-      const cookies = result.cookie
-        .split(';')
-        .map((part) => part.trim())
-        .filter((part) => part.includes('='));
+      const cookies = toSetCookieList(result.cookie);
 
       if (cookies.length > 0) {
         cached.setCookie = cookies;
@@ -7736,7 +7640,7 @@ async function runPendingWebViews(
         cookie: result.cookie,
       });
     } catch (error) {
-      if (error instanceof AppError && error.code === 'CANCELLED') {
+      if (isScriptAbortError(error)) {
         throw error;
       }
 
@@ -8035,6 +7939,9 @@ async function runWithReplay(options: LegadoScriptOptions): Promise<LegadoScript
   }
 
   const cache = new Map<string, LegadoHttpResponse>();
+  const login: LoginReplay | undefined = options.loginRequest
+    ? { request: options.loginRequest, urls: [], responses: [] }
+    : undefined;
   const browserCache = new Map<string, LegadoHttpResponse>();
   const webViewCache = new Map<string, CachedWebView>();
   const verificationCache = new Map<string, CachedVerification>();
@@ -8069,6 +7976,8 @@ async function runWithReplay(options: LegadoScriptOptions): Promise<LegadoScript
       ...options.input,
       values: {
         ...values,
+        // java.setContent 只在本轮成功后传给后续脚本，挂起重放仍从同一条目开始。
+        ruleContent: values.ruleContent ? { ...values.ruleContent } : undefined,
         chapter: values.chapter ? roundChapters.get(values.chapter) : undefined,
         chapters,
         result: values.chapters && values.result === values.chapters ? chapters : values.result,
@@ -8091,6 +8000,7 @@ async function runWithReplay(options: LegadoScriptOptions): Promise<LegadoScript
             // 挂起后的 catch / finally 只是在模拟同步执行，不能触发宿主回存。
             if (
               pending.length ||
+              login?.pending ||
               pendingBrowsers.length ||
               pendingWebViews.length ||
               pendingVerifications.length
@@ -8118,6 +8028,7 @@ async function runWithReplay(options: LegadoScriptOptions): Promise<LegadoScript
           cache,
           counters: new Map(),
           pending,
+          login,
           options: roundOptions,
           guard,
           browserCache,
@@ -8142,6 +8053,9 @@ async function runWithReplay(options: LegadoScriptOptions): Promise<LegadoScript
 
       // 异常可能被书源脚本自己的 try/catch 吞掉，导致执行"正常"结束，
       // 但请求其实还没发出去。这里补发本轮登记的请求并重放。
+      if (login?.pending) {
+        throw new PendingLoginCall();
+      }
       const unresolved = collectUnresolved(pending, cache);
 
       if (unresolved.length > 0) {
@@ -8192,6 +8106,9 @@ async function runWithReplay(options: LegadoScriptOptions): Promise<LegadoScript
       }
 
       const normalized = normalizeValue(value);
+      if (values.ruleContent && roundInput.values.ruleContent) {
+        Object.assign(values.ruleContent, roundInput.values.ruleContent);
+      }
       messages.forEach((message) => options.onToast?.(message));
 
       roundChapters.forEach((finished, original) => {
@@ -8211,12 +8128,17 @@ async function runWithReplay(options: LegadoScriptOptions): Promise<LegadoScript
         ...(roundGInt !== undefined ? { gInt: roundGInt } : {}),
       };
     } catch (error) {
-      if (error instanceof AppError && error.code === 'CANCELLED') {
+      if (
+        error instanceof AppError &&
+        (error.code === 'CANCELLED' || error.code === 'SCRIPT_TIMEOUT')
+      ) {
         throw error;
       }
 
-      if (error instanceof ScriptTimeoutError) {
-        throw error;
+      if (login?.pending) {
+        await awaitWithGuard(login.pending);
+        login.pending = undefined;
+        continue;
       }
 
       if (error instanceof PendingHttpError) {
@@ -8347,7 +8269,7 @@ async function runWithReplay(options: LegadoScriptOptions): Promise<LegadoScript
       // 已排除挂起、取消和超时。普通脚本错误由批量调用方按 keepPartialOnError 决定是否保留部分结果。
       chapterWrites.forEach((write) => write());
       messages.forEach((message) => options.onToast?.(message));
-      if (error instanceof InvalidRequestHeaderError) {
+      if (error instanceof InvalidRequestHeaderError || (login && error instanceof AppError)) {
         throw error;
       }
       throw new AppError('RULE_UNSUPPORTED', `书源脚本执行失败：${getErrorMessage(error)}`, error);

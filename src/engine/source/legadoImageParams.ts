@@ -56,6 +56,49 @@ export function splitLegadoImageSrc(src: string): { url: string; rawOption: stri
 }
 
 /**
+ * 直接把 JSON.stringify(options) 拼进双引号 src 时，HTML 属性会在第一个
+ * JSON 引号处提前结束。只转义完整、紧贴属性结束引号的对象，避免吞掉相邻属性。
+ */
+export function protectImageOptionQuotes(html: string): string {
+  const attr =
+    /<img\b[^<>]*?\s(?:src|data-src|data-original|data-lazy-src|data-actualsrc)\s*=\s*(["'])[^"'<>]*?,\s*(?=\{)/gi;
+  let match: RegExpExecArray | null;
+  let output = '';
+  let cursor = 0;
+  while ((match = attr.exec(html))) {
+    const start = attr.lastIndex;
+    let depth = 0;
+    let quote = '';
+    for (let i = start; i < html.length; i++) {
+      const ch = html[i];
+      if (quote) {
+        if (ch === '\\') i++;
+        else if (ch === quote) quote = '';
+      } else if (ch === '"' || ch === "'") {
+        quote = ch;
+      } else if (ch === '<' || ch === '>') {
+        break;
+      } else if (ch === '{') {
+        depth++;
+      } else if (ch === '}' && --depth === 0) {
+        if (html[i + 1] !== match[1]) break;
+        output +=
+          html.slice(cursor, start) +
+          html
+            .slice(start, i + 1)
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;');
+        cursor = attr.lastIndex = i + 1;
+        break;
+      }
+    }
+  }
+  return cursor ? output + html.slice(cursor) : html;
+}
+
+/**
  * 归一图片参数里的全角结构标点。
  * 只处理引号外的字符；引号内的中文标点必须原样保留，否则会改写脚本参数内容。
  */
