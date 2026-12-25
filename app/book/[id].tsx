@@ -1,3 +1,4 @@
+import * as Clipboard from 'expo-clipboard';
 import * as DocumentPicker from 'expo-document-picker';
 import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 import * as Sharing from 'expo-sharing';
@@ -5,13 +6,16 @@ import { SymbolView } from 'expo-symbols';
 import {
   BookOpen,
   CircleDot,
+  Copy,
   Download,
   FileText,
   Heart,
   Layers,
+  Link2,
   Pencil,
   RefreshCw,
   Share,
+  Sparkles,
   Trash2,
   Upload,
 } from 'lucide-react-native';
@@ -29,6 +33,8 @@ import { Screen } from '@/components/ui/Screen';
 import { SegmentedControl, type SegmentOption } from '@/components/ui/SegmentedControl';
 import { Spinner } from '@/components/ui/Spinner';
 import type { Book, BookStatus, ReadingProgress } from '@/domain';
+import type { LegadoJsAction } from '@/engine/legado-js/types';
+import { splitBookKind } from '@/engine/source/legadoBookFields';
 import { BookInfoEditModal } from '@/features/book/components/BookInfoEditModal';
 import { BookCover } from '@/features/bookshelf/components/BookCover';
 import { coverToneIndex } from '@/features/bookshelf/utils/coverTone';
@@ -50,6 +56,7 @@ import { convertRssSourceToBook } from '@/services/rssToBook';
 import { findRssSourceByUrl } from '@/services/rssSources';
 import {
   dispatchSourceCallback,
+  hasSourceCustomButton,
   SOURCE_CALLBACK_EVENTS,
   type SourceCallbackEvent,
 } from '@/services/sourceCallback';
@@ -154,6 +161,8 @@ export default function BookDetailScreen() {
   const [replaceBusy, setReplaceBusy] = useState(false);
   const [exportBusy, setExportBusy] = useState(false);
   const [deleteBusy, setDeleteBusy] = useState(false);
+  /** 书源开启 customButton 时的来源 id；用于决定是否显示「书源按钮」入口 */
+  const [customButtonSourceId, setCustomButtonSourceId] = useState<string | null>(null);
   const [catalogOpen, setCatalogOpen] = useState(false);
   const [catalogKeyword, setCatalogKeyword] = useState('');
   const [catalogSort, setCatalogSort] = useState<CatalogSortOrder>('asc');
@@ -255,6 +264,34 @@ export default function BookDetailScreen() {
   const localFile = localData?.file ?? null;
   const localChapters = localData?.chapters ?? [];
   const offlineBookReady = book !== null && book.format === 'online' && Boolean(book.sourceId);
+  const onlineSourceId = book?.format === 'online' ? (book.sourceId ?? null) : null;
+  const customButtonAvailable = onlineSourceId !== null && customButtonSourceId === onlineSourceId;
+  const kindLabels = useMemo(() => splitBookKind(book?.kind), [book?.kind]);
+
+  // 书源开启 customButton 时在详情页提供「书源按钮」入口
+  useEffect(() => {
+    if (!onlineSourceId) {
+      return;
+    }
+
+    let active = true;
+
+    hasSourceCustomButton(onlineSourceId)
+      .then((available) => {
+        if (active) {
+          setCustomButtonSourceId(available ? onlineSourceId : null);
+        }
+      })
+      .catch(() => {
+        if (active) {
+          setCustomButtonSourceId(null);
+        }
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [onlineSourceId]);
 
   useEffect(() => {
     if (
@@ -298,13 +335,135 @@ export default function BookDetailScreen() {
     router.replace('/(tabs)/bookshelf');
   };
 
+  const onBookSourceAction = (action: LegadoJsAction) => {
+    if (!book?.sourceId || removedRef.current) {
+      return;
+    }
+
+    const id = book.sourceId;
+    switch (action.type) {
+      case 'searchBook':
+        router.push({ pathname: '/source/search/[id]', params: { id, keyword: action.key } });
+        break;
+      case 'reLoginView':
+        router.push({ pathname: '/source/login/[id]', params: { id } });
+        break;
+      case 'refreshExplore':
+        router.push({ pathname: '/source/explore/[id]', params: { id } });
+        break;
+      case 'refreshTocUrl':
+      case 'reGetBook':
+      case 'refreshBookInfo':
+      case 'refreshBookToc':
+        void handleCheckUpdates();
+        break;
+    }
+  };
+
   /** 缺口 71：详情页交互事件按书源 callBackJs 派发（无原操作时只派发不拦截） */
-  const dispatchBookCallback = (event: SourceCallbackEvent) => {
+  const dispatchBookCallback = (event: SourceCallbackEvent, result?: string | null) => {
     if (!book || book.format !== 'online' || !book.sourceId) {
       return;
     }
 
-    void dispatchSourceCallback({ sourceId: book.sourceId, event, book });
+    void dispatchSourceCallback({
+      sourceId: book.sourceId,
+      event,
+      book,
+      result: result ?? null,
+      hooks: { onSourceAction: onBookSourceAction },
+    });
+  };
+
+  /** 缺口 71：书源标签点击默认用该标签在当前书源内搜索；回调返回 true 时跳过 */
+  const handleBookLabelPress = async (label: string) => {
+    if (!book || book.format !== 'online' || !book.sourceId) {
+      return;
+    }
+
+    const callback = await dispatchSourceCallback({
+      sourceId: book.sourceId,
+      event: SOURCE_CALLBACK_EVENTS.clickBookLabel,
+      book,
+      result: label,
+      hooks: { onSourceAction: onBookSourceAction },
+    });
+
+    if (!callback.proceed) {
+      return;
+    }
+
+    router.push({
+      pathname: '/source/search/[id]',
+      params: { id: book.sourceId, keyword: label },
+    });
+  };
+
+  /** 缺口 71：书源标签长按只派发回调，不执行默认操作 */
+  const handleBookLabelLongPress = (label: string) => {
+    if (!book || book.format !== 'online' || !book.sourceId) {
+      return;
+    }
+
+    dispatchBookCallback(SOURCE_CALLBACK_EVENTS.longClickBookLabel, label);
+  };
+
+  /** 缺口 71：复制书源地址前先派发回调，回调返回 true 时跳过复制 */
+  const copyOnlineUrl = async (
+    event: SourceCallbackEvent,
+    url: string | null | undefined,
+    emptyMessage: string,
+  ) => {
+    if (!book || book.format !== 'online' || !book.sourceId) {
+      return;
+    }
+
+    const target = (url ?? '').trim();
+
+    if (!target) {
+      Alert.alert('无法复制', emptyMessage);
+      return;
+    }
+
+    const callback = await dispatchSourceCallback({
+      sourceId: book.sourceId,
+      event,
+      book,
+      result: target,
+      hooks: { onSourceAction: onBookSourceAction },
+    });
+
+    if (!callback.proceed) {
+      return;
+    }
+
+    try {
+      await Clipboard.setStringAsync(target);
+      Alert.alert('已复制', '已复制到剪贴板。');
+    } catch (copyError) {
+      Alert.alert('复制失败', getErrorMessage(copyError));
+    }
+  };
+
+  const handleCopyBookUrl = () => {
+    void copyOnlineUrl(
+      SOURCE_CALLBACK_EVENTS.clickCopyBookUrl,
+      book?.originUrl,
+      '当前书籍没有书源地址',
+    );
+  };
+
+  const handleCopyTocUrl = () => {
+    void copyOnlineUrl(
+      SOURCE_CALLBACK_EVENTS.clickCopyTocUrl,
+      book?.tocUrl ?? book?.originUrl,
+      '当前书籍没有目录地址',
+    );
+  };
+
+  /** 缺口 71：书源自定义按钮（只在书源开启 customButton 时显示） */
+  const handleSourceCustomButton = () => {
+    dispatchBookCallback(SOURCE_CALLBACK_EVENTS.clickCustomButton);
   };
 
   const openReader = () => {
@@ -845,8 +1004,12 @@ export default function BookDetailScreen() {
 
               <View style={styles.heroInfo}>
                 <Pressable
-                  onPress={() => dispatchBookCallback(SOURCE_CALLBACK_EVENTS.clickBookName)}
-                  onLongPress={() => dispatchBookCallback(SOURCE_CALLBACK_EVENTS.longClickBookName)}
+                  onPress={() =>
+                    dispatchBookCallback(SOURCE_CALLBACK_EVENTS.clickBookName, book.title)
+                  }
+                  onLongPress={() =>
+                    dispatchBookCallback(SOURCE_CALLBACK_EVENTS.longClickBookName, book.title)
+                  }
                   accessibilityRole="button"
                   accessibilityLabel={`书名 ${book.title}`}
                 >
@@ -856,8 +1019,15 @@ export default function BookDetailScreen() {
                 </Pressable>
 
                 <Pressable
-                  onPress={() => dispatchBookCallback(SOURCE_CALLBACK_EVENTS.clickAuthor)}
-                  onLongPress={() => dispatchBookCallback(SOURCE_CALLBACK_EVENTS.longClickAuthor)}
+                  onPress={() =>
+                    dispatchBookCallback(SOURCE_CALLBACK_EVENTS.clickAuthor, book.author ?? null)
+                  }
+                  onLongPress={() =>
+                    dispatchBookCallback(
+                      SOURCE_CALLBACK_EVENTS.longClickAuthor,
+                      book.author ?? null,
+                    )
+                  }
                   accessibilityRole="button"
                   accessibilityLabel={`作者 ${book.author ?? '未知作者'}`}
                 >
@@ -870,6 +1040,14 @@ export default function BookDetailScreen() {
                   <Chip label={STATUS_LABELS[book.status]} />
                   <Chip label={FORMAT_LABELS[book.format]} />
                   {isLocalBook && localFile?.encoding ? <Chip label={localFile.encoding} /> : null}
+                  {kindLabels.map((label) => (
+                    <Chip
+                      key={label}
+                      label={label}
+                      onPress={() => void handleBookLabelPress(label)}
+                      onLongPress={() => handleBookLabelLongPress(label)}
+                    />
+                  ))}
                 </View>
 
                 <AppText variant="caption1" color="tertiaryLabel">
@@ -1051,13 +1229,41 @@ export default function BookDetailScreen() {
             />
 
             {book.format === 'online' && book.sourceId ? (
-              <ListRow
-                icon={RefreshCw}
-                title="换源"
-                subtitle="在其它书源中查找同名书籍，保留进度与书签"
-                onPress={openSwitchSource}
-                showDivider
-              />
+              <>
+                <ListRow
+                  icon={Copy}
+                  title="复制书籍地址"
+                  subtitle="复制当前书籍在书源里的详情页地址"
+                  onPress={() => void handleCopyBookUrl()}
+                  showDivider
+                />
+
+                <ListRow
+                  icon={Link2}
+                  title="复制目录地址"
+                  subtitle="复制当前书源目录页地址"
+                  onPress={() => void handleCopyTocUrl()}
+                  showDivider
+                />
+
+                {customButtonAvailable ? (
+                  <ListRow
+                    icon={Sparkles}
+                    title="书源按钮"
+                    subtitle="执行书源提供的自定义操作"
+                    onPress={handleSourceCustomButton}
+                    showDivider
+                  />
+                ) : null}
+
+                <ListRow
+                  icon={RefreshCw}
+                  title="换源"
+                  subtitle="在其它书源中查找同名书籍，保留进度与书签"
+                  onPress={openSwitchSource}
+                  showDivider
+                />
+              </>
             ) : null}
 
             {(book.format === 'online' && book.sourceId) || book.format === 'rss' ? (

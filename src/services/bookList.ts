@@ -230,6 +230,7 @@ interface MatchedOnlineBook {
   sourceId: string;
   sourceName: string;
   bookUrl: string;
+  type?: number;
 }
 
 async function findOnlineBookForListItem(
@@ -258,6 +259,7 @@ async function findOnlineBookForListItem(
         sourceId: group.sourceId,
         sourceName: group.sourceName,
         bookUrl: candidate.bookUrl,
+        type: candidate.type,
       };
     }
   }
@@ -376,6 +378,7 @@ export async function importBookList(
         const addedResult = await addOnlineBook({
           sourceId: found.sourceId,
           bookUrl: found.bookUrl,
+          type: found.type,
           title: item.name,
         });
 

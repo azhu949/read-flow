@@ -64,6 +64,19 @@ export function buildChapterVariableMap(
   return map;
 }
 
+/** 单章、批量和回调共用的已持久化脚本字段。位置为 0 时也要传给书源。 */
+export function chapterScriptExtras(chapter: Chapter) {
+  return {
+    resourceUrl: chapter.resourceUrl ?? null,
+    start: chapter.start ?? null,
+    end: chapter.end ?? null,
+    imgUrl: chapter.imgUrl ?? '',
+    lyric: chapter.lyric ?? '',
+    danmaku: chapter.danmaku ?? '',
+    variableMap: buildChapterVariableMap(chapter),
+  };
+}
+
 /**
  * 计算章节扩展字段的最小写入补丁：沿用第 45/53 项写回惯例，
  * 只有非空且与旧值不同的字段才写入，空值不覆盖旧值。

@@ -56,23 +56,26 @@ export interface SourceRequestOptions {
   origin?: string;
 }
 
-export interface SourceResponse {
+export interface SourceResponseHeaders {
+  /** 单值读法保留同名头的最后一项，兼容字符集识别与已有调用方。 */
+  headers?: Record<string, string>;
+  /** 平台可取得的响应头行，按返回顺序保留重复字段。 */
+  headerEntries?: [string, string][];
+}
+
+export interface SourceResponse extends SourceResponseHeaders {
   url: string;
   status: number;
   text: string;
   /** 响应下发的 Set-Cookie，用于还原 Legado 的 CookieJar 行为 */
   setCookie: string[];
-  /** 响应头 */
-  headers?: Record<string, string>;
 }
 
-export interface SourceBytesResponse {
+export interface SourceBytesResponse extends SourceResponseHeaders {
   url: string;
   status: number;
   bytes: Uint8Array;
   contentType: string | null;
-  /** 响应头（URL 选项 type / bodyJs 处理需要 Content-Type 等） */
-  headers?: Record<string, string>;
   /** 响应下发的 Set-Cookie */
   setCookie?: string[];
 }
@@ -80,6 +83,82 @@ export interface SourceBytesResponse {
 interface SourceRawResponse extends SourceBytesResponse {
   setCookie: string[];
   headers: Record<string, string>;
+  headerEntries: [string, string][];
+}
+
+/** iOS 可能把多条 Set-Cookie 折成一行。只在引号外、后接新 cookie 名时切分，保留 Expires 中的逗号。 */
+function splitSetCookieHeader(value: string): string[] {
+  const parts: string[] = [];
+  let start = 0;
+  let quoted = false;
+  const boundary = /,\s*(?=[!#$%&'*+.^_`|~\w-]+\s*=)/y;
+
+  for (let i = 0; i < value.length; i += 1) {
+    if (quoted && value[i] === '\\') {
+      i += 1;
+    } else if (value[i] === '"') {
+      quoted = !quoted;
+    } else if (!quoted && value[i] === ',') {
+      boundary.lastIndex = i;
+      if (boundary.test(value)) {
+        parts.push(value.slice(start, i).trim());
+        start = boundary.lastIndex;
+      }
+    }
+  }
+
+  parts.push(value.slice(start).trim());
+  return parts.filter(Boolean);
+}
+
+function readResponseHeaders(
+  response: Response & { _rawHeaders?: [string, string][] },
+): Pick<SourceRawResponse, 'headers' | 'headerEntries' | 'setCookie'> {
+  const source = response.headers as Headers & {
+    raw?: () => Record<string, string[]>;
+    getSetCookie?: () => string[];
+  };
+  const headerEntries: [string, string][] = [];
+  const setCookie: string[] = [];
+  const append = (key: string, value: string) => {
+    const name = key.toLowerCase();
+    if (name === 'set-cookie') {
+      for (const cookie of splitSetCookieHeader(value)) {
+        setCookie.push(cookie);
+        headerEntries.push([name, cookie]);
+      }
+    } else {
+      // 普通头的逗号可能就是字段内容，不能据此猜测原始行数。
+      headerEntries.push([name, value]);
+    }
+  };
+
+  const raw = response._rawHeaders;
+  if (raw?.length) {
+    // Expo FetchResponse.headers 会重建 Headers，优先使用原始键值对。
+    raw.forEach(([key, value]) => append(key, value));
+  } else if (source.raw) {
+    Object.entries(source.raw()).forEach(([key, values]) => {
+      values.forEach((value) => append(key, value));
+    });
+  } else {
+    const cookies = source.getSetCookie?.() ?? [];
+    source.forEach((value, key) => {
+      if (key.toLowerCase() !== 'set-cookie' || !cookies.length) {
+        append(key, value);
+      }
+    });
+    cookies.forEach((value) => append('set-cookie', value));
+  }
+
+  if (!setCookie.length) {
+    const combined = source.get('set-cookie');
+    if (combined) {
+      append('set-cookie', combined);
+    }
+  }
+
+  return { headers: Object.fromEntries(headerEntries), headerEntries, setCookie };
 }
 
 /** UA 与超时由「网络设置」决定，这里只放与站点无关的默认请求头 */
@@ -216,19 +295,14 @@ async function requestSource(
     }
 
     const bytes = new Uint8Array(buffer);
-    const setCookieHeader = response.headers.get('set-cookie');
-    const responseHeaders: Record<string, string> = {};
-    response.headers.forEach((value, key) => {
-      responseHeaders[key] = value;
-    });
+    const responseHeaders = readResponseHeaders(response);
 
     return {
       url: response.url || url,
       status: response.status,
       bytes,
       contentType: response.headers.get('content-type'),
-      setCookie: setCookieHeader ? [setCookieHeader] : [],
-      headers: responseHeaders,
+      ...responseHeaders,
     };
   } catch (error) {
     if (error instanceof AppError) {
@@ -283,6 +357,7 @@ export async function requestText(
     text: decoded?.text ?? '',
     setCookie: response.setCookie,
     headers: response.headers,
+    headerEntries: response.headerEntries,
   };
 }
 
@@ -291,14 +366,5 @@ export async function requestBytes(
   url: string,
   options: SourceRequestOptions = {},
 ): Promise<SourceBytesResponse> {
-  const response = await requestSource(url, options);
-
-  return {
-    url: response.url,
-    status: response.status,
-    bytes: response.bytes,
-    contentType: response.contentType,
-    headers: response.headers,
-    setCookie: response.setCookie,
-  };
+  return requestSource(url, options);
 }

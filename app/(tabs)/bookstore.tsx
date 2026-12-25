@@ -564,7 +564,7 @@ export default function BookstoreScreen() {
 
     router.push({
       pathname: '/source/preview',
-      params: { sourceId, bookUrl: book.bookUrl, title: book.name },
+      params: { sourceId, bookUrl: book.bookUrl, title: book.name, bookType: book.type },
     });
   };
 

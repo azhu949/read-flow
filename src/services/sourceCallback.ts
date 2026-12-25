@@ -15,6 +15,7 @@ import {
   getLegadoCallBackJs,
   getLegadoPayAction,
   legadoBookTypeOf,
+  validateLegadoBookType,
 } from '@/engine/source/legadoConfig';
 import { hasUrlTemplate, renderUrlTemplate } from '@/engine/source/urlTemplate';
 import { extractLoginUiJs } from '@/engine/source/loginUiV2';
@@ -23,7 +24,7 @@ import type { Book, Chapter } from '@/domain';
 import { getErrorMessage } from '@/utils/errors';
 import { logger } from '@/utils/logger';
 
-import { buildChapterVariableMap } from './chapterExtras';
+import { chapterScriptExtras } from './chapterExtras';
 import {
   createRuleRunner,
   loadSourceRuntime,
@@ -100,13 +101,14 @@ function buildCallbackBookContext(
   chapter: Chapter | undefined,
   fallbackBookType: number,
 ): Record<string, unknown> {
-  const storedType =
-    typeof book.sourceType === 'number' && book.sourceType > 0 ? book.sourceType : null;
+  const storedType = validateLegadoBookType(book.sourceType);
 
   return createLegadoBookContext({
     bookUrl: book.originUrl,
+    tocUrl: book.tocUrl ?? book.originUrl ?? null,
     name: book.title,
     author: book.author,
+    kind: book.kind ?? null,
     coverUrl: book.coverUrl,
     intro: book.intro,
     latestChapterTitle: book.latestChapterTitle,
@@ -129,10 +131,7 @@ function buildCallbackChapterContext(
     bookUrl: book?.originUrl ?? '',
     index: chapter.index,
     tag: chapter.chapterUpdatedAt,
-    variableMap: buildChapterVariableMap(chapter),
-    imgUrl: chapter.imgUrl ?? '',
-    lyric: chapter.lyric ?? '',
-    danmaku: chapter.danmaku ?? '',
+    ...chapterScriptExtras(chapter),
   });
 }
 
@@ -242,7 +241,7 @@ export interface DispatchSourceCallbacksOptions {
 /**
  * 串行派发一组书源事件回调，同一书源的配置只加载一次。
  *
- * 用于书架刷新开始/结束这类按书批量派发的场景：按 sourceId 过滤未开启监听或
+ * 用于书架刷新结束等批量派发的场景：按 sourceId 过滤未开启监听或
  * 未配置 callBackJs 的书源，回调脚本依次执行，避免并发查库与写会话。
  */
 export async function dispatchSourceCallbacks(
@@ -332,6 +331,21 @@ export async function hasSourcePayAction(sourceId: string): Promise<boolean> {
   }
 }
 
+/** 读取书源是否开启自定义按钮（customButton），供详情页与阅读页决定是否显示入口 */
+export async function hasSourceCustomButton(sourceId: string): Promise<boolean> {
+  if (!sourceId?.trim()) {
+    return false;
+  }
+
+  try {
+    const runtime = await loadSourceRuntime(sourceId);
+
+    return runtime.config.customButton === true;
+  } catch {
+    return false;
+  }
+}
+
 async function resolvePayActionScript(
   runtime: SourceRuntime,
   payAction: string,
@@ -339,6 +353,7 @@ async function resolvePayActionScript(
   chapterContext: Record<string, unknown> | null,
   chapter: Chapter | null | undefined,
   book: Book | null | undefined,
+  hooks?: SourceCallbackHooks,
 ): Promise<string> {
   const inline = extractLoginUiJs(payAction);
 
@@ -350,7 +365,7 @@ async function resolvePayActionScript(
     return payAction;
   }
 
-  const runner = createRuleRunner(runtime);
+  const runner = createRuleRunner(runtime, hooks);
   const inlineCharset = readOptionCharset(splitUrlOptions(payAction).options) ?? '';
   const rendered = await renderUrlTemplate(payAction, {
     runner,
@@ -402,6 +417,7 @@ export async function runSourcePayAction(
     chapterContext,
     input.chapter,
     input.book,
+    input.hooks,
   );
 
   if (/^https?:\/\//i.test(script.trim())) {

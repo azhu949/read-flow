@@ -73,3 +73,26 @@ export function joinBookKind(values: string[]): string | null {
 
   return joined || null;
 }
+
+/** 把详情解析的 kind（逗号或换行拼接）拆成去空白、去重后的标签列表（供宿主展示与书源回调） */
+export function splitBookKind(value: string | null | undefined): string[] {
+  if (!value) {
+    return [];
+  }
+
+  const seen = new Set<string>();
+  const labels: string[] = [];
+
+  for (const part of String(value).split(/[,\n]/)) {
+    const label = part.trim();
+
+    if (!label || seen.has(label)) {
+      continue;
+    }
+
+    seen.add(label);
+    labels.push(label);
+  }
+
+  return labels;
+}

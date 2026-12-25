@@ -12,15 +12,19 @@ import {
   type SourceBookDetail,
   type SourceChapter,
 } from '@/engine/source/legadoBook';
-import { getLegadoBookKind, isJsSource, legadoBookTypeOf } from '@/engine/source/legadoConfig';
-import { resolveMediaSourceText } from '@/engine/source/legadoMediaSource';
+import {
+  getLegadoBookKind,
+  isJsSource,
+  legadoBookTypeOf,
+  validateLegadoBookType,
+} from '@/engine/source/legadoConfig';
 import { jsSourceBatchSize } from '@/engine/source/jsSource';
 import {
   contentBatchSize,
   parseContentBatch,
+  resolveBatchMediaBaseUrl,
   supportsContentBatch,
   type ContentBatchChapter,
-  type ContentBatchTarget,
 } from '@/engine/source/legadoContentBatch';
 import { resolveSourceHeaders } from '@/engine/source/legadoHeader';
 import { getOrigin, resolveRuleUrl } from '@/engine/network/url';
@@ -28,7 +32,7 @@ import { scriptValueToText } from '@/engine/rule/script';
 import { deleteBookCoverFile, materializeBookCover } from '@/services/bookCover';
 import { scheduleChapterCacheLimitCleanup } from '@/services/chapterCacheLimit';
 import {
-  buildChapterVariableMap,
+  chapterScriptExtras,
   readChapterExtras,
   writeBackChapterExtras,
 } from '@/services/chapterExtras';
@@ -37,10 +41,9 @@ import { loadJsSourceMeta, runJsSourceContent, runJsSourceContentBatch } from '@
 import { loadSourceCatalog, type SourceCatalogPreview } from '@/services/sourcePreview';
 import {
   dispatchSourceCallback,
-  dispatchSourceCallbacks,
   notifySourceCallback,
   SOURCE_CALLBACK_EVENTS,
-  type SourceCallbackInput,
+  type SourceCallbackResult,
 } from '@/services/sourceCallback';
 import {
   createRuleRunner,
@@ -64,6 +67,7 @@ import { createId } from '@/utils/id';
 export interface AddOnlineBookInput {
   sourceId: string;
   bookUrl: string;
+  type?: number;
   /** 详情解析失败时的备用书名 */
   title: string;
   /** 调用方已解析好的详情与目录，传入后不再重复请求 */
@@ -112,13 +116,14 @@ export function buildOnlineBookContext(
   chapter?: Chapter,
   fallbackBookType?: number,
 ): Record<string, unknown> {
-  const storedType =
-    typeof book.sourceType === 'number' && book.sourceType > 0 ? book.sourceType : null;
+  const storedType = validateLegadoBookType(book.sourceType);
 
   return createLegadoBookContext({
     bookUrl: book.originUrl,
+    tocUrl: book.tocUrl ?? book.originUrl ?? null,
     name: book.title,
     author: book.author,
+    kind: book.kind ?? null,
     coverUrl: book.coverUrl,
     intro: book.intro,
     latestChapterTitle: book.latestChapterTitle,
@@ -142,11 +147,7 @@ export function buildOnlineChapterContext(
     bookUrl: book?.originUrl ?? '',
     index: chapter.index,
     tag: chapter.chapterUpdatedAt,
-    // 解析前注入已持久化的章节变量与歌词/弹幕，脚本 chapter.putVariable 可在旧值上增量修改
-    variableMap: buildChapterVariableMap(chapter),
-    imgUrl: chapter.imgUrl ?? '',
-    lyric: chapter.lyric ?? '',
-    danmaku: chapter.danmaku ?? '',
+    ...chapterScriptExtras(chapter),
   });
 }
 
@@ -368,7 +369,7 @@ export async function addOnlineBook(input: AddOnlineBookInput): Promise<AddOnlin
       input.catalog ??
       (await loadSourceCatalog(input.sourceId, input.bookUrl, {
         // 不预置临时标题：详情页书名更准确，预置会让详情解析把它当成已有书名而不再覆盖
-        book: createLegadoBookContext({ bookUrl: input.bookUrl }),
+        book: createLegadoBookContext({ bookUrl: input.bookUrl, type: input.type }),
       }));
     // 文件书源（bookSourceType=3）只提供下载链接，没有章节目录；加入书架必然失败，
     // 这里提前拦截并给出语义明确的错误，避免落到“检查目录规则”的误导提示
@@ -417,6 +418,8 @@ export async function addOnlineBook(input: AddOnlineBookInput): Promise<AddOnlin
       localPath: null,
       originUrl,
       sourceType: catalog.detail.type ?? null,
+      kind: catalog.detail.kind ?? null,
+      tocUrl: catalog.detail.tocUrl ?? null,
       format: 'online',
       status: 'unread',
       totalChapters: chapters.length,
@@ -464,6 +467,8 @@ export async function addOnlineBook(input: AddOnlineBookInput): Promise<AddOnlin
 }
 
 export interface RefreshOnlineBookResult {
+  /** 目录脚本动作只作为结果传递，由阅读页在刷新成功后处理。 */
+  actions?: readonly LegadoJsAction[];
   /** 本次新增的章节数 */
   addedCount: number;
   /** 本次新增章节的 id，供自动下载新章使用 */
@@ -546,6 +551,7 @@ async function runRefreshOnlineBook(bookId: string): Promise<RefreshOnlineBookRe
     const catalog = await loadSourceCatalog(book.sourceId, book.originUrl, {
       book: buildOnlineBookContext(book),
       canReName: false,
+      collectActions: true,
       // 已有本地封面时刷新不会采用详情封面，跳过下载解密
       skipCoverDecode: Boolean(book.coverUrl?.trim()),
     });
@@ -632,6 +638,8 @@ async function runRefreshOnlineBook(bookId: string): Promise<RefreshOnlineBookRe
     const refreshedInfo = resolveRefreshedBookInfo(book, catalog.detail);
     const coverUrl = await materializeBookCover(bookId, refreshedInfo.coverUrl);
     const nextSourceType = catalog.detail.type ?? null;
+    const nextKind = catalog.detail.kind?.trim() || book.kind || null;
+    const nextTocUrl = catalog.detail.tocUrl?.trim() || book.tocUrl || null;
 
     if (
       addedCount > 0 ||
@@ -640,7 +648,9 @@ async function runRefreshOnlineBook(bookId: string): Promise<RefreshOnlineBookRe
       (wordCount !== null && wordCount !== book.wordCount) ||
       refreshedInfo.changed ||
       coverUrl !== book.coverUrl ||
-      (nextSourceType !== null && nextSourceType !== book.sourceType)
+      (nextSourceType !== null && nextSourceType !== book.sourceType) ||
+      (nextKind ?? null) !== (book.kind ?? null) ||
+      (nextTocUrl ?? null) !== (book.tocUrl ?? null)
     ) {
       await repositories.books.updateCatalogInfo(bookId, {
         totalChapters,
@@ -653,6 +663,8 @@ async function runRefreshOnlineBook(bookId: string): Promise<RefreshOnlineBookRe
         coverUrl,
         intro: refreshedInfo.intro,
         sourceType: nextSourceType,
+        kind: nextKind,
+        tocUrl: nextTocUrl,
       });
 
       // 新封面确实写库后才回收旧文件，避免写入失败时封面指向已删除文件
@@ -667,6 +679,7 @@ async function runRefreshOnlineBook(bookId: string): Promise<RefreshOnlineBookRe
     }
 
     return {
+      actions: catalog.actions,
       addedCount,
       addedChapterIds,
       totalChapters,
@@ -682,6 +695,8 @@ async function runRefreshOnlineBook(bookId: string): Promise<RefreshOnlineBookRe
         latestChapterTitle,
         newChapterCount: addedCount > 0 ? addedCount : book.newChapterCount,
         wordCount: wordCount ?? book.wordCount,
+        kind: nextKind,
+        tocUrl: nextTocUrl,
       },
     };
   } catch (error) {
@@ -694,6 +709,11 @@ async function runRefreshOnlineBook(bookId: string): Promise<RefreshOnlineBookRe
 }
 
 export interface RefreshOnlineCatalogResult {
+  /** 本轮实际使用的书源和提交后的书址，供阅读页校验共享任务的归属。 */
+  sourceId: string;
+  originUrl: string | null;
+  /** 目录提交前不执行脚本动作，疑似整站换址时不返回动作。 */
+  actions?: readonly LegadoJsAction[];
   /** 回填了分卷或更新时间的章节数 */
   updatedCount: number;
   /** 新追加的章节数 */
@@ -756,6 +776,7 @@ async function runRefreshOnlineCatalog(bookId: string): Promise<RefreshOnlineCat
     const catalog = await loadSourceCatalog(book.sourceId, book.originUrl, {
       book: buildOnlineBookContext(book),
       canReName: false,
+      collectActions: true,
       // 已有本地封面时刷新不会采用详情封面，跳过下载解密
       skipCoverDecode: Boolean(book.coverUrl?.trim()),
     });
@@ -782,6 +803,8 @@ async function runRefreshOnlineCatalog(bookId: string): Promise<RefreshOnlineCat
     if (report.decision === 'relocated') {
       // 与检查更新一致：整站换址时新站详情不可信，本次不追加、不回填元信息，也不下载新封面
       return {
+        sourceId: book.sourceId,
+        originUrl: book.originUrl,
         updatedCount: 0,
         addedCount: 0,
         totalChapters: existing.length,
@@ -860,6 +883,8 @@ async function runRefreshOnlineCatalog(bookId: string): Promise<RefreshOnlineCat
     const refreshedInfo = resolveRefreshedBookInfo(book, catalog.detail);
     const coverUrl = await materializeBookCover(bookId, refreshedInfo.coverUrl);
     const nextSourceType = catalog.detail.type ?? null;
+    const nextKind = catalog.detail.kind?.trim() || book.kind || null;
+    const nextTocUrl = catalog.detail.tocUrl?.trim() || book.tocUrl || null;
 
     if (
       addedCount > 0 ||
@@ -868,7 +893,9 @@ async function runRefreshOnlineCatalog(bookId: string): Promise<RefreshOnlineCat
       (wordCount !== null && wordCount !== book.wordCount) ||
       refreshedInfo.changed ||
       coverUrl !== book.coverUrl ||
-      (nextSourceType !== null && nextSourceType !== book.sourceType)
+      (nextSourceType !== null && nextSourceType !== book.sourceType) ||
+      (nextKind ?? null) !== (book.kind ?? null) ||
+      (nextTocUrl ?? null) !== (book.tocUrl ?? null)
     ) {
       await repositories.books.updateCatalogInfo(bookId, {
         totalChapters,
@@ -880,6 +907,8 @@ async function runRefreshOnlineCatalog(bookId: string): Promise<RefreshOnlineCat
         coverUrl,
         intro: refreshedInfo.intro,
         sourceType: nextSourceType,
+        kind: nextKind,
+        tocUrl: nextTocUrl,
       });
 
       // 新封面确实写库后才回收旧文件，避免写入失败时封面指向已删除文件
@@ -893,7 +922,15 @@ async function runRefreshOnlineCatalog(bookId: string): Promise<RefreshOnlineCat
       await repositories.books.updateOriginUrl(book.id, effectiveBookUrl, Date.now());
     }
 
-    return { updatedCount, addedCount, totalChapters, relocation: report };
+    return {
+      sourceId: book.sourceId,
+      originUrl: effectiveBookUrl,
+      updatedCount,
+      addedCount,
+      totalChapters,
+      relocation: report,
+      actions: catalog.actions,
+    };
   } catch (error) {
     if (error instanceof AppError) {
       throw error;
@@ -973,37 +1010,10 @@ export async function checkBookshelfUpdates(
       books = caughtUp;
     }
 
-    const notifyShelfEvent = (event: 'startShelfRefresh' | 'endShelfRefresh'): void => {
-      const inputs: SourceCallbackInput[] = [];
-
-      books.forEach((book) => {
-        if (book.sourceId) {
-          inputs.push({
-            sourceId: book.sourceId,
-            event: SOURCE_CALLBACK_EVENTS[event],
-            book,
-          });
-        }
-      });
-
-      if (inputs.length === 0) {
-        return;
-      }
-
-      // 对齐 Legado 后台异步派发：不阻塞刷新主流程，单次回调限制超时并响应取消
-      void dispatchSourceCallbacks(inputs, {
-        timeoutMs: SOURCE_CALLBACK_TIMEOUT_MS,
-        shouldCancel: options.shouldCancel,
-      }).catch(() => undefined);
-    };
-
-    // 对齐 SourceCallBack.callBackBooks：整个书架刷新开始/结束各派发一次（按书）
-    let shelfRefreshStarted = false;
+    // 书源首次实际参与时才派发，取消后尚未轮到的书源不参与本轮事件。
+    const startedSources = new Map<string, Promise<SourceCallbackResult>>();
 
     try {
-      notifyShelfEvent('startShelfRefresh');
-      shelfRefreshStarted = true;
-
       for (let index = 0; index < books.length; index += 1) {
         if (options.shouldCancel?.()) {
           break;
@@ -1021,8 +1031,24 @@ export async function checkBookshelfUpdates(
 
         const book = books[index];
 
-        if (!book) {
+        if (options.shouldCancel?.()) {
+          break;
+        }
+
+        if (!book?.sourceId) {
           continue;
+        }
+
+        if (!startedSources.has(book.sourceId)) {
+          // 后台派发，慢回调不阻塞书架刷新。记录任务以确保同源的结束事件排在开始之后。
+          startedSources.set(
+            book.sourceId,
+            dispatchSourceCallback({
+              sourceId: book.sourceId,
+              event: SOURCE_CALLBACK_EVENTS.startShelfRefresh,
+              hooks: { timeoutMs: SOURCE_CALLBACK_TIMEOUT_MS },
+            }),
+          );
         }
 
         summary.checked += 1;
@@ -1051,9 +1077,18 @@ export async function checkBookshelfUpdates(
         }
       }
     } finally {
-      if (shelfRefreshStarted) {
-        notifyShelfEvent('endShelfRefresh');
-      }
+      // 取消和异常结束也要配对派发，不能再用 shouldCancel 跳过清理回调。
+      startedSources.forEach((started, sourceId) => {
+        void started.then(({ called }) => {
+          if (called) {
+            notifySourceCallback({
+              sourceId,
+              event: SOURCE_CALLBACK_EVENTS.endShelfRefresh,
+              hooks: { timeoutMs: SOURCE_CALLBACK_TIMEOUT_MS },
+            });
+          }
+        });
+      });
     }
 
     options.onProgress?.(summary.checked, books.length);
@@ -1129,49 +1164,27 @@ function toContentBatchChapter(
     bookUrl: book.originUrl ?? '',
     baseUrl: book.originUrl ?? '',
     tag: chapter.chapterUpdatedAt,
-    // 与单章 buildOnlineChapterContext 对齐：批量脚本可见持久化变量与扩展字段
-    imgUrl: chapter.imgUrl ?? null,
-    lyric: chapter.lyric ?? null,
-    danmaku: chapter.danmaku ?? null,
-    variableMap: buildChapterVariableMap(chapter),
+    ...chapterScriptExtras(chapter),
   };
 }
 
 function buildBatchChapterContext(
   chapter: ContentBatchChapter,
-  book: Book,
+  bookUrl: string,
   previous?: Chapter,
 ): Record<string, unknown> {
   return createLegadoChapterContext({
     url: chapter.url,
     title: chapter.title,
-    baseUrl: book.originUrl,
-    bookUrl: book.originUrl,
+    baseUrl: bookUrl,
+    bookUrl,
     index: chapter.index,
     tag: chapter.tag ?? null,
-    ...(previous
-      ? {
-          variableMap: buildChapterVariableMap(previous),
-          imgUrl: previous.imgUrl ?? '',
-          lyric: previous.lyric ?? '',
-          danmaku: previous.danmaku ?? '',
-        }
-      : {}),
+    resourceUrl: chapter.resourceUrl,
+    start: chapter.start,
+    end: chapter.end,
+    ...(previous ? chapterScriptExtras(previous) : {}),
   });
-}
-
-/** JS 源批量正文章节对象：额外带上已持久化章节变量与扩展字段，供 chapter.putVariable 增量修改 */
-function toJsContentBatchChapter(
-  chapter: Chapter & { url: string },
-  book: Book,
-): ContentBatchChapter {
-  return {
-    ...toContentBatchChapter(chapter, book),
-    imgUrl: chapter.imgUrl ?? null,
-    lyric: chapter.lyric ?? null,
-    danmaku: chapter.danmaku ?? null,
-    variableMap: buildChapterVariableMap(chapter),
-  };
 }
 
 /** 纯 JS 单文件书源的批量正文：执行 mainJs 的 getContentBatch 并按章节 index 收集回存结果 */
@@ -1181,7 +1194,7 @@ async function cacheJsOnlineChapterBatch(
   batchChapters: readonly (Chapter & { url: string })[],
 ): Promise<Map<number, ParsedSourceContent>> {
   try {
-    const chapterInputs = batchChapters.map((chapter) => toJsContentBatchChapter(chapter, book));
+    const chapterInputs = batchChapters.map((chapter) => toContentBatchChapter(chapter, book));
     const bookContext = buildOnlineBookContext(
       book,
       undefined,
@@ -1214,6 +1227,120 @@ async function cacheJsOnlineChapterBatch(
   }
 }
 
+export interface ContentBatchRunOptions {
+  /** 脚本变量 book */
+  bookContext: Record<string, unknown>;
+  /** 目录页地址 / 书源地址，批量脚本内的相对地址按它解析 */
+  baseUrl: string;
+  chapters: readonly ContentBatchChapter[];
+  /** 已持久化章节（按 id）：按地址解析正文时沿用章节变量与扩展字段；测源等临时场景不传 */
+  persistedChapters?: ReadonlyMap<string, Chapter>;
+  /** 取消信号，批量测源停止时中止批量脚本与其中请求 */
+  signal?: AbortSignal;
+}
+
+export interface ContentBatchRunResult {
+  /** 已回存章节：章节 index -> ParsedSourceContent */
+  saved: Map<number, ParsedSourceContent>;
+  /** 脚本或回存后处理错误（不影响已回存章节） */
+  errors: string[];
+}
+
+/**
+ * 执行规则书源的批量正文规则（contentBatch），只解析不落库。
+ *
+ * 供整书离线缓存与测源探测复用：按 contentBatch 脚本或返回的地址列表逐章取正文，
+ * 回存结果与错误原样返回，写回章节与单章兜底由调用方决定。
+ */
+export async function runSourceContentBatch(
+  runtime: SourceRuntime,
+  options: ContentBatchRunOptions,
+): Promise<ContentBatchRunResult> {
+  const config = runtime.config;
+  const runner = createRuleRunner(runtime, { signal: options.signal });
+  const bookUrl =
+    typeof options.bookContext.bookUrl === 'string' ? options.bookContext.bookUrl : '';
+  const persistedOf = (chapter: ContentBatchChapter): Chapter | undefined =>
+    chapter.id ? options.persistedChapters?.get(chapter.id) : undefined;
+
+  const result = await parseContentBatch({
+    config,
+    chapters: options.chapters,
+    book: options.bookContext,
+    baseUrl: options.baseUrl,
+    isCancelled: () => options.signal?.aborted === true,
+    runScript: (code, values, onCacheContent) =>
+      runSourceScript(runtime, code, {
+        values,
+        persist: false,
+        signal: options.signal,
+        onCacheContent,
+      }).then((outcome) => outcome.value),
+    finalizeContent: (chapter, raw, scriptContext) => {
+      const chapterContext =
+        scriptContext ?? buildBatchChapterContext(chapter, bookUrl, persistedOf(chapter));
+      const bookKind = getLegadoBookKind(config.bookSourceType);
+      const absoluteUrl =
+        bookKind === 'audio' || bookKind === 'video'
+          ? resolveBatchMediaBaseUrl(chapter, options.baseUrl, bookUrl)
+          : resolveRuleUrl(options.baseUrl, chapter.url) || chapter.url;
+
+      return finalizeBatchSourceContent(raw, config, absoluteUrl, {
+        runner,
+        values: { book: options.bookContext, chapter: chapterContext },
+      });
+    },
+    parseChapterFromTarget: async (chapter, target, values) => {
+      const url = target.url || chapter.url;
+      const valuesChapter =
+        values.chapter && typeof values.chapter === 'object' && !Array.isArray(values.chapter)
+          ? (values.chapter as Record<string, unknown>)
+          : null;
+      const chapterContext =
+        valuesChapter ?? buildBatchChapterContext(chapter, bookUrl, persistedOf(chapter));
+      const targetValues: LegadoScriptValues = {
+        ...values,
+        book: options.bookContext,
+        chapter: chapterContext,
+        title: chapter.title,
+        baseUrl: url,
+      };
+      const headers = await resolveSourceHeaders(config.headerText, config.header, runner, {
+        ...targetValues,
+        baseUrl: url,
+      });
+      const response = await requestRuntimeSourceContent(runtime, url, {
+        headers,
+        charset: config.charset ?? undefined,
+        sourceUrl: runtime.source.url,
+        concurrentRate: config.concurrentRate,
+        runScript: runner,
+        scriptValues: targetValues,
+        ...getContentWebViewOptions(config),
+        ...(options.signal ? { signal: options.signal } : {}),
+      });
+
+      return parseContentResult(
+        response.text,
+        config,
+        response.url,
+        {
+          runner,
+          values: { ...targetValues, baseUrl: response.url },
+          cookieFor: (imgUrl) => jarCookieFor(runtime.state, hostOfUrl(imgUrl)),
+        },
+        {
+          firstPageUrl: response.url,
+          requestContent: (targetUrl, requestOptions) =>
+            requestRuntimeSourceContent(runtime, targetUrl, requestOptions),
+        },
+      );
+    },
+  });
+
+  return { saved: result.saved, errors: result.errors };
+}
+
 /**
  * 批量抓取一组章节的正文。
  *
@@ -1244,7 +1371,6 @@ async function cacheOnlineChapterBatch(
       return new Map();
     }
 
-    const runner = createRuleRunner(activeRuntime);
     const bookContext = buildOnlineBookContext(
       book,
       undefined,
@@ -1252,90 +1378,11 @@ async function cacheOnlineChapterBatch(
     );
     const baseUrl =
       activeRuntime.config.sourceUrl || activeRuntime.source.url || book.originUrl || '';
-    const chapterInputs = batchChapters.map((chapter) => toContentBatchChapter(chapter, book));
-    const previousById = new Map(batchChapters.map((chapter) => [chapter.id, chapter]));
-    const result = await parseContentBatch({
-      config: activeRuntime.config,
-      chapters: chapterInputs,
-      book: bookContext,
+    const result = await runSourceContentBatch(activeRuntime, {
+      bookContext,
       baseUrl,
-      runScript: (code, values, onCacheContent) =>
-        runSourceScript(activeRuntime, code, {
-          values,
-          persist: false,
-          onCacheContent,
-        }).then((outcome) => outcome.value),
-      finalizeContent: (chapter, raw, scriptContext) => {
-        const chapterContext =
-          scriptContext ??
-          buildBatchChapterContext(
-            chapter,
-            book,
-            chapter.id ? previousById.get(chapter.id) : undefined,
-          );
-        const absoluteUrl = resolveRuleUrl(baseUrl, chapter.url) || chapter.url;
-
-        return finalizeBatchSourceContent(raw, activeRuntime.config, absoluteUrl, {
-          runner,
-          values: { book: bookContext, chapter: chapterContext },
-        });
-      },
-      parseChapterFromTarget: async (
-        chapter: ContentBatchChapter,
-        target: ContentBatchTarget,
-        values: LegadoScriptValues,
-      ) => {
-        const url = target.url || chapter.url;
-        const valuesChapter =
-          values.chapter && typeof values.chapter === 'object' && !Array.isArray(values.chapter)
-            ? (values.chapter as Record<string, unknown>)
-            : null;
-        const chapterContext =
-          valuesChapter ??
-          buildBatchChapterContext(
-            chapter,
-            book,
-            chapter.id ? previousById.get(chapter.id) : undefined,
-          );
-        const targetValues: LegadoScriptValues = {
-          ...values,
-          book: bookContext,
-          chapter: chapterContext,
-          title: chapter.title,
-          baseUrl: url,
-        };
-        const headers = await resolveSourceHeaders(
-          activeRuntime.config.headerText,
-          activeRuntime.config.header,
-          runner,
-          { ...targetValues, baseUrl: url },
-        );
-        const response = await requestRuntimeSourceContent(activeRuntime, url, {
-          headers,
-          charset: activeRuntime.config.charset ?? undefined,
-          sourceUrl: activeRuntime.source.url,
-          concurrentRate: activeRuntime.config.concurrentRate,
-          runScript: runner,
-          scriptValues: targetValues,
-          ...getContentWebViewOptions(activeRuntime.config),
-        });
-
-        return parseContentResult(
-          response.text,
-          activeRuntime.config,
-          response.url,
-          {
-            runner,
-            values: { ...targetValues, baseUrl: response.url },
-            cookieFor: (imgUrl) => jarCookieFor(activeRuntime.state, hostOfUrl(imgUrl)),
-          },
-          {
-            firstPageUrl: response.url,
-            requestContent: (targetUrl, requestOptions) =>
-              requestRuntimeSourceContent(activeRuntime, targetUrl, requestOptions),
-          },
-        );
-      },
+      chapters: batchChapters.map((chapter) => toContentBatchChapter(chapter, book)),
+      persistedChapters: new Map(batchChapters.map((chapter) => [chapter.id, chapter])),
     });
 
     if (result.errors.length > 0) {
@@ -1825,16 +1872,8 @@ export async function fetchOnlineChapter(
         { onSourceAction: collectAction },
       );
 
-      // 音频 / 视频书源的正文是播放地址：与规则书源一致地把相对地址绝对化并保留 `,{...}` 选项；
-      // JS 源没有规则脚本执行器，不做模板 / 脚本片段求值
-      const jsBookKind = getLegadoBookKind(runtime.config.bookSourceType);
-      const jsContent =
-        jsBookKind === 'audio' || jsBookKind === 'video'
-          ? await resolveMediaSourceText(parsedJsContent.content, { baseUrl: chapterUrl })
-          : parsedJsContent.content;
-
       return {
-        content: jsContent,
+        content: parsedJsContent.content,
         title: parsedJsContent.title,
         imgUrl: parsedJsContent.imgUrl,
         variables: parsedJsContent.variables,

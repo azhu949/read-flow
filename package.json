@@ -37,6 +37,7 @@
     "expo-video": "~58.0.14",
     "expo-web-browser": "~58.1.0",
     "fflate": "^0.8.4",
+    "grapheme-regex": "^1.0.1",
     "lucide-react-native": "^1.89.0",
     "node-html-parser": "^9.0.17",
     "react": "19.3.0",
@@ -51,6 +52,7 @@
     "react-native-web": "~0.21.4",
     "react-native-webview": "14.0.1",
     "react-native-worklets": "0.13.0",
+    "regex": "^6.1.0",
     "zod": "^4.6.7",
     "zustand": "^5.1.0"
   },

@@ -22,6 +22,7 @@ import {
   type ChapterHighlight,
   type ReadingProgress,
 } from '@/domain';
+import { fallbackBookType, validateLegadoBookType } from '@/engine/source/legadoConfig';
 import {
   LEGADO_FILE_NAMES,
   LEGACY_HIGHLIGHT_TAG_RULE_FILE_NAME,
@@ -524,7 +525,10 @@ export async function buildBackupArchive(): Promise<{
     const group = book.groupId ? (groupById.get(book.groupId) ?? null) : null;
 
     return {
-      book,
+      book:
+        book.format === 'online' && !validateLegadoBookType(book.sourceType)
+          ? { ...book, sourceType: fallbackBookType(source?.rawConfig) }
+          : book,
       progress,
       chapterTitle:
         progress === null ? null : (chapterTitles.get(book.id)?.get(progress.chapterIndex) ?? null),
@@ -591,9 +595,10 @@ export async function buildBackupArchive(): Promise<{
 
   const sourceExport = await buildLegadoExport();
   const createdAt = Date.now();
-  const readflowBooks: ReadflowBackupBook[] = books.map((book) => ({
+  const readflowBooks: ReadflowBackupBook[] = shelfItems.map(({ book }) => ({
     bookUrl: legadoBookUrl(book),
     format: book.format,
+    sourceType: book.sourceType,
     status: book.status,
     favorite: book.isFavorite,
     paragraphIndex: progressByBook.get(book.id)?.paragraphIndex ?? null,
@@ -1059,6 +1064,7 @@ async function restoreShelf(
   const existingBooks = await repositories.books.list({ limit: BOOK_LIMIT });
   const existingSources = await repositories.sources.list({ limit: BOOK_LIMIT });
   const sourceIdByUrl = new Map(existingSources.map((source) => [source.url, source.id]));
+  const configBySource = new Map(existingSources.map((source) => [source.id, source.rawConfig]));
   const existingIdBySourceAndUrl = new Map<string, string>();
   const existingIdByRssOrigin = new Map<string, string>();
   const existingOnlineIdsByUrl = new Map<string, string[]>();
@@ -1300,6 +1306,20 @@ async function restoreShelf(
       const declaredFormat = meta?.format ?? null;
       const format: Book['format'] =
         declaredFormat === 'rss' || declaredFormat === 'online' ? declaredFormat : 'online';
+      // 旧版 ReadFlow 把所有在线书写成 8 / null / 空串；纯 Legado 的显式 8 仍是有效类型。
+      const legacyDefault =
+        meta?.format === 'online' &&
+        !meta.sourceType &&
+        item.sourceType === 8 &&
+        !item.kind &&
+        !item.tocUrl;
+      const sourceType =
+        format === 'online'
+          ? ((legacyDefault ? null : item.sourceType) ??
+            meta?.sourceType ??
+            validateLegadoBookType(existingBook?.sourceType) ??
+            fallbackBookType(sourceId ? configBySource.get(sourceId) : null))
+          : null;
       const book: Book = {
         id: existingId ?? createId('book'),
         title: item.name,
@@ -1307,6 +1327,9 @@ async function restoreShelf(
         coverUrl: item.coverUrl,
         intro: item.intro,
         sourceId: format === 'rss' ? null : sourceId,
+        sourceType,
+        kind: item.kind ?? existingBook?.kind ?? null,
+        tocUrl: item.tocUrl ?? existingBook?.tocUrl ?? null,
         groupId,
         localPath: null,
         originUrl: item.bookUrl,

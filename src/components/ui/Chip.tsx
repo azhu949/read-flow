@@ -7,19 +7,21 @@ interface ChipProps {
   label: string;
   selected?: boolean;
   onPress?: () => void;
+  onLongPress?: () => void;
 }
 
 /**
  * 用于分组、分类、搜索历史的胶囊标签。
  */
-export function Chip({ label, selected = false, onPress }: ChipProps) {
+export function Chip({ label, selected = false, onPress, onLongPress }: ChipProps) {
   const theme = useAppTheme();
 
   return (
     <Pressable
-      disabled={!onPress}
+      disabled={!onPress && !onLongPress}
       onPress={onPress}
-      accessibilityRole={onPress ? 'button' : undefined}
+      onLongPress={onLongPress}
+      accessibilityRole={onPress || onLongPress ? 'button' : undefined}
       accessibilityState={{ selected }}
       style={({ pressed }) => [
         styles.container,

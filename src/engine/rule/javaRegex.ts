@@ -1,3 +1,6 @@
+import grapheme from 'grapheme-regex';
+import { regex } from 'regex';
+
 /**
  * Java / Android 正则兼容层。
  *
@@ -16,7 +19,7 @@
  *   8. `\v` / `\V` / `\X` / `\e` / `\a`：Java 垂直空白、扩展字素簇、ESC、BEL。
  *   9. `\p{IsHan}` / `\p{javaXxx}` / POSIX 类名 / `\p{InXxx}`：映射到 JS Unicode 属性或 ASCII 集合。
  *  10. `\G`：模式开头时用 `y`（sticky）标志保留上一次匹配结束位置的约束。
- *  11. 原子组 `(?>...)` 与 possessive 量词 `a++`：降级为 `(?:...)` 与贪心量词（近似，会改变能否匹配，见下方已知限制）。
+ *  11. 原子组与占有量词使用 Regex+ 转换，隐藏转换引入的捕获组。
  *  12. `(?x)`（COMMENTS）：剥离空白与 `#` 行注释。
  *  13. 引擎能力探测：`\p{...}`、后行断言、`s` / `y` 标志由 REGEX_ENGINE_SUPPORT 在模块加载时探测一次，
  *      当前引擎不支持而翻译结果又用到时抛可读错误，不回退到会改变语义的旧编译。
@@ -25,13 +28,9 @@
  * 的匹配/替换语义。
  *
  * 已知限制（严格语义无法复刻时按「不报错且接近」优先）：
- *  - `\X` 用 `(?:\P{M}\p{M}*)` 近似，不覆盖 ZWJ emoji、区域指示符等扩展字素簇；
  *  - `\G` 出现在模式中间（非开头）时按无位置约束处理；
  *  - 旧引擎没有修饰符组时，内联 `i` 仍提升为全局，`s`/`m` 按作用域局部展开；
  *    全局 flags 已带 `s` 时 `(?-s)` 无法局部还原，全局已带 `m` 时 `(?-m)` 已按绝对锚点处理；
- *  - 原子组 / possessive 降级后会失去「不回退」约束，可匹配范围变为 Java 的超集，可能多匹配，
- *    匹配到的子串或分组内容也可能不同：例如 `(?>a|ab)c` 对 `abc`、`a++a` 对 `aaa` 在 Java 中
- *    都不匹配，降级后都会匹配；
  *  - `(?x)` 下字符类里的空白与 `#` 注释同样被剥离（与 Java 一致），不支持嵌套注释。
  */
 
@@ -60,8 +59,8 @@ const END_BEFORE_FINAL_LINE_BREAK = `(?=(?:${ANY_LINE_BREAK})?(?![\\s\\S]))`;
 const VERTICAL_WS_BODY = '\\n\\x0b\\f\\r\\x85\\u2028\\u2029';
 const VERTICAL_WS_CLASS = `[${VERTICAL_WS_BODY}]`;
 const NON_VERTICAL_WS_CLASS = `[^${VERTICAL_WS_BODY}]`;
-/** Java `\X` 扩展字素簇的近似：一个非标记字符加上其后连续的标记字符。JS 无扩展字素簇。 */
-const GRAPHEME_CLUSTER = '(?:\\P{M}\\p{M}*)';
+/** UAX #29 扩展字素簇不可回溯为半个组合字符。 */
+const GRAPHEME_CLUSTER = '(?>' + grapheme.source + ')';
 /** `(?m)` 开启时 `^` / `$` 在 JS 里的等价零宽断言（没有修饰符组可用的降级路径使用）。 */
 const MULTILINE_START = '(?:(?<![\\s\\S])|(?<=[\\n\\r\\u2028\\u2029]))';
 const MULTILINE_END = '(?:(?![\\s\\S])|(?=[\\n\\r\\u2028\\u2029]))';
@@ -1320,88 +1319,25 @@ function convertInlineFlags(src: string, hoist: boolean): InlineFlagConversion {
   };
 }
 
-/**
- * 原子组与 possessive 量词的降级：
- * - 原子组 `(?>...)` -> `(?:...)`；
- *   - possessive 量词 `a++` / `a*+` / `a?+` / `a{1,2}+` -> 对应贪心量词。
- *
- * 降级只去掉了「不回退」约束，并非等价改写：能匹配的文本不会比 Java 少，但可能比 Java 多。
- * Java 因禁止回溯而匹配失败的文本，降级后会匹配成功，例如 `(?>a|ab)c` 对 `abc`、`a++a` 对 `aaa`
- * 在 Java 中都不匹配，降级后都匹配；匹配到的子串与分组内容也可能不同。
- * 按模块头「不报错且接近」的原则保留降级而不抛错；懒惰量词 `a+?` 保持原样。
- */
-function convertPossessiveAndAtomic(src: string): string {
-  if (!src.includes('(?') && !src.includes('+')) {
-    return src;
-  }
+type RegexCompileMode = 'normal' | 'full' | 'count';
 
-  let out = '';
-  let i = 0;
+function compilePattern(source: string, flags: string, mode: RegexCompileMode): RegExp {
+  // 整串匹配允许分支回溯到末尾；计数时追加空分支，保证空输入也能取到捕获组数。
+  if (mode === 'full') source = '(?:' + source + ')(?![\\s\\S])';
+  if (mode === 'count') source += '|';
 
-  while (i < src.length) {
-    const c = src[i] ?? '';
-
-    if (c === '\\') {
-      out += c + (src[i + 1] ?? '');
-      i += 2;
-      continue;
-    }
-
-    if (c === '[') {
-      const end = scanClassEnd(src, i);
-
-      if (end >= 0) {
-        out += src.slice(i, end);
-        i = end;
-        continue;
-      }
-
-      out += c;
-      i += 1;
-      continue;
-    }
-
-    if (c === '(' && src.startsWith('(?>', i)) {
-      out += '(?:';
-      i += 3;
-      continue;
-    }
-
-    if (c === '+' || c === '*' || c === '?') {
-      out += c;
-      i += 1;
-
-      if (src[i] === '+') {
-        // possessive 量词：去掉第二个 +
-        i += 1;
-      } else if (src[i] === '?') {
-        // 懒惰量词保留
-        out += '?';
-        i += 1;
-      }
-
-      continue;
-    }
-
-    if (c === '{') {
-      const bound = /^\{\d+(?:,\d*)?\}\+?/.exec(src.slice(i));
-
-      if (bound) {
-        out += bound[0].endsWith('+') ? bound[0].slice(0, -1) : bound[0];
-        i += bound[0].length;
-        continue;
-      }
-    }
-
-    out += c;
-    i += 1;
-  }
-
-  return out;
+  // 只对用到扩展语法的模式启用转换，保留 Java 模式的空白、字符类和捕获编号。
+  if (!/\(\?>|[+*?}]\+/.test(source)) return new RegExp(source, flags);
+  return regex({
+    flags: withoutFlag(flags, 'u'),
+    subclass: true,
+    disable: { x: true, n: true, v: true, subroutines: true },
+    unicodeSetsPlugin: null,
+  })({ raw: [source] });
 }
 
 /** 旧行为：仅把模式最开头的 `(?i)` / `(?m)` / `(?s)` 映射为 JS flags，其余原样编译 */
-function compileLegacyRegex(pattern: string, flags: string): RegExp | null {
+function compileLegacyRegex(pattern: string, flags: string, mode: RegexCompileMode): RegExp | null {
   let source = pattern;
   let finalFlags = flags;
   const leading = /^(?:\(\?[ims]+\))+/.exec(source);
@@ -1419,7 +1355,7 @@ function compileLegacyRegex(pattern: string, flags: string): RegExp | null {
   }
 
   try {
-    return new RegExp(source, finalFlags);
+    return compilePattern(source, finalFlags, mode);
   } catch {
     return null;
   }
@@ -1463,13 +1399,16 @@ function findUnsupportedRegexFeature(source: string, flags: string): string | nu
  * @param pattern Java Pattern 源串
  * @param flags `g` / `i` / `m` / `s` 等 JS flags
  */
-export function compileJavaRegex(pattern: string, flags = ''): RegExp {
+export function compileJavaRegex(
+  pattern: string,
+  flags = '',
+  mode: RegexCompileMode = 'normal',
+): RegExp {
   const rawPattern = String(pattern ?? '');
   const rawFlags = String(flags ?? '');
   const quoted = convertQuotedLiterals(rawPattern);
   const escaped = convertEscapes(quoted);
-  const simplified = convertPossessiveAndAtomic(escaped);
-  const inline = convertInlineFlags(simplified, !supportsRegexModifierGroups());
+  const inline = convertInlineFlags(escaped, !supportsRegexModifierGroups());
 
   let source = inline.source;
   let sticky = false;
@@ -1503,7 +1442,7 @@ export function compileJavaRegex(pattern: string, flags = ''): RegExp {
   finalFlags = Array.from(new Set(('u' + finalFlags).split(''))).join('');
 
   try {
-    return new RegExp(source, finalFlags);
+    return compilePattern(source, finalFlags, mode);
   } catch (error) {
     const unsupported = findUnsupportedRegexFeature(source, finalFlags);
 
@@ -1517,7 +1456,7 @@ export function compileJavaRegex(pattern: string, flags = ''): RegExp {
       throw new Error(`Java 正则兼容层无法编译模式：${rawPattern}`);
     }
 
-    const legacy = compileLegacyRegex(rawPattern, rawFlags);
+    const legacy = compileLegacyRegex(rawPattern, rawFlags, mode);
 
     if (legacy) {
       return legacy;

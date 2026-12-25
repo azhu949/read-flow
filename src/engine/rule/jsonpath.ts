@@ -1,3 +1,5 @@
+import { isScriptAbortError } from '@/utils/errors';
+
 import { tryCompileJavaRegex } from './javaRegex';
 
 /**
@@ -49,7 +51,7 @@ const JSONPATH_FUNCTIONS = new Set([
   'empty',
 ]);
 
-/** 脚本索引执行器：同步求值 `[(@.length-1)]` 这类表达式，未注入时脚本索引按空结果处理 */
+/** 同步求值脚本索引，作用域包含当前数组和文档根。 */
 export type JsonPathScriptRunner = (
   expression: string,
   scope: { current: unknown; root: unknown },
@@ -1496,18 +1498,31 @@ function rewriteScriptExpression(expression: string): string {
   return output;
 }
 
+/** 无宿主时也能直接计算数组长度偏移，不在规则层执行 JS。 */
+export const lengthIndex: JsonPathScriptRunner = (expression, { current }) => {
+  const match = /^current\.length\s*(?:([+-])\s*(\d+))?$/.exec(expression.trim());
+  if (!match || !Array.isArray(current)) {
+    return undefined;
+  }
+
+  const offset = Number(match[2] ?? 0);
+  return current.length + (match[1] === '-' ? -offset : offset);
+};
+
 function applyScriptIndex(
   value: unknown,
   expression: string,
   root: unknown,
   scriptRunner?: JsonPathScriptRunner,
 ): unknown[] {
-  // 脚本索引表达式只能由宿主注入的受控执行器求值；未注入时按空结果处理
-  if (!scriptRunner || !Array.isArray(value)) {
+  if (!Array.isArray(value)) {
     return [];
   }
 
-  const result = scriptRunner(rewriteScriptExpression(expression), { current: value, root });
+  const result = (scriptRunner ?? lengthIndex)(rewriteScriptExpression(expression), {
+    current: value,
+    root,
+  });
   const index =
     typeof result === 'number'
       ? result
@@ -1680,7 +1695,7 @@ function findTemplateEnd(expression: string, open: number): number {
   return -1;
 }
 
-function resolveEmbeddedPath(root: unknown, inner: string): string {
+function resolveEmbeddedPath(root: unknown, inner: string, runner?: JsonPathScriptRunner): string {
   const path = inner.trim();
 
   if (!path) {
@@ -1691,7 +1706,7 @@ function resolveEmbeddedPath(root: unknown, inner: string): string {
 
   if (orParts.length > 1) {
     for (const part of orParts) {
-      const text = resolveEmbeddedPath(root, part);
+      const text = resolveEmbeddedPath(root, part, runner);
 
       if (text) {
         return text;
@@ -1705,12 +1720,12 @@ function resolveEmbeddedPath(root: unknown, inner: string): string {
 
   if (andParts.length > 1) {
     return andParts
-      .map((part) => resolveEmbeddedPath(root, part))
+      .map((part) => resolveEmbeddedPath(root, part, runner))
       .filter((text) => text.length > 0)
       .join('\n');
   }
 
-  for (const item of queryJsonPath(root, path)) {
+  for (const item of queryJsonPath(root, path, undefined, runner)) {
     const text = templateValueText(item);
 
     if (text) {
@@ -1721,7 +1736,11 @@ function resolveEmbeddedPath(root: unknown, inner: string): string {
   return '';
 }
 
-function renderEmbeddedPaths(root: unknown, expression: string): string | null {
+function renderEmbeddedPaths(
+  root: unknown,
+  expression: string,
+  runner?: JsonPathScriptRunner,
+): string | null {
   let output = '';
   let cursor = 0;
   let found = false;
@@ -1741,7 +1760,7 @@ function renderEmbeddedPaths(root: unknown, expression: string): string | null {
 
     found = true;
     output += expression.slice(cursor, open);
-    output += resolveEmbeddedPath(root, expression.slice(open + 1, close));
+    output += resolveEmbeddedPath(root, expression.slice(open + 1, close), runner);
     cursor = close + 1;
   }
 
@@ -1766,7 +1785,7 @@ export function queryJsonPath(
     return [value];
   }
 
-  const rendered = renderEmbeddedPaths(value, expression);
+  const rendered = renderEmbeddedPaths(value, expression, scriptRunner);
 
   if (rendered !== null) {
     return [rendered];
@@ -1797,6 +1816,13 @@ export function queryJsonPath(
           : applyRecursive(current, segment.step, value, scriptRunner);
     });
   } catch (error) {
+    if (
+      isScriptAbortError(error) ||
+      (error instanceof Error && /^LEGADO_\w+_PENDING$/.test(error.message))
+    ) {
+      throw error;
+    }
+
     const message = error instanceof Error ? error.message : String(error);
 
     if (parseErrors.length === 0) {

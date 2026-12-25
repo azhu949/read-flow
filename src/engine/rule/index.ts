@@ -927,7 +927,7 @@ function selectItemsCore(content: string, value: string, effective: RuleEvalOpti
     const expression = xpathExpression(value);
 
     return expression
-      ? xpathToElements(parseXPathHtml(content), expression).map((node) => ({
+      ? xpathToElements(parseXPathHtml(content), expression, effective.variables).map((node) => ({
           kind: 'html' as const,
           node,
         }))
@@ -1079,7 +1079,7 @@ function extractFieldRaw(
       return { value: null, htmlDerived: true };
     }
 
-    const values = xpathToStrings(root, expression);
+    const values = xpathToStrings(root, expression, options.variables);
 
     if (values.length === 0) {
       return { value: null, htmlDerived: true };
@@ -1251,7 +1251,10 @@ function extractAllRawFromItem(
     const root = xpathRootOf(item);
     const expression = xpathExpression(value);
 
-    return contentRuleValues(root && expression ? xpathToStrings(root, expression) : [], true);
+    return contentRuleValues(
+      root && expression ? xpathToStrings(root, expression, options.variables) : [],
+      true,
+    );
   }
 
   if (startsWithPrefix(value, CSS_PREFIX)) {
@@ -1438,7 +1441,7 @@ function extractAllRaw(
     const expression = xpathExpression(value);
 
     return contentRuleValues(
-      expression ? xpathToStrings(parseXPathHtml(content), expression) : [],
+      expression ? xpathToStrings(parseXPathHtml(content), expression, options.variables) : [],
       true,
     );
   }

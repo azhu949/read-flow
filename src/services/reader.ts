@@ -5,6 +5,7 @@ import {
   type Repositories,
 } from '@/database';
 import { hostOfUrl, jarCookieFor } from '@/engine/legado-js/interpreter';
+import { fallbackBookType, validateLegadoBookType } from '@/engine/source/legadoConfig';
 import type { LegadoChapterUpdate, LegadoJsAction } from '@/engine/legado-js/types';
 import {
   resolveSourceHeaders,
@@ -33,7 +34,7 @@ import {
   loadSourceRuntime,
   type SourceRuntime,
 } from '@/services/sourceScript';
-import { AppError, getErrorMessage, toAppError } from '@/utils/errors';
+import { AppError, getErrorMessage, InvalidRequestHeaderError, toAppError } from '@/utils/errors';
 import { logger } from '@/utils/logger';
 
 /**
@@ -71,6 +72,16 @@ export async function loadBookDetail(bookId: string): Promise<BookDetailData> {
         repositories.bookmarks.listByBook(bookId),
       ]);
 
+      if (book.format === 'online' && !validateLegadoBookType(book.sourceType)) {
+        const source = book.sourceId ? await repositories.sources.getById(book.sourceId) : null;
+        return {
+          book: { ...book, sourceType: fallbackBookType(source?.rawConfig) },
+          chapters,
+          progress,
+          bookmarks,
+        };
+      }
+
       return { book, chapters, progress, bookmarks };
     });
   } catch (error) {
@@ -107,6 +118,8 @@ export interface LoadChapterInput {
   chapter: Chapter;
   /** 跳过本地缓存重新向书源请求，仅对在线书籍有效 */
   forceRefresh?: boolean;
+  /** 目录脚本触发的刷新可能跨越换源或离开阅读页，过期后不再写入原章节 ID。 */
+  isCurrent?: () => boolean;
   /** 正文规则 ruleContent.title 修正章节标题后回调（数据库已同步） */
   onChapterTitle?: (title: string) => void;
   /** 正文规则 ruleContent.title 拆出章节图标地址后回调（数据库已同步） */
@@ -162,69 +175,55 @@ export async function loadChapterContent(input: LoadChapterInput): Promise<strin
       return cached;
     }
 
+    const isCurrent = input.isCurrent ?? (() => true);
+    if (!isCurrent()) {
+      return null;
+    }
     const fetched = await fetchOnlineChapter(input.book.sourceId, input.chapter.url, {
       book: input.book,
       chapter: input.chapter,
       onSourceAction: input.onSourceAction,
     });
 
-    // 文本书源未配置正文规则时回落的是章节地址，不写入正文缓存，避免把 URL 当成正文缓存；
-    // 空正文同样不落缓存，避免章节永久显示空白
-    if (!fetched.contentFromEmptyRule && fetched.content.trim()) {
-      // 先写正文缓存再修正标题：标题回调会更新会话并可能触发布局重算，
-      // 提前落缓存保证重入时直接命中，不再重复请求书源
-      await withRepositories((repositories) =>
-        repositories.chapters.saveContent(input.chapter.id, fetched.content),
-      );
-
-      scheduleChapterCacheLimitCleanup({ protectChapterIds: [input.chapter.id] });
-    }
-
-    if (fetched.title && fetched.title !== input.chapter.title) {
-      await withRepositories((repositories) =>
-        repositories.chapters.updateTitle(input.chapter.id, fetched.title ?? ''),
-      );
-      input.onChapterTitle?.(fetched.title);
-    }
-
-    // 图标地址只在解析到非空值时写回，未命中时保留章节原有图标
-    const nextImgUrl = fetched.imgUrl?.trim() ?? '';
-
-    if (nextImgUrl && nextImgUrl !== (input.chapter.imgUrl ?? '')) {
-      await withRepositories((repositories) =>
-        repositories.chapters.updateImgUrl(input.chapter.id, nextImgUrl),
-      );
-      input.onChapterImgUrl?.(nextImgUrl);
-    }
-
-    // 章节变量、歌词与弹幕只在非空且与旧值不同时写回，空值不覆盖旧值
-    let appliedExtras: ChapterExtrasPatch = {};
-
-    await withRepositories(async (repositories) => {
-      appliedExtras = planChapterExtrasPatch(readChapterExtras(input.chapter), fetched);
-
-      if (Object.keys(appliedExtras).length === 0) {
-        return;
+    return await withRepositories(async ({ chapters }) => {
+      if (!isCurrent()) {
+        return null;
+      }
+      // 回落的章节地址和空正文不写入缓存。先存正文，再回调标题，避免重排时重复请求。
+      if (!fetched.contentFromEmptyRule && fetched.content.trim()) {
+        await chapters.saveContent(input.chapter.id, fetched.content);
+        scheduleChapterCacheLimitCleanup({ protectChapterIds: [input.chapter.id] });
       }
 
-      await repositories.chapters.updateChapterExtras(input.chapter.id, appliedExtras);
+      if (isCurrent() && fetched.title && fetched.title !== input.chapter.title) {
+        await chapters.updateTitle(input.chapter.id, fetched.title);
+        if (isCurrent()) {
+          input.onChapterTitle?.(fetched.title);
+        }
+      }
+
+      const nextImgUrl = fetched.imgUrl?.trim() ?? '';
+      if (isCurrent() && nextImgUrl && nextImgUrl !== (input.chapter.imgUrl ?? '')) {
+        await chapters.updateImgUrl(input.chapter.id, nextImgUrl);
+        if (isCurrent()) {
+          input.onChapterImgUrl?.(nextImgUrl);
+        }
+      }
+
+      // 章节变量、歌词与弹幕只在非空且与旧值不同时写回。
+      const patch = planChapterExtrasPatch(readChapterExtras(input.chapter), fetched);
+      if (isCurrent() && Object.keys(patch).length > 0) {
+        await chapters.updateChapterExtras(input.chapter.id, patch);
+        if (isCurrent() && (patch.lyric || patch.danmaku)) {
+          input.onChapterExtras?.({
+            ...(patch.lyric ? { lyric: patch.lyric } : {}),
+            ...(patch.danmaku ? { danmaku: patch.danmaku } : {}),
+          });
+        }
+      }
+
+      return isCurrent() ? fetched.content : null;
     });
-
-    const nextExtras: { lyric?: string; danmaku?: string } = {};
-
-    if (typeof appliedExtras.lyric === 'string') {
-      nextExtras.lyric = appliedExtras.lyric;
-    }
-
-    if (typeof appliedExtras.danmaku === 'string') {
-      nextExtras.danmaku = appliedExtras.danmaku;
-    }
-
-    if (Object.keys(nextExtras).length > 0) {
-      input.onChapterExtras?.(nextExtras);
-    }
-
-    return fetched.content;
   } catch (error) {
     throw toAppError(error, 'UNKNOWN', `读取章节内容失败：${getErrorMessage(error)}`);
   }
@@ -248,6 +247,7 @@ export interface AppliedSourceChapterUpdate {
 export async function applySourceChapterUpdate(
   chapterId: string,
   update: LegadoChapterUpdate,
+  isCurrent: () => boolean = () => true,
 ): Promise<AppliedSourceChapterUpdate> {
   if (!chapterId) {
     return {};
@@ -258,14 +258,14 @@ export async function applySourceChapterUpdate(
       const applied: AppliedSourceChapterUpdate = {};
       const title = update.title.trim();
 
-      if (title) {
+      if (title && isCurrent()) {
         await repositories.chapters.updateTitle(chapterId, title);
         applied.title = title;
       }
 
       const imgUrl = update.imgUrl?.trim() ?? '';
 
-      if (imgUrl) {
+      if (imgUrl && isCurrent()) {
         await repositories.chapters.updateImgUrl(chapterId, imgUrl);
         applied.imgUrl = imgUrl;
       }
@@ -287,21 +287,19 @@ export async function applySourceChapterUpdate(
 
       if (variables) {
         patch.variables = variables;
-        applied.variables = variables;
       }
 
       if (lyric) {
         patch.lyric = lyric;
-        applied.lyric = lyric;
       }
 
       if (danmaku) {
         patch.danmaku = danmaku;
-        applied.danmaku = danmaku;
       }
 
-      if (Object.keys(patch).length > 0) {
+      if (Object.keys(patch).length > 0 && isCurrent()) {
         await repositories.chapters.updateChapterExtras(chapterId, patch);
+        Object.assign(applied, patch);
       }
 
       return applied;
@@ -313,6 +311,95 @@ export async function applySourceChapterUpdate(
     });
     return {};
   }
+}
+
+/** 目录快照不包含全部正文变量，只用非空键值补充或更新已有变量。 */
+function mergeCatalogVariables(
+  previous: Chapter['variables'],
+  incoming: string | null,
+): string | null {
+  const entries = Object.entries(parseChapterVariables(incoming)).filter(
+    ([key, value]) => key.trim() && value !== null && (typeof value !== 'string' || value.trim()),
+  );
+
+  return entries.length > 0
+    ? JSON.stringify({ ...parseChapterVariables(previous), ...Object.fromEntries(entries) })
+    : null;
+}
+
+/** 刷新后只按唯一章节地址回放目录动作，不回退到正在阅读的章节。 */
+export async function applyCatalogChapterUpdates(
+  session: ReaderSession,
+  actions: readonly LegadoJsAction[],
+  isCurrent: () => boolean,
+): Promise<ReaderSession> {
+  if (
+    session.book.format !== 'online' ||
+    !actions.some((action) => action.type === 'updateChapter')
+  ) {
+    return session;
+  }
+
+  const indexByUrl = new Map<string, number | null>();
+  session.chapters.forEach((chapter, index) => {
+    const url = chapter.url?.trim();
+
+    if (url) {
+      indexByUrl.set(url, indexByUrl.has(url) ? null : index);
+    }
+  });
+
+  let chapters = session.chapters;
+
+  for (const action of actions) {
+    if (action.type !== 'updateChapter') {
+      continue;
+    }
+
+    if (!isCurrent()) {
+      break;
+    }
+
+    const update = action.chapter;
+    const index = indexByUrl.get(update.url.trim());
+
+    if (index == null) {
+      continue;
+    }
+
+    // 从上次实际落库的结果继续合并，同一地址的多个快照不会相互覆盖空缺字段。
+    const chapter = chapters[index];
+    const title = update.title.replace(/\s+/g, ' ').trim();
+    const imgUrl = update.imgUrl?.trim();
+    const extras = planChapterExtrasPatch(readChapterExtras(chapter), {
+      variables: mergeCatalogVariables(chapter.variables, update.variables),
+      lyric: update.lyric,
+      danmaku: update.danmaku,
+    });
+    const patch: LegadoChapterUpdate = {
+      url: update.url,
+      title: title === chapter.title ? '' : title,
+      imgUrl: imgUrl && imgUrl !== chapter.imgUrl ? imgUrl : null,
+      variables: extras.variables ?? null,
+      lyric: extras.lyric ?? null,
+      danmaku: extras.danmaku ?? null,
+    };
+
+    if (!patch.title && !patch.imgUrl && !patch.variables && !patch.lyric && !patch.danmaku) {
+      continue;
+    }
+
+    const applied = await applySourceChapterUpdate(chapter.id, patch, isCurrent);
+
+    if (Object.keys(applied).length > 0) {
+      if (chapters === session.chapters) {
+        chapters = chapters.slice();
+      }
+      chapters[index] = { ...chapter, ...applied };
+    }
+  }
+
+  return chapters === session.chapters ? session : { ...session, chapters };
 }
 
 export interface SaveProgressInput {
@@ -425,7 +512,7 @@ async function saveReadingProgressInternal(input: SaveProgressInput): Promise<vo
  *
  * 复用正文抓取同一套书源请求头解析：静态 header 与 headerText 脚本都参与，
  * 再按目标地址合并书源会话 Cookie。header 脚本里引用 book/chapter 变量的场景因缺少
- * 规则上下文会失败，此时回落到书源的静态 header；任何异常都返回空对象，不影响播放。
+ * 规则上下文会失败，此时回落到书源的静态 header。脚本请求头配置错误交给播放器显示。
  */
 export async function loadVideoPlaybackHeaders(
   sourceId: string,
@@ -456,6 +543,9 @@ export async function loadVideoPlaybackHeaders(
       target,
     );
   } catch (error) {
+    if (error instanceof InvalidRequestHeaderError) {
+      throw error;
+    }
     logger.warn('[reader] 解析视频播放请求头失败：', getErrorMessage(error));
     return withDefaultUserAgent(staticHeaders);
   } finally {

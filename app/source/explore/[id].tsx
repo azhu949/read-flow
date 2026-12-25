@@ -1,5 +1,5 @@
 import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
-import { useCallback, useState } from 'react';
+import { useCallback, useMemo, useRef, useState } from 'react';
 import { ActivityIndicator, Linking, Pressable, StyleSheet, View } from 'react-native';
 
 import { AppText } from '@/components/ui/AppText';
@@ -10,10 +10,11 @@ import type { LegadoBrowserRequest, LegadoBrowserResult } from '@/engine/legado-
 import type { ExploreEntry } from '@/engine/source/legadoExplore';
 import { hasRuleBookUrl, type SourceSearchBook } from '@/engine/source/legadoSearch';
 import { SourceEmptyState } from '@/features/source/components/SourceEmptyState';
-import { SourceEntryRow } from '@/features/source/components/SourceEntryRow';
+import { ExploreControls } from '@/features/bookstore/components/ExploreControls';
+import { buildExploreFilterBar, exploreEntryLabel } from '@/features/bookstore/exploreFilterBar';
 import { SourceNavButton } from '@/features/source/components/SourceNavButton';
 import { loadBookSource } from '@/services/bookSources';
-import { loadExploreBooks, loadExploreEntries, runExploreAction } from '@/services/sourceExplore';
+import { changeExploreEntry, loadExploreBooks, loadExploreState } from '@/services/sourceExplore';
 import { useAppTheme } from '@/theme';
 import { getErrorMessage } from '@/utils/errors';
 
@@ -38,7 +39,10 @@ export default function SourceExploreScreen() {
   const [entries, setEntries] = useState<ExploreEntry[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [message, setMessage] = useState<string | null>(null);
+  const [infoMap, setInfoMap] = useState<Record<string, string>>({});
+  const [pending, setPending] = useState(false);
+  const requestRef = useRef<AbortController | null>(null);
+  const bar = useMemo(() => buildExploreFilterBar(entries, infoMap), [entries, infoMap]);
   const [webPage, setWebPage] = useState<{
     url: string;
     title: string;
@@ -54,28 +58,35 @@ export default function SourceExploreScreen() {
       return;
     }
 
+    requestRef.current?.abort();
+    const controller = new AbortController();
+    requestRef.current = controller;
     setLoading(true);
+    setPending(false);
     setError(null);
 
     try {
-      const [{ source }, list] = await Promise.all([
+      const [{ source }, state] = await Promise.all([
         loadBookSource(sourceId),
-        loadExploreEntries(sourceId),
+        loadExploreState(sourceId, { signal: controller.signal }),
       ]);
-
+      if (controller.signal.aborted) return;
       setSourceName(source.name);
-      setEntries(list);
+      setEntries(state.entries);
+      setInfoMap(state.infoMap);
     } catch (loadError) {
+      if (controller.signal.aborted) return;
       setError(getErrorMessage(loadError));
       setEntries([]);
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted) setLoading(false);
     }
   }, [sourceId]);
 
   useFocusEffect(
     useCallback(() => {
       void load();
+      return () => requestRef.current?.abort();
     }, [load]),
   );
 
@@ -101,15 +112,15 @@ export default function SourceExploreScreen() {
 
       setLoading(true);
       setError(null);
-      setMessage(null);
+      const signal = requestRef.current?.signal;
 
       try {
-        const { books } = await loadExploreBooks(sourceId, entry.url);
-        setBookList({ title: plainLabel(entry.title), books });
+        const { books } = await loadExploreBooks(sourceId, entry.url, signal);
+        if (!signal?.aborted) setBookList({ title: plainLabel(exploreEntryLabel(entry)), books });
       } catch (bookError) {
-        setError(getErrorMessage(bookError));
+        if (!signal?.aborted) setError(getErrorMessage(bookError));
       } finally {
-        setLoading(false);
+        if (!signal?.aborted) setLoading(false);
       }
     },
     [sourceId],
@@ -142,31 +153,26 @@ export default function SourceExploreScreen() {
     });
   }, []);
 
-  const handleAction = useCallback(
-    async (entry: ExploreEntry) => {
-      if (!sourceId || !entry.action) {
-        return;
-      }
-
-      setLoading(true);
-      setError(null);
-
-      try {
-        const output = await runExploreAction(sourceId, entry.action, openUrl, openBrowser);
-
-        if (output) {
-          setMessage(output);
-        }
-
-        await load();
-      } catch (actionError) {
-        setError(getErrorMessage(actionError));
-      } finally {
-        setLoading(false);
-      }
-    },
-    [load, openBrowser, openUrl, sourceId],
-  );
+  const changeEntry = async (entry: ExploreEntry, value?: string) => {
+    const signal = requestRef.current?.signal;
+    if (!sourceId || signal?.aborted || pending) return '';
+    setPending(true);
+    setError(null);
+    try {
+      const next = await changeExploreEntry(sourceId, entries, entry, value, {
+        signal,
+        onOpenUrl: openUrl,
+        openBrowser,
+        reloadAfterAction: true,
+      });
+      if (signal?.aborted) return '';
+      setEntries(next.entries);
+      setInfoMap(next.infoMap);
+      return next.output;
+    } finally {
+      if (!signal?.aborted) setPending(false);
+    }
+  };
 
   const openPreview = (book: SourceSearchBook) => {
     if (!hasRuleBookUrl(book)) {
@@ -175,7 +181,7 @@ export default function SourceExploreScreen() {
 
     router.push({
       pathname: '/source/preview',
-      params: { sourceId, bookUrl: book.bookUrl, title: book.name },
+      params: { sourceId, bookUrl: book.bookUrl, title: book.name, bookType: book.type },
     });
   };
 
@@ -183,7 +189,12 @@ export default function SourceExploreScreen() {
     <Screen scroll>
       <View style={[styles.header, { paddingTop: theme.spacing.sm }]}>
         <SourceNavButton symbol="chevron.left" label="返回" onPress={goBack} />
-        <SourceNavButton symbol="arrow.clockwise" label="刷新发现页" onPress={() => void load()} />
+        <SourceNavButton
+          symbol="arrow.clockwise"
+          label="刷新发现页"
+          disabled={pending || loading}
+          onPress={() => void load()}
+        />
       </View>
 
       <AppText variant="title2" style={{ marginTop: theme.spacing.md }}>
@@ -214,13 +225,12 @@ export default function SourceExploreScreen() {
         </Card>
       ) : null}
 
-      {message ? (
-        <AppText variant="footnote" color="secondaryLabel" style={{ marginTop: theme.spacing.md }}>
-          {message}
-        </AppText>
-      ) : null}
-
-      {!loading && !error && !bookList && entries.length === 0 ? (
+      {!loading &&
+      !error &&
+      !bookList &&
+      !bar.categories.length &&
+      !bar.buttons.length &&
+      !bar.filters.length ? (
         <SourceEmptyState
           symbol="safari"
           title="该书源没有发现页"
@@ -228,27 +238,16 @@ export default function SourceExploreScreen() {
         />
       ) : null}
 
-      {!loading && !error && !bookList && entries.length > 0 ? (
+      {!loading && !bookList && entries.length > 0 ? (
         <View style={{ marginTop: theme.spacing.lg }}>
-          <Card padded={false}>
-            {entries.map((entry, index) => (
-              <SourceEntryRow
-                key={`${entry.title}-${index}`}
-                symbol="safari"
-                title={plainLabel(entry.title)}
-                subtitle={entry.url ? '查看书籍列表' : '书源操作'}
-                showDivider={index < entries.length - 1}
-                onPress={() => {
-                  if (entry.action) {
-                    void handleAction(entry);
-                    return;
-                  }
-
-                  void openBooks(entry);
-                }}
-              />
-            ))}
-          </Card>
+          <ExploreControls
+            key={sourceId}
+            bar={bar}
+            onSelectEntry={(entry) => void openBooks(entry)}
+            onApplyFilter={changeEntry}
+            onEntryAction={changeEntry}
+            disabled={pending}
+          />
         </View>
       ) : null}
 

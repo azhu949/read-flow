@@ -2,12 +2,17 @@
  * Legado URL 选项（`,{...}`）解析工具。
  *
  * 选项 JSON 不能用严格 JSON.parse：真实书源里大量出现单引号字符串、注释、
- * 未加引号键名与尾逗号（Gson 宽松解析能读，JSON.parse 不能）。解析失败时
- * 只丢弃选项，地址仍按选项分隔符之前的文本使用，不能把选项文本拼进地址。
+ * 未加引号键名与尾逗号（Gson 宽松解析能读，JSON.parse 不能）。损坏的选项
+ * 含请求头时阻止请求，其余按旧规则丢弃选项，始终把选项文本与地址分开。
  */
 
 import { escapeEncode } from '../network/charset';
-import { AppError } from '@/utils/errors';
+import { AppError, InvalidRequestHeaderError } from '@/utils/errors';
+
+export { InvalidRequestHeaderError };
+
+const HEADER_OPTION_KEYS = ['headerMap', 'headers', 'header'];
+const KEY_DELIMITER = /[\s:,{}[\]/"']/;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -71,6 +76,51 @@ class LenientJsonParser {
 
   constructor(source: string) {
     this.source = source;
+  }
+
+  /** 仅在解析失败后扫描顶层键，跳过注释、脚本字符串与 body 内嵌对象。 */
+  hasTopLevelKey(keys: readonly string[]): boolean {
+    let depth = 0;
+    let expectingKey = false;
+
+    try {
+      while (this.cursor < this.source.length) {
+        this.skipWhitespace();
+        const ch = this.source[this.cursor];
+
+        if (!ch) {
+          break;
+        }
+
+        if (ch === '"' || ch === "'" || (depth === 1 && !KEY_DELIMITER.test(ch))) {
+          const token = this.readKey();
+          this.skipWhitespace();
+          // 漏写前一个逗号时，键后的冒号仍能确认它是顶层选项。
+          if (
+            depth === 1 &&
+            keys.includes(token) &&
+            (expectingKey || this.source[this.cursor] === ':')
+          ) {
+            return true;
+          }
+          expectingKey = false;
+          continue;
+        }
+
+        this.cursor += 1;
+        expectingKey = ch === '{' || ch === ',';
+        if (ch === '{' || ch === '[') {
+          depth += 1;
+        } else if (ch === '}' || ch === ']') {
+          depth -= 1;
+        }
+      }
+    } catch {
+      // 未闭合字符串之后无法可靠识别更多键。
+      return false;
+    }
+
+    return false;
   }
 
   parse(): unknown {
@@ -233,7 +283,10 @@ class LenientJsonParser {
 
     const start = this.cursor;
 
-    while (this.cursor < this.source.length && !/[\s:]/.test(this.source[this.cursor] ?? '')) {
+    while (
+      this.cursor < this.source.length &&
+      !KEY_DELIMITER.test(this.source[this.cursor] ?? '')
+    ) {
       this.cursor += 1;
     }
 
@@ -402,8 +455,7 @@ export function findUrlOptionsSeparator(raw: string, skipTemplates = true): numb
         lookahead += 1;
       }
 
-      // 顶层 `,{` 即选项分隔符：选项 JSON 解析失败由 splitUrlOptions 丢弃选项，
-      // 不能把选项文本留在地址里发出请求
+      // 顶层 `,{` 即选项分隔符，不能把选项文本留在地址里发出请求。
       if (raw[lookahead] === '{' && raw[lookahead + 1] !== '{') {
         return index;
       }
@@ -436,12 +488,11 @@ export interface SplitUrlOptionsResult {
 /**
  * 拆分 Legado 的「地址 + 选项 JSON」。
  *
- * 选项解析失败时只返回选项分隔符之前的地址（与 Legado 一致），不能把选项文本
- * 当成 URL 的一部分发给服务器。
+ * 如果损坏的选项声明了请求头，继续使用裸地址会丢掉认证信息，必须先报错。
  */
 export function splitUrlOptions(
   raw: string,
-  options: { skipTemplates?: boolean } = {},
+  options: { skipTemplates?: boolean; onWarning?: (message: string) => void } = {},
 ): SplitUrlOptionsResult {
   const trimmed = raw.trim();
   const index = findUrlOptionsSeparator(trimmed, options.skipTemplates ?? true);
@@ -453,6 +504,10 @@ export function splitUrlOptions(
   const url = trimmed.slice(0, index).trim();
   const optionText = trimmed.slice(index + 1).trim();
   const parsed = parseLooseJson(optionText);
+
+  if (!isRecord(parsed) && new LenientJsonParser(optionText).hasTopLevelKey(HEADER_OPTION_KEYS)) {
+    invalidHeaders('含请求头的 URL 选项解析失败', options.onWarning);
+  }
 
   return { url, options: isRecord(parsed) ? parsed : {} };
 }
@@ -519,43 +574,41 @@ export function readOptionCharset(options: Record<string, unknown>): string | nu
   return readOptionString(pickOption(options, ['charset', 'encoding']));
 }
 
-export function readOptionHeaders(options: Record<string, unknown>): Record<string, string> {
-  const value = pickOption(options, ['headerMap', 'headers', 'header']);
+function invalidHeaders(reason: string, onWarning?: (message: string) => void): never {
+  // 引擎解析异常可能回显认证信息，诊断只使用固定原因。
+  onWarning?.(`请求头 JSON 无效：${reason}`);
+  throw new InvalidRequestHeaderError(reason);
+}
+
+/** 脚本直传和 URL 选项共用：空白串视为未配置，非空串必须能解析为对象。 */
+export function parseRequestHeaders(
+  value: unknown,
+  onWarning?: (message: string) => void,
+): Record<string, string> {
+  if (value === undefined || (typeof value === 'string' && !value.trim())) {
+    return {};
+  }
+
+  const parsed = typeof value === 'string' ? parseLooseJson(value) : value;
+  if (!isRecord(parsed)) {
+    invalidHeaders(parsed === undefined ? 'JSON 解析失败' : '请求头必须是 JSON 对象', onWarning);
+  }
+
   const headers: Record<string, string> = {};
-
-  if (typeof value === 'string') {
-    const trimmed = value.trim();
-
-    if (!trimmed) {
-      return headers;
-    }
-
-    const parsed = parseLooseJson(trimmed);
-
-    if (!isRecord(parsed)) {
-      return headers;
-    }
-
-    Object.entries(parsed).forEach(([name, item]) => {
-      if (typeof item === 'string' || typeof item === 'number' || typeof item === 'boolean') {
-        headers[name] = String(item);
-      }
-    });
-
-    return headers;
-  }
-
-  if (!isRecord(value)) {
-    return headers;
-  }
-
-  Object.entries(value).forEach(([name, item]) => {
+  Object.entries(parsed).forEach(([name, item]) => {
     if (typeof item === 'string' || typeof item === 'number' || typeof item === 'boolean') {
       headers[name] = String(item);
     }
   });
 
   return headers;
+}
+
+export function readOptionHeaders(
+  options: Record<string, unknown>,
+  onWarning?: (message: string) => void,
+): Record<string, string> {
+  return parseRequestHeaders(pickOption(options, HEADER_OPTION_KEYS), onWarning);
 }
 
 export function readOptionBody(options: Record<string, unknown>): string | null {

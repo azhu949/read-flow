@@ -37,9 +37,16 @@ import {
   importLegadoSources,
   moveSourcesToGroup,
   setSourcesEnabled,
+  type BookSourceSortDirection,
   type BookSourceSortKey,
   updateSourceFlags,
 } from '@/services/bookSources';
+import {
+  defaultBookSourceSortDirection,
+  loadBookSourceSortPreferences,
+  queueBookSourceSortPreferencesSave,
+} from '@/services/bookSourcePreferences';
+import { useAppStore } from '@/stores/appStore';
 import { useAppTheme } from '@/theme';
 import { getErrorMessage } from '@/utils/errors';
 
@@ -56,12 +63,15 @@ const SOURCE_GROUP_UNGROUPED = '__ungrouped__';
  */
 export default function SourcesScreen() {
   const theme = useAppTheme();
+  const bootstrapStatus = useAppStore((state) => state.bootstrapStatus);
   const router = useRouter();
   const insets = useSafeAreaInsets();
   const { width } = useWindowDimensions();
 
   const [keyword, setKeyword] = useState('');
   const [sort, setSort] = useState<BookSourceSortKey>('weight');
+  const [sortDirection, setSortDirection] = useState<BookSourceSortDirection>('desc');
+  const sourceSortPreferencesLoadedRef = useRef(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [activeGroup, setActiveGroup] = useState<string>(SOURCE_GROUP_ALL);
   const [importing, setImporting] = useState(false);
@@ -83,6 +93,7 @@ export default function SourcesScreen() {
     keyword,
     groupId: groupFilter,
     sort,
+    sortDirection,
   });
 
   const groupNames = useMemo(() => {
@@ -119,6 +130,20 @@ export default function SourcesScreen() {
     [sort],
   );
 
+  const sortDirectionTabs = useMemo(() => {
+    const labels =
+      sort === 'respondTime'
+        ? { asc: '快的在前', desc: '慢的在前' }
+        : sort === 'lastUpdateTime'
+          ? { asc: '旧的在前', desc: '新的在前' }
+          : { asc: '权重低到高', desc: '权重高到低' };
+
+    return [
+      { key: 'asc', label: labels.asc, selected: sortDirection === 'asc' },
+      { key: 'desc', label: labels.desc, selected: sortDirection === 'desc' },
+    ];
+  }, [sort, sortDirection]);
+
   const selectedCount = selectedIds.size;
   const allSelected = sources.length > 0 && sources.every((source) => selectedIds.has(source.id));
   const hasFilters = keyword.trim().length > 0 || activeGroup !== SOURCE_GROUP_ALL;
@@ -151,9 +176,25 @@ export default function SourcesScreen() {
   };
 
   const handleSortChange = (value: string) => {
-    if (value === 'weight' || value === 'respondTime' || value === 'lastUpdateTime') {
-      setSort(value);
+    if (value !== 'weight' && value !== 'respondTime' && value !== 'lastUpdateTime') {
+      return;
     }
+
+    const nextSort = value as BookSourceSortKey;
+    const nextDirection = defaultBookSourceSortDirection(nextSort);
+    setSort(nextSort);
+    setSortDirection(nextDirection);
+    queueBookSourceSortPreferencesSave({ sortKey: nextSort, sortDirection: nextDirection });
+  };
+
+  const handleSortDirectionChange = (value: string) => {
+    if (value !== 'asc' && value !== 'desc') {
+      return;
+    }
+
+    const nextDirection = value as BookSourceSortDirection;
+    setSortDirection(nextDirection);
+    queueBookSourceSortPreferencesSave({ sortKey: sort, sortDirection: nextDirection });
   };
 
   const closeSearch = () => {
@@ -296,6 +337,29 @@ export default function SourcesScreen() {
       setImporting(false);
     }
   }, [importing, reload]);
+
+  useFocusEffect(
+    useCallback(() => {
+      if (bootstrapStatus !== 'ready' || sourceSortPreferencesLoadedRef.current) {
+        return;
+      }
+
+      let active = true;
+      void loadBookSourceSortPreferences().then((preferences) => {
+        if (!active) {
+          return;
+        }
+
+        setSort(preferences.sortKey);
+        setSortDirection(preferences.sortDirection);
+        sourceSortPreferencesLoadedRef.current = true;
+      });
+
+      return () => {
+        active = false;
+      };
+    }, [bootstrapStatus]),
+  );
 
   useFocusEffect(
     useCallback(
@@ -515,6 +579,17 @@ export default function SourcesScreen() {
               排序方式
             </AppText>
             <PillTabs tabs={sortTabs} onSelect={handleSortChange} bleed />
+          </View>
+
+          <View style={{ marginTop: theme.spacing.sm }}>
+            <AppText
+              variant="caption1"
+              color="tertiaryLabel"
+              style={{ marginHorizontal: theme.spacing.xs, marginBottom: theme.spacing.xs }}
+            >
+              排序方向
+            </AppText>
+            <PillTabs tabs={sortDirectionTabs} onSelect={handleSortDirectionChange} bleed />
           </View>
 
           {importing ? (

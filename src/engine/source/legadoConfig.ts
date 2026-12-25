@@ -134,6 +134,43 @@ export function legadoBookTypeOf(type: LegadoBookSourceType): number {
   }
 }
 
+export const LEGADO_BOOK_TYPE_ALL = 4 | 8 | 32 | 64 | 128;
+
+/** 只接收在线书籍类型位，避免将书源枚举或本地书标记当成 BookType。 */
+export function validateLegadoBookType(value: unknown): number | null {
+  if (
+    typeof value !== 'number' ||
+    !Number.isInteger(value) ||
+    value <= 0 ||
+    value > LEGADO_BOOK_TYPE_ALL
+  ) {
+    return null;
+  }
+
+  return (value & ~LEGADO_BOOK_TYPE_ALL) === 0 ? value : null;
+}
+
+export function bookKindForType(value: unknown, fallback: LegadoBookSourceType): LegadoBookKind {
+  const type = validateLegadoBookType(value) ?? legadoBookTypeOf(fallback);
+  if (type & 128) return 'file';
+  if (type & 4) return 'video';
+  if (type & 32) return 'audio';
+  if (type & 64) return 'image';
+  return 'text';
+}
+
+/** 旧书没有持久化 BookType，按关联书源回退；损坏或已删除的书源仍可读缓存。 */
+export function fallbackBookType(rawConfig?: string | null): number {
+  if (rawConfig) {
+    try {
+      return legadoBookTypeOf(readLegadoSourceConfig(rawConfig).bookSourceType);
+    } catch {
+      // 保留默认文本阅读能力。
+    }
+  }
+  return legadoBookTypeOf(0);
+}
+
 function readBookSourceType(value: unknown): LegadoBookSourceType {
   const parsed =
     typeof value === 'number' ? value : typeof value === 'string' ? Number(value) : NaN;

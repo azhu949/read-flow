@@ -1,4 +1,8 @@
-import { findUrlOptionsSeparator, parseLooseJson } from '@/engine/legado-js/urlOptions';
+import {
+  findUrlOptionsSeparator,
+  parseLooseJson,
+  readOptionHeaders,
+} from '@/engine/legado-js/urlOptions';
 import {
   SOURCE_RULE_GROUPS,
   parseHeaderText,
@@ -416,6 +420,12 @@ function validateUrlField(value: string, allowOptions: boolean): string | null {
 
       if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
         return '请求选项必须是 JSON 对象';
+      }
+
+      try {
+        readOptionHeaders(parsed as Record<string, unknown>);
+      } catch (error) {
+        return getErrorMessage(error);
       }
     }
   }

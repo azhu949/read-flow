@@ -9,13 +9,17 @@ import {
   type SourceChapter,
 } from '@/engine/source/legadoBook';
 import {
+  createContentBatchCapture,
   createContentBatchChapterContexts,
-  resolveContentBatchChapter,
+  resolveBatchMediaBaseUrl,
   type ContentBatchChapter,
 } from '@/engine/source/legadoContentBatch';
+import { resolveMediaSourceText } from '@/engine/source/legadoMediaSource';
 import {
-  getLegadoBookKind,
+  bookKindForType,
   isJsSource,
+  legadoBookTypeOf,
+  validateLegadoBookType,
   type LegadoBookKind,
   type LegadoBookSourceType,
 } from '@/engine/source/legadoConfig';
@@ -244,7 +248,8 @@ export async function runJsSourceBookInfo(
 ): Promise<JsSourceBookInfoResult> {
   const meta = await loadJsSourceMeta(runtime, options.hooks);
   const bookSourceType = resolveBookSourceType(runtime, meta);
-  const bookKind = getLegadoBookKind(bookSourceType);
+  const type = validateLegadoBookType(baseBook.type) ?? legadoBookTypeOf(bookSourceType);
+  const initialBook = { ...baseBook, type };
   let info: Record<string, unknown> | null = null;
 
   if (meta.functions.getBookInfo) {
@@ -252,13 +257,14 @@ export async function runJsSourceBookInfo(
       runtime,
       'getBookInfo',
       'book',
-      { book: baseBook, baseUrl: runtime.source.url },
+      { book: initialBook, baseUrl: runtime.source.url },
       options.hooks,
     );
     info = parseJsBookInfo(value);
   }
 
-  const detail = mergeJsBookInfo(baseBook, info, {
+  const bookKind = bookKindForType(validateLegadoBookType(info?.type) ?? type, bookSourceType);
+  const detail = mergeJsBookInfo(initialBook, info, {
     canReName: options.canReName,
     bookKind,
     bookSourceType,
@@ -496,7 +502,9 @@ export async function runJsSourceContent(
 
   requireJsFunction(meta, 'getContent');
 
-  const book = input.book ?? {};
+  const sourceType = resolveBookSourceType(runtime, meta);
+  const type = validateLegadoBookType(input.book?.type) ?? legadoBookTypeOf(sourceType);
+  const book = { ...input.book, type };
   const chapter = createLegadoChapterContext(input.chapter ?? {}, {});
   const chapterUrl = typeof chapter.url === 'string' ? chapter.url : '';
   const chapterTitle = typeof chapter.title === 'string' ? chapter.title : '';
@@ -524,23 +532,14 @@ export async function runJsSourceContent(
     throw new AppError('VALIDATION_FAILED', '内容为空');
   }
 
-  return buildParsedContent(content, chapter);
-}
-
-function describeBatchIdentifier(identifier: unknown): string {
-  if (identifier === null || identifier === undefined) {
-    return String(identifier);
-  }
-
-  if (typeof identifier === 'string' || typeof identifier === 'number') {
-    return String(identifier);
-  }
-
-  try {
-    return JSON.stringify(identifier) ?? String(identifier);
-  } catch {
-    return String(identifier);
-  }
+  const kind = bookKindForType(type, sourceType);
+  const text =
+    kind === 'audio' || kind === 'video'
+      ? await resolveMediaSourceText(content, {
+          baseUrl: chapterUrl || input.baseUrl || runtime.source.url,
+        })
+      : content;
+  return buildParsedContent(text, chapter);
 }
 
 /**
@@ -564,34 +563,7 @@ export async function runJsSourceContentBatch(
   const baseUrl = (options.baseUrl ?? runtime.config.sourceUrl ?? runtime.source.url ?? '').trim();
   const bookUrl = typeof book.bookUrl === 'string' ? book.bookUrl.trim() : '';
   const contexts = createContentBatchChapterContexts(chapters, { baseUrl, bookUrl });
-  const captured = new Map<number, string>();
-  const capturedContexts = new Map<number, Record<string, unknown>>();
-  const onCacheContent = (chapterIdentifier: unknown, content: string): boolean => {
-    const chapter = resolveContentBatchChapter(chapterIdentifier, chapters, baseUrl);
-
-    if (!chapter) {
-      throw new AppError(
-        'VALIDATION_FAILED',
-        `java.cacheContent 未唯一匹配到本批次章节,重复 URL 请传章节对象: ${describeBatchIdentifier(
-          chapterIdentifier,
-        )}`,
-      );
-    }
-
-    if (!content || !content.trim()) {
-      return false;
-    }
-
-    captured.set(chapter.index, content);
-
-    const position = chapters.findIndex((item) => item.index === chapter.index);
-
-    if (position >= 0) {
-      capturedContexts.set(chapter.index, contexts[position] ?? {});
-    }
-
-    return true;
-  };
+  const { captured, onCacheContent } = createContentBatchCapture(chapters, baseUrl);
 
   await callJsSourceFunction(
     runtime,
@@ -608,10 +580,19 @@ export async function runJsSourceContentBatch(
   );
 
   const saved = new Map<number, ParsedSourceContent>();
+  const bookKind = bookKindForType(book.type, resolveBookSourceType(runtime, meta));
 
-  captured.forEach((content, index) => {
-    saved.set(index, buildParsedContent(content, capturedContexts.get(index) ?? {}));
-  });
+  for (const [chapter, content] of captured) {
+    // 与 JS 源单章一致：只解析相对地址并保留选项，不把返回文本当作规则脚本执行。
+    const text =
+      bookKind === 'audio' || bookKind === 'video'
+        ? await resolveMediaSourceText(content, {
+            baseUrl: resolveBatchMediaBaseUrl(chapter, baseUrl, bookUrl),
+          })
+        : content;
+
+    saved.set(chapter.index, buildParsedContent(text, contexts[chapters.indexOf(chapter)]));
+  }
 
   return saved;
 }

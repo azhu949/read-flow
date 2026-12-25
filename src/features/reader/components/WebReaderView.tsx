@@ -284,6 +284,10 @@ interface WebReaderViewProps {
   onReady?: () => void;
   /** 正文标签高亮，按当前高亮标签规则算出 */
   tagMarks?: readonly ReaderTagMark[];
+  /** 段评段落计数（summary counts）：段落序号到评论数；null 表示不显示段落计数气泡 */
+  reviewCounts?: Readonly<Record<number, number>> | null;
+  /** 段评段落标识数据（summary keys）：段落序号到 paraData */
+  reviewParaData?: Readonly<Record<number, string>> | null;
 }
 
 function toScriptArgument(value: unknown): string {
@@ -335,6 +339,8 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
     onTapAction,
     onReady,
     tagMarks = [],
+    reviewCounts = null,
+    reviewParaData = null,
   }: WebReaderViewProps,
   ref,
 ) {
@@ -343,8 +349,8 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
   const sentContentRef = useRef<string | null>(null);
 
   const html = useMemo(
-    () => buildBlocksHtml(title, blocks, { titleImgUrl }),
-    [blocks, title, titleImgUrl],
+    () => buildBlocksHtml(title, blocks, { titleImgUrl, reviewCounts, reviewParaData }),
+    [blocks, reviewCounts, reviewParaData, title, titleImgUrl],
   );
   const textLength = useMemo(() => measureBlocksTextLength(blocks), [blocks]);
   // 分页内部切换翻页动画不需要重新注入正文，只有分页/滚动切换才算换布局

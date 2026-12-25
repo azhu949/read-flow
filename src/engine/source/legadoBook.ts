@@ -145,6 +145,9 @@ export interface LegadoBookContext {
 /** Legado 规则脚本里的 chapter 字段，名称与 Legado BookChapter 实体一致 */
 export interface LegadoChapterContext {
   url?: string | null;
+  resourceUrl?: string | null;
+  start?: number | null;
+  end?: number | null;
   title?: string | null;
   isVolume?: boolean;
   baseUrl?: string | null;
@@ -254,6 +257,10 @@ export function createLegadoChapterContext(
   return {
     ...base,
     url: contextText(input.url, base.url),
+    resourceUrl:
+      input.resourceUrl ?? (typeof base.resourceUrl === 'string' ? base.resourceUrl : null),
+    start: input.start ?? (typeof base.start === 'number' ? base.start : null),
+    end: input.end ?? (typeof base.end === 'number' ? base.end : null),
     title: contextText(input.title, base.title),
     isVolume: contextBoolean(input.isVolume, base.isVolume),
     baseUrl: contextText(input.baseUrl, base.baseUrl),
@@ -478,6 +485,8 @@ export type SourceContentRequester = (
 ) => Promise<SourceContentResponse>;
 
 export interface ParseCatalogOptions {
+  /** 目录字段可能在地址解析前触发章节更新，用原始条目序号绑定解析出的真实章节。 */
+  onChapterParsed?: (itemIndex: number, chapter: SourceChapter, isUrlFallback: boolean) => void;
   /** 自定义分页请求，默认用书源 header/charset 请求下一页 */
   fetchPage?: ContentPageFetcher;
   /** 自定义规则请求执行器，供默认分页请求使用 */
@@ -1049,6 +1058,9 @@ export async function parseCatalog(
       if (isUrlFallback) {
         fallbackChapters.add(chapter);
       }
+      if (!isVolume) {
+        options.onChapterParsed?.(itemIndex, chapter, isUrlFallback);
+      }
 
       chapters.push(chapter);
     }
@@ -1281,6 +1293,9 @@ export async function parseCatalog(
       const chapterContext = createLegadoChapterContext(
         {
           url: chapter.url,
+          resourceUrl: chapter.resourceUrl,
+          start: chapter.start,
+          end: chapter.end,
           title: chapter.name,
           isVolume: chapter.isVolume,
           isVip: chapter.isVip,
@@ -2001,6 +2016,29 @@ function convertBareImageLines(
     .join('\n');
 }
 
+/** 单章与批量直接回存共用播放地址解析，统一在 replaceRegex 之前处理。 */
+function resolveRuleMediaContent(
+  raw: string,
+  baseUrl: string,
+  context: RuleEvaluationContext,
+  charset?: string | null,
+): Promise<string> {
+  return resolveMediaSourceText(raw, {
+    baseUrl,
+    runner: context.runner,
+    values: context.values,
+    charset: charset ?? null,
+    onError: (message) => {
+      context.trace?.({
+        field: 'ruleContent.content',
+        rule: '',
+        status: 'error',
+        error: message,
+      });
+    },
+  });
+}
+
 /**
  * 按 bookSourceType 渲染单页正文：
  * 音频 / 视频书源的正文就是播放地址，不做 HTML 格式化，但按 Legado 播放侧的做法
@@ -2017,20 +2055,7 @@ async function renderSourcePage(
   useHtml: UseHtmlProtection,
 ): Promise<string> {
   if (bookKind === 'audio' || bookKind === 'video') {
-    return resolveMediaSourceText(raw, {
-      baseUrl,
-      runner: context.runner,
-      values: context.values,
-      charset: config.charset ?? null,
-      onError: (message) => {
-        context.trace?.({
-          field: 'ruleContent.content',
-          rule: '',
-          status: 'error',
-          error: message,
-        });
-      },
-    });
+    return resolveRuleMediaContent(raw, baseUrl, context, config.charset);
   }
 
   const renderedImageStyle: ContentImageStyle | null =
@@ -3104,7 +3129,7 @@ async function applyContentImageDecode(
 }
 
 /**
- * 批量正文 java.cacheContent 回存的正文后处理。
+ * 批量正文 java.cacheContent 和返回对象中直接附带的 content 后处理。
  *
  * 对齐 Legado BatchContentContext.applyContentReplace：配置 replaceRegex 时逐行 trim 后执行替换规则
  * （脚本替换经 runner 异步求值），再与单章正文一致地清理零宽字符、统一换行并丢弃空行。
@@ -3112,12 +3137,18 @@ async function applyContentImageDecode(
  */
 export async function finalizeBatchSourceContent(
   content: string,
-  config: Pick<LegadoSourceConfig, 'ruleContent'>,
+  config: Pick<LegadoSourceConfig, 'ruleContent'> &
+    Partial<Pick<LegadoSourceConfig, 'bookSourceType' | 'charset'>>,
   baseUrl: string,
   context: RuleEvaluationContext,
 ): Promise<ParsedSourceContent | null> {
   const replaceRule = (config.ruleContent.replaceRegex ?? '').trim();
+  const bookKind = getLegadoBookKind(config.bookSourceType ?? 0);
   let text = content;
+
+  if (bookKind === 'audio' || bookKind === 'video') {
+    text = await resolveRuleMediaContent(content, baseUrl, context, config.charset);
+  }
 
   if (replaceRule) {
     text = text

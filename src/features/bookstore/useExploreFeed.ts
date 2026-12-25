@@ -5,23 +5,12 @@ import type { BookSource } from '@/domain';
 import type { ExploreEntry } from '@/engine/source/legadoExplore';
 import type { SourceSearchBook } from '@/engine/source/legadoSearch';
 import { loadSources } from '@/services/bookSources';
-import {
-  loadExploreBooks,
-  loadExploreEntries,
-  loadExploreInfoMap,
-  resolveExploreEntryViewTexts,
-  runExploreAction,
-  saveExploreInfoMap,
-} from '@/services/sourceExplore';
+import { changeExploreEntry, loadExploreBooks, loadExploreState } from '@/services/sourceExplore';
 import { useAppStore } from '@/stores/appStore';
 import type { AsyncStatus } from '@/types';
 import { getErrorMessage } from '@/utils/errors';
 
-import {
-  classifyExploreEntry,
-  exploreEntryLabel,
-  initialExploreFilterValues,
-} from './exploreFilterBar';
+import { classifyExploreEntry, exploreEntryLabel } from './exploreFilterBar';
 
 /**
  * 书城发现流的数据加载。
@@ -38,7 +27,7 @@ export interface ExploreFeed {
   sourceStatus: AsyncStatus;
   sourceError: string | null;
   activeSourceId: string | null;
-  selectSource: (id: string | null) => void;
+  selectSource: (id: string | null, reload?: boolean) => void;
   entries: ExploreEntry[];
   categoryStatus: AsyncStatus;
   categoryError: string | null;
@@ -67,6 +56,11 @@ export interface ExploreFeed {
   refresh: (options?: { reloadCategories?: boolean }) => Promise<BookSource[] | null>;
   retryCategories: () => void;
   retryBooks: () => void;
+}
+
+function selectAvailableCategory(entries: ExploreEntry[], preferredUrl?: string | null) {
+  const categories = entries.filter((entry) => classifyExploreEntry(entry) === 'category');
+  return categories.find((entry) => entry.url === preferredUrl) ?? categories[0];
 }
 
 export function useExploreFeed(active: boolean): ExploreFeed {
@@ -109,29 +103,11 @@ export function useExploreFeed(active: boolean): ExploreFeed {
   /** 分类与书籍请求各自递增，切换过快时丢弃过期结果 */
   const categoryRequestRef = useRef(0);
   const booksRequestRef = useRef(0);
-  /** 筛选写入递增序号：并发时只允许最新一次写入、脚本、回读与重载落地 */
-  const filterRequestRef = useRef(0);
-  /** 动态标题求值递增序号：并发时只允许最新一次结果写入条目列表 */
-  const entryViewRequestRef = useRef(0);
-  /** 正在写入的筛选键值：同键同值的重复点击直接忽略 */
-  const filterInFlightRef = useRef<string | null>(null);
-  /** 动作脚本执行标记：执行期间忽略重复点击 */
-  const actionInFlightRef = useRef(false);
-  /** 动作脚本请求序号：切源后旧动作的 finally 不得清掉新动作的锁与 pending */
-  const actionRequestRef = useRef(0);
+  /** 写入与动作共享一把锁；切源、重载后不再接收旧脚本结果。 */
+  const changeRef = useRef<AbortController | null>(null);
   /** 与 activeSourceId 同步的引用，供异步回调判断当前书源 */
   const activeSourceIdRef = useRef<string | null>(null);
-  /** 当前分类地址与条目列表的引用，供筛选写入后的异步刷新读取 */
-  const activeEntryUrlRef = useRef<string | null>(null);
-  const entriesRef = useRef<ExploreEntry[]>([]);
-
-  useEffect(() => {
-    activeEntryUrlRef.current = activeEntryUrl;
-  }, [activeEntryUrl]);
-
-  useEffect(() => {
-    entriesRef.current = entries;
-  }, [entries]);
+  useEffect(() => () => changeRef.current?.abort(), []);
 
   const loadBooks = useCallback(async (sourceId: string, entryUrl: string, pageNumber = 1) => {
     // 旧书源的迟到请求直接丢弃，避免把结果写给新书源视图
@@ -174,17 +150,19 @@ export function useExploreFeed(active: boolean): ExploreFeed {
   }, []);
 
   const loadCategories = useCallback(
-    async (sourceId: string) => {
+    async (sourceId: string, preferredUrl?: string | null) => {
       const requestId = categoryRequestRef.current + 1;
       categoryRequestRef.current = requestId;
 
-      // 旧分类下的书籍与动态标题立即失效，避免切换书源时短暂显示上一本书源的内容
+      // 重拉分类时使旧书籍和筛选动作失效。
       booksRequestRef.current += 1;
-      entryViewRequestRef.current += 1;
+      changeRef.current?.abort();
+      changeRef.current = null;
+      setPendingFilter(null);
+      setActionPending(false);
 
       setCategoryStatus('loading');
       setCategoryError(null);
-      entriesRef.current = [];
       setEntries([]);
       setActiveEntryUrl(null);
       setActiveEntryTitle('');
@@ -195,59 +173,17 @@ export function useExploreFeed(active: boolean): ExploreFeed {
       setHasNext(true);
 
       try {
-        const list = await loadExploreEntries(sourceId);
+        const state = await loadExploreState(sourceId);
+        if (categoryRequestRef.current !== requestId) return;
 
-        if (categoryRequestRef.current !== requestId) {
-          return;
-        }
-
-        // 读取书源会话里的筛选值并补写缺失的默认值：分类 / 筛选 / 按钮三类都保留
-        const storedInfoMap = await loadExploreInfoMap(sourceId).catch(
-          (): Record<string, string> => ({}),
-        );
-
-        if (categoryRequestRef.current !== requestId) {
-          return;
-        }
-
-        const defaults = initialExploreFilterValues(list, storedInfoMap);
-        const hasDefaults = Object.keys(defaults).length > 0;
-        const nextInfoMap = hasDefaults
-          ? await saveExploreInfoMap(sourceId, defaults).catch((): Record<string, string> => ({
-              ...storedInfoMap,
-              ...defaults,
-            }))
-          : storedInfoMap;
-
-        if (categoryRequestRef.current !== requestId) {
-          return;
-        }
-
-        // 默认筛选值落库后重新求值 viewName，避免首次进入的动态标题取不到默认值
-        const resolvedEntries = hasDefaults
-          ? await resolveExploreEntryViewTexts(sourceId, list).catch(() => list)
-          : list;
-
-        if (categoryRequestRef.current !== requestId) {
-          return;
-        }
-
-        // 新分类列表落地前先失效进行中的旧条目求值，并同步引用避免后续求值读到上一轮条目
-        entryViewRequestRef.current += 1;
-        entriesRef.current = resolvedEntries;
-        setEntries(resolvedEntries);
-        setInfoMap(nextInfoMap);
+        setEntries(state.entries);
+        setInfoMap(state.infoMap);
         setCategoryStatus('success');
-
-        // 首个分类自动加载书籍；只有筛选/按钮条目的书源不自动请求书籍
-        const first = resolvedEntries.find(
-          (entry) => classifyExploreEntry(entry) === 'category' && Boolean(entry.url),
-        );
-
-        if (first?.url) {
-          setActiveEntryUrl(first.url);
-          setActiveEntryTitle(exploreEntryLabel(first));
-          void loadBooks(sourceId, first.url, 1);
+        const selected = selectAvailableCategory(state.entries, preferredUrl);
+        if (selected?.url) {
+          setActiveEntryUrl(selected.url);
+          setActiveEntryTitle(exploreEntryLabel(selected));
+          void loadBooks(sourceId, selected.url, 1);
         }
       } catch (error) {
         if (categoryRequestRef.current !== requestId) {
@@ -264,14 +200,10 @@ export function useExploreFeed(active: boolean): ExploreFeed {
   const resetFeed = useCallback(() => {
     categoryRequestRef.current += 1;
     booksRequestRef.current += 1;
-    filterRequestRef.current += 1;
-    entryViewRequestRef.current += 1;
-    actionRequestRef.current += 1;
-    filterInFlightRef.current = null;
-    actionInFlightRef.current = false;
+    changeRef.current?.abort();
+    changeRef.current = null;
     setPendingFilter(null);
     setActionPending(false);
-    entriesRef.current = [];
     setEntries([]);
     setCategoryStatus('idle');
     setCategoryError(null);
@@ -286,8 +218,9 @@ export function useExploreFeed(active: boolean): ExploreFeed {
   }, []);
 
   const selectSource = useCallback(
-    (id: string | null) => {
+    (id: string | null, reload = false) => {
       if (activeSourceIdRef.current === id) {
+        if (id && reload) void loadCategories(id, activeEntryUrl);
         return;
       }
 
@@ -299,7 +232,7 @@ export function useExploreFeed(active: boolean): ExploreFeed {
         void loadCategories(id);
       }
     },
-    [loadCategories, resetFeed],
+    [activeEntryUrl, loadCategories, resetFeed],
   );
 
   const loadSourceList = useCallback(async (): Promise<BookSource[] | null> => {
@@ -319,7 +252,7 @@ export function useExploreFeed(active: boolean): ExploreFeed {
       setSourceStatus('success');
 
       if (nextId !== previousId) {
-        // 切源统一走 resetFeed：递增动作序号并释放动作锁，避免旧源动作 finally 清掉新源状态
+        // 切源时同时取消旧源的筛选与按钮动作。
         resetFeed();
         activeSourceIdRef.current = nextId;
         setActiveSourceId(nextId);
@@ -362,214 +295,45 @@ export function useExploreFeed(active: boolean): ExploreFeed {
     [activeSourceId, loadBooks],
   );
 
-  /** 按当前 InfoMap 重新求值条目 viewName（动态标题）；求值失败保留旧文本 */
-  const refreshEntryViews = useCallback(async (sourceId: string) => {
-    const current = entriesRef.current;
-
-    if (current.length === 0) {
-      return;
-    }
-
-    const requestId = entryViewRequestRef.current + 1;
-    entryViewRequestRef.current = requestId;
-
-    try {
-      const next = await resolveExploreEntryViewTexts(sourceId, current);
-
-      // 只允许最新一次求值落地，且条目列表未在等待期间被分类刷新替换
-      if (
-        activeSourceIdRef.current === sourceId &&
-        entryViewRequestRef.current === requestId &&
-        entriesRef.current === current
-      ) {
-        entriesRef.current = next;
-        setEntries(next);
-
-        // 动态 viewName 已更新：当前分类的列表头同步为最新条目文本，与分类胶囊保持一致
-        const activeUrl = activeEntryUrlRef.current;
-        const activeEntry = activeUrl ? next.find((entry) => entry.url === activeUrl) : undefined;
-
-        if (activeEntry) {
-          setActiveEntryTitle(exploreEntryLabel(activeEntry));
-        }
-      }
-    } catch {
-      // 标题求值失败不影响筛选与书籍加载，保留上一次的展示文本
-    }
-  }, []);
-
-  /** 筛选条选中值变化：写入会话 InfoMap，刷新动态标题并回到第一页重载当前分类 */
-  const applyFilter = useCallback(
-    async (entry: ExploreEntry, value: string): Promise<string> => {
-      const sourceId = activeSourceIdRef.current;
-
-      if (!sourceId) {
+  /** 筛选与按钮都按当前来源处理；动作重建分类后优先留在原分类。 */
+  const changeEntry = useCallback(
+    async (entry: ExploreEntry, value?: string) => {
+      if (!activeSourceId || activeSourceIdRef.current !== activeSourceId || changeRef.current)
         return '';
-      }
-
-      // 同键同值的重复点击直接忽略；不同值按序号串行，只有最新一次允许落地
-      const inFlightToken = `${entry.title}\u0000${value}`;
-
-      if (filterInFlightRef.current === inFlightToken) {
-        return '';
-      }
-
-      const requestId = filterRequestRef.current + 1;
-      filterRequestRef.current = requestId;
-      filterInFlightRef.current = inFlightToken;
-      setPendingFilter({ key: entry.title, value });
-
-      // 被更新的一次写入取代，或已切换书源：后续步骤不再落地
-      const stale = (): boolean =>
-        activeSourceIdRef.current !== sourceId || filterRequestRef.current !== requestId;
-
-      const action = entry.action;
+      const controller = new AbortController();
+      changeRef.current = controller;
+      if (value === undefined) setActionPending(true);
+      else setPendingFilter({ key: entry.title, value });
 
       try {
-        const nextInfoMap = await saveExploreInfoMap(sourceId, { [entry.title]: value });
-
-        if (stale()) {
-          return '';
-        }
-
-        // 写库成功后立即同步本地 InfoMap，避免后续动作脚本失败导致界面与持久化结果不一致
-        setInfoMap(nextInfoMap);
-
-        let output = '';
-
-        if (action) {
-          let refreshRequested = false;
-          output = await runExploreAction(sourceId, action, undefined, undefined, {
-            onSourceAction: (next) => {
-              if (next.type === 'refreshExplore') {
-                refreshRequested = true;
-              }
-            },
-          });
-
-          if (stale()) {
-            return output;
-          }
-
-          if (refreshRequested) {
-            await loadCategories(sourceId);
-            return output;
-          }
-        }
-
-        // 脚本可能改写 InfoMap（模板变量等），执行后回读最新值
-        const latestInfoMap = action ? await loadExploreInfoMap(sourceId).catch(() => null) : null;
-
-        if (stale()) {
-          return output;
-        }
-
-        setInfoMap(latestInfoMap ?? nextInfoMap);
-        await refreshEntryViews(sourceId);
-
-        if (stale()) {
-          return output;
-        }
-
-        const url = activeEntryUrlRef.current;
-
-        if (url) {
-          await loadBooks(sourceId, url, 1);
-        }
-
-        return output;
-      } catch (error) {
-        if (!stale()) {
-          const syncedInfoMap = await loadExploreInfoMap(sourceId).catch(() => null);
-
-          if (syncedInfoMap && !stale()) {
-            setInfoMap(syncedInfoMap);
-          }
-        }
-
-        throw error;
-      } finally {
-        // 只有仍是最新一次写入时才解除 pending，被取代的那次交给后来者收尾
-        if (filterRequestRef.current === requestId) {
-          filterInFlightRef.current = null;
-          setPendingFilter(null);
-        }
-      }
-    },
-    [loadBooks, loadCategories, refreshEntryViews],
-  );
-
-  /** 按钮 / 筛选条目的 action：先求值模板再执行脚本，随后回读 InfoMap 并刷新分类书籍 */
-  const runEntryAction = useCallback(
-    async (entry: ExploreEntry) => {
-      const sourceId = activeSourceIdRef.current;
-      const action = entry.action;
-
-      // 同一时间只允许一个动作脚本：等待期间的重入点击直接忽略
-      if (!sourceId || !action || actionInFlightRef.current) {
-        return '';
-      }
-
-      const actionRequestId = actionRequestRef.current + 1;
-      actionRequestRef.current = actionRequestId;
-      actionInFlightRef.current = true;
-      setActionPending(true);
-
-      try {
-        let refreshRequested = false;
-        const output = await runExploreAction(sourceId, action, undefined, undefined, {
-          onSourceAction: (next) => {
-            if (next.type === 'refreshExplore') {
-              refreshRequested = true;
-            }
-          },
+        const next = await changeExploreEntry(activeSourceId, entries, entry, value, {
+          signal: controller.signal,
         });
+        if (controller.signal.aborted) return '';
 
-        if (activeSourceIdRef.current !== sourceId) {
-          return output;
+        setEntries(next.entries);
+        setInfoMap(next.infoMap);
+        const selected = selectAvailableCategory(next.entries, activeEntryUrl);
+        setActiveEntryUrl(selected?.url ?? null);
+        setActiveEntryTitle(selected ? exploreEntryLabel(selected) : '');
+        if (selected?.url) {
+          void loadBooks(activeSourceId, selected.url, 1);
+        } else {
+          booksRequestRef.current += 1;
+          setBooks([]);
+          setBooksStatus('idle');
+          setPage(1);
         }
-
-        // 脚本调用 java.refreshExplore()：按最新脚本重拉分类与首个分类书籍
-        if (refreshRequested) {
-          await loadCategories(sourceId);
-          return output;
-        }
-
-        const latestInfoMap = await loadExploreInfoMap(sourceId).catch(() => null);
-
-        if (activeSourceIdRef.current !== sourceId) {
-          return output;
-        }
-
-        if (latestInfoMap) {
-          setInfoMap(latestInfoMap);
-        }
-
-        await refreshEntryViews(sourceId);
-
-        if (activeSourceIdRef.current !== sourceId) {
-          return output;
-        }
-
-        const url = activeEntryUrlRef.current;
-
-        if (url) {
-          await loadBooks(sourceId, url, 1);
-        }
-
-        return output;
+        return next.output;
       } finally {
-        // 切书源后 resetFeed 已递增序号并释放锁；旧动作收尾不得清掉新动作的锁与 pending
-        if (
-          actionRequestRef.current === actionRequestId &&
-          activeSourceIdRef.current === sourceId
-        ) {
-          actionInFlightRef.current = false;
+        if (changeRef.current === controller) {
+          changeRef.current = null;
+          setPendingFilter(null);
           setActionPending(false);
         }
       }
     },
-    [loadBooks, loadCategories, refreshEntryViews],
+    [activeEntryUrl, activeSourceId, entries, loadBooks],
   );
 
   const prevPage = useCallback(() => {
@@ -636,8 +400,8 @@ export function useExploreFeed(active: boolean): ExploreFeed {
     page,
     hasNext,
     selectEntry,
-    applyFilter,
-    runEntryAction,
+    applyFilter: changeEntry,
+    runEntryAction: changeEntry,
     prevPage,
     nextPage,
     refresh,

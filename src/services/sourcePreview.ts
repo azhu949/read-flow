@@ -17,6 +17,7 @@ import {
   getLegadoBookKind,
   isJsSource,
   legadoBookTypeOf,
+  validateLegadoBookType,
   type LegadoBookKind,
 } from '@/engine/source/legadoConfig';
 import { resolveSourceHeaders } from '@/engine/source/legadoHeader';
@@ -25,9 +26,11 @@ import { stripTagMarks } from '@/features/reader/utils/tagMarks';
 import {
   createRuleRunner,
   flushSourceRuntime,
+  legadoActionSignature,
   loadSourceRuntime,
   requestRuntimeSourceContent,
   runSourceScript,
+  type RuleRunnerHooks,
   type SourceRuntime,
 } from '@/services/sourceScript';
 import { appendSourceDebugLog } from '@/services/sourceDebugLogs';
@@ -50,10 +53,122 @@ interface PreviewRuntime {
 async function loadPreviewRuntime(
   sourceId: string,
   options: SourcePreviewOptions = {},
+  onSourceAction?: RuleRunnerHooks['onSourceAction'],
 ): Promise<PreviewRuntime> {
   const runtime = await loadSourceRuntime(sourceId);
 
-  return { runtime, runner: createRuleRunner(runtime, { signal: options.signal }) };
+  return { runtime, runner: createRuleRunner(runtime, { signal: options.signal, onSourceAction }) };
+}
+
+/** 一次详情和目录请求共用一个收集器；不在脚本重放或目录尚未保存时执行动作。 */
+function createCatalogActionCollector() {
+  const actions: LegadoJsAction[] = [];
+  const signatures = new Set<string>();
+  const pending = new Map<number, Extract<LegadoJsAction, { type: 'updateChapter' }>[]>();
+  const chapterActions = new Map<SourceChapter, LegadoJsAction[]>();
+  const ambiguousUrls = new Set<string>();
+
+  const append = (action: LegadoJsAction) => {
+    const key = legadoActionSignature(action);
+    if (!signatures.has(key)) {
+      signatures.add(key);
+      actions.push(action);
+    }
+  };
+
+  const onSourceAction: NonNullable<RuleRunnerHooks['onSourceAction']> = (action, values) => {
+    // 这两个动作在 preUpdateJs 内部已完成换址，不能再交给阅读页重抓。
+    if (action.type === 'refreshTocUrl' || action.type === 'reGetBook') {
+      return;
+    }
+    if (action.type !== 'updateChapter') {
+      append(action);
+      return;
+    }
+
+    const input = values?.chapter;
+    if (input?.isVolume) {
+      return;
+    }
+    // putImgUrl 等附带的是快照，不应把 formatJs 返回的新标题改回输入标题。
+    const chapter = { ...action.chapter };
+    if (chapter.title === input?.title) {
+      chapter.title = '';
+    }
+    if (typeof input?.index === 'number' && values?.index === undefined) {
+      // 字段脚本先于 chapterUrl 执行时也能绑定本条目；不能用原始序号索引本地目录。
+      const list = pending.get(input.index) ?? [];
+      list.push({ type: 'updateChapter', chapter });
+      pending.set(input.index, list);
+      return;
+    }
+    if (typeof input?.url === 'string') {
+      chapter.url = input.url;
+    }
+    if (chapter.url.trim()) {
+      append({ type: 'updateChapter', chapter });
+    }
+  };
+
+  const onChapterParsed = (itemIndex: number, chapter: SourceChapter, isUrlFallback: boolean) => {
+    const list = pending.get(itemIndex);
+    pending.delete(itemIndex);
+    if (isUrlFallback) {
+      // 回落目录页的地址不能标识章节，包括随后 formatJs 产生的快照。
+      ambiguousUrls.add(chapter.url);
+    } else if (list) {
+      chapterActions.set(chapter, list);
+    }
+  };
+
+  const finish = (chapters: SourceChapter[], baseUrl: string) => {
+    if (!actions.length && !chapterActions.size) {
+      return [];
+    }
+    // 只接收最终目录保留的条目。字段动作早于 formatJs，绑定地址后再统一去重。
+    const urls = new Set<string>();
+    for (const chapter of chapters) {
+      if (!chapter.isVolume && chapter.url) {
+        if (urls.has(chapter.url)) {
+          ambiguousUrls.add(chapter.url);
+        }
+        urls.add(chapter.url);
+      }
+    }
+    const result: LegadoJsAction[] = [];
+    signatures.clear();
+    const appendUpdate = (
+      action: Extract<LegadoJsAction, { type: 'updateChapter' }>,
+      url: string,
+    ) => {
+      if (!urls.has(url) || ambiguousUrls.has(url)) {
+        return;
+      }
+      const update = { ...action, chapter: { ...action.chapter, url } };
+      const key = legadoActionSignature(update);
+      if (!signatures.has(key)) {
+        signatures.add(key);
+        result.push(update);
+      }
+    };
+    for (const chapter of chapters) {
+      for (const action of chapterActions.get(chapter) ?? []) {
+        if (action.type === 'updateChapter') {
+          appendUpdate(action, chapter.url);
+        }
+      }
+    }
+    for (const action of actions) {
+      if (action.type === 'updateChapter') {
+        appendUpdate(action, resolveRuleUrl(baseUrl, action.chapter.url));
+      } else {
+        result.push(action);
+      }
+    }
+    return result;
+  };
+
+  return { onSourceAction, onChapterParsed, finish };
 }
 
 export interface SourcePreviewOptions {
@@ -74,6 +189,8 @@ export interface SourcePreviewOptions {
   canReName?: boolean;
   /** 跳过 coverDecodeJs 封面下载与解密，用于刷新、测源等不需要新封面的场景 */
   skipCoverDecode?: boolean;
+  /** 仅在线刷新收集动作，普通预览、加架和测源不收集。 */
+  collectActions?: boolean;
 }
 
 function isCancelled(options: SourcePreviewOptions): boolean {
@@ -87,6 +204,7 @@ function throwIfCancelled(options: SourcePreviewOptions): void {
 }
 
 export interface SourceCatalogPreview {
+  actions?: readonly LegadoJsAction[];
   detail: SourceBookDetail;
   chapters: SourceChapter[];
   requestUrl: string;
@@ -101,19 +219,24 @@ export async function loadSourceCatalog(
   bookUrl: string,
   options: SourcePreviewOptions = {},
 ): Promise<SourceCatalogPreview> {
+  const collector = options.collectActions ? createCatalogActionCollector() : undefined;
+  const hooks = { signal: options.signal, onSourceAction: collector?.onSourceAction };
   let requestUrl = bookUrl;
   let preview: PreviewRuntime | null = null;
 
   try {
-    preview = await loadPreviewRuntime(sourceId, options);
+    preview = await loadPreviewRuntime(sourceId, options, hooks.onSourceAction);
     const runtime = preview.runtime;
     const { runner } = preview;
     const config = runtime.config;
     const bookKind = getLegadoBookKind(config.bookSourceType);
-    const optionBookType =
-      typeof options.book?.type === 'number' && options.book.type > 0 ? options.book.type : null;
+    const optionBookType = validateLegadoBookType(options.book?.type);
     const initialBook = createLegadoBookContext(
-      { bookUrl, type: optionBookType ?? legadoBookTypeOf(config.bookSourceType) },
+      // JS 源缺省类型需等 mainJs 的 config 加载完成后再确定。
+      {
+        bookUrl,
+        type: optionBookType ?? (isJsSource(config) ? 0 : legadoBookTypeOf(config.bookSourceType)),
+      },
       options.book ?? {},
     );
     // 封面解密与正文图片走独立下载通道，需要会话 Cookie 才能访问需要登录的图床
@@ -122,10 +245,9 @@ export async function loadSourceCatalog(
 
     // 纯 JS 单文件书源：执行 mainJs 的 getBookInfo / getChapters，不走详情页与目录规则
     if (isJsSource(config)) {
-      const jsBaseBook = createLegadoBookContext({ bookUrl }, options.book ?? {});
-      const info = await runJsSourceBookInfo(runtime, jsBaseBook, {
+      const info = await runJsSourceBookInfo(runtime, initialBook, {
         canReName: options.canReName,
-        hooks: { signal: options.signal },
+        hooks,
       });
 
       throwIfCancelled(options);
@@ -151,9 +273,7 @@ export async function loadSourceCatalog(
         };
       }
 
-      const chapters = await runJsSourceChapters(runtime, info.book, {
-        signal: options.signal,
-      });
+      const chapters = await runJsSourceChapters(runtime, info.book, hooks);
 
       throwIfCancelled(options);
 
@@ -176,6 +296,7 @@ export async function loadSourceCatalog(
       return {
         detail: info.detail,
         chapters,
+        actions: collector?.finish(chapters, info.detail.tocUrl?.trim() || bookUrl),
         requestUrl: bookUrl,
         finalBookUrl: bookUrl,
         bookKind: info.bookKind,
@@ -203,15 +324,20 @@ export async function loadSourceCatalog(
         book: detailBook,
         baseUrl: targetUrl,
       });
-      const response = await requestRuntimeSourceContent(runtime, targetUrl, {
-        headers: detailHeaders,
-        charset: config.charset ?? undefined,
-        sourceUrl: runtime.source.url,
-        concurrentRate: config.concurrentRate,
-        signal: options.signal,
-        runScript: runner,
-        scriptValues: { book: detailBook, baseUrl: targetUrl },
-      });
+      const response = await requestRuntimeSourceContent(
+        runtime,
+        targetUrl,
+        {
+          headers: detailHeaders,
+          charset: config.charset ?? undefined,
+          sourceUrl: runtime.source.url,
+          concurrentRate: config.concurrentRate,
+          signal: options.signal,
+          runScript: runner,
+          scriptValues: { book: detailBook, baseUrl: targetUrl },
+        },
+        hooks,
+      );
 
       throwIfCancelled(options);
 
@@ -343,7 +469,8 @@ export async function loadSourceCatalog(
           },
           persist: false,
           signal: options.signal,
-          onSourceAction: (action) => {
+          onSourceAction: (action, values) => {
+            collector?.onSourceAction(action, values);
             if (
               !requested.action &&
               (action.type === 'refreshTocUrl' || action.type === 'reGetBook')
@@ -380,7 +507,8 @@ export async function loadSourceCatalog(
         const author = typeof bookContext.author === 'string' ? bookContext.author : '';
         const nextBookUrl = await searchBookUrlForRefresh(
           preview.runtime,
-          runner,
+          // 换址搜索不属于本次详情或目录，不收集搜索结果脚本的宿主动作。
+          collector ? createRuleRunner(runtime, { signal: options.signal }) : runner,
           name,
           author,
           options.signal,
@@ -414,15 +542,20 @@ export async function loadSourceCatalog(
         book: bookContext,
         baseUrl: tocUrl,
       });
-      const tocResponse = await requestRuntimeSourceContent(runtime, tocUrl, {
-        headers: tocHeaders,
-        charset: config.charset ?? undefined,
-        sourceUrl: runtime.source.url,
-        concurrentRate: config.concurrentRate,
-        signal: options.signal,
-        runScript: runner,
-        scriptValues: { book: bookContext, baseUrl: tocUrl },
-      });
+      const tocResponse = await requestRuntimeSourceContent(
+        runtime,
+        tocUrl,
+        {
+          headers: tocHeaders,
+          charset: config.charset ?? undefined,
+          sourceUrl: runtime.source.url,
+          concurrentRate: config.concurrentRate,
+          signal: options.signal,
+          runScript: runner,
+          scriptValues: { book: bookContext, baseUrl: tocUrl },
+        },
+        hooks,
+      );
       tocHtml = tocResponse.text;
       tocPageUrl = tocResponse.url;
     }
@@ -437,11 +570,12 @@ export async function loadSourceCatalog(
         : null;
     const chapters = await parseCatalog(tocHtml, config, tocUrl, tocContext, {
       firstPageUrl: tocPageUrl,
+      onChapterParsed: collector?.onChapterParsed,
       fromBookInfo: true,
       signal: options.signal,
       ...(preUpdateJsResult ? { preUpdateJsResult } : {}),
       requestContent: (url, requestOptions) =>
-        requestRuntimeSourceContent(runtime, url, requestOptions),
+        requestRuntimeSourceContent(runtime, url, requestOptions, hooks),
     });
     const chapterCount = chapters.filter((chapter) => !chapter.isVolume).length;
 
@@ -455,7 +589,14 @@ export async function loadSourceCatalog(
       detail: tocUrl,
     }).catch(() => undefined);
 
-    return { detail, chapters, requestUrl: tocUrl, finalBookUrl: currentBookUrl, bookKind };
+    return {
+      detail,
+      chapters,
+      actions: collector?.finish(chapters, tocPageUrl),
+      requestUrl: tocUrl,
+      finalBookUrl: currentBookUrl,
+      bookKind,
+    };
   } catch (error) {
     if (error instanceof AppError && error.code === 'CANCELLED') {
       throw error;

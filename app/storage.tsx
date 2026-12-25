@@ -3,6 +3,7 @@ import {
   BookOpen,
   ChevronLeft,
   Database,
+  Download,
   Eraser,
   FileArchive,
   FileImage,
@@ -35,6 +36,7 @@ import {
 import {
   clearChapterCache,
   clearOldBackups,
+  clearSourceFileCache,
   clearTtsCache,
   clearWebCacheFiles,
   getStorageOverview,
@@ -52,7 +54,18 @@ import { formatFileSize } from '@/utils/format';
  * 导入的书籍与字体属于用户数据，需要在各自的页面里删除。
  */
 
-type BusyKey = 'chapter' | 'tts' | 'backups' | 'web' | 'vacuum' | 'all' | null;
+type BusyKey = 'chapter' | 'tts' | 'sourceFiles' | 'backups' | 'web' | 'vacuum' | 'all' | null;
+
+function describeSourceFileClear(result: ReturnType<typeof clearSourceFileCache>) {
+  const cleared = result.removed > 0 || result.bytes > 0;
+  const summary = cleared ? `书源文件缓存（释放 ${formatFileSize(result.bytes)}）` : '';
+  const warning = [
+    result.failed > 0 ? `书源文件缓存有 ${result.failed} 项处理失败，请稍后重试。` : '',
+    result.invalidIndex ? '书源文件索引异常，未删除无法确认归属的文件。' : '',
+  ].join('');
+
+  return { summary, warning };
+}
 
 /** 默认上限在档位列表里的显示名，保证说明文字与上方 Chip 文案一致 */
 const DEFAULT_CHAPTER_CACHE_LIMIT_LABEL =
@@ -256,6 +269,49 @@ export default function StorageScreen() {
     );
   };
 
+  const handleClearSourceFileCache = () => {
+    if (!sourceFiles || busy) {
+      return;
+    }
+
+    Alert.alert(
+      '清理书源文件缓存',
+      `将删除书源脚本下载的缓存文件及其索引（共 ${sourceFiles.count} 个文件，约 ${formatFileSize(sourceFiles.bytes)}）。下次使用时可能需要重新下载。不会清理正文缓存或导入的书籍。`,
+      [
+        { text: '取消', style: 'cancel' },
+        {
+          text: '清理',
+          style: 'destructive',
+          onPress: () => {
+            void (async () => {
+              setBusy('sourceFiles');
+
+              try {
+                await yieldToUi();
+                const { summary, warning } = describeSourceFileClear(clearSourceFileCache());
+                await refresh();
+
+                if (!summary) {
+                  Alert.alert(
+                    warning ? '清理失败' : '无需清理',
+                    warning || '没有可清理的书源文件缓存。',
+                  );
+                  return;
+                }
+
+                Alert.alert(warning ? '部分清理' : '已清理', `已清理${summary}。${warning}`);
+              } catch (error) {
+                Alert.alert('清理失败', getErrorMessage(error));
+              } finally {
+                setBusy(null);
+              }
+            })();
+          },
+        },
+      ],
+    );
+  };
+
   const handleClearOldBackups = () => {
     if (!overview || busy) {
       return;
@@ -359,7 +415,7 @@ export default function StorageScreen() {
 
     Alert.alert(
       '一键清理',
-      `将清理正文缓存（${overview.chapterCache.chapters} 章，仅在线书，手动编辑过的章节会保留）、TTS 音频与网页缓存，并删除最新一份之外的本地备份。导入的 TXT / EPUB 正文（${overview.chapterCache.localChapters} 章，约 ${formatFileSize(overview.chapterCache.localBytes)}）与 RSS 文章正文不会被删除。\n\n书架、书源、目录、阅读进度、书签与划线不受影响；导入的书籍与字体需要到各自页面删除。`,
+      `将清理正文缓存（${overview.chapterCache.chapters} 章，仅在线书，手动编辑过的章节会保留）、TTS 音频、书源脚本下载的缓存文件及索引（约 ${formatFileSize(sourceFiles?.bytes)}）与网页缓存，并删除最新一份之外的本地备份。导入的 TXT / EPUB 正文（${overview.chapterCache.localChapters} 章，约 ${formatFileSize(overview.chapterCache.localBytes)}）与 RSS 文章正文不会被删除。\n\n书架、书源、目录、阅读进度、书签与划线不受影响；导入的书籍与字体需要到各自页面删除。`,
       [
         { text: '取消', style: 'cancel' },
         {
@@ -374,12 +430,14 @@ export default function StorageScreen() {
                 const freedTts = clearTtsCache();
                 const backups = clearOldBackups();
                 const webClear = await clearWebCache();
+                const sourceClear = describeSourceFileClear(clearSourceFileCache());
 
                 await refresh();
 
                 const parts = [
                   removedChapters > 0 ? `正文缓存 ${removedChapters} 章` : '',
                   freedTts > 0 ? `TTS 音频 ${formatFileSize(freedTts)}` : '',
+                  sourceClear.summary,
                   backups.removed > 0
                     ? `旧备份 ${backups.removed} 份（${formatFileSize(backups.bytes)}）`
                     : '',
@@ -387,17 +445,18 @@ export default function StorageScreen() {
                   webClear.requested ? '网页缓存（已请求清理）' : '',
                 ].filter(Boolean);
 
-                const failedNote =
-                  backups.failed > 0 ? `另有 ${backups.failed} 份旧备份没能删除。` : '';
+                const failedNote = [
+                  sourceClear.warning,
+                  backups.failed > 0 ? `${backups.failed} 份旧备份没能删除。` : '',
+                ].join('');
                 const queuedNote = webClear.queued
                   ? '网页缓存清理已排队，内置浏览器就绪后会自动执行。'
                   : '';
+                const clearedNote = parts.length > 0 ? `已清理 ${parts.join('、')}。` : '';
 
                 Alert.alert(
-                  '清理完成',
-                  parts.length > 0
-                    ? `已清理 ${parts.join('、')}。${failedNote}${queuedNote}`
-                    : failedNote || queuedNote || '当前没有可清理的内容。',
+                  failedNote ? '清理未全部完成' : '清理完成',
+                  clearedNote + failedNote + queuedNote || '当前没有可清理的内容。',
                 );
               } catch (error) {
                 Alert.alert('清理失败', getErrorMessage(error));
@@ -452,6 +511,7 @@ export default function StorageScreen() {
 
   const fileGroup = (key: StorageOverview['files'][number]['key']) =>
     overview?.files.find((group) => group.key === key);
+  const sourceFiles = fileGroup('sourceFiles');
 
   /** 概览还没加载出来时，依赖统计的清理行给出的提示；加载成功后回落到各行原文案 */
   const unavailableHint = overview ? null : loadError ? '统计失败，点上方「重试」' : '统计中';
@@ -487,7 +547,7 @@ export default function StorageScreen() {
 
         <AppText variant="footnote" color="secondaryLabel" style={{ marginTop: theme.spacing.xs }}>
           {loadError ??
-            '包含数据库、导入书籍与封面、字体、朗读缓存、本地备份与网页缓存；系统缓存与安装包不计入。'}
+            '包含数据库、导入书籍与封面、字体、朗读缓存、书源文件缓存、本地备份与网页缓存；系统缓存与安装包不计入。'}
         </AppText>
 
         {loadError ? (
@@ -546,6 +606,15 @@ export default function StorageScreen() {
             title="TTS 音频"
             subtitle={fileGroup('tts') ? `${fileGroup('tts')?.count ?? 0} 个文件` : '统计中'}
             trailing={formatFileSize(fileGroup('tts')?.bytes)}
+            showDivider
+          />
+          <ListRow
+            icon={Download}
+            title="书源文件缓存"
+            subtitle={
+              sourceFiles ? `${sourceFiles.count} 个文件（含索引）` : (unavailableHint ?? '统计中')
+            }
+            trailing={sourceFiles ? formatFileSize(sourceFiles.bytes) : '—'}
             showDivider
           />
           <ListRow
@@ -637,6 +706,20 @@ export default function StorageScreen() {
             trailing={formatFileSize(fileGroup('tts')?.bytes)}
             showDivider
             onPress={overview ? handleClearTtsCache : undefined}
+          />
+          <ListRow
+            icon={Download}
+            title="清理书源文件缓存"
+            subtitle={unavailableHint ?? '书源脚本下载的缓存文件及索引'}
+            trailing={
+              busy === 'sourceFiles'
+                ? '处理中'
+                : sourceFiles
+                  ? formatFileSize(sourceFiles.bytes)
+                  : '—'
+            }
+            showDivider
+            onPress={sourceFiles && !busy ? handleClearSourceFileCache : undefined}
           />
           <ListRow
             icon={Trash2}

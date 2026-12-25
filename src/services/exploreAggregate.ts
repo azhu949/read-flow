@@ -1,10 +1,10 @@
-import type { ExploreEntry } from '@/engine/source/legadoExplore';
+import { classifyExploreEntry, type ExploreEntry } from '@/engine/source/legadoExplore';
 import type { SourceSearchBook } from '@/engine/source/legadoSearch';
 import { normalizeSearchText, searchBookDedupKey } from '@/utils/searchRanking';
 import { AppError } from '@/utils/errors';
 
 import { loadNetworkSettings } from './networkSettings';
-import { loadExploreBooks, loadExploreEntries } from './sourceExplore';
+import { loadExploreBooks, loadExploreState, type ExploreState } from './sourceExplore';
 
 /**
  * 书城发现的多源聚合。
@@ -23,6 +23,8 @@ export interface ExploreAggregateSourceRef {
   sourceName: string;
 }
 
+export type ExploreAggregateSource = ExploreAggregateSourceRef & ExploreState;
+
 export interface ExploreAggregateEntry {
   ref: ExploreAggregateSourceRef;
   entry: ExploreEntry & { url: string };
@@ -31,7 +33,7 @@ export interface ExploreAggregateEntry {
 export interface ExploreAggregateCategory {
   /** 归一化后的同名分类键 */
   key: string;
-  /** 首次出现时的分类标题（原始标题，展示前由页面清洗装饰符号） */
+  /** 首个书源的动态标题；同名分组与榜单判断仍使用原始标题 */
   title: string;
   /** 榜单类分类：标题包含「排行 / 榜 / 热门 / 最新」 */
   ranking: boolean;
@@ -63,7 +65,7 @@ export interface ExploreAggregateOptions {
 /** 单次聚合最多读取的发现书源数，避免启用大量书源时请求总量失控 */
 const MAX_AGGREGATE_SOURCES = 60;
 /** 单次聚合最多加载的分类条目数，避免榜单汇总请求总量过大 */
-const MAX_AGGREGATE_ENTRIES = 60;
+export const MAX_AGGREGATE_ENTRIES = 60;
 
 function isAggregateCanceled(options: ExploreAggregateOptions): boolean {
   return Boolean(options.shouldCancel?.()) || Boolean(options.signal?.aborted);
@@ -107,15 +109,11 @@ async function runWithConcurrency<T, R>(
   return results;
 }
 
-/**
- * 汇总各发现书源的分类，按归一化分类名合并。
- *
- * 只收集带地址的分类；读取某个书源失败时跳过该源。
- */
-export async function loadAggregateCategories(
+/** 保留每个成功来源的完整条目，包括只有筛选和动作、没有分类地址的书源。 */
+export async function loadAggregateSources(
   sources: readonly { id: string; name: string }[],
   options: ExploreAggregateOptions = {},
-): Promise<ExploreAggregateCategory[]> {
+): Promise<ExploreAggregateSource[]> {
   if (sources.length === 0) {
     return [];
   }
@@ -127,13 +125,14 @@ export async function loadAggregateCategories(
     concurrency,
     async (source) => {
       try {
-        return { source, entries: await loadExploreEntries(source.id), ok: true };
+        const state = await loadExploreState(source.id, { signal: options.signal });
+        return { sourceId: source.id, sourceName: source.name, ...state };
       } catch (error) {
         if (error instanceof AppError && error.code === 'CANCELLED') {
           throw error;
         }
 
-        return { source, entries: [] as ExploreEntry[], ok: false };
+        return null;
       }
     },
     () => isAggregateCanceled(options),
@@ -143,18 +142,25 @@ export async function loadAggregateCategories(
     throw new AppError('CANCELLED', '已取消聚合分类加载');
   }
 
-  if (resolved.every((item) => !item.ok)) {
+  if (resolved.every((item) => !item)) {
     throw new AppError(
       'RULE_UNSUPPORTED',
       `聚合分类加载失败：全部 ${limitedSources.length} 个书源请求失败`,
     );
   }
 
+  return resolved.filter((item) => item !== null);
+}
+
+/** 只合并可打开的分类；筛选和按钮即使也有 url，仍由各自的书源独立处理。 */
+export function buildAggregateCategories(
+  sources: readonly ExploreAggregateSource[],
+): ExploreAggregateCategory[] {
   const groups = new Map<string, ExploreAggregateCategory>();
 
-  resolved.forEach(({ source, entries }) => {
+  sources.forEach(({ sourceId, sourceName, entries }) => {
     entries.forEach((entry) => {
-      if (!entry.url) {
+      if (!entry.url || classifyExploreEntry(entry) !== 'category') {
         return;
       }
 
@@ -169,7 +175,7 @@ export async function loadAggregateCategories(
       if (!category) {
         category = {
           key,
-          title: entry.title,
+          title: entry.viewText?.trim() || entry.title,
           ranking: isRankingTitle(entry.title),
           entries: [],
           sourceIds: [],
@@ -180,12 +186,12 @@ export async function loadAggregateCategories(
       }
 
       category.entries.push({
-        ref: { sourceId: source.id, sourceName: source.name },
+        ref: { sourceId, sourceName },
         entry: { ...entry, url: entry.url },
       });
 
-      if (!category.sourceIds.includes(source.id)) {
-        category.sourceIds.push(source.id);
+      if (!category.sourceIds.includes(sourceId)) {
+        category.sourceIds.push(sourceId);
       }
     });
   });
@@ -231,6 +237,9 @@ function resolveBookKey(book: SourceSearchBook): string {
   return book.bookUrl ? `url:${book.bookUrl}` : '';
 }
 
+/** 仅在当前分类的筛选刷新中复用未改动来源的结果；保留原始顺序以便重新去重、补字段和排序。 */
+export type ExploreBookSnapshot = Map<string, Map<string, SourceSearchBook[]>>;
+
 /**
  * 并发拉取一组分类条目的书籍，合并同一本书并标注来源。
  *
@@ -238,7 +247,7 @@ function resolveBookKey(book: SourceSearchBook): string {
  */
 export async function loadAggregatedBooks(
   entries: readonly ExploreAggregateEntry[],
-  options: ExploreAggregateOptions = {},
+  options: ExploreAggregateOptions & { snapshot?: ExploreBookSnapshot } = {},
 ): Promise<ExploreAggregatedBook[]> {
   if (entries.length === 0) {
     return [];
@@ -251,7 +260,15 @@ export async function loadAggregatedBooks(
     concurrency,
     async (item) => {
       try {
-        const { books } = await loadExploreBooks(item.ref.sourceId, item.entry.url, options.signal);
+        const previous = options.snapshot?.get(item.ref.sourceId)?.get(item.entry.url);
+        if (previous) return { item, books: previous, ok: true };
+
+        const { books } = await loadExploreBooks(
+          item.ref.sourceId,
+          item.entry.url,
+          options.signal,
+          1,
+        );
 
         if (isAggregateCanceled(options)) {
           throw new AppError('CANCELLED', '已取消聚合书籍加载');
@@ -285,7 +302,13 @@ export async function loadAggregatedBooks(
 
   const merged = new Map<string, ExploreAggregatedBook>();
 
-  fetched.forEach(({ item, books }) => {
+  fetched.forEach(({ item, books, ok }) => {
+    if (ok && options.snapshot) {
+      const source =
+        options.snapshot.get(item.ref.sourceId) ?? new Map<string, SourceSearchBook[]>();
+      source.set(item.entry.url, books);
+      options.snapshot.set(item.ref.sourceId, source);
+    }
     books.forEach((book) => {
       const key = resolveBookKey(book);
 

@@ -62,7 +62,9 @@ import {
   formatVideoTime,
   isHttpVideoUrl,
   nextPlaybackRate,
+  parsePlayUrlSource,
   parseVideoPlaySource,
+  PLAYBACK_HEADER_ERROR,
   videoMpdFileName,
 } from '@/features/reader/utils/videoSource';
 import type { ReaderPalette } from '@/theme/readerTheme';
@@ -142,7 +144,7 @@ function isDirectPlayableUri(uri: string): boolean {
 /**
  * 章节正文 / 兜底地址 → 可播放源与提示信息。
  *
- * 空文本没有资源链接；`<` 开头按 mpd 文本写入缓存；其余按 HTTP 地址（带 `,{...}` 选项时取纯地址，
+ * 空文本没有资源链接；MPD 清单写入缓存；其余按 HTTP 地址（带 `,{...}` 选项时取纯地址，
  * 选项里的 header 合并进请求头）。正文不是可播放地址（例如「会员专享」说明文字）时改用章节兜底地址。
  * mpd 写缓存失败归为解析错误，由界面上的「重新加载」重试。
  */
@@ -150,13 +152,24 @@ function resolveVideoPlayInput(
   rawInput: string,
   fallbackText: string,
   headers: Record<string, string>,
+  headerError?: string | null,
 ): ResolvedVideoPlay {
-  const browserFallback = isHttpVideoUrl(fallbackText) ? fallbackText : null;
+  if (headerError) {
+    return { source: null, error: headerError, externalUrl: null };
+  }
+
+  const browserFallback = isHttpVideoUrl(fallbackText)
+    ? (parsePlayUrlSource(fallbackText)?.uri ?? null)
+    : null;
   const candidates = rawInput === fallbackText ? [rawInput] : [rawInput, fallbackText];
   let parsed: ReturnType<typeof parseVideoPlaySource> = { kind: 'empty' };
 
   for (const candidate of candidates) {
     const next = parseVideoPlaySource(candidate);
+
+    if (next.kind === 'error') {
+      return { source: null, error: next.message, externalUrl: null };
+    }
 
     if (next.kind === 'empty') {
       continue;
@@ -218,6 +231,7 @@ export interface ChapterVideoPlayerProps {
   fallbackUrl?: string | null;
   /** 播放请求头（书源 header，含登录 Cookie） */
   headers?: Record<string, string>;
+  headerError?: string | null;
   /** 播放器界面强调色 */
   accent: string;
   /** 拉到可播放状态后是否自动开始播放，默认不自动播放 */
@@ -266,6 +280,7 @@ export function ChapterVideoPlayer({
   content,
   fallbackUrl = null,
   headers,
+  headerError,
   accent,
   autoPlay = false,
   onAutoPlayConsumed,
@@ -474,7 +489,7 @@ export function ChapterVideoPlayer({
   // 解析结果放进微任务再落状态，避免在同一提交里同步 setState 触发级联渲染
   useEffect(() => {
     let active = true;
-    const next = resolveVideoPlayInput(rawInput, fallbackText, stableHeaders);
+    const next = resolveVideoPlayInput(rawInput, fallbackText, stableHeaders, headerError);
 
     void Promise.resolve().then(() => {
       if (!active) {
@@ -529,7 +544,7 @@ export function ChapterVideoPlayer({
     return () => {
       active = false;
     };
-  }, [fallbackText, rawInput, stableHeaders]);
+  }, [fallbackText, headerError, rawInput, stableHeaders]);
 
   const videoSource = useMemo<VideoSource>(() => {
     if (!resolved) {
@@ -689,7 +704,7 @@ export function ChapterVideoPlayer({
 
     if (!resolved) {
       // 解析阶段失败（mpd 清单写入失败等）：重新解析一次并把结果写回状态
-      const next = resolveVideoPlayInput(rawInput, fallbackText, stableHeaders);
+      const next = resolveVideoPlayInput(rawInput, fallbackText, stableHeaders, headerError);
 
       setResolved(next.source);
       setResolveError(next.error);
@@ -712,7 +727,7 @@ export function ChapterVideoPlayer({
     void player.replaceAsync(videoSource).catch(() => {
       setPlayerError('视频重新加载失败，请稍后重试。');
     });
-  }, [fallbackText, player, rawInput, resolved, stableHeaders, videoSource]);
+  }, [fallbackText, headerError, player, rawInput, resolved, stableHeaders, videoSource]);
 
   const togglePlay = useCallback(() => {
     if (!resolved || playerError) {
@@ -902,7 +917,7 @@ export function ChapterVideoPlayer({
             {message}
           </AppText>
 
-          {resolved || resolveError ? (
+          {resolved || (resolveError && resolveError !== PLAYBACK_HEADER_ERROR) ? (
             <Pressable
               onPress={retry}
               hitSlop={8}
@@ -1036,11 +1051,11 @@ export function ChapterVideoPlayer({
 
             <Pressable
               onPress={togglePlay}
-              disabled={Boolean(playerError)}
+              disabled={!resolved || Boolean(playerError)}
               hitSlop={8}
               accessibilityRole="button"
               accessibilityLabel={playing ? '暂停' : '播放'}
-              style={[styles.iconButton, playerError && styles.disabled]}
+              style={[styles.iconButton, (!resolved || playerError) && styles.disabled]}
             >
               {playing ? (
                 <Pause size={20} color={CHROME_TEXT} strokeWidth={2.2} />
@@ -1146,6 +1161,7 @@ export interface VideoPlayerOverlayProps {
   /** 书源要求小窗播放（java.openVideoPlayer 第三参 isFloat） */
   isFloat?: boolean;
   headers?: Record<string, string>;
+  headerError?: string | null;
   /** 浮层背景配色（全屏模式铺底） */
   palette: ReaderPalette;
   accent: string;
@@ -1167,6 +1183,7 @@ export function VideoPlayerOverlay({
   title,
   isFloat = false,
   headers,
+  headerError,
   palette,
   accent,
   onClose,
@@ -1229,6 +1246,7 @@ export function VideoPlayerOverlay({
             title={title?.trim() || '视频'}
             content={url}
             headers={headers}
+            headerError={headerError}
             accent={accent}
             autoPlay
             onPlayStart={onPlayStart}

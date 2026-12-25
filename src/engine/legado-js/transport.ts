@@ -1,6 +1,6 @@
-import { AppError } from '@/utils/errors';
+import { AppError, isScriptAbortError } from '@/utils/errors';
 
-import { requestBytes, requestText } from '../network/client';
+import { requestBytes, requestText, type SourceResponse } from '../network/client';
 import { waitForSourceRateLimit } from '../network/sourceRateLimit';
 import { resolveUrl } from '../network/url';
 import {
@@ -428,6 +428,7 @@ async function sendHttpRequest(
       status: response.status,
       text: bytesToHex(response.bytes),
       headers: response.headers,
+      headerEntries: response.headerEntries,
       setCookie: response.setCookie,
     };
   }
@@ -472,7 +473,8 @@ async function sendHttpRequest(
             url: result.url || response.url,
             status: 200,
             text: result.body,
-            headers: {},
+            headers: response.headers,
+            headerEntries: response.headerEntries,
             setCookie: mergeSetCookies(response.setCookie, result.cookie),
           };
         } catch (error) {
@@ -488,13 +490,7 @@ async function sendHttpRequest(
         }
       }
 
-      return {
-        url: response.url,
-        status: response.status,
-        text: response.text,
-        setCookie: response.setCookie,
-        headers: response.headers,
-      };
+      return response;
     }
 
     try {
@@ -531,7 +527,7 @@ async function sendHttpRequest(
     }
   }
 
-  const response = await requestText(request.url, {
+  return requestText(request.url, {
     method: request.method,
     headers: request.headers,
     body: request.body,
@@ -546,14 +542,6 @@ async function sendHttpRequest(
     origin: request.origin,
     signal: options?.signal,
   });
-
-  return {
-    url: response.url,
-    status: response.status,
-    text: response.text,
-    setCookie: response.setCookie,
-    headers: response.headers,
-  };
 }
 
 /**
@@ -567,12 +555,7 @@ export const fetchHttpSender: LegadoHttpSender = async (request, options) => {
   return { ...response, callTimeMs: Date.now() - startedAt };
 };
 
-export interface SourceContentResponse {
-  url: string;
-  status: number;
-  text: string;
-  setCookie: string[];
-}
+export type SourceContentResponse = SourceResponse;
 
 export type LegadoOptionScriptRunner = (
   code: string,
@@ -689,6 +672,7 @@ export async function requestSourceContent(
   }
 
   const { url: parsedUrl, options: inline } = splitUrlOptions(url);
+  const optionHeaders = readOptionHeaders(inline);
   const inlineCharset = readOptionCharset(inline);
   const waitSourceAccess = () =>
     waitForSourceRateLimit(options.sourceUrl, options.concurrentRate, options.signal);
@@ -729,8 +713,11 @@ export async function requestSourceContent(
       if (looksLikeUrl(text)) {
         targetUrl = resolveUrl(parsedUrl, text) || targetUrl;
       }
-    } catch {
-      // js 选项执行失败时保留原地址
+    } catch (error) {
+      if (isScriptAbortError(error)) {
+        throw error;
+      }
+      // 其他 js 选项执行失败时保留原地址
     }
   }
 
@@ -742,7 +729,6 @@ export async function requestSourceContent(
     ? options.charset
     : (inlineCharset ?? options.charset);
   const charset = isEscapeCharset(decodeCharset) ? undefined : decodeCharset;
-  const optionHeaders = readOptionHeaders(inline);
   // proxy 是连接代理地址，不是普通 HTTP 请求头：先从原始头中提取用于互斥校验，
   // 再按与解释器一致的规则合并（清洗头名、丢弃 proxy，URL 选项 headers 覆盖传入 headers）
   const headerProxy = readProxyHeader(optionHeaders) ?? readProxyHeader(options.headers);
@@ -837,12 +823,7 @@ export async function requestSourceContent(
 
     if (shouldReturnRedirectBeforeWebView(followRedirects, response.status)) {
       persistSetCookies(response.url, response.setCookie);
-      return {
-        url: response.url,
-        status: response.status,
-        text: response.text,
-        setCookie: response.setCookie,
-      };
+      return response;
     }
 
     try {
@@ -866,6 +847,7 @@ export async function requestSourceContent(
       persistSetCookies(finalUrl, setCookie);
 
       return {
+        ...response,
         url: finalUrl,
         status: 200,
         text: result.body,
@@ -896,25 +878,11 @@ export async function requestSourceContent(
 
     persistSetCookies(response.url, response.setCookie);
 
-    if (response.status < 200 || response.status >= 300) {
-      if (options.allowNon2xxResponse) {
-        return {
-          url: response.url,
-          status: response.status,
-          text,
-          setCookie: response.setCookie,
-        };
-      }
-
+    if ((response.status < 200 || response.status >= 300) && !options.allowNon2xxResponse) {
       throw new AppError('NETWORK_ERROR', `请求失败：HTTP ${response.status}`);
     }
 
-    return {
-      url: response.url,
-      status: response.status,
-      text,
-      setCookie: response.setCookie,
-    };
+    return { ...response, text };
   }
 
   if (webView && hasSourceWebViewExecutor()) {
@@ -959,13 +927,7 @@ export async function requestSourceContent(
   // 对齐 Rust 默认 retry=2：总尝试次数 retry+1；HTTP 非 2xx 属于确定性失败，不重试。
   const attempts = retry + 1;
   let lastError: unknown = null;
-  let settled: {
-    url: string;
-    status: number;
-    text: string;
-    setCookie: string[];
-    contentType: string;
-  } | null = null;
+  let settled: SourceContentResponse | null = null;
 
   // 重试只覆盖网络请求本身；XML 补声明与 bodyJs 响应后处理放在循环外，脚本异常不重试。
   for (let attempt = 0; attempt < attempts; attempt += 1) {
@@ -991,16 +953,10 @@ export async function requestSourceContent(
         const setCookie = bytesResponse.setCookie ?? [];
         persistSetCookies(bytesResponse.url, setCookie);
 
-        if (bytesResponse.status < 200 || bytesResponse.status >= 300) {
-          if (options.allowNon2xxResponse) {
-            return {
-              url: bytesResponse.url,
-              status: bytesResponse.status,
-              text: bytesToHex(bytesResponse.bytes),
-              setCookie,
-            };
-          }
-
+        if (
+          (bytesResponse.status < 200 || bytesResponse.status >= 300) &&
+          !options.allowNon2xxResponse
+        ) {
           lastError = new AppError('NETWORK_ERROR', `请求失败：HTTP ${bytesResponse.status}`);
           break;
         }
@@ -1009,6 +965,8 @@ export async function requestSourceContent(
           url: bytesResponse.url,
           status: bytesResponse.status,
           text: bytesToHex(bytesResponse.bytes),
+          headers: bytesResponse.headers,
+          headerEntries: bytesResponse.headerEntries,
           setCookie,
         };
       }
@@ -1036,13 +994,7 @@ export async function requestSourceContent(
         break;
       }
 
-      settled = {
-        url: response.url,
-        status: response.status,
-        text: response.text,
-        setCookie: response.setCookie,
-        contentType: readHeaderValue(response.headers, 'content-type'),
-      };
+      settled = response;
       break;
     } catch (error) {
       if (error instanceof AppError && error.code === 'CANCELLED') {
@@ -1066,7 +1018,8 @@ export async function requestSourceContent(
   }
 
   let text = settled.text;
-  const isXmlResponse = /^(?:application|text)\/\w*\+?xml/i.test(settled.contentType);
+  const contentType = readHeaderValue(settled.headers, 'content-type');
+  const isXmlResponse = /^(?:application|text)\/\w*\+?xml/i.test(contentType);
 
   // 与 Legado AnalyzeUrl 一致：XML 补声明与 bodyJs 二选一
   if (isXmlResponse && !/^\s*<\?xml/i.test(text)) {
@@ -1076,10 +1029,5 @@ export async function requestSourceContent(
     text = result === null || result === undefined ? '' : String(result);
   }
 
-  return {
-    url: settled.url,
-    status: settled.status,
-    text,
-    setCookie: settled.setCookie,
-  };
+  return { ...settled, text };
 }

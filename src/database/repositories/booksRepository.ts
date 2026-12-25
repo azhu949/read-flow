@@ -181,9 +181,10 @@ export function createBookRepository(db: SqlDatabase): BookRepository {
       await db.runAsync(
         `INSERT INTO books (
           id, title, author, cover_url, intro, source_id, group_id, local_path, origin_url, source_type,
+          kind, toc_url,
           format, status, total_chapters, latest_chapter_title, new_chapter_count, word_count,
           is_favorite, created_at, updated_at, last_read_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           title = excluded.title,
           author = excluded.author,
@@ -194,6 +195,8 @@ export function createBookRepository(db: SqlDatabase): BookRepository {
           local_path = excluded.local_path,
           origin_url = excluded.origin_url,
           source_type = excluded.source_type,
+          kind = excluded.kind,
+          toc_url = excluded.toc_url,
           format = excluded.format,
           status = excluded.status,
           total_chapters = excluded.total_chapters,
@@ -219,6 +222,8 @@ export function createBookRepository(db: SqlDatabase): BookRepository {
              cover_url = COALESCE(?, cover_url),
              intro = COALESCE(?, intro),
              source_type = COALESCE(?, source_type),
+             kind = COALESCE(?, kind),
+             toc_url = COALESCE(?, toc_url),
              updated_at = ?
          WHERE id = ?`,
         [
@@ -231,6 +236,8 @@ export function createBookRepository(db: SqlDatabase): BookRepository {
           info.coverUrl ?? null,
           info.intro ?? null,
           info.sourceType ?? null,
+          info.kind ?? null,
+          info.tocUrl ?? null,
           Date.now(),
           bookId,
         ],

@@ -33,11 +33,13 @@ const DEPTH_OPTIONS: readonly SegmentOption<SourceDebugDepth>[] = [
   { value: 'content', label: '含正文' },
   { value: 'explore', label: '发现' },
   { value: 'review', label: '段评' },
+  { value: 'contentBatch', label: '批量正文' },
 ];
 
 const PROBE_LABELS: Record<SourceDebugProbe['key'], string> = {
   explore: '发现',
   review: '段评',
+  contentBatch: '批量正文',
 };
 
 const PROBE_STATUS_LABELS: Record<SourceDebugProbe['status'], string> = {
@@ -90,7 +92,12 @@ function resultStatusMeta(result: SourceDebugResult): {
 function describeResultSummary(result: SourceDebugResult): string {
   const parts = [`搜索 ${result.total} 条`];
 
-  if (result.depth === 'catalog' || result.depth === 'content' || result.depth === 'review') {
+  if (
+    result.depth === 'catalog' ||
+    result.depth === 'content' ||
+    result.depth === 'review' ||
+    result.depth === 'contentBatch'
+  ) {
     parts.push(`目录 ${result.chapterCount} 章`);
   }
 
@@ -109,7 +116,7 @@ function describeResultSummary(result: SourceDebugResult): string {
 /**
  * 书源调试。
  *
- * 按书源配置执行搜索，可选继续抓取详情、目录与首个章节正文，或探测发现分类与首章段评；
+ * 按书源配置执行搜索，可选继续抓取详情、目录与首个章节正文，或探测发现分类、首章段评与批量正文规则；
  * 记录每次请求的请求头/请求体与响应体，并逐步展示规则字段的提取结果，
  * 便于定位搜索地址、请求头或某条规则的问题。不会保存任何书籍。
  */
@@ -142,7 +149,7 @@ export default function SourceTestScreen() {
 
       router.push({
         pathname: '/source/preview',
-        params: { sourceId, bookUrl: book.bookUrl, title: book.name },
+        params: { sourceId, bookUrl: book.bookUrl, title: book.name, bookType: book.type },
       });
     },
     [router, sourceId],
@@ -203,9 +210,9 @@ export default function SourceTestScreen() {
         </View>
 
         <AppText variant="caption1" color="tertiaryLabel" style={{ marginTop: theme.spacing.sm }}>
-          仅搜索只请求搜索页；含目录会继续抓取详情与目录；含正文再抓首章正文。发现与段评是可选能力探测：搜索（段评还需目录）之后读取发现分类第
+          仅搜索只请求搜索页；含目录会继续抓取详情与目录；含正文再抓首章正文。发现、段评与批量正文是可选能力探测：搜索（段评与批量正文还需目录）之后读取发现分类第
           1
-          页或首章段评，没有配置或请求失败只记录在探测结果里，不改变调试结论。本页保留每次请求的请求头、响应体与规则步骤，不会保存任何书籍。
+          页、首章段评，或取目录前两章执行一次批量正文规则；没有配置或请求失败只记录在探测结果里，不改变调试结论。本页保留每次请求的请求头、响应体与规则步骤，不会保存任何书籍。
         </AppText>
 
         <View style={{ marginTop: theme.spacing.md }}>
@@ -306,7 +313,7 @@ export default function SourceTestScreen() {
                 color="tertiaryLabel"
                 style={{ marginTop: theme.spacing.xs }}
               >
-                发现与段评是可选能力：没有配置、没有数据或请求失败都只在这里记录，不改变调试结论，也不会写回书源注释；探测过程发起的请求不计入「请求与响应」列表。
+                发现、段评与批量正文是可选能力：没有配置、没有数据或请求失败都只在这里记录，不改变调试结论，也不会写回书源注释；探测过程发起的请求不计入「请求与响应」列表。
               </AppText>
 
               <Card padded={false} style={{ marginTop: theme.spacing.md }}>

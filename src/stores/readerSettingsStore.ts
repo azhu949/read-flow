@@ -641,7 +641,16 @@ export const useReaderSettingsStore = create<ReaderSettingsState>((set) => ({
 
   setBackgroundImageUri: (backgroundImageUri) => set({ backgroundImageUri }),
 
-  setImageStyle: (imageStyle) => set({ imageStyle: normalizeReaderImageStyle(imageStyle) }),
+  setImageStyle: (imageStyle) => {
+    const normalized = normalizeReaderImageStyle(imageStyle);
+
+    // 与 Legado 对齐：图片样式切换为「单图」时自动切到覆盖翻页（ReadBookActivity 选 SINGLE 后切覆盖动画）
+    set(
+      normalized === 'SINGLE'
+        ? { imageStyle: normalized, mode: 'cover' }
+        : { imageStyle: normalized },
+    );
+  },
 
   setSpeechRate: (speechRate) =>
     set({

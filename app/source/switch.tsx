@@ -111,7 +111,12 @@ export default function SourceSwitchScreen() {
   const openCandidate = (candidate: SwitchSourceCandidate) => {
     router.replace({
       pathname: '/source/preview',
-      params: { sourceId: candidate.sourceId, bookUrl: candidate.bookUrl, title: candidate.title },
+      params: {
+        sourceId: candidate.sourceId,
+        bookUrl: candidate.bookUrl,
+        title: candidate.title,
+        bookType: candidate.type,
+      },
     });
   };
 

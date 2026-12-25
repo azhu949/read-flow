@@ -1,6 +1,16 @@
 import type { Node as ParserNode } from 'node-html-parser';
 
-import { innerHtmlOf, isXmlDocument, outerHtmlOf, ownTextOf, type HtmlNode } from './html';
+import {
+  innerHtmlOf,
+  isXmlDocument,
+  matchesXmlName,
+  outerHtmlOf,
+  ownTextOf,
+  xmlInstruction,
+  xmlNamespaceUri,
+  type HtmlNode,
+} from './html';
+import type { RuleVariables } from './ruleSyntax';
 import { tryCompileJavaRegex } from './javaRegex';
 
 /**
@@ -34,6 +44,7 @@ type XNode =
   | { kind: 'element'; node: HtmlNode }
   | { kind: 'text'; node: ParserNode }
   | { kind: 'comment'; node: ParserNode }
+  | { kind: 'instruction'; node: ParserNode; target: string; data: string }
   | { kind: 'attribute'; owner: HtmlNode; name: string; value: string }
   | { kind: 'namespace'; owner: HtmlNode; prefix: string; uri: string };
 
@@ -60,7 +71,7 @@ type NodeTest =
   | { type: 'node' }
   | { type: 'text' }
   | { type: 'comment' }
-  | { type: 'processing-instruction' };
+  | { type: 'processing-instruction'; target?: string };
 
 interface PathStep {
   axis: Axis;
@@ -82,6 +93,8 @@ type XExpr =
   | { type: 'variable'; name: string };
 
 interface XPathRuntime {
+  root: HtmlNode;
+  variables?: RuleVariables;
   rootNode: XNode;
   order: WeakMap<object, number>;
   allNodesCache?: XNode[];
@@ -123,6 +136,8 @@ function wrapParserNode(node: ParserNode): XNode | null {
   }
 
   if (node.nodeType === 8) {
+    const instruction = xmlInstruction(node);
+    if (instruction) return { kind: 'instruction', node, ...instruction };
     return { kind: 'comment', node };
   }
 
@@ -174,13 +189,15 @@ function findTopRoot(node: HtmlNode): HtmlNode {
   return current;
 }
 
-function createRuntime(contextRoot: HtmlNode): XPathRuntime {
+function createRuntime(contextRoot: HtmlNode, variables?: RuleVariables): XPathRuntime {
   const document = isDocumentRootElement(contextRoot) ? contextRoot : findTopRoot(contextRoot);
   const rootNode: XNode = isDocumentRootElement(contextRoot)
     ? { kind: 'document', root: contextRoot }
     : { kind: 'element', node: contextRoot };
 
   return {
+    root: contextRoot,
+    variables,
     rootNode,
     order: orderMapOf(document),
     xmlMode: isXmlDocument(document),
@@ -350,12 +367,14 @@ function namespaceNodesOf(node: XNode, runtime: XPathRuntime): XNode[] {
     entries.set('xml', XML_NAMESPACE_URI);
   }
 
-  return [...entries.entries()].map(([prefix, uri]) => ({
-    kind: 'namespace' as const,
-    owner: node.node,
-    prefix,
-    uri,
-  }));
+  return [...entries.entries()]
+    .filter(([, uri]) => uri)
+    .map(([prefix, uri]) => ({
+      kind: 'namespace' as const,
+      owner: node.node,
+      prefix,
+      uri,
+    }));
 }
 
 function siblingNodesOf(node: XNode, runtime: XPathRuntime, preceding: boolean): XNode[] {
@@ -506,6 +525,9 @@ function stringValue(node: XNode): string {
     case 'namespace':
       return node.uri;
 
+    case 'instruction':
+      return node.data;
+
     case 'text':
     case 'comment':
       return node.node.textContent ?? '';
@@ -527,11 +549,6 @@ function elementName(node: HtmlNode, preserveCase = false): string {
   return preserveCase ? raw : raw.toLowerCase();
 }
 
-function localNameOf(name: string): string {
-  const colon = name.indexOf(':');
-  return colon >= 0 ? name.slice(colon + 1) : name;
-}
-
 function getAttributeValue(node: HtmlNode, name: string, caseSensitive = false): string | null {
   const attributes = node.attributes ?? {};
   const lower = name.toLowerCase();
@@ -545,7 +562,7 @@ function getAttributeValue(node: HtmlNode, name: string, caseSensitive = false):
   return null;
 }
 
-function matchesNodeTest(node: XNode, test: NodeTest, axis: Axis, xmlMode = false): boolean {
+function matchesNodeTest(node: XNode, test: NodeTest, axis: Axis, runtime: XPathRuntime): boolean {
   if (test.type === 'node') {
     return true;
   }
@@ -559,9 +576,9 @@ function matchesNodeTest(node: XNode, test: NodeTest, axis: Axis, xmlMode = fals
   }
 
   if (test.type === 'processing-instruction') {
-    // node-html-parser 不产出 PI 节点，这里保持空结果并记录未支持
-    UNSUPPORTED_XPATH_RECORDS.add('processing-instruction');
-    return false;
+    return (
+      node.kind === 'instruction' && (test.target === undefined || node.target === test.target)
+    );
   }
 
   const attributeAxis = axis === 'attribute';
@@ -575,7 +592,7 @@ function matchesNodeTest(node: XNode, test: NodeTest, axis: Axis, xmlMode = fals
     return attributeAxis ? node.kind === 'attribute' : node.kind === 'element';
   }
 
-  if (xmlMode) {
+  if (runtime.xmlMode) {
     const wanted = test.name;
 
     if (namespaceAxis) {
@@ -585,7 +602,7 @@ function matchesNodeTest(node: XNode, test: NodeTest, axis: Axis, xmlMode = fals
     if (attributeAxis) {
       return (
         node.kind === 'attribute' &&
-        (node.name === wanted || localNameOf(node.name) === localNameOf(wanted))
+        matchesXmlName(runtime.root, node.owner, node.name, wanted, true)
       );
     }
 
@@ -595,7 +612,7 @@ function matchesNodeTest(node: XNode, test: NodeTest, axis: Axis, xmlMode = fals
 
     const actual = elementName(node.node, true);
 
-    return actual === wanted || localNameOf(actual) === localNameOf(wanted);
+    return matchesXmlName(runtime.root, node.node, actual, wanted);
   }
 
   const wanted = test.name.toLowerCase();
@@ -1051,12 +1068,9 @@ class XPathParser {
       const name = token.value.toLowerCase();
 
       if (name === 'processing-instruction') {
-        if (this.peek().type === 'string') {
-          this.next();
-        }
-
+        const target = this.peek().type === 'string' ? this.next().value : undefined;
         this.expectSymbol(')');
-        return { type: 'processing-instruction' };
+        return { type: 'processing-instruction', target };
       }
 
       this.expectSymbol(')');
@@ -1396,11 +1410,14 @@ function evaluateFunction(name: string, args: XExpr[], env: EvalEnv): XValue {
       }
 
       if (target.kind === 'attribute') {
+        const actual = env.runtime.xmlMode ? target.name : target.name.toLowerCase();
         return {
           type: 'string',
-          value: env.runtime.xmlMode ? target.name : target.name.toLowerCase(),
+          value: name === 'name' ? actual : actual.slice(actual.indexOf(':') + 1),
         };
       }
+
+      if (target.kind === 'instruction') return { type: 'string', value: target.target };
 
       // XPath 1.0：namespace 节点的 name() / local-name() 都返回前缀
       if (target.kind === 'namespace') {
@@ -1414,12 +1431,18 @@ function evaluateFunction(name: string, args: XExpr[], env: EvalEnv): XValue {
       const target =
         first === undefined ? env.context : first.type === 'nodes' ? first.nodes[0] : undefined;
 
-      // namespace 节点按 XPath 1.0 返回声明的命名空间 URI；其它节点保持未支持并记录
       if (target?.kind === 'namespace') {
         return { type: 'string', value: target.uri };
       }
-
-      UNSUPPORTED_XPATH_RECORDS.add('namespace-uri');
+      if (env.runtime.xmlMode && target?.kind === 'element') {
+        return {
+          type: 'string',
+          value: xmlNamespaceUri(target.node, elementName(target.node, true)),
+        };
+      }
+      if (env.runtime.xmlMode && target?.kind === 'attribute') {
+        return { type: 'string', value: xmlNamespaceUri(target.owner, target.name, true) };
+      }
       return { type: 'string', value: '' };
     }
 
@@ -1698,7 +1721,7 @@ function evaluatePath(expr: Extract<XExpr, { type: 'path' }>, env: EvalEnv): XVa
 
     for (const contextNode of current) {
       let candidates = axisNodes(contextNode, step.axis, env.runtime).filter((node) =>
-        matchesNodeTest(node, step.test, step.axis, env.runtime.xmlMode),
+        matchesNodeTest(node, step.test, step.axis, env.runtime),
       );
 
       for (const predicate of step.predicates) {
@@ -1796,10 +1819,16 @@ function evaluateExpr(expr: XExpr, env: EvalEnv): XValue {
     case 'number':
       return { type: 'number', value: expr.value };
 
-    case 'variable':
-      // 单机规则没有 XPath 变量上下文：保持空串并记录未支持
-      UNSUPPORTED_XPATH_RECORDS.add('variable');
-      return { type: 'string', value: '' };
+    case 'variable': {
+      const variables = env.runtime.variables;
+      const value =
+        variables && Object.prototype.hasOwnProperty.call(variables, expr.name)
+          ? variables[expr.name]
+          : undefined;
+      if (typeof value === 'number') return { type: 'number', value };
+      if (typeof value === 'boolean') return { type: 'boolean', value };
+      return { type: 'string', value: typeof value === 'string' ? value : '' };
+    }
 
     case 'neg':
       return { type: 'number', value: -numberOf(evaluateExpr(expr.expr, env)) };
@@ -1852,14 +1881,18 @@ function parseXPath(expression: string): XExpr | null {
   }
 }
 
-function evaluateXPath(root: HtmlNode, expression: string): XValue | null {
+function evaluateXPath(
+  root: HtmlNode,
+  expression: string,
+  variables?: RuleVariables,
+): XValue | null {
   const ast = parseXPath(expression);
 
   if (!ast) {
     return null;
   }
 
-  const runtime = createRuntime(root);
+  const runtime = createRuntime(root, variables);
 
   try {
     return evaluateExpr(ast, {
@@ -1965,6 +1998,7 @@ function applyXPathExtractor(node: XNode, extractor: XPathAxisExtractor): string
         return outerHtmlOf(node.node);
       }
 
+      if (node.kind === 'instruction') return node.node.toString();
       if (node.kind === 'comment') {
         return `<!--${stringValue(node)}-->`;
       }
@@ -1980,14 +2014,18 @@ function applyXPathExtractor(node: XNode, extractor: XPathAxisExtractor): string
 }
 
 /** 执行 XPath 规则并返回每个结果的文本（支持 `::text` 等轴扩展提取器） */
-export function xpathToStrings(root: HtmlNode, expression: string): string[] {
+export function xpathToStrings(
+  root: HtmlNode,
+  expression: string,
+  variables?: RuleVariables,
+): string[] {
   const axis = splitXPathAxis(expression);
 
   if (!axis.path) {
     return [];
   }
 
-  const value = evaluateXPath(root, relativizeXPath(root, axis.path));
+  const value = evaluateXPath(root, relativizeXPath(root, axis.path), variables);
 
   if (!value) {
     return [];
@@ -2013,14 +2051,18 @@ export function xpathToStrings(root: HtmlNode, expression: string): string[] {
  * 执行 XPath 列表规则并返回选中的元素节点。
  * 与 Legado 的节点选择一致，提取器后缀（`::text` 等）在这里被忽略，只按路径选节点。
  */
-export function xpathToElements(root: HtmlNode, expression: string): HtmlNode[] {
+export function xpathToElements(
+  root: HtmlNode,
+  expression: string,
+  variables?: RuleVariables,
+): HtmlNode[] {
   const axis = splitXPathAxis(expression);
 
   if (!axis.path) {
     return [];
   }
 
-  const value = evaluateXPath(root, relativizeXPath(root, axis.path));
+  const value = evaluateXPath(root, relativizeXPath(root, axis.path), variables);
 
   if (!value || value.type !== 'nodes') {
     return [];

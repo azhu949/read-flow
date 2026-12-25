@@ -1,6 +1,13 @@
 import { useRouter } from 'expo-router';
-import { useMemo, useState } from 'react';
-import { FlatList, Pressable, StyleSheet, View, useWindowDimensions } from 'react-native';
+import { useMemo, useRef, useState } from 'react';
+import {
+  FlatList,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  View,
+  useWindowDimensions,
+} from 'react-native';
 
 import { AppText } from '@/components/ui/AppText';
 import { Spinner } from '@/components/ui/Spinner';
@@ -12,13 +19,14 @@ import { SourceGlassIconButton } from '@/features/source/components/SourceGlassI
 import type {
   ExploreAggregatedBook,
   ExploreAggregatedBookSource,
+  ExploreAggregateSource,
 } from '@/services/exploreAggregate';
 import { useAppTheme } from '@/theme';
-import { getErrorMessage } from '@/utils/errors';
 
+import { ExploreControls } from './components/ExploreControls';
 import { PillTabs, type PillTab } from './components/PillTabs';
 import { SourcePickerSheet, type SourcePickerItem } from './components/SourcePickerSheet';
-import { buildExploreFilterBar, nextExploreFilterChar } from './exploreFilterBar';
+import { buildExploreFilterBar } from './exploreFilterBar';
 import { useExploreAggregate } from './useExploreAggregate';
 import { useExploreFeed } from './useExploreFeed';
 
@@ -64,19 +72,27 @@ export function ExplorePane({ active }: ExplorePaneProps) {
 
   const [view, setView] = useState<'source' | 'aggregate'>('source');
   const [sourcePicker, setSourcePicker] = useState<ExploreAggregatedBook | null>(null);
-  /** 发现页动作脚本的提示信息（toast / 错误） */
-  const [notice, setNotice] = useState<string | null>(null);
+  // 聚合修改了后台保留的单源会话时，再次打开需要同步分类、筛选值与第一页。
+  const staleSourceRef = useRef<string | null>(null);
   const bar = useMemo(
     () => buildExploreFilterBar(feed.entries, feed.infoMap, feed.activeEntryUrl),
     [feed.activeEntryUrl, feed.entries, feed.infoMap],
   );
-  /** 筛选写入或按钮动作执行中：整条筛选条锁定，避免连点重复执行书源脚本 */
-  const filterBarBusy = feed.filterPending || feed.actionPending;
-
   const aggregate = useExploreAggregate(
     active && view === 'aggregate',
     feed.sources,
     feed.sourceStatus,
+  );
+
+  const changing =
+    view === 'aggregate' ? aggregate.pending : feed.filterPending || feed.actionPending;
+  const aggregateBars = useMemo(
+    () =>
+      aggregate.controlSources.map((source) => ({
+        source,
+        bar: buildExploreFilterBar(source.entries, source.infoMap),
+      })),
+    [aggregate.controlSources],
   );
 
   const contentWidth =
@@ -113,7 +129,12 @@ export function ExplorePane({ active }: ExplorePaneProps) {
 
     router.push({
       pathname: '/source/preview',
-      params: { sourceId: feed.activeSourceId, bookUrl: book.bookUrl, title: book.name },
+      params: {
+        sourceId: feed.activeSourceId,
+        bookUrl: book.bookUrl,
+        title: book.name,
+        bookType: book.type,
+      },
     });
   };
 
@@ -124,7 +145,12 @@ export function ExplorePane({ active }: ExplorePaneProps) {
 
     router.push({
       pathname: '/source/preview',
-      params: { sourceId: source.sourceId, bookUrl: source.book.bookUrl, title },
+      params: {
+        sourceId: source.sourceId,
+        bookUrl: source.book.bookUrl,
+        title,
+        bookType: source.book.type,
+      },
     });
   };
 
@@ -154,19 +180,22 @@ export function ExplorePane({ active }: ExplorePaneProps) {
   };
 
   const renderPageControls = () => {
-    const nextDisabled = !feed.hasNext || feed.booksStatus !== 'success';
+    const nextDisabled = changing || !feed.hasNext || feed.booksStatus !== 'success';
 
     return (
       <View style={[styles.pageControls, { gap: theme.spacing.md }]}>
         <Pressable
           onPress={feed.prevPage}
-          disabled={feed.page <= 1}
+          disabled={changing || feed.page <= 1}
           accessibilityRole="button"
           accessibilityLabel="上一页"
           hitSlop={8}
           style={({ pressed }) => ({ opacity: pressed ? 0.5 : 1 })}
         >
-          <AppText variant="footnote" color={feed.page <= 1 ? 'tertiaryLabel' : 'accent'}>
+          <AppText
+            variant="footnote"
+            color={changing || feed.page <= 1 ? 'tertiaryLabel' : 'accent'}
+          >
             上一页
           </AppText>
         </Pressable>
@@ -386,6 +415,15 @@ export function ExplorePane({ active }: ExplorePaneProps) {
     }
 
     if (aggregate.categories.length === 0) {
+      if (aggregateBars.length > 0) {
+        return (
+          <SourceEmptyState
+            symbol="safari"
+            title="当前只有筛选或按钮"
+            description="可在上方按书源调整筛选条件或执行书源动作"
+          />
+        );
+      }
       return (
         <SourceEmptyState
           symbol="safari"
@@ -577,15 +615,6 @@ export function ExplorePane({ active }: ExplorePaneProps) {
         ]
       : [];
 
-  const entryTabs: PillTab[] =
-    view === 'source' && bar.categories.length > 0
-      ? bar.categories.map((item) => ({
-          key: item.key,
-          label: plainLabel(item.label),
-          selected: item.selected,
-        }))
-      : [];
-
   const handleSourceTab = (key: string) => {
     if (key === AGGREGATE_TAB_KEY) {
       setView('aggregate');
@@ -593,7 +622,8 @@ export function ExplorePane({ active }: ExplorePaneProps) {
     }
 
     setView('source');
-    feed.selectSource(key);
+    feed.selectSource(key, staleSourceRef.current === key);
+    staleSourceRef.current = null;
   };
 
   const handleCategoryTab = (key: string) => {
@@ -614,135 +644,18 @@ export function ExplorePane({ active }: ExplorePaneProps) {
     }
   };
 
-  const handleEntryTab = (key: string) => {
-    const item = bar.categories.find((category) => category.key === key);
-
-    if (item) {
-      feed.selectEntry(item.entry);
-    }
+  const changeSourceEntry = (entry: ExploreEntry, value?: string) => {
+    aggregate.invalidate();
+    return value === undefined ? feed.runEntryAction(entry) : feed.applyFilter(entry, value);
   };
 
-  const handleApplyFilter = (entry: ExploreEntry, value: string) => {
-    setNotice(null);
-    void feed
-      .applyFilter(entry, value)
-      .then((output) => {
-        if (output) {
-          setNotice(output);
-        }
-      })
-      .catch((error: unknown) => {
-        setNotice(getErrorMessage(error));
-      });
-  };
-
-  const handleEntryAction = (entry: ExploreEntry) => {
-    setNotice(null);
-    void feed
-      .runEntryAction(entry)
-      .then((output) => {
-        if (output) {
-          setNotice(output);
-        }
-      })
-      .catch((error: unknown) => {
-        setNotice(getErrorMessage(error));
-      });
-  };
-
-  /** 筛选条：筛选条目按 chars 渲染候选胶囊（选中态来自 infoMap），按钮条目执行 action */
-  const renderFilterBar = () => {
-    if (view !== 'source' || (bar.filters.length === 0 && bar.buttons.length === 0)) {
-      return null;
-    }
-
-    return (
-      <View style={[styles.filterBar, { marginTop: theme.spacing.sm }]}>
-        {bar.filters.map((item) => (
-          <View key={item.key} style={styles.filterRow}>
-            <AppText
-              variant="caption1"
-              color="secondaryLabel"
-              numberOfLines={1}
-              style={styles.filterLabel}
-            >
-              {plainLabel(item.label)}
-            </AppText>
-            <PillTabs
-              tabs={item.options.map((option) => ({
-                key: option.key,
-                label: option.label,
-                selected: option.selected,
-              }))}
-              onSelect={(key) => {
-                const option = item.options.find((candidate) => candidate.key === key);
-
-                if (!option) {
-                  return;
-                }
-
-                // toggle 再点当前值按 chars 顺序切换（两值即取非），其余直接选中该值
-                const isToggle = (item.type ?? 'url').toLowerCase() === 'toggle';
-                const nextValue =
-                  isToggle && option.value === item.value
-                    ? nextExploreFilterChar(item.entry, item.value)
-                    : option.value;
-
-                if (nextValue === item.value) {
-                  return;
-                }
-
-                handleApplyFilter(item.entry, nextValue);
-              }}
-              disabled={filterBarBusy}
-              bleed
-              style={styles.filterTabs}
-            />
-          </View>
-        ))}
-
-        {bar.buttons.length > 0 ? (
-          <PillTabs
-            tabs={bar.buttons.map((item) => ({
-              key: item.key,
-              label: plainLabel(item.label),
-              selected: false,
-            }))}
-            onSelect={(key) => {
-              const item = bar.buttons.find((candidate) => candidate.key === key);
-
-              if (item) {
-                handleEntryAction(item.entry);
-              }
-            }}
-            disabled={filterBarBusy}
-            bleed
-            style={styles.filterTabs}
-          />
-        ) : null}
-
-        {filterBarBusy ? (
-          <View
-            style={[styles.filterPending, { marginTop: theme.spacing.xs, gap: theme.spacing.xs }]}
-          >
-            <Spinner size="small" color={theme.colors.secondaryLabel} />
-            <AppText variant="caption1" color="secondaryLabel">
-              {feed.actionPending ? '正在执行书源动作' : '正在应用筛选条件'}
-            </AppText>
-          </View>
-        ) : null}
-
-        {notice ? (
-          <AppText
-            variant="caption1"
-            color="secondaryLabel"
-            style={[styles.filterNotice, { marginTop: theme.spacing.xs }]}
-          >
-            {notice}
-          </AppText>
-        ) : null}
-      </View>
-    );
+  const changeAggregateEntry = (
+    source: ExploreAggregateSource,
+    entry: ExploreEntry,
+    value?: string,
+  ) => {
+    if (source.sourceId === feed.activeSourceId) staleSourceRef.current = source.sourceId;
+    return aggregate.changeEntry(source, entry, value);
   };
 
   const sourcePickerItems: SourcePickerItem[] =
@@ -770,6 +683,7 @@ export function ExplorePane({ active }: ExplorePaneProps) {
           label="刷新发现"
           onPress={handleRefresh}
           busy={busy}
+          disabled={changing}
         />
       </View>
 
@@ -777,6 +691,7 @@ export function ExplorePane({ active }: ExplorePaneProps) {
         <PillTabs
           tabs={sourceTabs}
           onSelect={handleSourceTab}
+          disabled={changing}
           bleed
           style={{ marginTop: theme.spacing.sm }}
         />
@@ -786,21 +701,50 @@ export function ExplorePane({ active }: ExplorePaneProps) {
         <PillTabs
           tabs={categoryTabs}
           onSelect={handleCategoryTab}
+          disabled={changing}
           bleed
           style={{ marginTop: theme.spacing.sm }}
         />
       ) : null}
 
-      {entryTabs.length > 0 ? (
-        <PillTabs
-          tabs={entryTabs}
-          onSelect={handleEntryTab}
-          bleed
-          style={{ marginTop: theme.spacing.sm }}
-        />
+      {view === 'source' ? (
+        feed.entries.length > 0 ? (
+          <ScrollView
+            key={feed.activeSourceId}
+            keyboardShouldPersistTaps="handled"
+            style={[styles.controls, { marginTop: theme.spacing.sm }]}
+          >
+            <ExploreControls
+              bar={bar}
+              onSelectEntry={feed.selectEntry}
+              onApplyFilter={changeSourceEntry}
+              onEntryAction={changeSourceEntry}
+              disabled={changing}
+            />
+          </ScrollView>
+        ) : null
+      ) : aggregateBars.length > 0 ? (
+        <ScrollView
+          key={selection?.kind === 'category' ? selection.key : RANKING_TAB_KEY}
+          keyboardShouldPersistTaps="handled"
+          style={[styles.controls, { marginTop: theme.spacing.sm }]}
+          contentContainerStyle={{ gap: theme.spacing.md }}
+        >
+          {aggregateBars.map(({ source, bar: sourceBar }) => (
+            <View key={source.sourceId} style={{ gap: theme.spacing.xs }}>
+              <AppText variant="footnote" color="secondaryLabel" accessibilityRole="header">
+                {plainLabel(source.sourceName)}
+              </AppText>
+              <ExploreControls
+                bar={sourceBar}
+                onApplyFilter={(entry, value) => changeAggregateEntry(source, entry, value)}
+                onEntryAction={(entry) => changeAggregateEntry(source, entry)}
+                disabled={changing || aggregate.booksStatus === 'loading'}
+              />
+            </View>
+          ))}
+        </ScrollView>
       ) : null}
-
-      {renderFilterBar()}
 
       <View style={[styles.body, { marginTop: theme.spacing.sm }]}>{renderContent()}</View>
 
@@ -856,28 +800,9 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
   },
-  filterBar: {
-    gap: 4,
-  },
-  filterRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    marginHorizontal: 4,
-  },
-  filterLabel: {
-    minWidth: 48,
-  },
-  filterTabs: {
-    flex: 1,
-  },
-  filterNotice: {
-    marginHorizontal: 4,
-  },
-  filterPending: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    marginHorizontal: 4,
+  controls: {
+    flexGrow: 0,
+    maxHeight: '40%',
   },
   grid: {
     flex: 1,

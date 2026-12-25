@@ -191,7 +191,7 @@ const CATEGORY_SEPARATOR_INSET = 16 + CATEGORY_ICON_SLOT + 10;
 const CHINESE_TYPOGRAPHY_FOOTER =
   '中文排版优化：规范中文标点、避免标点落在行首，并识别 [newpage] 分页与 <usehtml> 片段';
 const IMAGE_STYLE_FOOTER =
-  '只作用于在线书源正文的图片：铺满让图片占满正文宽度，单图让每张图片独占一页；跟随书源时按书源规则与图片参数显示，本地书籍不受影响';
+  '只作用于在线书源正文的图片：铺满让图片占满正文宽度，单图让每张图片独占一页并自动切换为覆盖翻页；跟随书源时按书源规则与图片参数显示，图片样式不影响本地书籍';
 const DISPLAY_FOOTER = '状态栏与底部横条只在收起工具栏时隐藏';
 const VOLUME_KEY_FOOTER = '音量键翻页：加键上一页、减键下一页，开启期间系统音量固定在中档';
 const SWIPE_FOOTER = '横向滑动松手时，位移超过屏宽比例或速度超过阈值即翻页；仅作用于分页模式';

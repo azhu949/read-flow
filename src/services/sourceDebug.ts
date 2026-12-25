@@ -55,6 +55,7 @@ import {
 } from '@/services/sourceScript';
 import { searchBookUrlForRefresh } from '@/services/sourceRefresh';
 import {
+  probeSourceContentBatch,
   probeSourceExplore,
   probeSourceReview,
   type SourceProbeKey,
@@ -69,18 +70,20 @@ import { getErrorMessage } from '@/utils/errors';
  * 同时记录每次 HTTP 请求的请求头/请求体、响应状态/响应体，
  * 以及每个规则字段（bookList、name、chapterList、content 等）的提取结果，
  * 供书源调试页逐步定位规则问题。请求头、请求体与 JSON 响应体里的 Cookie、密码、令牌等敏感字段会脱敏。
- * 深度为 explore / review 时另外探测发现与段评两项可选能力，结果单独记录。
+ * 深度为 explore / review / contentBatch 时另外探测发现、段评与批量正文三项可选能力，结果单独记录。
  */
 
 /**
  * 调试深度：search / catalog / content 沿主链路逐级加深；
- * explore（发现）与 review（段评）是可选能力探测，只记录该步结果，不改变调试结论
+ * explore（发现）、review（段评）与 contentBatch（批量正文）是可选能力探测，
+ * 只记录该步结果，不改变调试结论
  */
-export type SourceDebugDepth = 'search' | 'catalog' | 'content' | 'explore' | 'review';
+export type SourceDebugDepth =
+  'search' | 'catalog' | 'content' | 'explore' | 'review' | 'contentBatch';
 
 export type SourceDebugStage = 'search' | 'detail' | 'toc' | 'content';
 
-/** 可选能力探测（发现 / 段评）的单步结果：未配置、无数据或失败只记录在调试结果里，不写回书源错误 */
+/** 可选能力探测（发现 / 段评 / 批量正文）的单步结果：未配置、无数据或失败只记录在调试结果里，不写回书源错误 */
 export interface SourceDebugProbe extends SourceProbeOutcome {
   key: SourceProbeKey;
 }
@@ -147,7 +150,7 @@ export interface SourceDebugResult {
   contentLength: number;
   exchanges: SourceDebugExchange[];
   steps: SourceDebugStep[];
-  /** 深度为 explore / review 时的可选能力探测结果，其余深度为空数组 */
+  /** 深度为 explore / review / contentBatch 时的可选能力探测结果，其余深度为空数组 */
   probes: SourceDebugProbe[];
 }
 
@@ -334,10 +337,12 @@ function createTraceCollector(
 
 /** 可选能力探测的摘要文案（调试日志与调试结果页共用），例如「发现 12 条」「段评未配置」 */
 export function describeSourceProbeProgress(probe: SourceDebugProbe): string {
-  const label = probe.key === 'explore' ? '发现' : '段评';
+  const label = probe.key === 'explore' ? '发现' : probe.key === 'review' ? '段评' : '批量正文';
 
   if (probe.status === 'success') {
-    return `${label} ${probe.count} 条`;
+    const unit = probe.key === 'contentBatch' ? '章' : '条';
+
+    return `${label} ${probe.count} ${unit}`;
   }
 
   if (probe.status === 'skipped') {
@@ -347,14 +352,25 @@ export function describeSourceProbeProgress(probe: SourceDebugProbe): string {
   return probe.status === 'failed' ? `${label}探测失败` : `${label}无数据`;
 }
 
-/** 详情 / 目录链路抛错时把尚未执行的段评探测记为未完成，保证探测结果与步骤序列完整 */
-function markReviewProbeSkipped(
+/** 详情 / 目录链路抛错时把尚未执行的探测记为未完成，保证探测结果与步骤序列完整 */
+function markDependentProbeSkipped(
   probes: SourceDebugProbe[],
   depth: SourceDebugDepth,
-  message: string,
+  reason: string,
 ): void {
-  if (depth === 'review' && !probes.some((probe) => probe.key === 'review')) {
-    probes.push({ key: 'review', status: 'skipped', count: 0, elapsedMs: 0, message });
+  if (depth !== 'review' && depth !== 'contentBatch') {
+    return;
+  }
+
+  if (!probes.some((probe) => probe.key === depth)) {
+    const label = depth === 'review' ? '段评' : '批量正文';
+    probes.push({
+      key: depth,
+      status: 'skipped',
+      count: 0,
+      elapsedMs: 0,
+      message: `${reason}，未执行${label}探测`,
+    });
   }
 }
 
@@ -369,8 +385,9 @@ async function debugJsSourceRuntime(
   const exchanges: SourceDebugExchange[] = [];
   const steps: SourceDebugStep[] = [];
   const probes: SourceDebugProbe[] = [];
-  // 段评探测需要目录首章，所以 review 深度同样要抓详情与目录
-  const includeCatalog = depth === 'catalog' || depth === 'content' || depth === 'review';
+  // 段评与批量正文探测需要目录，所以 review / contentBatch 深度同样要抓详情与目录
+  const includeCatalog =
+    depth === 'catalog' || depth === 'content' || depth === 'review' || depth === 'contentBatch';
   let status: SourceDebugResult['status'] = 'success';
   let errorMessage: string | null = null;
   let total = 0;
@@ -543,6 +560,32 @@ async function debugJsSourceRuntime(
             }
           }
 
+          if (depth === 'contentBatch') {
+            // 批量正文探测取目录前两章：目录不足两章记为未执行，规则未配置或失败不改变调试结论
+            const batchChapters = chapters.filter(
+              (chapter) => !chapter.isVolume && Boolean(chapter.url.trim()),
+            );
+
+            if (batchChapters.length < 2) {
+              probes.push({
+                key: 'contentBatch',
+                status: 'skipped',
+                count: 0,
+                elapsedMs: 0,
+                message: '目录中不足两章可用章节，未执行批量正文探测',
+              });
+            } else {
+              probes.push({
+                key: 'contentBatch',
+                ...(await probeSourceContentBatch(source.id, {
+                  book: info.book,
+                  bookUrl,
+                  chapters: batchChapters,
+                })),
+              });
+            }
+          }
+
           if (status === 'success' && depth === 'content') {
             const readable = chapters.filter(
               (chapter) => !chapter.isVolume && Boolean(chapter.url.trim()),
@@ -558,6 +601,9 @@ async function debugJsSourceRuntime(
               const nextChapter = readable[1] ?? readable[0];
               const chapterContext = createLegadoChapterContext({
                 url: firstChapter.url,
+                resourceUrl: firstChapter.resourceUrl,
+                start: firstChapter.start,
+                end: firstChapter.end,
                 title: firstChapter.name,
                 baseUrl: bookUrl,
                 bookUrl,
@@ -601,7 +647,7 @@ async function debugJsSourceRuntime(
     status = 'failed';
     errorMessage = getErrorMessage(error);
     recordStep('mainJs', 'JS 源执行', 'error', { error: errorMessage });
-    markReviewProbeSkipped(probes, depth, '前置链路未通过，未执行段评探测');
+    markDependentProbeSkipped(probes, depth, '前置链路未通过');
   }
 
   if (depth === 'explore') {
@@ -609,8 +655,8 @@ async function debugJsSourceRuntime(
     probes.push({ key: 'explore', ...(await probeSourceExplore(source.id)) });
   }
 
-  // 搜索未通过、缺少书籍地址或文件书源等提前结束路径同样补齐段评跳过记录
-  markReviewProbeSkipped(probes, depth, '前置链路未通过，未执行段评探测');
+  // 搜索未通过、缺少书籍地址或文件书源等提前结束路径同样补齐依赖目录的探测跳过记录
+  markDependentProbeSkipped(probes, depth, '前置链路未通过');
 
   try {
     // 搜索阶段解析到结果即记录搜索耗时，不受后续详情/目录/正文阶段结果影响
@@ -684,8 +730,9 @@ export async function debugSource(
   const exchanges: SourceDebugExchange[] = [];
   const steps: SourceDebugStep[] = [];
   const probes: SourceDebugProbe[] = [];
-  // 段评探测需要目录首章，所以 review 深度同样要抓详情与目录
-  const includeCatalog = depth === 'catalog' || depth === 'content' || depth === 'review';
+  // 段评与批量正文探测需要目录，所以 review / contentBatch 深度同样要抓详情与目录
+  const includeCatalog =
+    depth === 'catalog' || depth === 'content' || depth === 'review' || depth === 'contentBatch';
   let sourceName = '';
   let searchRequestUrl = '';
   let requestUrl = '';
@@ -765,6 +812,7 @@ export async function debugSource(
         response.url,
         runner,
         createTraceCollector('search', steps),
+        request.url,
       );
       total = books.length;
       // 响应时间只记录搜索阶段（含书源加载与运行时初始化），与测源口径一致
@@ -1035,6 +1083,32 @@ export async function debugSource(
             }
           }
 
+          if (depth === 'contentBatch') {
+            // 批量正文探测取目录前两章：目录不足两章记为未执行，规则未配置或失败不改变调试结论
+            const batchChapters = chapters.filter(
+              (chapter) => !chapter.isVolume && Boolean(chapter.url.trim()),
+            );
+
+            if (batchChapters.length < 2) {
+              probes.push({
+                key: 'contentBatch',
+                status: 'skipped',
+                count: 0,
+                elapsedMs: 0,
+                message: '目录中不足两章可用章节，未执行批量正文探测',
+              });
+            } else {
+              probes.push({
+                key: 'contentBatch',
+                ...(await probeSourceContentBatch(sourceId, {
+                  book: bookContext,
+                  bookUrl,
+                  chapters: batchChapters,
+                })),
+              });
+            }
+          }
+
           if (status === 'success' && depth === 'content') {
             const readableChapters = chapters.filter(
               (chapter) => !chapter.isVolume && Boolean(chapter.url.trim()),
@@ -1052,6 +1126,9 @@ export async function debugSource(
                 book: bookContext,
                 chapter: createLegadoChapterContext({
                   url: firstChapter.url,
+                  resourceUrl: firstChapter.resourceUrl,
+                  start: firstChapter.start,
+                  end: firstChapter.end,
                   title: firstChapter.name,
                   baseUrl: bookUrl,
                   bookUrl,
@@ -1122,22 +1199,22 @@ export async function debugSource(
         } catch (error) {
           status = 'failed';
           errorMessage = getErrorMessage(error);
-          markReviewProbeSkipped(probes, depth, '前置详情或目录未通过，未执行段评探测');
+          markDependentProbeSkipped(probes, depth, '前置详情或目录未通过');
         }
       }
     }
   } catch (error) {
     status = 'failed';
     errorMessage = getErrorMessage(error);
-    markReviewProbeSkipped(probes, depth, '前置链路未通过，未执行段评探测');
+    markDependentProbeSkipped(probes, depth, '前置链路未通过');
   } finally {
     if (runtime) {
       await flushSourceRuntime(runtime).catch(() => undefined);
     }
   }
 
-  // 搜索未通过、缺少书籍地址等提前结束路径同样补齐段评跳过记录
-  markReviewProbeSkipped(probes, depth, '前置链路未通过，未执行段评探测');
+  // 搜索未通过、缺少书籍地址等提前结束路径同样补齐依赖目录的探测跳过记录
+  markDependentProbeSkipped(probes, depth, '前置链路未通过');
 
   try {
     // 搜索阶段解析到结果即记录搜索耗时，不受后续详情/目录/正文阶段结果影响

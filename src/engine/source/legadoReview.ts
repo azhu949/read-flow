@@ -182,6 +182,14 @@ export function hasReviewReplyRule(rule: LegadoReviewRule): boolean {
   );
 }
 
+/**
+ * 旧协议是否可加载回复：配置了回复地址与旧正文规则即可，不要求新版 enabled/replyListRule。
+ * 旧协议回复页沿用评论列表的旧字段解析（reviewList/contentRule/idRule/authorRule 等）。
+ */
+export function hasLegacyReviewReplyRule(rule: LegadoReviewRule): boolean {
+  return Boolean(rule.reviewQuoteUrl && effectiveReviewGenericContentRule(rule));
+}
+
 /** 新版详情/回复规则求值时注入脚本的局部变量 */
 export interface ReviewParseOptions {
   rule: LegadoReviewRule;

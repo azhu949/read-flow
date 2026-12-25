@@ -20,6 +20,7 @@ export interface SwitchSourceCandidate {
   sourceId: string;
   sourceName: string;
   bookUrl: string;
+  type?: number;
   title: string;
   author: string | null;
   coverUrl: string | null;
@@ -150,6 +151,7 @@ function collectSwitchCandidates(
         sourceId: group.sourceId,
         sourceName: group.sourceName,
         bookUrl: item.bookUrl,
+        type: item.type,
         title: item.name,
         author: item.author,
         coverUrl: item.coverUrl,
@@ -281,6 +283,7 @@ export function consumeBookSourceSwitch(bookId: string): boolean {
 export interface SwitchBookSourceTarget {
   sourceId: string;
   bookUrl: string;
+  type?: number;
 }
 
 export interface SwitchBookSourceResult {
@@ -321,7 +324,9 @@ export async function switchBookSource(
       throw new AppError('VALIDATION_FAILED', '这已经是当前使用的书籍地址');
     }
 
-    const catalog = await loadSourceCatalog(target.sourceId, target.bookUrl);
+    const catalog = await loadSourceCatalog(target.sourceId, target.bookUrl, {
+      book: { type: target.type },
+    });
     const finalBookUrl = catalog.finalBookUrl?.trim() ?? '';
     const originUrl = finalBookUrl || target.bookUrl;
 
@@ -356,6 +361,8 @@ export async function switchBookSource(
       sourceId: target.sourceId,
       originUrl,
       sourceType: catalog.detail.type ?? null,
+      kind: catalog.detail.kind ?? null,
+      tocUrl: catalog.detail.tocUrl ?? null,
       totalChapters: chapterCount,
       latestChapterTitle,
       newChapterCount: 0,
@@ -665,6 +672,7 @@ export async function applyBatchSwitchPlan(
       const result = await switchBookSource(item.bookId, {
         sourceId: candidate.sourceId,
         bookUrl: candidate.bookUrl,
+        type: candidate.type,
       });
       items.push({
         bookId: item.bookId,

@@ -38,52 +38,59 @@ const CACHE_FILE_NAME_PATTERN = /^[0-9a-f]{16}\.[a-zA-Z0-9]+$/;
 /** 进程内索引（md5 键 → 缓存记录 JSON）；首次访问时从磁盘加载 */
 let records: Map<string, string> | null = null;
 
-function indexFile(): File {
-  return new File(Paths.document, FILE_CACHE_INDEX_DIRECTORY, FILE_CACHE_INDEX_FILE);
+function indexFile(temporary = false): File {
+  const name = temporary ? `${FILE_CACHE_INDEX_FILE}.tmp` : FILE_CACHE_INDEX_FILE;
+  return new File(Paths.document, FILE_CACHE_INDEX_DIRECTORY, name);
 }
 
-function parseIndexEntries(value: unknown): [string, string][] {
-  if (typeof value !== 'object' || value === null) {
-    return [];
+/** 只认文件桥写出的 /文件名 及对应的 cacheFile 或 downloadFile 键，不规范化任意路径。 */
+function indexedFileName(key: string, value: string): string | null {
+  const path = readCacheRecordPath(value);
+  if (!path?.startsWith('/')) {
+    return null;
   }
 
-  const list = (value as { records?: unknown }).records;
+  const name = path.slice(1);
+  return CACHE_FILE_NAME_PATTERN.test(name) && (key === name.slice(0, 16) || key === `file:${name}`)
+    ? name
+    : null;
+}
 
-  if (!Array.isArray(list)) {
-    return [];
-  }
-
+function parseIndexEntries(text: string) {
   const entries: [string, string][] = [];
+  let index: { version?: unknown; records?: unknown } | null;
 
-  list.forEach((item) => {
-    if (
-      Array.isArray(item) &&
-      typeof item[0] === 'string' &&
-      item[0] &&
-      typeof item[1] === 'string' &&
-      item[1]
-    ) {
+  try {
+    index = JSON.parse(text);
+  } catch {
+    return { entries, invalid: true };
+  }
+
+  if (index?.version !== 1 || !Array.isArray(index.records)) {
+    return { entries, invalid: true };
+  }
+
+  for (const item of index.records) {
+    if (Array.isArray(item) && typeof item[0] === 'string' && typeof item[1] === 'string') {
       entries.push([item[0], item[1]]);
     }
-  });
+  }
 
-  return entries;
+  return { entries, invalid: entries.length !== index.records.length };
 }
 
 /** 把索引整体写回磁盘：先写同目录临时文件，再原子替换，避免中断时留下空文件或半截 JSON */
-function persistRecords(target: Map<string, string>): void {
+function persistRecords(target: Map<string, string>): boolean {
   try {
-    const temp = new File(
-      Paths.document,
-      FILE_CACHE_INDEX_DIRECTORY,
-      `${FILE_CACHE_INDEX_FILE}.tmp`,
-    );
+    const temp = indexFile(true);
 
     temp.create({ overwrite: true, intermediates: true });
     temp.writeSync(JSON.stringify({ version: 1, records: [...target.entries()] }));
     temp.moveSync(indexFile(), { overwrite: true });
+    return true;
   } catch {
     // 文档目录不可写或磁盘已满：索引停留在旧版本，下一次写入时再落盘
+    return false;
   }
 }
 
@@ -126,6 +133,138 @@ function cleanupOrphanCacheFiles(indexed: Map<string, string>): void {
   }
 }
 
+/**
+ * 存储管理只取快照，不走 ensureRecords（会清孤儿、写回索引）。落盘中断后，
+ * 主索引、临时索引和内存可能各有独有记录；同一文件的两个桥接键只计一次。
+ */
+function readFileCacheSnapshot() {
+  const indexes: File[] = [];
+  const files = new Map<string, Map<string, string>>();
+  let invalidIndex = false;
+  let readFailures = 0;
+
+  const collect = (value: string, key: string) => {
+    const name = indexedFileName(key, value);
+    if (!name) {
+      invalidIndex = true;
+      return;
+    }
+
+    const entries = files.get(name) ?? new Map<string, string>();
+    entries.set(key, value);
+    files.set(name, entries);
+  };
+
+  for (const temporary of [false, true]) {
+    try {
+      const file = indexFile(temporary);
+      if (file.exists) {
+        indexes.push(file);
+        const { entries, invalid } = parseIndexEntries(file.textSync());
+        invalidIndex ||= invalid;
+        for (const [key, value] of entries) {
+          collect(value, key);
+        }
+      }
+    } catch {
+      // I/O 失败不同于已确认损坏的 JSON：保留原索引，避免丢失暂时不可读的记录。
+      readFailures += 1;
+    }
+  }
+
+  records?.forEach(collect);
+  return { indexes, files, invalidIndex, readFailures };
+}
+
+function fileBytes(file: File): number {
+  const size = file.size;
+  return Number.isFinite(size) && size > 0 ? size : 0;
+}
+
+/** 只统计实际存在的索引与已确认归属的根目录文件，不枚举缓存目录。 */
+export function measureFileBridgeCache(): { count: number; bytes: number } {
+  const { indexes, files } = readFileCacheSnapshot();
+  let count = 0;
+  let bytes = 0;
+
+  for (const entry of [...indexes, ...files.keys()]) {
+    try {
+      const file = typeof entry === 'string' ? new File(Paths.cache, entry) : entry;
+      if (file.exists) {
+        count += 1;
+        bytes += fileBytes(file);
+      }
+    } catch {
+      // 单个文件不可读不影响其余统计。
+    }
+  }
+
+  return { count, bytes };
+}
+
+/** 同步清理，不让文件桥在快照与更新内存之间写入新记录。 */
+export function clearFileBridgeCache() {
+  const { indexes, files, invalidIndex, readFailures } = readFileCacheSnapshot();
+  const result = { removed: 0, bytes: 0, failed: readFailures, invalidIndex };
+  if (readFailures > 0) {
+    return result;
+  }
+
+  const remaining = new Map<string, string>();
+  const remove = (entry: File | string): boolean => {
+    try {
+      const file = typeof entry === 'string' ? new File(Paths.cache, entry) : entry;
+      if (!file.exists) {
+        return true;
+      }
+
+      const size = fileBytes(file);
+      file.delete();
+      if (!file.exists) {
+        result.removed += 1;
+        result.bytes += size;
+        return true;
+      }
+    } catch {
+      // 文件被占用或无法确认删除成功，不计入释放空间。
+    }
+    result.failed += 1;
+    return false;
+  };
+
+  for (const [name, entries] of files) {
+    if (!remove(name)) {
+      entries.forEach((value, key) => remaining.set(key, value));
+    }
+  }
+  records = remaining;
+
+  if (remaining.size === 0) {
+    indexes.forEach(remove);
+  } else {
+    // 仍被占用的文件保留索引以便重试；只计重写前后的净变化，不能把整个索引算作已释放。
+    try {
+      const before = indexes.reduce((sum, file) => sum + fileBytes(file), 0);
+      const saved = persistRecords(remaining);
+      const retained = [indexFile(), indexFile(true)].filter((file) => file.exists);
+      const after = retained.reduce((sum, file) => sum + fileBytes(file), 0);
+      const change = before - after;
+
+      if (saved) {
+        result.removed += Math.max(0, indexes.length - retained.length);
+      } else {
+        result.failed += 1;
+      }
+      // 写入失败时只扣除临时文件新增的占用，不把写到一半的索引缩小计作清理成功。
+      result.bytes = Math.max(0, result.bytes + (saved ? change : Math.min(0, change)));
+    } catch {
+      result.failed += 1;
+    }
+  }
+
+  return result;
+}
+
 function loadRecords(): Map<string, string> {
   const loaded = new Map<string, string>();
   let storedCount = 0;
@@ -135,36 +274,26 @@ function loadRecords(): Map<string, string> {
     const file = indexFile();
 
     if (file.exists) {
-      const parsed: unknown = JSON.parse(file.textSync());
-      const recordsField =
-        typeof parsed === 'object' && parsed !== null
-          ? (parsed as { records?: unknown }).records
-          : undefined;
+      const { entries, invalid } = parseIndexEntries(file.textSync());
+      storedCount = entries.length;
+      indexReadable = !invalid;
 
-      // 必须是带 records 数组的对象才视为可读索引；结构异常不能按空索引触发清理
-      if (Array.isArray(recordsField)) {
-        const entries = parseIndexEntries(parsed);
+      for (const [key, value] of entries) {
+        const name = indexedFileName(key, value);
+        if (!name) {
+          indexReadable = false;
+          continue;
+        }
 
-        storedCount = entries.length;
-        indexReadable = true;
-
-        entries.forEach(([key, value]) => {
-          // 重复键只保留首次出现的位置，与 Map 的写入顺序一致
-          if (loaded.has(key)) {
-            return;
-          }
-
-          const path = readCacheRecordPath(value);
-
-          // 缓存目录可能被系统清理：文件已不存在的记录视为失效，不再保留
-          if (path && cacheFileExists(path)) {
-            loaded.set(key, value);
-          }
-        });
+        // 重复键只保留首次出现的位置；已被系统清理的文件不再保留。
+        if (!loaded.has(key) && cacheFileExists(name)) {
+          loaded.set(key, value);
+        }
       }
     }
   } catch {
     // 索引损坏或不可读按空索引处理，但不执行孤儿清理，避免误删仍有效的缓存文件
+    indexReadable = false;
   }
 
   // 只在索引成功读取时清理孤儿文件：索引缺失或损坏时无法判断哪些文件仍被使用

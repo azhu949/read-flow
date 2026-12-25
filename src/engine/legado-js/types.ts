@@ -6,6 +6,7 @@
  * 可中断、可重放的一次执行单元，由内核负责补齐。
  */
 
+import type { SourceResponseHeaders } from '../network/client';
 import type { SourceWebViewRequest, SourceWebViewResult } from '../network/webView';
 
 export interface LegadoHttpRequest {
@@ -70,12 +71,10 @@ export interface LegadoHttpRequest {
   skipRateLimit?: boolean;
 }
 
-export interface LegadoHttpResponse {
+export interface LegadoHttpResponse extends SourceResponseHeaders {
   url: string;
   status: number;
   text: string;
-  /** 响应头，供 java.connect / java.post 等的 header() 方法读取 */
-  headers?: Record<string, string>;
   /**
    * 请求失败原因。
    *
@@ -103,7 +102,7 @@ export interface LegadoSessionState {
    * - 裸键：来源层（source.put / source.get 与无层级上下文的 java.put）
    * - `ruleData.<key>`：规则求值上下文的 ruleData 层（规则 @put 与规则脚本 java.put）
    * - `book.<bucket>.<key>`：书籍分桶变量
-   * - `cache.*` / `loginHeader.*` / `source.put.*`（旧版兼容读取）
+   * - `cacheMemory.*` / `cacheEntry.*` / `loginHeader.*` / `source.put.*`（旧版兼容读取）
    */
   locals: Record<string, unknown>;
   /** 发现页筛选参数 InfoMap（脚本 infoMap / saveKeys 持久化） */
@@ -273,6 +272,9 @@ export type LegadoJsAction =
   | { type: 'openVideoPlayer'; url: string; title: string; isFloat: boolean }
   | { type: 'updateChapter'; chapter: LegadoChapterUpdate };
 
+/** 重放时按章节暂存写入操作，脚本仍同步得到校验结果。 */
+export type StageChapterWrite = (index: number, write: () => void) => void;
+
 export interface LegadoScriptOptions {
   input: LegadoScriptInput;
   state: LegadoSessionState;
@@ -303,7 +305,7 @@ export interface LegadoScriptOptions {
    * 未提供时调用 java.cacheContent 会抛错（对齐 Legado：只能在 contentBatch 中调用）；
    * 返回 false 表示正文被丢弃，脚本可据此判断；缺省按 true 处理。
    */
-  onCacheContent?: (chapter: unknown, content: string) => boolean | void;
+  onCacheContent?: (chapter: unknown, content: string, stage?: StageChapterWrite) => boolean | void;
   /** 后台 WebView 执行器，未传时使用应用注册的全局执行器 */
   runWebView?: (request: SourceWebViewRequest) => Promise<SourceWebViewResult>;
   /** 图片验证码输入，对应 java.getVerificationCode */

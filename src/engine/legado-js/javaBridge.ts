@@ -23,6 +23,7 @@ import {
   javaUrlEncode,
   normalizeCharset,
 } from '../network/charset';
+import type { SourceResponseHeaders } from '../network/client';
 import { compileJavaRegex, tryCompileJavaRegex } from '../rule/javaRegex';
 import {
   attributeOf,
@@ -995,48 +996,38 @@ export type LegadoHeaders = (() => Record<string, string>) & Record<string, unkn
  *
  * 调用返回头字段表（保持可 JSON 序列化），头字段可按属性直接读取；
  * get / getOrDefault / values 按头名不区分大小写匹配，get 取最后一个同名值；
- * names / size 保留写入顺序，toMultimap 与 okhttp 一致把头名转小写、值收成数组。
- * 网络层已把同名响应头压成单条，values 对某个头名最多返回一项。
+ * names 按首次出现去重，size 统计实际头行数，toMultimap 使用小写头名。
  */
-export function createLegadoHeaders(headers?: Record<string, string> | null): LegadoHeaders {
-  const entries = Object.entries(headers ?? {});
+export function createLegadoHeaders(
+  headers?: Record<string, string> | null,
+  headerEntries?: SourceResponseHeaders['headerEntries'],
+): LegadoHeaders {
+  const entries = headerEntries ?? Object.entries(headers ?? {});
+  const groups = new Map<string, { name: string; values: string[] }>();
 
-  const matches = (name: unknown, key: string): boolean =>
-    key.toLowerCase() === String(name ?? '').toLowerCase();
+  for (const [name, value] of entries) {
+    const key = name.toLowerCase();
+    const group = groups.get(key);
+    if (group) {
+      group.values.push(value);
+    } else {
+      groups.set(key, { name, values: [value] });
+    }
+  }
 
+  const valuesOf = (name: unknown) => groups.get(String(name ?? '').toLowerCase())?.values;
   const findValue = (name: unknown): string | null => {
-    let found: string | null = null;
-
-    entries.forEach(([key, value]) => {
-      if (matches(name, key)) {
-        found = value;
-      }
-    });
-
-    return found;
+    const values = valuesOf(name);
+    return values ? values[values.length - 1] : null;
   };
 
   const methods: Record<string, (...args: unknown[]) => unknown> = {
-    get: (name: unknown) => findValue(name),
+    get: findValue,
     getOrDefault: (name: unknown, fallback: unknown) => findValue(name) ?? fallback,
-    values: (name: unknown) =>
-      entries.filter(([key]) => matches(name, key)).map(([, value]) => value),
-    names: () => entries.map(([name]) => name),
-    toMultimap: () => {
-      const multimap: Record<string, string[]> = {};
-
-      entries.forEach(([name, value]) => {
-        const lowerName = name.toLowerCase();
-
-        if (Object.prototype.hasOwnProperty.call(multimap, lowerName)) {
-          multimap[lowerName].push(value);
-        } else {
-          multimap[lowerName] = [value];
-        }
-      });
-
-      return multimap;
-    },
+    values: (name: unknown) => valuesOf(name)?.slice() ?? [],
+    names: () => Array.from(groups.values(), (group) => group.name),
+    toMultimap: () =>
+      Object.fromEntries(Array.from(groups, ([key, group]) => [key, group.values.slice()])),
     size: () => entries.length,
   };
 
@@ -1055,10 +1046,10 @@ export function createLegadoHeaders(headers?: Record<string, string> | null): Le
   // 函数自身的 name / length 是只读属性，严格模式下普通赋值会抛 TypeError；
   // 头字段统一用 defineProperty 写入并逐个兜底，无法覆盖的头名跳过，不中断响应构造
   const defineHeaders = (target: Record<string, unknown>) => {
-    entries.forEach(([name, value]) => {
+    groups.forEach(({ name, values }) => {
       try {
         Object.defineProperty(target, name, {
-          value,
+          value: values[values.length - 1],
           enumerable: true,
           writable: true,
           configurable: true,
@@ -1079,12 +1070,11 @@ export function createLegadoHeaders(headers?: Record<string, string> | null): Le
   return callable;
 }
 
-export interface LegadoStrResponseSeed {
+export interface LegadoStrResponseSeed extends SourceResponseHeaders {
   url?: string | null;
   body?: string | null;
   code?: number;
   message?: string | null;
-  headers?: Record<string, string>;
   callTime?: number;
 }
 
@@ -1094,8 +1084,8 @@ export function createLegadoStrResponse(seed: LegadoStrResponseSeed = {}): Calla
   const body = seed.body === undefined || seed.body === null ? '' : String(seed.body);
   const code = typeof seed.code === 'number' ? seed.code : 200;
   const message = seed.message === undefined || seed.message === null ? 'OK' : String(seed.message);
-  const headers = seed.headers ?? {};
-  const headersHost = createLegadoHeaders(headers);
+  const headers = seed.headers ?? Object.fromEntries(seed.headerEntries ?? []);
+  const headersHost = createLegadoHeaders(headers, seed.headerEntries);
   const callTime = typeof seed.callTime === 'number' ? seed.callTime : 0;
   const self = (() => body) as unknown as CallableString;
 
@@ -1119,6 +1109,7 @@ export function createLegadoStrResponse(seed: LegadoStrResponseSeed = {}): Calla
   define('message', createCallableString(message));
   define('msg', createCallableString(message));
   // headers 保持「可调用 + 属性」两种用法，并带 get / getOrDefault / values / names / toMultimap / size
+  define('header', headersHost.get);
   define('headers', headersHost);
   define('callTime', createCallableScalar(callTime));
   define('isSuccessful', createCallableScalar(code >= 200 && code < 300));
@@ -1910,7 +1901,7 @@ const SUPPORTS_REGEX_INDICES = (() => {
 class JavaPatternInstance {
   private readonly pattern: string;
   private readonly baseFlags: string;
-  private readonly compiledTemplates = new Map<string, { source: string; flags: string }>();
+  private readonly compiledTemplates = new Map<string, RegExp>();
   private captureCountCache: number | null = null;
 
   constructor(pattern: string, baseFlags: string) {
@@ -1928,37 +1919,33 @@ class JavaPatternInstance {
   }
 
   /** 转换并编译一次模式模板并缓存；Matcher 各自持有 RegExp，避免共享 lastIndex */
-  private compileTemplate(extraFlags: string): { source: string; flags: string } {
-    const cached = this.compiledTemplates.get(extraFlags);
+  private compileTemplate(extraFlags: string, full = false): RegExp {
+    const key = full ? 'full' : extraFlags;
+    const cached = this.compiledTemplates.get(key);
 
     if (cached) {
       return cached;
     }
 
-    const compiled = compileJavaRegex(this.pattern, this.baseFlags + extraFlags);
-    const template = { source: compiled.source, flags: compiled.flags };
-    this.compiledTemplates.set(extraFlags, template);
+    const template = compileJavaRegex(
+      this.pattern,
+      this.baseFlags + extraFlags,
+      full ? 'full' : 'normal',
+    );
+    this.compiledTemplates.set(key, template);
     return template;
   }
 
   /** 按需生成 RegExp：Matcher 各自持有实例，避免共享 lastIndex */
-  compile(extraFlags: string): RegExp {
-    const template = this.compileTemplate(extraFlags);
+  compile(extraFlags: string, full = false): RegExp {
+    const template = this.compileTemplate(extraFlags, full);
     const flags =
       SUPPORTS_REGEX_INDICES && !template.flags.includes('d')
         ? `${template.flags}d`
         : template.flags;
-    return new RegExp(template.source, flags);
-  }
-
-  /** 全串匹配用 RegExp：尾部零宽断言要求匹配到输入末尾，允许模式内部正常回溯 */
-  compileFullMatch(): RegExp {
-    const template = this.compileTemplate('');
-    const flags =
-      SUPPORTS_REGEX_INDICES && !template.flags.includes('d')
-        ? `${template.flags}d`
-        : template.flags;
-    return new RegExp(`(?:${template.source})(?![\\s\\S])`, flags);
+    // 从模板本身复制，保留原子组转换产生的隐藏捕获组映射。
+    const Regex = template.constructor as RegExpConstructor;
+    return new Regex(template, flags);
   }
 
   matcher(input: unknown): JavaMatcherInstance {
@@ -1969,8 +1956,7 @@ class JavaPatternInstance {
   captureCount(): number {
     if (this.captureCountCache === null) {
       try {
-        const source = compileJavaRegex(this.pattern, this.baseFlags).source;
-        const probe = new RegExp(`${source}|`, 'u').exec('');
+        const probe = compileJavaRegex(this.pattern, this.baseFlags, 'count').exec('');
         this.captureCountCache = probe ? probe.length - 1 : 0;
       } catch {
         this.captureCountCache = 0;
@@ -2042,7 +2028,7 @@ class JavaMatcherInstance {
   }
 
   matches(): boolean {
-    const result = this.patternInstance.compileFullMatch().exec(this.input);
+    const result = this.patternInstance.compile('', true).exec(this.input);
 
     if (!result || result.index !== 0 || result[0].length !== this.input.length) {
       this.match = null;

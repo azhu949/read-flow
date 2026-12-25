@@ -28,14 +28,20 @@ import type {
   LegadoSessionState,
 } from '@/engine/legado-js/types';
 import { isLegadoStrResponse } from '@/engine/legado-js/javaBridge';
-import { readOptionCharset, splitUrlOptions } from '@/engine/legado-js/urlOptions';
+import {
+  readOptionCharset,
+  readOptionHeaders,
+  splitUrlOptions,
+} from '@/engine/legado-js/urlOptions';
 import {
   applyResponseCookies,
   clearRuleDataVariables,
   cloneSessionState,
+  createJsonPathScriptRunner,
   createResponseObject,
   createRuleVariableView,
   jarCookieFor,
+  readResponseMetadata,
   readScriptGInt,
   runLegadoScript,
 } from '@/engine/legado-js/interpreter';
@@ -127,10 +133,10 @@ export interface RuleRunnerHooks {
   onOpenUrl?: (url: string, title?: string, html?: string) => void;
   /** 图片验证码输入，未传时使用全局验证码弹窗 */
   requestVerificationCode?: (imageUrl: string) => Promise<string>;
-  /** 书源脚本触发的宿主动作（refreshExplore / searchBook / reLoginView 等） */
-  onSourceAction?: (action: LegadoJsAction) => void;
+  /** 规则执行时附带本次输入，供目录区分章节原值与脚本修改的快照。 */
+  onSourceAction?: (action: LegadoJsAction, values?: LegadoScriptValues) => void;
   /** 批量正文规则里 java.cacheContent(chapter, content) 的回传 */
-  onCacheContent?: (chapter: unknown, content: string) => boolean | void;
+  onCacheContent?: LegadoScriptOptions['onCacheContent'];
   /** 单次脚本执行超时（毫秒），未传时走解释器默认值 */
   timeoutMs?: number;
 }
@@ -211,6 +217,7 @@ export function createRuleRunner(
 
   // 规则按顺序串行求值，这里按调用边界缓存错误，由调试轨迹在 traced* 中消费。
   runner.takeErrors = () => pendingErrors.splice(0, pendingErrors.length);
+  runner.jsonPathRunner = createJsonPathScriptRunner(hooks);
   // 规则级 @put/@get 与脚本 java.put/get 共用 chapter → book → ruleData → source 层级（缺口 65）：
   // 传入本次规则上下文 values，视图据此读写章节变量表与书籍分桶；写入仍经会话变量上限与淘汰记录保护
   runner.ruleVariables = (values) =>
@@ -488,9 +495,9 @@ export interface RunSourceScriptOptions {
   /** 图片验证码输入，未传时使用全局验证码弹窗 */
   requestVerificationCode?: (imageUrl: string) => Promise<string>;
   /** 书源脚本触发的宿主动作（refreshExplore / searchBook / reLoginView 等） */
-  onSourceAction?: (action: LegadoJsAction) => void;
+  onSourceAction?: RuleRunnerHooks['onSourceAction'];
   /** 批量正文规则里 java.cacheContent(chapter, content) 的回传 */
-  onCacheContent?: (chapter: unknown, content: string) => boolean | void;
+  onCacheContent?: LegadoScriptOptions['onCacheContent'];
   /** 调试用：记录脚本内部发出的每次 HTTP 请求与响应 */
   onHttpExchange?: (exchange: SourceScriptHttpExchange) => void;
   /** 外部取消信号，用于批量测源停止时中止脚本内部请求 */
@@ -557,7 +564,7 @@ async function resolveRuntimeSourceHeaders(
 }
 
 /** 动作去重签名：无负载类型按 type 折叠；searchBook / openVideoPlayer / updateChapter 按负载区分 */
-function legadoActionSignature(action: LegadoJsAction): string {
+export function legadoActionSignature(action: LegadoJsAction): string {
   switch (action.type) {
     case 'searchBook':
       return `searchBook\u0000${action.key}\u0000${action.searchScope}`;
@@ -644,9 +651,8 @@ export async function runSourceScript(
     onSourceAction: (action) => {
       if (!isDuplicateLegadoAction(actions, action)) {
         actions.push(action);
+        options.onSourceAction?.(action, options.values);
       }
-
-      options.onSourceAction?.(action);
     },
     // 对齐 Legado ConcurrentRateLimiter：只有格式合法的 N/ms 或 ms 才覆盖，非法值保持原有配置
     onPutConcurrent: (value) => {
@@ -692,6 +698,7 @@ export async function runSourceScript(
 }
 
 export interface RuntimeRequestHooks {
+  onSourceAction?: RuleRunnerHooks['onSourceAction'];
   onHttpExchange?: (exchange: SourceScriptHttpExchange) => void;
 }
 
@@ -708,12 +715,15 @@ function strResponseToSourceContent(value: unknown, fallbackUrl: string): Source
   const record = value as Record<string, unknown>;
   const code = Number(readStrResponseField(record.code));
   const status = Number.isFinite(code) && code > 0 ? code : 500;
+  const metadata = readResponseMetadata(record);
 
   return {
     url: readStrResponseText(record.url) || fallbackUrl,
     status,
     text: readStrResponseText(record.body),
-    setCookie: [],
+    headers: metadata?.headers,
+    headerEntries: metadata?.headerEntries,
+    setCookie: metadata?.setCookie ?? [],
   };
 }
 
@@ -745,6 +755,7 @@ async function evaluateLoginCheck(
     },
     persist: false,
     signal: options.signal,
+    onSourceAction: hooks.onSourceAction,
     onHttpExchange: hooks.onHttpExchange,
   });
 
@@ -760,6 +771,8 @@ async function resolveRuntimeRequestUrl(
   const scriptValues = options.scriptValues ?? {};
   const runner = options.runScript ?? createRuleRunner(runtime, { signal: options.signal });
   const parsedUrl = splitUrlOptions(url);
+  // 模板脚本本身也能发请求，先校验地址附带的请求头。
+  readOptionHeaders(parsedUrl.options);
   const inlineCharset = readOptionCharset(parsedUrl.options) ?? '';
   const charset =
     inlineCharset || options.encodeCharset || options.charset || runtime.config.charset || null;
@@ -841,7 +854,8 @@ export async function requestRuntimeSourceContent(
       throwCancelled(originalError);
     }
 
-    if (originalError instanceof AppError && originalError.code === 'SCRIPT_TIMEOUT') {
+    // 请求头格式错误不代表登录失效，不能伪装成 HTTP 500 交给登录脚本重试。
+    if (isScriptAbortError(originalError)) {
       throw originalError;
     }
 
@@ -868,7 +882,7 @@ export async function requestRuntimeSourceContent(
         throwCancelled(checkError);
       }
 
-      if (checkError instanceof AppError && checkError.code === 'SCRIPT_TIMEOUT') {
+      if (isScriptAbortError(checkError)) {
         throw checkError;
       }
     }
@@ -884,12 +898,7 @@ export async function requestRuntimeSourceContent(
     return handleFailure(error);
   }
 
-  const responseObject = createResponseObject({
-    url: response.url,
-    status: response.status,
-    text: response.text,
-    setCookie: response.setCookie,
-  });
+  const responseObject = createResponseObject(response);
 
   let replaced: SourceContentResponse | null = null;
 

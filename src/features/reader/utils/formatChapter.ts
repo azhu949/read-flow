@@ -48,6 +48,8 @@ export type ChapterImageStyle = 'FULL' | 'SINGLE' | 'TEXT';
 export interface ChapterBlock {
   text: string;
   bubbles: ChapterBubble[];
+  /** 在线正文段落序号（从 1 开始，对应新版段评协议 paraIndex）；非正文段落块缺省 */
+  paraIndex?: number;
   /** 正文内联标签的字符区间，按高亮标签规则着色 */
   tagMarks?: TagMark[];
   kind?: ChapterBlockKind;
@@ -605,7 +607,7 @@ export function formatChapterContent(
       }
 
       const leading = rawLine.length - rawLine.trimStart().length;
-      const block = splitBubbles(trimmedLine, paraIndex);
+      const block = { ...splitBubbles(trimmedLine, paraIndex), paraIndex };
 
       if (block.text.length === 0 && block.bubbles.length === 0) {
         return;
@@ -690,7 +692,11 @@ export function formatChapterContent(
         if (imageStyle === 'TEXT') {
           if (imageSrc.length > 0 || imageAlt.trim().length > 0) {
             const label = imageAlt.trim() || '图片';
-            blocks.push({ text: `${PARAGRAPH_INDENT}[${label}]`, bubbles: [] });
+            blocks.push({
+              text: `${PARAGRAPH_INDENT}[${label}]`,
+              bubbles: [],
+              paraIndex: currentParaIndex,
+            });
           }
         } else if (imageSrc.length > 0) {
           blocks.push({

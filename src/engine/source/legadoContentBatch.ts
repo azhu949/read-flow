@@ -1,6 +1,7 @@
 import { AppError, isScriptAbortError } from '@/utils/errors';
 
-import type { LegadoScriptValues } from '../legado-js/types';
+import type { LegadoScriptValues, StageChapterWrite } from '../legado-js/types';
+import { splitUrlOptions } from '../legado-js/urlOptions';
 import { resolveRuleUrl } from '../network/url';
 import { findTopLevelScriptSegment } from '../rule/script';
 import { createLegadoChapterContext, type ParsedSourceContent } from './legadoBook';
@@ -33,6 +34,9 @@ export interface ContentBatchChapter {
   bookUrl?: string;
   baseUrl?: string;
   /** JS 源批量正文上下文沿用的已持久化章节扩展字段（只读，供 chapter.putVariable 增量修改） */
+  resourceUrl?: string | null;
+  start?: number | null;
+  end?: number | null;
   imgUrl?: string | null;
   lyric?: string | null;
   danmaku?: string | null;
@@ -66,6 +70,9 @@ export function createContentBatchChapterContexts(
     const baseUrl = chapter.baseUrl ?? options.bookUrl ?? options.baseUrl ?? '';
     const context = createLegadoChapterContext({
       url: chapter.url,
+      resourceUrl: chapter.resourceUrl,
+      start: chapter.start,
+      end: chapter.end,
       title: chapter.title,
       isVolume: chapter.isVolume,
       isVip: chapter.isVip,
@@ -164,6 +171,19 @@ function normalizeBatchUrl(baseUrl: string, url: string): string {
   }
 
   return resolveRuleUrl(baseUrl, trimmed) || trimmed;
+}
+
+/** 直接回存没有响应地址，按每章 URL 解析媒体路径，排除请求选项中 Referer 等地址的干扰。 */
+export function resolveBatchMediaBaseUrl(
+  chapter: ContentBatchChapter,
+  baseUrl: string,
+  bookUrl: string,
+): string {
+  const batchBase = splitUrlOptions(baseUrl).url;
+  const chapterBase = chapter.baseUrl?.trim() || chapter.bookUrl?.trim() || bookUrl.trim();
+  const base = normalizeBatchUrl(batchBase, splitUrlOptions(chapterBase).url) || batchBase;
+
+  return normalizeBatchUrl(base, splitUrlOptions(chapter.url).url) || base;
 }
 
 function describeBatchIdentifier(identifier: unknown): string {
@@ -353,10 +373,41 @@ export function parseContentBatchRuleOutput(value: unknown): ContentBatchTarget[
   return targets;
 }
 
+/** 规则源和 JS 源共用同一套认章和回存逻辑。只有解释器重放时才需要延迟写入。 */
+export function createContentBatchCapture(
+  chapters: readonly ContentBatchChapter[],
+  baseUrl: string,
+  isCancelled?: () => boolean,
+) {
+  const captured = new Map<ContentBatchChapter, string>();
+  const onCacheContent = (
+    identifier: unknown,
+    content: string,
+    stage?: StageChapterWrite,
+  ): boolean => {
+    if (isCancelled?.()) return false;
+
+    const chapter = resolveContentBatchChapter(identifier, chapters, baseUrl);
+    if (!chapter) {
+      throw new AppError(
+        'VALIDATION_FAILED',
+        `java.cacheContent 未唯一匹配到本批次章节,重复 URL 请传章节对象: ${describeBatchIdentifier(identifier)}`,
+      );
+    }
+    if (!content.trim()) return false;
+
+    const write = () => captured.set(chapter, content);
+    if (stage) stage(chapter.index, write);
+    else write();
+    return true;
+  };
+  return { captured, onCacheContent };
+}
+
 export type ContentBatchScriptRunner = (
   code: string,
   values: LegadoScriptValues,
-  onCacheContent: (chapter: unknown, content: string) => boolean,
+  onCacheContent: (chapter: unknown, content: string, stage?: StageChapterWrite) => boolean,
 ) => Promise<unknown>;
 
 export interface ParseContentBatchRequest {
@@ -430,36 +481,16 @@ export async function parseContentBatch(
   const bookUrl = typeof request.book?.bookUrl === 'string' ? request.book.bookUrl : '';
   const baseUrl = (request.baseUrl ?? config.sourceUrl ?? '').trim() || bookUrl;
   const contexts = createContentBatchChapterContexts(chapters, { baseUrl, bookUrl });
-  const captured = new Map<number, string>();
+  const { captured, onCacheContent } = createContentBatchCapture(
+    chapters,
+    baseUrl,
+    request.isCancelled,
+  );
   const saved = new Map<number, ParsedSourceContent>();
   const errors: string[] = [];
   const recordError = (message: string) => {
     errors.push(message);
     request.onLog?.(message);
-  };
-
-  const onCacheContent = (chapterIdentifier: unknown, content: string): boolean => {
-    if (request.isCancelled?.()) {
-      return false;
-    }
-
-    const chapter = resolveContentBatchChapter(chapterIdentifier, chapters, baseUrl);
-
-    if (!chapter) {
-      throw new AppError(
-        'VALIDATION_FAILED',
-        `java.cacheContent 未唯一匹配到本批次章节,重复 URL 请传章节对象: ${describeBatchIdentifier(
-          chapterIdentifier,
-        )}`,
-      );
-    }
-
-    if (!content || !content.trim()) {
-      return false;
-    }
-
-    captured.set(chapter.index, content);
-    return true;
   };
 
   const baseValues: LegadoScriptValues = {
@@ -520,17 +551,12 @@ export async function parseContentBatch(
     }
   };
 
-  for (const [chapterIndex, rawContent] of captured) {
+  for (const [chapter, rawContent] of captured) {
     if (request.isCancelled?.()) {
       break;
     }
 
-    const chapter = chapters.find((item) => item.index === chapterIndex);
-
-    if (chapter) {
-      const position = chapters.findIndex((item) => item.index === chapter.index);
-      await finalizeChapter(chapter, rawContent, position >= 0 ? contexts[position] : undefined);
-    }
+    await finalizeChapter(chapter, rawContent, contexts[chapters.indexOf(chapter)]);
   }
 
   // 脚本没有通过 cacheContent 回存时，兼容返回章节地址列表/JSON 的写法

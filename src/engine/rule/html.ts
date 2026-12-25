@@ -1,4 +1,4 @@
-import { HTMLElement, parse } from 'node-html-parser';
+import { HTMLElement, parse, type Node as ParserNode } from 'node-html-parser';
 
 import { AppError } from '@/utils/errors';
 
@@ -21,23 +21,92 @@ export interface ParseHtmlOptions {
   xml?: boolean;
 }
 
-const XML_DECLARATION = /^\s*<\?xml[\s\S]*?\?>/i;
+const XML_DECLARATION = /^\s*<\?xml(?=\s|\?>)[\s\S]*?\?>/i;
 
 /** 记录按 XML 模式解析的文档根，供 XPath / CSS 按大小写敏感与命名空间语义求值 */
 const XML_DOCUMENTS = new WeakSet<HtmlNode>();
+const XML_INSTRUCTIONS = new WeakMap<ParserNode, { target: string; data: string }>();
+
+export function xmlInstruction(node: ParserNode) {
+  return XML_INSTRUCTIONS.get(node);
+}
+
+/** 用注释暂存处理指令的位置，使其不进入元素正文，并能原样序列化。 */
+function parseXml(html: string): HtmlNode {
+  let marker = 'readflow-pi:';
+  while (html.includes(marker)) marker += ':';
+  const instructions = new Map<string, { target: string; data: string; raw: string }>();
+  const body = html
+    .replace(XML_DECLARATION, '')
+    .replace(
+      /<!--[\s\S]*?-->|<!\[CDATA\[([\s\S]*?)\]\]>|<\?([^\s?]+)([\s\S]*?)\?>/g,
+      (raw, cdata: string | undefined, target: string | undefined, data: string) => {
+        if (cdata !== undefined) {
+          return cdata.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+        }
+        if (!target) return raw;
+        const id = marker + instructions.size;
+        instructions.set(id, { target, data: data.trimStart(), raw });
+        return `<!--${id}-->`;
+      },
+    );
+  const root = parse(body, {
+    comment: true,
+    lowerCaseTagName: false,
+    voidTag: { tags: [] },
+    blockTextElements: {},
+  });
+  if (instructions.size) {
+    const visit = (node: ParserNode) => {
+      const instruction = node.nodeType === 8 && instructions.get(node.rawText);
+      if (instruction) {
+        XML_INSTRUCTIONS.set(node, instruction);
+        node.rawText = '';
+        node.toString = () => instruction.raw;
+      }
+      node.childNodes.forEach(visit);
+    };
+    visit(root);
+  }
+  XML_DOCUMENTS.add(root);
+  return root;
+}
+
+/** 文档查询采用根元素声明，子树查询采用上下文元素作用域。默认命名空间不作用于无前缀属性。 */
+export function xmlNamespaceUri(node: HtmlNode, name: string, attribute = false): string {
+  const colon = name.indexOf(':');
+  if (attribute && colon < 0) return '';
+  const prefix = colon < 0 ? '' : name.slice(0, colon);
+  if (prefix === 'xml') return 'http://www.w3.org/XML/1998/namespace';
+  const key = prefix ? 'xmlns:' + prefix : 'xmlns';
+  let current: HtmlNode | null = node.rawTagName ? node : node.children[0];
+  while (current) {
+    const uri = current.attributes[key];
+    if (uri !== undefined) return uri;
+    current = current.parentNode;
+  }
+  return '';
+}
+
+export function matchesXmlName(
+  root: HtmlNode,
+  node: HtmlNode,
+  actual: string,
+  wanted: string,
+  attribute = false,
+): boolean {
+  const colon = wanted.indexOf(':');
+  if (colon < 0) return actual === wanted;
+  if (actual.slice(actual.indexOf(':') + 1) !== wanted.slice(colon + 1)) return false;
+  const uri = xmlNamespaceUri(root, wanted);
+  // 兼容无声明的旧书源片段，仍要求前缀完全一致。
+  return uri ? xmlNamespaceUri(node, actual, attribute) === uri : actual === wanted;
+}
 
 export function parseHtml(html: string, options?: ParseHtmlOptions): HtmlNode {
   const xml = options?.xml ?? XML_DECLARATION.test(html);
 
-  if (xml) {
-    // node-html-parser 没有 xmlMode：去掉 XML 声明（避免被当成文本节点），
-    // 保留原始标签大小写（lowerCaseTagName: false）与原有自闭合标签语义，
-    // 并通过 XML_DOCUMENTS 标记让 XPath / CSS 走大小写敏感分支。
-    const body = html.replace(XML_DECLARATION, '');
-    const root = parse(body, { comment: true, lowerCaseTagName: false });
-    XML_DOCUMENTS.add(root);
-    return root;
-  }
+  if (xml) return parseXml(html);
 
   // 注释节点保留下来供空规则回退 element.data() 使用，textOf 会跳过注释与脚本样式内容。
   // node-html-parser 9.0.17 已把非 void 标签的 `<a/>`、`<div/>` 按自闭合空元素解析
@@ -1251,7 +1320,8 @@ function applyPseudoFilters(
             return tag === plain || tag.endsWith(`:${plain}`);
           }
 
-          return tag === token.replace(/\|/g, ':');
+          const wanted = token.replace(/\|/g, ':');
+          return xml ? matchesXmlName(root, node, tag, wanted) : tag === wanted;
         });
         break;
       }

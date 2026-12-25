@@ -1,17 +1,19 @@
-import type { ExploreEntry } from '@/engine/source/legadoExplore';
+import {
+  classifyExploreEntry,
+  defaultExploreFilterValue,
+  initialExploreFilterValues,
+  readStoredExploreFilterValue,
+  type ExploreBarKind,
+  type ExploreEntry,
+} from '@/engine/source/legadoExplore';
 
-/**
- * 发现页筛选条模型（对齐 LT ExploreKind / ExploreAdapter）。
- *
- * exploreUrl 返回的条目按用途分成三类：
- * - 分类（category）：带地址、无候选值，点击加载该分类的书籍列表
- * - 筛选（filter）：带 chars 候选值（toggle / select），选中值写入书源会话 InfoMap
- * - 按钮（button）：带 action 脚本，点击执行动作（例如刷新云端配置）
- *
- * 这里只做纯数据推导，不依赖 React Native 运行时，便于单测脚本直接校验。
- */
-
-export type ExploreBarKind = 'category' | 'filter' | 'button';
+/** 分类和默认值与服务层共用，保留原有筛选条的导出接口。 */
+export {
+  classifyExploreEntry,
+  defaultExploreFilterValue,
+  initialExploreFilterValues,
+  type ExploreBarKind,
+};
 
 export interface ExploreBarItemBase {
   /** 稳定键：条目在 exploreUrl 结果里的下标 + 类型 */
@@ -47,7 +49,7 @@ export interface ExploreFilterItem extends ExploreBarItemBase {
   infoMapKey: string;
   /** 当前选中值（InfoMap 值，缺省回落到默认值） */
   value: string;
-  /** 默认值（ExploreKind.default，缺省取第一个候选值） */
+  /** text 仅使用显式默认值，选项类缺省取第一个候选值 */
   defaultValue: string;
   chars: string[];
   /** 每个候选 char 的选中态（toggle / select 共用） */
@@ -66,67 +68,9 @@ export interface ExploreFilterBar {
   buttons: ExploreButtonItem[];
 }
 
-/** 条目的默认筛选值：优先 ExploreKind.default，其次第一个候选值 */
-export function defaultExploreFilterValue(entry: ExploreEntry): string {
-  return (entry.default ?? '').trim() || entry.chars[0] || '';
-}
-
-/**
- * 判定条目的展示类别。
- *
- * 书源 JSON 里除 button 外的条目未写 type 时解析结果都是 'url'，
- * 所以筛选条目以 chars 为准而不是只认 toggle / select；只有 action + chars 的条目归筛选，
- * 保证在书城发现页可点。
- */
-export function classifyExploreEntry(entry: ExploreEntry): ExploreBarKind | null {
-  const type = (entry.type || 'url').toLowerCase();
-
-  if (type === 'button') {
-    return 'button';
-  }
-
-  if (entry.chars.length > 0 || type === 'toggle' || type === 'select') {
-    return 'filter';
-  }
-
-  if (type === 'text') {
-    // 无候选值的自由输入框暂不渲染输入控件，有动作时按按钮执行
-    return entry.action ? 'button' : null;
-  }
-
-  if (entry.url) {
-    return 'category';
-  }
-
-  if (entry.action) {
-    return 'button';
-  }
-
-  return null;
-}
-
 /** 条目展示文本：viewName 求值结果优先，求值失败或未声明时回落 title */
 export function exploreEntryLabel(entry: ExploreEntry): string {
   return (entry.viewText ?? '').trim() || entry.title;
-}
-
-/**
- * 读取 InfoMap 里的筛选值。
- *
- * 只认自有属性且值为字符串：筛选条目的标题可能是 constructor / __proto__ 等原型链键，
- * 直接下标取值会拿到继承成员，再调用 trim 会抛 TypeError 让发现页渲染失败。
- */
-function readInfoMapString(
-  infoMap: Record<string, string> | null | undefined,
-  key: string,
-): string {
-  if (!infoMap || !Object.prototype.hasOwnProperty.call(infoMap, key)) {
-    return '';
-  }
-
-  const stored: unknown = infoMap[key];
-
-  return typeof stored === 'string' ? stored : '';
 }
 
 /**
@@ -144,7 +88,6 @@ export function buildExploreFilterBar(
   const categories: ExploreCategoryItem[] = [];
   const filters: ExploreFilterItem[] = [];
   const buttons: ExploreButtonItem[] = [];
-  const map = infoMap ?? {};
   const activeUrl = (activeEntryUrl ?? '').trim();
 
   entries.forEach((entry, index) => {
@@ -165,9 +108,13 @@ export function buildExploreFilterBar(
 
     if (kind === 'filter') {
       const defaultValue = defaultExploreFilterValue(entry);
-      const stored = readInfoMapString(map, entry.title).trim();
-      const value = stored || defaultValue;
-      const chars = entry.chars.length > 0 ? entry.chars : defaultValue ? [defaultValue] : [];
+      const value = readStoredExploreFilterValue(entry, infoMap) ?? defaultValue;
+      const chars =
+        entry.type?.toLowerCase() === 'text'
+          ? []
+          : entry.chars.length > 0 || !defaultValue
+            ? entry.chars
+            : [defaultValue];
 
       filters.push({
         ...base,
@@ -205,37 +152,6 @@ export function buildExploreFilterBar(
   });
 
   return { categories, filters, buttons };
-}
-
-/**
- * 筛选条初始化：筛选条目在 InfoMap 里没有值时写入默认值（ExploreKind.default，缺省第一个 char）。
- * 返回需要补写的键值对，调用方写入书源会话 InfoMap。
- */
-export function initialExploreFilterValues(
-  entries: readonly ExploreEntry[],
-  infoMap: Record<string, string> | null | undefined,
-): Record<string, string> {
-  const map = infoMap ?? {};
-  // 无原型对象：__proto__ 等键名写入后仍是自有属性，不会被原型 setter 吞掉
-  const values: Record<string, string> = Object.create(null) as Record<string, string>;
-
-  entries.forEach((entry) => {
-    if (classifyExploreEntry(entry) !== 'filter') {
-      return;
-    }
-
-    if (readInfoMapString(map, entry.title).trim()) {
-      return;
-    }
-
-    const fallback = defaultExploreFilterValue(entry);
-
-    if (fallback) {
-      values[entry.title] = fallback;
-    }
-  });
-
-  return values;
 }
 
 /**

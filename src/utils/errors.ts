@@ -31,6 +31,14 @@ export class AppError extends Error {
   }
 }
 
+/** 请求头配置错误可以由书源脚本捕获，未处理时必须阻止宿主继续请求。 */
+export class InvalidRequestHeaderError extends AppError {
+  constructor(reason: string) {
+    super('VALIDATION_FAILED', `Invalid request header JSON: ${reason}`);
+    this.name = 'InvalidRequestHeaderError';
+  }
+}
+
 /**
  * 把任意抛出物转换为 AppError。
  */
@@ -69,9 +77,10 @@ export function isAppError(error: unknown): error is AppError {
   return error instanceof AppError;
 }
 
-/** 脚本取消或超时属于引擎控制流错误，字段容错 catch 不能吞掉 */
+/** 取消、超时及未被脚本捕获的请求头错误必须穿透字段和模板的容错处理。 */
 export function isScriptAbortError(error: unknown): boolean {
   return (
-    error instanceof AppError && (error.code === 'CANCELLED' || error.code === 'SCRIPT_TIMEOUT')
+    error instanceof InvalidRequestHeaderError ||
+    (error instanceof AppError && (error.code === 'CANCELLED' || error.code === 'SCRIPT_TIMEOUT'))
   );
 }

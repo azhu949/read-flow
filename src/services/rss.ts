@@ -5,7 +5,10 @@ import {
   runLegadoScript,
 } from '@/engine/legado-js/interpreter';
 import { fetchHttpSender } from '@/engine/legado-js/transport';
-import { splitUrlOptions as splitLegadoUrlOptions } from '@/engine/legado-js/urlOptions';
+import {
+  readOptionHeaders,
+  splitUrlOptions as splitLegadoUrlOptions,
+} from '@/engine/legado-js/urlOptions';
 import type {
   LegadoRssArticleState,
   LegadoScriptValues,
@@ -25,7 +28,7 @@ import {
   type RuleWebJsRunner,
 } from '@/engine/rule/script';
 import { decodeHtmlEntities, htmlToText } from '@/features/local-books/epub/html';
-import { AppError } from '@/utils/errors';
+import { AppError, InvalidRequestHeaderError } from '@/utils/errors';
 
 import { getRssArticleSnapshot, rememberRssArticles } from './rssArticleCache';
 import {
@@ -177,7 +180,10 @@ async function createRssRunner(source: RssSource): Promise<RssRunner> {
       applyRssArticleResult(values.rssArticle, result.rssArticle);
 
       return result.value;
-    } catch {
+    } catch (error) {
+      if (error instanceof InvalidRequestHeaderError) {
+        throw error;
+      }
       // 与书源字段规则一致：脚本失败按空值处理，不让整个订阅列表打不开
       return '';
     }
@@ -326,7 +332,10 @@ async function resolveRssSortsWithRunner(
         values: {},
       })
     ).trim();
-  } catch {
+  } catch (error) {
+    if (error instanceof InvalidRequestHeaderError) {
+      throw error;
+    }
     return fallback;
   }
 
@@ -691,7 +700,10 @@ async function resolveNextPage(
     }
 
     return { nextPage: null, nextUrl: resolveRuleUrl(baseUrl, value) };
-  } catch {
+  } catch (error) {
+    if (error instanceof InvalidRequestHeaderError) {
+      throw error;
+    }
     return { nextPage: null, nextUrl: null };
   }
 }
@@ -807,7 +819,7 @@ export async function fetchRssArticles(
         ? 'POST'
         : 'GET';
     const body = typeof requestOptions.body === 'string' ? requestOptions.body : null;
-    const headers = { ...source.header, ...parseRssHeader(requestOptions.headers) };
+    const headers = { ...source.header, ...parseRssHeader(readOptionHeaders(requestOptions)) };
     const optionCharset =
       typeof requestOptions.charset === 'string' ? requestOptions.charset.trim() : '';
     const response = await requestText(requestUrl, {

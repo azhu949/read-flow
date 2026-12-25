@@ -32,7 +32,7 @@ export interface RuleEvalOptions extends RuleFieldOptions {
   paragraphText?: boolean;
   /** JSONPath 错误回调（调试轨迹据此区分路径不存在与表达式错误） */
   jsonPathError?: JsonPathErrorHandler;
-  /** JSONPath 脚本索引同步执行器（宿主注入；缺省时 `[(@.length-1)]` 按空结果处理） */
+  /** 宿主提供的 JSONPath 同步脚本索引执行器，缺省时仅支持数组长度偏移。 */
   jsonPathRunner?: JsonPathScriptRunner;
 }
 

@@ -48,6 +48,13 @@ function renderBubble(bubble: ChapterBubble): string {
   return `<span class="${className}" data-url="${escapeAttribute(bubble.url)}" data-kind="${bubble.kind}"${paraIndexAttr}${paraDataAttr}>${inner}</span>`;
 }
 
+/** 段落评论计数气泡：由段评 summary 的段落计数生成，点击打开该段评论面板 */
+function renderReviewCountBubble(paraIndex: number, count: number, paraData?: string): string {
+  const paraDataAttr = paraData ? ` data-para-data="${escapeAttribute(paraData)}"` : '';
+
+  return `<span class="bubble bubble-count" data-url="" data-kind="para" data-para-index="${paraIndex}"${paraDataAttr}><span class="bubble-label">${count}</span></span>`;
+}
+
 function inlineStyleCss(style: EpubInlineStyle): string {
   const parts: string[] = [];
 
@@ -175,6 +182,10 @@ function blockStyleAttr(block: ChapterBlock, options: BlockStyleOptions = {}): s
 export interface BuildBlocksHtmlOptions {
   /** 章节图标地址（ruleContent.title 拆出的 imgUrl）；null 表示无图标 */
   titleImgUrl?: string | null;
+  /** 段评段落计数（summary counts）：段落序号到评论数；无数据时不渲染段落气泡 */
+  reviewCounts?: Readonly<Record<number, number>> | null;
+  /** 段评段落标识数据（summary keys）：段落序号到 paraData */
+  reviewParaData?: Readonly<Record<number, string>> | null;
 }
 
 export function buildBlocksHtml(
@@ -183,6 +194,22 @@ export function buildBlocksHtml(
   options: BuildBlocksHtmlOptions = {},
 ): string {
   const parts: string[] = [];
+  /** 每个段落序号最后一个正文块下标，段落计数气泡只跟在该块末尾 */
+  const lastBlockByParaIndex = new Map<number, number>();
+
+  blocks.forEach((block, index) => {
+    const paraIndex = block.paraIndex;
+
+    if (paraIndex === undefined) {
+      return;
+    }
+
+    const kind = block.kind ?? 'text';
+
+    if (kind === 'text' || kind === 'heading' || kind === 'quote') {
+      lastBlockByParaIndex.set(paraIndex, index);
+    }
+  });
 
   if (title) {
     const titleImgUrl = options.titleImgUrl?.trim() ?? '';
@@ -280,8 +307,14 @@ export function buildBlocksHtml(
     }
 
     const bubbles = block.bubbles.map(renderBubble).join('');
+    const paraIndex = block.paraIndex;
+    const reviewCount = paraIndex !== undefined ? (options.reviewCounts?.[paraIndex] ?? 0) : 0;
+    const reviewBubble =
+      paraIndex !== undefined && reviewCount > 0 && lastBlockByParaIndex.get(paraIndex) === index
+        ? renderReviewCountBubble(paraIndex, reviewCount, options.reviewParaData?.[paraIndex])
+        : '';
 
-    if (block.text.length === 0 && bubbles.length === 0) {
+    if (block.text.length === 0 && bubbles.length === 0 && reviewBubble.length === 0) {
       return;
     }
 
@@ -297,7 +330,7 @@ export function buildBlocksHtml(
           block.text,
           block.inlineStyles,
           0,
-        )}</span>${bubbles}</h${level}>`,
+        )}</span>${bubbles}${reviewBubble}</h${level}>`,
       );
       return;
     }
@@ -310,7 +343,7 @@ export function buildBlocksHtml(
           block.text,
           block.inlineStyles,
           0,
-        )}</span>${bubbles}</blockquote>`,
+        )}</span>${bubbles}${reviewBubble}</blockquote>`,
       );
       return;
     }
@@ -324,7 +357,7 @@ export function buildBlocksHtml(
         body,
         block.inlineStyles,
         offset,
-      )}</span>${bubbles}</p>`,
+      )}</span>${bubbles}${reviewBubble}</p>`,
     );
   });
 

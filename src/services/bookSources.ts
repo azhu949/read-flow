@@ -5,6 +5,7 @@ import {
   getDatabase,
   type BookSourceOption,
   type BookSourceQuery,
+  type BookSourceSortDirection,
   type BookSourceSortKey,
   type Repositories,
 } from '@/database';
@@ -24,7 +25,7 @@ import { createId } from '@/utils/id';
 import { normalizeRespondTime } from '@/utils/timestamp';
 
 /** 书源选择列表的轻量投影类型，页面从服务层引用，避免直接依赖数据库层 */
-export type { BookSourceOption, BookSourceSortKey };
+export type { BookSourceOption, BookSourceSortDirection, BookSourceSortKey };
 
 /**
  * 书源数据服务。
@@ -779,8 +780,9 @@ export interface RecordSourceErrorOptions {
  * 记录书源最近一次解析错误，成功时传 null 清空。
  *
  * 失败会在 app_settings（`source.health`）累计连续失败次数；书源启用中、允许自动停用且达到
- * SOURCE_HEALTH_AUTO_DISABLE_THRESHOLD 次时自动关闭 enabled 并保留错误信息。
- * 成功一次清空最近错误并把连续失败次数归零，自动停用标记保留到用户手动重新启用。
+ * SOURCE_HEALTH_AUTO_DISABLE_THRESHOLD 次时自动关闭 enabled 并保留错误信息，但故意不修改 group_id，
+ * 不创建、重命名或移动用户自建的「失效」分组。成功一次清空最近错误并把连续失败次数归零，
+ * 自动停用标记保留到用户手动重新启用。
  */
 export async function recordSourceError(
   sourceId: string,

@@ -33,6 +33,7 @@ import { Screen } from '@/components/ui/Screen';
 import { SegmentedControl, type SegmentOption } from '@/components/ui/SegmentedControl';
 import type { Book } from '@/domain';
 import type { SourceChapter } from '@/engine/source/legadoBook';
+import { validateLegadoBookType } from '@/engine/source/legadoConfig';
 import { BookInfoEditModal } from '@/features/book/components/BookInfoEditModal';
 import { BookCover } from '@/features/bookshelf/components/BookCover';
 import { SourceEmptyState } from '@/features/source/components/SourceEmptyState';
@@ -81,7 +82,13 @@ export default function SourcePreviewScreen() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
   const { height: windowHeight } = useWindowDimensions();
-  const params = useLocalSearchParams<{ sourceId?: string; bookUrl?: string; title?: string }>();
+  const params = useLocalSearchParams<{
+    sourceId?: string;
+    bookUrl?: string;
+    title?: string;
+    bookType?: string;
+  }>();
+  const bookType = validateLegadoBookType(Number(params.bookType));
   const sourceId = typeof params.sourceId === 'string' ? params.sourceId : '';
   const bookUrl = typeof params.bookUrl === 'string' ? params.bookUrl : '';
   const initialTitle = typeof params.title === 'string' ? params.title : '';
@@ -89,9 +96,12 @@ export default function SourcePreviewScreen() {
   const missingParams = sourceId.length === 0 || bookUrl.length === 0;
 
   const [status, setStatus] = useState<AsyncStatus>('loading');
-  const [preview, setPreview] = useState<{ bookUrl: string; data: SourceCatalogPreview } | null>(
-    null,
-  );
+  const [preview, setPreview] = useState<{
+    sourceId: string;
+    bookUrl: string;
+    bookType: number | null;
+    data: SourceCatalogPreview;
+  } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [reloadToken, setReloadToken] = useState(0);
 
@@ -131,13 +141,13 @@ export default function SourcePreviewScreen() {
 
     let active = true;
 
-    loadSourceCatalog(sourceId, bookUrl)
+    loadSourceCatalog(sourceId, bookUrl, { book: { type: bookType } })
       .then((data) => {
         if (!active) {
           return;
         }
 
-        setPreview({ bookUrl, data });
+        setPreview({ sourceId, bookUrl, bookType, data });
         setError(null);
         setStatus('success');
       })
@@ -153,7 +163,7 @@ export default function SourcePreviewScreen() {
     return () => {
       active = false;
     };
-  }, [bookUrl, missingParams, reloadToken, sourceId]);
+  }, [bookType, bookUrl, missingParams, reloadToken, sourceId]);
 
   useEffect(() => {
     if (missingParams) {
@@ -265,6 +275,10 @@ export default function SourcePreviewScreen() {
     setReloadToken((token) => token + 1);
   };
 
+  const data =
+    preview?.sourceId === sourceId && preview.bookUrl === bookUrl && preview.bookType === bookType
+      ? preview.data
+      : null;
   const openChapter = useCallback(
     async (chapter: SourceChapter) => {
       setContentOpen(true);
@@ -275,7 +289,10 @@ export default function SourcePreviewScreen() {
       setContentTitle(chapter.name);
 
       try {
-        const result = await loadSourceContent(sourceId, chapter.url);
+        const result = await loadSourceContent(sourceId, chapter.url, {
+          book: { bookUrl, type: data?.detail.type ?? bookType, tocUrl: data?.detail.tocUrl },
+          chapter: { ...chapter, title: chapter.name, bookUrl },
+        });
         setContentText(result.text);
         setContentNotice(result.contentFallback ? '书源未配置正文规则，以下为章节地址' : null);
       } catch (loadError) {
@@ -284,7 +301,7 @@ export default function SourcePreviewScreen() {
         setContentLoading(false);
       }
     },
-    [sourceId],
+    [bookType, bookUrl, data, sourceId],
   );
 
   /** 关闭目录抽屉 */
@@ -316,7 +333,6 @@ export default function SourcePreviewScreen() {
       .catch(() => undefined);
   }, []);
 
-  const data = preview?.bookUrl === bookUrl ? preview.data : null;
   const detail = data?.detail ?? null;
   const chapters = useMemo(() => data?.chapters ?? [], [data]);
   const chapterCount = chapters.filter((chapter) => !chapter.isVolume).length;

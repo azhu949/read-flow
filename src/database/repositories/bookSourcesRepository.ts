@@ -13,6 +13,7 @@ import type {
   BookSourceOption,
   BookSourceQuery,
   BookSourceRepository,
+  BookSourceSortDirection,
   BookSourceSortKey,
 } from './types';
 
@@ -46,17 +47,24 @@ function buildSourceFilter(query: BookSourceQuery): { where: string; params: Sql
 }
 
 /** 构造书源列表的 ORDER BY：weight 保持手工排序语义；元数据排序把空值排最后 */
-function buildSourceOrder(sort: BookSourceSortKey | undefined): string {
+function buildSourceOrder(
+  sort: BookSourceSortKey | undefined,
+  sortDirection: BookSourceSortDirection | undefined,
+): string {
+  const direction = sortDirection ?? (sort === 'respondTime' ? 'asc' : 'desc');
+
   if (sort === 'respondTime') {
+    const valueDirection = direction === 'asc' ? 'ASC' : 'DESC';
     // 空值与非法值（<=0、Legado 占位 180000、超过上限）排最后，口径同 normalizeRespondTime
-    return '(respond_time IS NULL OR respond_time <= 0 OR respond_time = 180000 OR respond_time > 600000) ASC, respond_time ASC, weight DESC, name ASC';
+    return `(respond_time IS NULL OR respond_time <= 0 OR respond_time = 180000 OR respond_time > 600000) ASC, respond_time ${valueDirection}, weight DESC, name ASC`;
   }
 
   if (sort === 'lastUpdateTime') {
-    return 'last_update_time IS NULL ASC, last_update_time DESC, weight DESC, name ASC';
+    const valueDirection = direction === 'asc' ? 'ASC' : 'DESC';
+    return `last_update_time IS NULL ASC, last_update_time ${valueDirection}, weight DESC, name ASC`;
   }
 
-  return 'weight DESC, name ASC';
+  return `weight ${direction === 'asc' ? 'ASC' : 'DESC'}, name ASC`;
 }
 
 export function createBookSourceRepository(db: SqlDatabase): BookSourceRepository {
@@ -66,7 +74,7 @@ export function createBookSourceRepository(db: SqlDatabase): BookSourceRepositor
       params.push(query.limit ?? DEFAULT_LIMIT);
 
       const rows = await db.getAllAsync<BookSourceRow>(
-        `SELECT * FROM book_sources ${where} ORDER BY ${buildSourceOrder(query.sort)} LIMIT ?`,
+        `SELECT * FROM book_sources ${where} ORDER BY ${buildSourceOrder(query.sort, query.sortDirection)} LIMIT ?`,
         params,
       );
 
@@ -78,7 +86,7 @@ export function createBookSourceRepository(db: SqlDatabase): BookSourceRepositor
       params.push(query.limit ?? DEFAULT_LIMIT);
 
       const rows = await db.getAllAsync<BookSourceOptionRow>(
-        `SELECT id, name, url, enabled FROM book_sources ${where} ORDER BY ${buildSourceOrder(query.sort)} LIMIT ?`,
+        `SELECT id, name, url, enabled FROM book_sources ${where} ORDER BY ${buildSourceOrder(query.sort, query.sortDirection)} LIMIT ?`,
         params,
       );
 

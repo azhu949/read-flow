@@ -164,7 +164,14 @@ export async function searchAcrossSources(
             break;
           }
 
-          books = await parseSearchResults(response.text, config, response.url, runner);
+          books = await parseSearchResults(
+            response.text,
+            config,
+            response.url,
+            runner,
+            undefined,
+            request.url,
+          );
         }
 
         if (canceled || isCanceled()) {
@@ -278,7 +285,14 @@ export async function searchSourcePage(
         concurrentRate: runtime.config.concurrentRate,
         urlTemplateEvaluated: true,
       });
-      books = await parseSearchResults(response.text, config, response.url, runner);
+      books = await parseSearchResults(
+        response.text,
+        config,
+        response.url,
+        runner,
+        undefined,
+        request.url,
+      );
     }
 
     return {

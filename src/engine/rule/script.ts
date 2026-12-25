@@ -1,4 +1,4 @@
-import { AppError, isScriptAbortError } from '@/utils/errors';
+import { AppError, InvalidRequestHeaderError, isScriptAbortError } from '@/utils/errors';
 
 import type { LegadoScriptValues } from '@/engine/legado-js/types';
 import { outerHtmlOf, parseHtml, textOf } from './html';
@@ -62,6 +62,8 @@ export interface RuleScriptRunner {
   (code: string, values: LegadoScriptValues): Promise<unknown>;
   /** 执行 @webjs: 规则，由承载体提供后台 WebView 能力 */
   webJs?: RuleWebJsRunner;
+  /** 纯选择器的同步索引求值，与宿主脚本共用取消信号和超时限制。 */
+  jsonPathRunner?: JsonPathScriptRunner;
   /** 取出并清空自上次读取以来被容错吞掉的脚本错误，供调试轨迹标注失败原因 */
   takeErrors?: () => string[];
   /**
@@ -110,7 +112,7 @@ export interface RuleEvaluationContext {
   paragraphText?: boolean;
   /** 本次规则执行期间收集的 JSONPath 错误（供调试轨迹区分路径不存在与表达式错误，不参与结果计算） */
   jsonPathErrors?: JsonPathErrorDetail[];
-  /** JSONPath 脚本索引同步执行器（宿主注入；未提供时 `[(@.length-1)]` 按空结果处理） */
+  /** 覆盖宿主默认的 JSONPath 同步脚本索引执行器。 */
   jsonPathScriptRunner?: JsonPathScriptRunner;
 }
 
@@ -475,7 +477,7 @@ function ruleEvalOptions(
     paragraphText: context.paragraphText,
     mergeHtmlValues: fieldOptions?.mergeHtmlValues,
     unescape: fieldOptions?.unescape,
-    jsonPathRunner: context.jsonPathScriptRunner,
+    jsonPathRunner: context.jsonPathScriptRunner ?? context.runner.jsonPathRunner,
     // 只有开启调试轨迹时才收集 JSONPath 错误，未开启时保持原有求值路径零开销
     jsonPathError: context.trace
       ? (detail) => {
@@ -932,18 +934,9 @@ export async function tracedExtractFieldValues(
     });
     return values;
   } catch (error) {
-    consumeRunnerErrors(context.runner);
-    consumeJsonPathErrors(context);
-    context.trace?.({
-      field,
-      rule,
-      status: 'error',
-      error: errorMessageOf(error),
-      itemIndex,
-      elapsedMs: Date.now() - startedAt,
-    });
+    traceRuleFailure(context, error, { field, rule, startedAt, itemIndex });
     // 单个字段的规则语法错误（如括号不平衡）按空值降级，错误已写入 trace
-    if (error instanceof AppError && error.code === 'VALIDATION_FAILED') {
+    if (isFieldSyntaxError(error)) {
       return [];
     }
     throw error;
@@ -1071,7 +1064,7 @@ export interface SyncRuleEvaluationContext {
   baseUrl?: string;
   /** 规则变量表（chapter → book → ruleData → source 层级视图） */
   ruleVariables?: Record<string, unknown>;
-  /** JSONPath 脚本索引同步执行器（宿主注入；未提供时脚本索引按空结果处理） */
+  /** 宿主提供的 JSONPath 同步脚本索引执行器。 */
   jsonPathRunner?: JsonPathScriptRunner;
   /** 同步桥无法支持的能力（目前仅 @webjs:）在抛错前记录，供调用方写告警/日志 */
   onUnsupported?: (message: string) => void;
@@ -1710,6 +1703,32 @@ function consumeRunnerErrors(runner: RuleScriptRunner): string[] {
   return runner.takeErrors?.() ?? [];
 }
 
+function traceRuleFailure(
+  context: RuleEvaluationContext,
+  error: unknown,
+  details: { field: string; rule: string; startedAt: number; itemIndex?: number },
+): void {
+  consumeRunnerErrors(context.runner);
+  consumeJsonPathErrors(context);
+  context.trace?.({
+    field: details.field,
+    // 规则可能直接包含认证头，出错时仅记录错误分类。
+    rule: error instanceof InvalidRequestHeaderError ? '' : details.rule,
+    status: 'error',
+    error: errorMessageOf(error),
+    itemIndex: details.itemIndex,
+    elapsedMs: Date.now() - details.startedAt,
+  });
+}
+
+function isFieldSyntaxError(error: unknown): boolean {
+  return (
+    error instanceof AppError &&
+    error.code === 'VALIDATION_FAILED' &&
+    !(error instanceof InvalidRequestHeaderError)
+  );
+}
+
 /** 带调试记录的单字段提取，未传 trace 时与 extractFieldAsync 完全一致 */
 export async function tracedExtractField(
   item: RuleItem,
@@ -1746,18 +1765,9 @@ export async function tracedExtractField(
     });
     return value;
   } catch (error) {
-    consumeRunnerErrors(context.runner);
-    consumeJsonPathErrors(context);
-    context.trace?.({
-      field,
-      rule,
-      status: 'error',
-      error: errorMessageOf(error),
-      itemIndex,
-      elapsedMs: Date.now() - startedAt,
-    });
+    traceRuleFailure(context, error, { field, rule, startedAt, itemIndex });
     // 单个字段的规则语法错误（如括号不平衡）按空值降级，错误已写入 trace
-    if (error instanceof AppError && error.code === 'VALIDATION_FAILED') {
+    if (isFieldSyntaxError(error)) {
       return null;
     }
     throw error;
@@ -1801,15 +1811,7 @@ export async function tracedSelectItems(
     });
     return items;
   } catch (error) {
-    consumeRunnerErrors(context.runner);
-    consumeJsonPathErrors(context);
-    context.trace?.({
-      field,
-      rule,
-      status: 'error',
-      error: errorMessageOf(error),
-      elapsedMs: Date.now() - startedAt,
-    });
+    traceRuleFailure(context, error, { field, rule, startedAt });
     throw error;
   }
 }
@@ -1846,15 +1848,7 @@ export async function tracedEvaluateContent(
     });
     return output;
   } catch (error) {
-    consumeRunnerErrors(context.runner);
-    consumeJsonPathErrors(context);
-    context.trace?.({
-      field,
-      rule,
-      status: 'error',
-      error: errorMessageOf(error),
-      elapsedMs: Date.now() - startedAt,
-    });
+    traceRuleFailure(context, error, { field, rule, startedAt });
     throw error;
   }
 }
@@ -2247,15 +2241,7 @@ export async function tracedEvaluateContentValues(
     });
     return values;
   } catch (error) {
-    consumeRunnerErrors(context.runner);
-    consumeJsonPathErrors(context);
-    context.trace?.({
-      field,
-      rule,
-      status: 'error',
-      error: errorMessageOf(error),
-      elapsedMs: Date.now() - startedAt,
-    });
+    traceRuleFailure(context, error, { field, rule, startedAt });
     throw error;
   }
 }

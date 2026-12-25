@@ -113,6 +113,7 @@ export default function SwitchSourceScreen() {
       const result = await switchBookSource(bookId, {
         sourceId: candidate.sourceId,
         bookUrl: candidate.bookUrl,
+        type: candidate.type,
       });
       const lines = [`已切换到「${candidate.sourceName}」，共 ${result.chapterCount} 章。`];
 

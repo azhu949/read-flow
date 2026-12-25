@@ -31,6 +31,18 @@ export interface LegadoExploreConfig {
   pageParam: string;
 }
 
+type ExploreAlignment = 'auto' | 'flex_start' | 'flex_end' | 'center';
+
+/** 仅保留 FlexChildStyle 的六个布局字段，不将书源对象当作原生样式。 */
+export type ExploreEntryStyle = {
+  layout_flexGrow?: number;
+  layout_flexShrink?: number;
+  layout_alignSelf?: ExploreAlignment | 'baseline' | 'stretch';
+  layout_flexBasisPercent?: number;
+  layout_wrapBefore?: boolean;
+  layout_justifySelf?: ExploreAlignment | 'right';
+};
+
 export interface ExploreEntry {
   title: string;
   url: string | null;
@@ -42,10 +54,81 @@ export interface ExploreEntry {
   default: string | null;
   /** 展示名模板或脚本（ExploreKind.viewName） */
   viewName: string | null;
-  /** 布局样式（ExploreKind.style），原样保留供后续 UI 消费 */
-  style: Record<string, unknown> | null;
+  /** 已校验的布局样式，兼容发现条目中的对象形 imageStyle */
+  style: ExploreEntryStyle | null;
   /** viewName 求值后的展示文本；未求值或求值失败为 null，展示时回落 title */
   viewText?: string | null;
+}
+
+export type ExploreBarKind = 'category' | 'filter' | 'button';
+
+/** 未声明 type 的条目会解析为 url，带 chars 时仍按筛选处理。 */
+export function classifyExploreEntry(entry: ExploreEntry): ExploreBarKind | null {
+  const type = entry.type?.toLowerCase();
+
+  if (type === 'button') {
+    return 'button';
+  }
+
+  if (type === 'text' || type === 'toggle' || type === 'select' || entry.chars.length > 0) {
+    return 'filter';
+  }
+
+  return entry.url ? 'category' : entry.action ? 'button' : null;
+}
+
+/** 自由输入不从候选值推断默认值。 */
+export function defaultExploreFilterValue(entry: ExploreEntry): string {
+  if (entry.type?.toLowerCase() === 'text') {
+    return entry.default ?? '';
+  }
+
+  return (entry.default ?? '').trim() || entry.chars[0] || '';
+}
+
+/** 未保存返回 undefined。只读自有字符串，避免将 constructor 等继承成员当作值。 */
+export function readStoredExploreFilterValue(
+  entry: ExploreEntry,
+  infoMap: Record<string, string> | null | undefined,
+): string | undefined {
+  if (!infoMap || !Object.prototype.hasOwnProperty.call(infoMap, entry.title)) {
+    return undefined;
+  }
+
+  const stored: unknown = infoMap[entry.title];
+
+  if (typeof stored !== 'string') {
+    return undefined;
+  }
+
+  // 空串是用户主动清空后的有效输入，不能再次套用默认值。
+  return entry.type?.toLowerCase() === 'text' ? stored : stored.trim() || undefined;
+}
+
+/** 只返回需补写到书源会话 InfoMap 的默认值。 */
+export function initialExploreFilterValues(
+  entries: readonly ExploreEntry[],
+  infoMap: Record<string, string> | null | undefined,
+): Record<string, string> {
+  // 无原型对象保证 __proto__ 也是普通自有键。
+  const values = Object.create(null) as Record<string, string>;
+
+  for (const entry of entries) {
+    if (
+      classifyExploreEntry(entry) !== 'filter' ||
+      readStoredExploreFilterValue(entry, infoMap) !== undefined
+    ) {
+      continue;
+    }
+
+    const fallback = defaultExploreFilterValue(entry);
+
+    if (fallback || (entry.type?.toLowerCase() === 'text' && entry.default === '')) {
+      values[entry.title] = fallback;
+    }
+  }
+
+  return values;
 }
 
 /** 发现条目展示名与动作模板求值的运行环境 */
@@ -101,6 +184,51 @@ function readText(value: unknown): string {
   return '';
 }
 
+function isExploreAlignment(value: unknown): value is ExploreAlignment {
+  return value === 'auto' || value === 'flex_start' || value === 'flex_end' || value === 'center';
+}
+
+/** 同名有效字段由 style 优先覆盖，imageStyle 仅作发现条目布局的补充。 */
+function parseExploreEntryStyle(item: Record<string, unknown>): ExploreEntryStyle | null {
+  const style = isRecord(item.style) ? item.style : null;
+  const result: ExploreEntryStyle = {};
+
+  for (const source of [item.imageStyle, style?.imageStyle, style]) {
+    if (!isRecord(source)) {
+      continue;
+    }
+
+    for (const key of ['layout_flexGrow', 'layout_flexShrink'] as const) {
+      const weight = source[key];
+      if (typeof weight === 'number' && Number.isFinite(weight) && weight >= 0) {
+        result[key] = Math.min(weight, 100);
+      }
+    }
+
+    const basis = source.layout_flexBasisPercent;
+    // FlexChildStyle 以 0..1 表示比例，-1 为自动宽度。
+    if (typeof basis === 'number' && (basis === -1 || (basis >= 0 && basis <= 1))) {
+      result.layout_flexBasisPercent = basis;
+    }
+
+    if (typeof source.layout_wrapBefore === 'boolean') {
+      result.layout_wrapBefore = source.layout_wrapBefore;
+    }
+
+    const align = source.layout_alignSelf;
+    if (isExploreAlignment(align) || align === 'baseline' || align === 'stretch') {
+      result.layout_alignSelf = align;
+    }
+
+    const justify = source.layout_justifySelf;
+    if (isExploreAlignment(justify) || justify === 'right') {
+      result.layout_justifySelf = justify;
+    }
+  }
+
+  return Object.keys(result).length > 0 ? result : null;
+}
+
 function parseExploreEntryList(items: unknown[]): ExploreEntry[] {
   const entries: ExploreEntry[] = [];
 
@@ -127,7 +255,10 @@ function parseExploreEntryList(items: unknown[]): ExploreEntry[] {
           )
           .filter((value): value is string => value !== null)
       : [];
-    const defaultValue = readText(item.default).trim();
+    const defaultValue =
+      type.toLowerCase() === 'text' && typeof item.default === 'string'
+        ? item.default
+        : readText(item.default).trim() || null;
     const viewName = readText(item.viewName).trim();
 
     entries.push({
@@ -136,9 +267,9 @@ function parseExploreEntryList(items: unknown[]): ExploreEntry[] {
       action: action || null,
       type,
       chars,
-      default: defaultValue || null,
+      default: defaultValue,
       viewName: viewName || null,
-      style: isRecord(item.style) ? item.style : null,
+      style: parseExploreEntryStyle(item),
     });
   });
 
@@ -734,8 +865,9 @@ export async function resolveExploreUrl(
     }
   }
 
+  // 纯筛选项无需地址或动作：其值可由同一来源的分类 URL、动态标题或按钮读取。
   return entries
-    .filter((entry) => entry.url || entry.action)
+    .filter((entry) => entry.url || entry.action || classifyExploreEntry(entry) === 'filter')
     .map((entry) => ({
       ...entry,
       url: entry.url ? resolveUrl(sourceUrl, entry.url) : null,

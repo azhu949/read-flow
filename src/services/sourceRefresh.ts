@@ -51,7 +51,14 @@ export async function searchBookUrlForRefresh(
       signal,
       urlTemplateEvaluated: true,
     });
-    const books = await parseSearchResults(response.text, searchConfig, response.url, runner);
+    const books = await parseSearchResults(
+      response.text,
+      searchConfig,
+      response.url,
+      runner,
+      undefined,
+      request.url,
+    );
     const authorText = author.trim();
     const exact =
       books.find(

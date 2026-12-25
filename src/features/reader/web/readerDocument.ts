@@ -302,6 +302,12 @@ body {
   border-radius: 3px;
   color: var(--muted);
 }
+/* 段落评论计数气泡：数字胶囊，与段评/本章说气泡共用点击回调 */
+.bubble-count .bubble-label {
+  border-radius: 999px;
+  padding: 0 5px;
+  font-weight: 600;
+}
 /* 本章说：书源标记为 FULL，独占整行、按正文宽度等比铺满 */
 .bubble-full {
   display: block;
@@ -2555,17 +2561,18 @@ body {
     return findBlockImage(node) !== null;
   }
 
-  function isBubbleTarget(node) {
+  function findBubbleTarget(node) {
     var current = node;
 
     while (current && current !== stage) {
-      if (current.getAttribute && current.getAttribute('data-url')) {
-        return true;
+      // 段评计数气泡的 data-url 为空串，触摸和点击都按属性是否存在判断。
+      if (current.hasAttribute && current.hasAttribute('data-url')) {
+        return current;
       }
       current = current.parentNode;
     }
 
-    return false;
+    return null;
   }
 
   /** 点击区域动作按九宫格顺序（左上到右下）规范化，非法值回退默认行为 */
@@ -2779,7 +2786,7 @@ body {
     }
 
     // 段评、本章说与正文图片交给 click 处理，不触发翻页或工具栏
-    if (event && (isBubbleTarget(event.target) || isImageTarget(event.target))) {
+    if (event && (findBubbleTarget(event.target) || isImageTarget(event.target))) {
       clearPendingTap();
       return;
     }
@@ -2897,23 +2904,19 @@ body {
         return;
       }
 
-      var node = event.target;
-      while (node && node !== stage) {
-        if (node.getAttribute && node.getAttribute('data-url')) {
-          event.preventDefault();
-          event.stopPropagation();
-          var paraIndexAttr = node.getAttribute('data-para-index');
-          var paraIndex = paraIndexAttr === null ? NaN : parseInt(paraIndexAttr, 10);
-          post({
-            type: 'review',
-            url: node.getAttribute('data-url'),
-            kind: node.getAttribute('data-kind') === 'chapter' ? 'chapter' : 'para',
-            paraIndex: isNaN(paraIndex) ? null : paraIndex,
-            paraData: node.getAttribute('data-para-data') || '',
-          });
-          return;
-        }
-        node = node.parentNode;
+      var node = findBubbleTarget(event.target);
+      if (node) {
+        event.preventDefault();
+        event.stopPropagation();
+        var paraIndexAttr = node.getAttribute('data-para-index');
+        var paraIndex = paraIndexAttr === null ? NaN : parseInt(paraIndexAttr, 10);
+        post({
+          type: 'review',
+          url: node.getAttribute('data-url'),
+          kind: node.getAttribute('data-kind') === 'chapter' ? 'chapter' : 'para',
+          paraIndex: isNaN(paraIndex) ? null : paraIndex,
+          paraData: node.getAttribute('data-para-data') || '',
+        });
       }
     },
     true

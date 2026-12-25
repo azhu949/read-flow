@@ -62,6 +62,8 @@ CREATE TABLE IF NOT EXISTS books (
   local_path TEXT,
   origin_url TEXT,
   source_type INTEGER,
+  kind TEXT,
+  toc_url TEXT,
   format TEXT NOT NULL DEFAULT 'online',
   status TEXT NOT NULL DEFAULT 'unread',
   total_chapters INTEGER NOT NULL DEFAULT 0,

@@ -84,14 +84,17 @@ export interface BookRepository {
 
 /** 书源列表排序方式：weight 为手工自定义顺序，其余按元数据（无值排最后） */
 export type BookSourceSortKey = 'weight' | 'respondTime' | 'lastUpdateTime';
+export type BookSourceSortDirection = 'asc' | 'desc';
 
 export interface BookSourceQuery {
   keyword?: string;
   enabledOnly?: boolean;
   /** undefined 表示不过滤；null 表示未分组 */
   groupId?: string | null;
-  /** 排序方式，默认 weight；respondTime 快的在前、lastUpdateTime 新的在前，无值排最后 */
+  /** 排序方式，默认 weight；方向未传时按该排序方式的产品默认方向处理 */
   sort?: BookSourceSortKey;
+  /** 排序方向：响应时间默认升序，其余默认降序 */
+  sortDirection?: BookSourceSortDirection;
   limit?: number;
 }
 
@@ -225,6 +228,10 @@ export interface BookCatalogInfo {
   intro?: string | null;
   /** 书籍类型位掩码（来源书源或 JS 源详情返回），传 null/不传时保留原值 */
   sourceType?: number | null;
+  /** 书源详情解析的分类标签（逗号拼接），传 null/不传时保留原值 */
+  kind?: string | null;
+  /** 书源详情解析的目录页地址，传 null/不传时保留原值 */
+  tocUrl?: string | null;
 }
 
 /** 替换本地书文件后更新的技术字段，保留书名、作者、封面、分组与状态 */

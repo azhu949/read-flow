@@ -3,7 +3,9 @@ import { AppError } from '@/utils/errors';
 import { resolveRuleUrl } from '../network/url';
 import type { SourceBookDetail, SourceChapter } from './legadoBook';
 import {
+  legadoBookTypeOf as jsSourceBookTypeOf,
   parseSourceHeaders,
+  validateLegadoBookType as validateJsBookType,
   type LegadoBookSourceType,
   type LegadoSourceConfig,
 } from './legadoConfig';
@@ -82,37 +84,8 @@ export interface JsSourceMeta {
 /** JS 源批量正文每批上限（对齐 BookSource.MAX_CONTENT_BATCH_SIZE） */
 export const JS_SOURCE_MAX_BATCH_SIZE = 50;
 
-/** 书籍类型位掩码（Legado BookType：video 4 | text 8 | audio 32 | image 64 | webFile 128） */
-export const JS_BOOK_TYPE_ALL = 4 | 8 | 32 | 64 | 128;
-
-/** 书源类型 bookSourceType 对应的 BookType 位掩码（对齐 BookSource.getBookType） */
-export function jsSourceBookTypeOf(type: LegadoBookSourceType): number {
-  switch (type) {
-    case 1:
-      return 32;
-    case 2:
-      return 64;
-    case 3:
-      return 8 | 128;
-    case 4:
-      return 4;
-    default:
-      return 8;
-  }
-}
-
-/** 校验 JS 源返回的 type 位掩码：0 或包含未知位时无效（对齐 JsSourceMarshaller.validateBookType） */
-export function validateJsBookType(value: unknown): number | null {
-  if (typeof value !== 'number' || !Number.isInteger(value)) {
-    return null;
-  }
-
-  if (value === 0 || (value & ~JS_BOOK_TYPE_ALL) !== 0) {
-    return null;
-  }
-
-  return value;
-}
+export { LEGADO_BOOK_TYPE_ALL as JS_BOOK_TYPE_ALL } from './legadoConfig';
+export { jsSourceBookTypeOf, validateJsBookType };
 
 /** JS 源批量正文每批上限：取自已校验的 config.maxBatchSize，未声明或缺少 getContentBatch 时为 1 */
 export function jsSourceBatchSize(meta: Pick<JsSourceMeta, 'config' | 'functions'>): number {

@@ -62,9 +62,9 @@ type SystemImageName = NonNullable<ComponentProps<typeof Image>['systemName']>;
 /**
  * 批量测源。
  *
- * 关键词留空时使用各书源自带的测试关键词（缺省为「我的」），测试深度可选仅搜索 / 含目录 / 含正文 / 发现 / 段评；
+ * 关键词留空时使用各书源自带的测试关键词（缺省为「我的」），测试深度可选仅搜索 / 含目录 / 含正文 / 发现 / 段评 / 批量正文；
  * 搜索成功后按需抓取详情、目录与首个非分卷章节正文，按步展示数量、耗时与失败原因。
- * 发现与段评是可选能力探测：未配置、无数据或失败只记录在该步，不改变书源的测试结论。
+ * 发现、段评与批量正文是可选能力探测：未配置、无数据或失败只记录在该步，不改变书源的测试结论。
  * 首个未通过步骤失败或为空的书源可以一键停用。
  *
  * 选择列表只读 id / name / url / enabled 的轻量投影，并用 FlatList 虚拟化渲染，
@@ -116,6 +116,7 @@ const DEPTH_OPTIONS: readonly { value: SourceBatchTestDepth; label: string }[] =
   { value: 'content', label: '含正文' },
   { value: 'explore', label: '发现' },
   { value: 'review', label: '段评' },
+  { value: 'contentBatch', label: '批量正文' },
 ];
 
 const STEP_LABELS: Record<SourceBatchStepResult['key'], string> = {
@@ -124,6 +125,7 @@ const STEP_LABELS: Record<SourceBatchStepResult['key'], string> = {
   content: '正文',
   explore: '发现',
   review: '段评',
+  contentBatch: '批量正文',
 };
 
 const STEP_UNITS: Record<SourceBatchStepResult['key'], string> = {
@@ -132,6 +134,7 @@ const STEP_UNITS: Record<SourceBatchStepResult['key'], string> = {
   content: '字',
   explore: '条',
   review: '条',
+  contentBatch: '章',
 };
 
 /** 各测试深度的步骤说明，展示在深度选择下方 */
@@ -143,6 +146,8 @@ const DEPTH_DESCRIPTIONS: Record<SourceBatchTestDepth, string> = {
     '搜索之后读取发现分类，取第一个带地址的分类加载第 1 页并统计书籍条数；发现未配置或失败不影响测试结论。',
   review:
     '搜索与目录通过后，取目录首章调用段评接口并统计评论条数；段评未配置或失败不影响测试结论。',
+  contentBatch:
+    '搜索与目录通过后，取目录前两章执行一次批量正文规则并统计回存章节数；未配置批量正文或失败不影响测试结论。',
 };
 
 /** 单步测试结果的说明文案 */
@@ -338,6 +343,7 @@ export default function SourceBatchTestScreen() {
       content: 0,
       explore: 0,
       review: 0,
+      contentBatch: 0,
     };
 
     resultList.forEach(({ result }) => {

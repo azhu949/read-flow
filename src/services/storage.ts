@@ -1,6 +1,7 @@
 import { Directory, File, Paths } from 'expo-file-system';
 
 import { DATABASE_NAME, getDatabase } from '@/database';
+import { clearFileBridgeCache, measureFileBridgeCache } from '@/engine/legado-js/fileCacheIndex';
 import { cleanupHttpTtsCache } from '@/features/reader/tts/httpTts';
 import { compareBackupFileNamesDesc, isBackupFileName } from '@/services/backup';
 import { AppError, getErrorMessage, isAppError, toAppError } from '@/utils/errors';
@@ -27,10 +28,10 @@ const DATABASE_DIRECTORY = 'SQLite';
 const WEB_CACHE_DIRECTORIES = ['WebKit', 'com.apple.WebKit.Networking'];
 
 export interface StorageFileGroup {
-  key: 'bookFiles' | 'covers' | 'fonts' | 'tts' | 'backups';
+  key: 'bookFiles' | 'covers' | 'fonts' | 'tts' | 'sourceFiles' | 'backups';
   label: string;
   bytes: number;
-  /** 目录下的文件数量 */
+  /** 分组内的文件数量 */
   count: number;
 }
 
@@ -225,6 +226,7 @@ export async function getStorageOverview(): Promise<StorageOverview> {
       },
       { key: 'fonts', label: '导入字体', ...measureDirectory(documentDirectory(FONTS_DIRECTORY)) },
       { key: 'tts', label: 'TTS 音频', ...measureDirectory(cacheDirectory(TTS_DIRECTORY)) },
+      { key: 'sourceFiles', label: '书源文件缓存', ...measureFileBridgeCache() },
       {
         key: 'backups',
         label: '本地备份',
@@ -364,6 +366,15 @@ export function clearTtsCache(): number {
   invalidateStorageOverview();
 
   return freed;
+}
+
+/** 只清书源脚本下载的文件与索引，部分失败后也重新统计剩余占用。 */
+export function clearSourceFileCache() {
+  try {
+    return clearFileBridgeCache();
+  } finally {
+    invalidateStorageOverview();
+  }
 }
 
 export interface ClearedBackupResult {

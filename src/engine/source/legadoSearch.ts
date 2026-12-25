@@ -1,4 +1,4 @@
-import { AppError } from '@/utils/errors';
+import { AppError, isScriptAbortError } from '@/utils/errors';
 
 import { encodeQueryValue, escapeEncode } from '../network/charset';
 import { resolveRuleUrl, resolveUrl } from '../network/url';
@@ -105,7 +105,7 @@ export interface SourceSearchBook {
   author: string | null;
   bookUrl: string | null;
   /**
-   * bookUrl 是否来自 bookUrl 规则：false 表示列表规则没有取到地址，bookUrl 只是回落的响应地址，
+   * bookUrl 是否来自规则或已确认的详情跳转：false 表示列表规则没有取到地址，bookUrl 只是回落的响应地址，
    * 只能用于展示，不能当详情页地址使用。
    */
   bookUrlFromRule?: boolean;
@@ -123,7 +123,7 @@ export interface SourceSearchBook {
  * 判断搜索结果的书址能否作为详情地址使用。
  *
  * 列表规则取不到 bookUrl 时 bookUrl 会回落到搜索页地址（对齐 Legado 的 getAbsoluteURL 语义），
- * 该地址只能用于展示；测源与 reGetBook 必须只接受来自规则的地址。
+ * 该地址只能用于展示；测源与 reGetBook 也可以使用已确认的详情跳转地址。
  */
 export function hasRuleBookUrl(
   book: SourceSearchBook,
@@ -145,6 +145,23 @@ export function isPlaceholderBookName(name: string): boolean {
   const trimmed = name.trim();
 
   return trimmed.length <= 60 && NO_RESULT_PREFIX.test(trimmed) && NO_RESULT_MARKER.test(trimmed);
+}
+
+/** 列表未命中时，推荐区的作者、封面等也可能被详情规则取到。仅在回退路径过滤搜索页标题。 */
+function isSearchResultHeading(name: string): boolean {
+  if (
+    /^(?:搜索结果|搜索列表|全部结果|暂无数据|暂无结果|无搜索结果|search results?)(?:$|[：:\s（(])/i.test(
+      name,
+    )
+  ) {
+    return true;
+  }
+  if (/(?:的|[”’」』】》"'\s])搜索(?:结果|列表)(?:$|[：:\s（(])/.test(name)) {
+    return true;
+  }
+  return /^(?:抱歉[，,！!\s]*)?(?:没有找到|未找到|找不到|搜索不到|搜不到)\s*[：:]?\s*[“‘「『【《"']/.test(
+    name,
+  );
 }
 
 /** 列表为空回退详情解析时，要求详情命中实际书籍特征，避免空结果页生成伪书 */
@@ -281,6 +298,7 @@ export async function buildSearchRequest(
   const safePage = Number.isFinite(page) && page >= 1 ? Math.floor(page) : 1;
   const resolved = await resolveSearchUrl(raw, keyword, runner, safePage, sourceUrl);
   const { url: urlTemplate, options } = splitUrlOptions(resolved, { skipTemplates: true });
+  const optionHeaders = readOptionHeaders(options);
   const optionCharset = readOptionCharset(options) ?? '';
   // charset=escape 只用于请求参数编码；响应解码使用真实的显式字符集或书源配置
   const encodeCharset = optionCharset || config.charset || null;
@@ -331,8 +349,11 @@ export async function buildSearchRequest(
       if (looksLikeUrl(text)) {
         finalUrl = resolveUrl(finalUrl, text);
       }
-    } catch {
-      // js 选项执行失败时保留原地址
+    } catch (error) {
+      if (isScriptAbortError(error)) {
+        throw error;
+      }
+      // 其他 js 选项执行失败时保留原地址
     }
   }
 
@@ -355,7 +376,7 @@ export async function buildSearchRequest(
   });
   const headers = {
     ...sourceHeaders,
-    ...readOptionHeaders(options),
+    ...optionHeaders,
   };
 
   return {
@@ -406,7 +427,7 @@ async function parseSearchBookFromDetail(
     return null;
   }
 
-  if (requireEvidence && !hasBookDetailEvidence(detail, baseUrl)) {
+  if (requireEvidence && (isSearchResultHeading(name) || !hasBookDetailEvidence(detail, baseUrl))) {
     trace?.({
       field: 'ruleSearch.bookInfo',
       rule: config.ruleBookInfo.name ?? '',
@@ -431,12 +452,28 @@ async function parseSearchBookFromDetail(
   };
 }
 
+/** 搜索端点常自补分页、排序或跟踪参数。同路径跳转需有新的书籍标识。 */
+function redirectedToDetail(requestUrl: string | undefined, responseUrl: string): boolean {
+  const identity = (url: string) => {
+    const match = /^https?:\/\/([^/?#\s]+)([^?#]*)(\?[^#]*)?/i.exec(url.trim());
+    if (!match) return null;
+    const path = match[1].toLowerCase() + match[2].replace(/\/+$/, '');
+    const bookId = /[?&](?:book_?id|novel_?id|bid|id|book)=([^&#]+)/i.exec(match[3] ?? '')?.[1];
+    return { path, bookId };
+  };
+
+  const from = identity(requestUrl ?? '');
+  const to = identity(responseUrl);
+  return Boolean(from && to && (from.path !== to.path || (to.bookId && to.bookId !== from.bookId)));
+}
+
 export async function parseSearchResults(
   content: string,
   config: LegadoSearchConfig,
   baseUrl: string,
   runner: RuleScriptRunner,
   trace?: RuleTraceRecorder,
+  requestUrl?: string,
 ): Promise<SourceSearchBook[]> {
   const pattern = config.bookUrlPattern.trim();
 
@@ -471,7 +508,7 @@ export async function parseSearchResults(
 
   // 对齐 Legado BookList.analyzeBookList：不要求 bookList 为空，列表结果为空且未配置 bookUrlPattern
   // （含 NONE）时都回退按详情页解析；配置了 bookList 时要求详情命中书籍特征，避免空结果页生成伪书。
-  // 配置了 bookList 但列表为空时 baseUrl 是搜索页地址，回退结果只作展示，不可当详情地址。
+  // 列表为空时还需确认响应已离开搜索页，避免把搜索地址作为书址保存。
   if (books.length === 0 && !pattern) {
     if (!listRule && !(config.ruleBookInfo.name ?? '').trim()) {
       throw new AppError(
@@ -498,9 +535,14 @@ export async function parseSearchResults(
       );
 
       if (book) {
-        books = [listRule ? { ...book, bookUrlFromRule: false } : book];
+        books = [
+          listRule ? { ...book, bookUrlFromRule: redirectedToDetail(requestUrl, baseUrl) } : book,
+        ];
       }
     } catch (error) {
+      if (isScriptAbortError(error)) {
+        throw error;
+      }
       trace?.({
         field: 'ruleSearch.bookInfo',
         rule: config.ruleBookInfo.name ?? '',

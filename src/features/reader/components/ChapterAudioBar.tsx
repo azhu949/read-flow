@@ -197,7 +197,9 @@ export function useChapterAudio(
       });
     }
 
-    if (!audioSrc) {
+    const parsedSource = parsePlayUrlSource(audioSrc);
+    if (!parsedSource || parsedSource.uri === null) {
+      const error = parsedSource?.error ?? null;
       releaseBackgroundAudioMode(AUDIO_SESSION_OWNER);
       playerRef.current = null;
       void Promise.resolve().then(() => {
@@ -206,7 +208,7 @@ export function useChapterAudio(
         }
 
         setPlayer(null);
-        setSnapshot({ session, playing: false, error: null });
+        setSnapshot({ session, playing: false, error });
       });
 
       return () => {
@@ -215,12 +217,8 @@ export function useChapterAudio(
     }
 
     // 地址里的 `,{...}` 选项不能带进播放地址：纯地址交给播放器，选项 header 合并进请求头
-    const parsedSource = parsePlayUrlSource(audioSrc);
-    const sourceHeaders = mergePlaybackHeaders(
-      parseHeaderJson(headersJson),
-      parsedSource?.headers ?? {},
-    );
-    const sourceUri = parsedSource?.uri ?? audioSrc;
+    const sourceHeaders = mergePlaybackHeaders(parseHeaderJson(headersJson), parsedSource.headers);
+    const sourceUri = parsedSource.uri;
 
     try {
       created = createAudioPlayer(
@@ -658,11 +656,13 @@ export function ChapterAudioBar({
           <AppText variant="footnote" numberOfLines={1} style={{ color: palette.text }}>
             {chapterTitle || '章节音频'}
           </AppText>
-          <AppText variant="caption1" numberOfLines={1} style={{ color: palette.mutedText }}>
-            {audioSrc
-              ? `${formatAudioTime(currentTime)} / ${formatAudioTime(duration)}`
-              : '本章没有可播放的音频地址'}
-          </AppText>
+          {audioSrc || !error ? (
+            <AppText variant="caption1" numberOfLines={1} style={{ color: palette.mutedText }}>
+              {audioSrc
+                ? `${formatAudioTime(currentTime)} / ${formatAudioTime(duration)}`
+                : '本章没有可播放的音频地址'}
+            </AppText>
+          ) : null}
         </View>
 
         {onCycleRate ? (

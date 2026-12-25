@@ -49,6 +49,7 @@ import {
   hasReviewDetailRule,
   hasReviewReplyRule,
   hasReviewSummaryRule,
+  hasLegacyReviewReplyRule,
   mapReviewItemToComment,
   parseReviewDetailPage,
   parseReviewInt,
@@ -75,7 +76,7 @@ import {
   requestRuntimeSourceContent,
   type SourceRuntime,
 } from '@/services/sourceScript';
-import { AppError } from '@/utils/errors';
+import { AppError, isScriptAbortError } from '@/utils/errors';
 
 /**
  * 段评/本章说评论抓取。
@@ -532,6 +533,7 @@ async function buildReviewRequest(
   };
   const variables = buildUrlVariables(runtime.source, input, options);
   const { url: template, options: urlOptions } = splitUrlOptions(templateText);
+  const optionHeaders = readOptionHeaders(urlOptions);
   const rendered = await renderUrlTemplate(template, variables, runner, context);
   let url = normalizeHttpUrl(resolveRuleUrl(runtime.source.url, rendered));
 
@@ -558,11 +560,11 @@ async function buildReviewRequest(
         }
       }
     } catch (error) {
-      if (input.signal?.aborted) {
+      if (input.signal?.aborted || isScriptAbortError(error)) {
         throw error;
       }
 
-      // js 选项执行失败时保留原地址
+      // 其他 js 选项执行失败时保留原地址
     }
   }
 
@@ -576,11 +578,7 @@ async function buildReviewRequest(
     runner,
     { ...scriptValues, baseUrl: url },
   );
-  const headers = attachSessionCookies(
-    { ...sourceHeaders, ...readOptionHeaders(urlOptions) },
-    runtime.state,
-    url,
-  );
+  const headers = attachSessionCookies({ ...sourceHeaders, ...optionHeaders }, runtime.state, url);
   const optionCharset = readOptionCharset(urlOptions) ?? '';
   // charset=escape 只用于请求参数编码；响应解码使用真实的显式字符集或书源配置
   const encodeCharset = optionCharset || runtime.config.charset || null;
@@ -1091,7 +1089,7 @@ export async function loadChapterCommentBootstrap(
         };
       }
     } catch (error) {
-      if (input.signal?.aborted) {
+      if (input.signal?.aborted || isScriptAbortError(error)) {
         throw error;
       }
 
@@ -1131,7 +1129,8 @@ export async function loadChapterCommentBootstrap(
       mode: 'list',
       pageUrl: fallbackUrl,
       page: loaded.page,
-      supportsReplies: hasReviewReplyRule(rule),
+      // 旧协议评论没有 replyCount，但只要配置了 reviewQuoteUrl 与旧正文规则，仍可按 reviewId 分页加载回复
+      supportsReplies: hasReviewReplyRule(rule) || hasLegacyReviewReplyRule(rule),
     };
   }
 
@@ -1142,7 +1141,7 @@ export async function loadChapterCommentBootstrap(
 
       return { mode: 'page', pageUrl: built.url, page: null, supportsReplies: false };
     } catch (error) {
-      if (input.signal?.aborted) {
+      if (input.signal?.aborted || isScriptAbortError(error)) {
         throw error;
       }
 
@@ -1312,9 +1311,11 @@ export async function loadChapterCommentReplies(
   }
 
   const rule = readChapterReviewRule(runtime.config);
+  const hasReplyRule = hasReviewReplyRule(rule);
+  const legacyReply = !hasReplyRule && hasLegacyReviewReplyRule(rule);
 
   // 书源不支持回复时返回 null（而不是空列表）：调用方据此不渲染展开入口，而不是让用户点击后才看到按钮消失
-  if (!hasReviewReplyRule(rule)) {
+  if (!hasReplyRule && !legacyReply) {
     return null;
   }
 
@@ -1328,11 +1329,31 @@ export async function loadChapterCommentReplies(
     throw new AppError('VALIDATION_FAILED', '评论服务仍在处理请求，请稍后重试');
   }
 
+  const values = buildScriptValues(input, options);
+
+  if (legacyReply) {
+    // 旧协议回复页沿用评论列表的旧字段解析；空响应按没有更多回复处理
+    if (response.status === 204 || !response.text.trim()) {
+      return [];
+    }
+
+    const legacyPage = await parseReviewResponse({
+      response,
+      rule,
+      runner,
+      values,
+      firstUrl: request.url,
+      requestedUrl: request.url,
+    });
+
+    return legacyPage.comments;
+  }
+
   // 空 body（含 204）由 parseReviewReplyPage 抛出「段评回复内容为空」，与参考实现一致
   const items = await parseReviewReplyPage(response.text, {
     rule,
     runner,
-    values: buildScriptValues(input, options),
+    values,
     baseUrl: response.url,
     paraIndex: readParaIndex(input),
     paraData: readParaData(input),

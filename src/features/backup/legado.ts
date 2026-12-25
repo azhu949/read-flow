@@ -21,6 +21,7 @@ import {
   type ChapterHighlight,
   type ReadingProgress,
 } from '@/domain';
+import { validateLegadoBookType } from '@/engine/source/legadoConfig';
 import type { TxtTocRule } from '@/features/local-books/txt/tocRules';
 import type { DictRule } from '@/services/dictRules';
 import type { HighlightTagRule } from '@/services/highlightTagRules';
@@ -186,6 +187,9 @@ export interface BackupShelfBook {
 
 export interface LegacyBookItem {
   bookUrl: string;
+  sourceType: number | null;
+  tocUrl: string | null;
+  kind: string | null;
   origin: string;
   originName: string;
   name: string;
@@ -219,14 +223,14 @@ export function buildBookshelfJson(
 
       return {
         bookUrl: legadoBookUrl(book),
-        tocUrl: '',
+        tocUrl: book.tocUrl ?? '',
         origin: isLocal
           ? 'loc_book'
           : (sourceUrl ?? (book.format === 'rss' ? (book.originUrl ?? '') : '')),
         originName: sourceName ?? (isLocal ? book.title : ''),
         name: book.title,
         author: book.author ?? '',
-        kind: null,
+        kind: book.kind ?? null,
         customTag: null,
         seriesId: null,
         seriesOrder: 0,
@@ -237,7 +241,7 @@ export function buildBookshelfJson(
         remark: null,
         charset: null,
         // Legado 的 BookType：8 = 文本，256 = 本地书
-        type: isLocal ? 264 : 8,
+        type: isLocal ? 264 : (validateLegadoBookType(book.sourceType) ?? 8),
         group: groupName ? (groupIds.get(groupName) ?? 0) : 0,
         isPrivate: false,
         latestChapterTitle: book.latestChapterTitle,
@@ -283,6 +287,9 @@ export function parseBookshelfJson(raw: string): LegacyBookItem[] {
     return [
       {
         bookUrl,
+        sourceType: validateLegadoBookType(readNumber(record.type, 0)),
+        kind: readOptionalString(record.kind),
+        tocUrl: readOptionalString(record.tocUrl),
         origin: readString(record.origin),
         originName: readString(record.originName),
         name,
@@ -742,6 +749,8 @@ export interface ReadflowBackupEditedChapter {
 
 export interface ReadflowBackupBook {
   bookUrl: string;
+  /** 区分真实文本书与旧版 bookshelf.json 固定写入的 type=8。 */
+  sourceType?: number | null;
   /** 恢复时用来区分在线书、RSS 书与本地书 */
   format: string;
   /** 阅读状态，纯 Legado 备份没有这个字段 */
@@ -789,6 +798,7 @@ export function buildReadflowJson(
     books: books.map((book) => ({
       bookUrl: book.bookUrl,
       format: book.format,
+      sourceType: book.sourceType,
       status: book.status,
       favorite: book.favorite,
       paragraphIndex: book.paragraphIndex,
@@ -922,6 +932,7 @@ export function parseReadflowJson(raw: string): ReadflowBackupPayload | null {
               {
                 bookUrl,
                 format,
+                sourceType: validateLegadoBookType(book.sourceType),
                 status: readOptionalString(book.status),
                 favorite: typeof book.favorite === 'boolean' ? book.favorite : null,
                 paragraphIndex:

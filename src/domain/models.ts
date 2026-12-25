@@ -29,6 +29,10 @@ export const bookSchema = z.object({
   originUrl: z.string().nullable(),
   /** 书籍类型位掩码（Legado BookType，来自来源书源 bookSourceType 或 JS 源覆盖），旧数据为 null/undefined */
   sourceType: z.number().int().nonnegative().nullable().optional(),
+  /** 书源详情解析出的分类标签（逗号拼接），旧数据 / 本地书为 null/undefined */
+  kind: z.string().nullable().optional(),
+  /** 书源详情解析出的目录页地址（为空时回落书籍地址），旧数据 / 本地书为 null/undefined */
+  tocUrl: z.string().nullable().optional(),
   format: bookFormatSchema,
   status: bookStatusSchema,
   totalChapters: z.number().int().nonnegative(),
