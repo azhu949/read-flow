@@ -12,7 +12,10 @@
       "supportsTablet": true,
       "bundleIdentifier": "com.readflow.app",
       "infoPlist": {
-        "UIBackgroundModes": ["audio"]
+        "UIBackgroundModes": ["audio"],
+        "NSAppTransportSecurity": {
+          "NSAllowsArbitraryLoads": true
+        }
       }
     },
     "android": {
