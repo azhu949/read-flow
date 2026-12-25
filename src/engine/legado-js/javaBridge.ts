@@ -2474,7 +2474,8 @@ class ArrayListClass {
 }
 
 function toBigIntValue(value: unknown, radix?: unknown): bigint {
-  if (value instanceof BigIntegerClass) {
+  // 先排除原始值，避免静态常量初始化时访问尚未完成定义的类（TDZ）
+  if (typeof value === 'object' && value !== null && value instanceof BigIntegerClass) {
     return value.value;
   }
 
@@ -3044,7 +3045,7 @@ class BigDecimalClass {
       return;
     }
 
-    if (value instanceof BigDecimalClass) {
+    if (typeof value === 'object' && value !== null && value instanceof BigDecimalClass) {
       this.unscaled = value.unscaled;
       this.scaleValue = value.scaleValue;
       return;
