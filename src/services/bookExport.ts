@@ -3,6 +3,7 @@ import * as FileSystem from 'expo-file-system/legacy';
 import { Zip, ZipDeflate } from 'fflate';
 
 import { createRepositories, getDatabase } from '@/database';
+import { readLegadoSourceConfig } from '@/engine/source/legadoConfig';
 import { formatChapterContent } from '@/features/reader/utils/formatChapter';
 import { sanitizeFileName } from '@/features/local-books/sourceFile';
 import { AppError, getErrorMessage, toAppError } from '@/utils/errors';
@@ -80,6 +81,13 @@ export async function exportBookFile(bookId: string): Promise<BookExportFile> {
         fileName,
         mimeType: extension === 'epub' ? 'application/epub+zip' : 'text/plain',
       };
+    }
+
+    if (book.format === 'online' && book.sourceId) {
+      const source = await repositories.sources.getById(book.sourceId);
+      if (source && readLegadoSourceConfig(source.rawConfig).noExport) {
+        throw new AppError('VALIDATION_FAILED', '该书源已禁止整本导出 TXT');
+      }
     }
 
     const chapters = await repositories.chapters.listByBook(bookId);

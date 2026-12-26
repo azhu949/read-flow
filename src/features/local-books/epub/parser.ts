@@ -12,6 +12,8 @@ import {
   resolveZipPath,
   type EpubManifestItem,
   type EpubPackage,
+  type EpubToc,
+  type EpubTocEntry,
 } from './opf';
 import { serializeEpubContent } from './storage';
 import { openEpubArchive, type EpubArchive } from './zip';
@@ -27,6 +29,8 @@ import { openEpubArchive, type EpubArchive } from './zip';
  */
 
 export interface EpubChapter {
+  tocLevel: number;
+  tocHeadings?: string[];
   title: string;
   content: string;
 }
@@ -130,8 +134,8 @@ function findCover(archive: EpubArchive, pkg: EpubPackage): ParsedEpubCover | nu
   };
 }
 
-function buildToc(archive: EpubArchive, pkg: EpubPackage): Map<string, string> {
-  const toc = new Map<string, string>();
+function buildToc(archive: EpubArchive, pkg: EpubPackage): EpubToc {
+  const toc: EpubToc = new Map();
   const navItem = pkg.manifest.find(isNavigationItem);
 
   if (navItem) {
@@ -190,6 +194,7 @@ export function parseEpub(bytes: Uint8Array, fallbackTitle: string): ParsedEpubB
   const visited = new Set<string>();
   const imageBudget = { remaining: BOOK_IMAGE_CHARS };
   let characterCount = 0;
+  let previousPath: EpubTocEntry[] = [];
 
   spineIds.forEach((idref) => {
     const item = pkg.manifestById.get(idref);
@@ -212,7 +217,8 @@ export function parseEpub(bytes: Uint8Array, fallbackTitle: string): ParsedEpubB
       return;
     }
 
-    const title = toc.get(path) ?? extractHtmlTitle(html) ?? `第 ${chapters.length + 1} 章`;
+    const entry = toc.get(path);
+    const title = entry?.title ?? extractHtmlTitle(html) ?? `第 ${chapters.length + 1} 章`;
     const structured = parseEpubChapterContent(html, {
       chapterPath: path,
       title,
@@ -240,8 +246,18 @@ export function parseEpub(bytes: Uint8Array, fallbackTitle: string): ParsedEpubB
       return;
     }
 
+    // 只在进入新分支时补齐没有对应正文的父标题，保留 spine 顺序和原有章节编号。
+    const parents: EpubTocEntry[] = [];
+    for (let parent = entry?.parent; parent; parent = parent.parent) parents.push(parent);
+    parents.reverse();
+    let shared = 0;
+    while (shared < parents.length && previousPath[shared] === parents[shared]) shared++;
+    const tocHeadings = parents.slice(shared).map((parent) => parent.title);
+    previousPath = entry ? [...parents, entry] : [];
     chapters.push({
       title,
+      tocLevel: parents.length,
+      ...(tocHeadings.length ? { tocHeadings } : {}),
       content: hasBlocks ? serializeEpubContent(structured) : (fallbackText ?? ''),
     });
 

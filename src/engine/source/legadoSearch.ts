@@ -17,7 +17,9 @@ import {
   readOptionRetry,
   readOptionTimeout,
   readOptionType,
+  readUrlNetworkOptions,
   splitUrlOptions,
+  type UrlNetworkOptions,
 } from '../legado-js/urlOptions';
 import {
   evaluateUrlScriptSegments,
@@ -40,11 +42,13 @@ import {
 } from './legadoBookFields';
 import {
   matchesBookUrlPattern,
+  mergeOptionHeaders,
   readLegadoSourceConfig,
   legadoBookTypeOf,
   type LegadoBookSourceType,
 } from './legadoConfig';
 import { resolveSourceHeaders } from './legadoHeader';
+import { bindBookUrlId } from './legadoIntro';
 import { replacePageRanges } from './pageRange';
 import { encodeUrlTemplateResult, renderUrlTemplate } from './urlTemplate';
 
@@ -73,7 +77,7 @@ export interface LegadoSearchConfig {
   ruleBookInfo: Record<string, string>;
 }
 
-export interface SearchRequest {
+export interface SearchRequest extends UrlNetworkOptions {
   url: string;
   method: 'GET' | 'POST';
   body: string | null;
@@ -88,6 +92,8 @@ export interface SearchRequest {
   webViewDelayMs: number;
   /** WebView 页面加载完成后执行的 JS */
   webViewJs?: string;
+  sourceRegex?: string;
+  overrideUrlRegex?: string;
   /** URL 选项 retry：失败重试次数，总尝试次数 max(0, retry)+1 */
   retry: number;
   /** URL 选项 type：非空时响应体按原始字节转十六进制 */
@@ -374,12 +380,10 @@ export async function buildSearchRequest(
     page: safePage,
     baseUrl: sourceUrl,
   });
-  const headers = {
-    ...sourceHeaders,
-    ...optionHeaders,
-  };
+  const headers = mergeOptionHeaders(sourceHeaders, optionHeaders);
 
   return {
+    ...readUrlNetworkOptions(options, optionHeaders),
     url: finalUrl,
     method,
     body,
@@ -389,6 +393,12 @@ export async function buildSearchRequest(
     webView: isWebViewEnabled(options.webView),
     webViewDelayMs: parseWebViewDelay(options.webViewDelayTime),
     webViewJs: webViewJs || undefined,
+    sourceRegex:
+      typeof options.sourceRegex === 'string' ? options.sourceRegex.trim() || undefined : undefined,
+    overrideUrlRegex:
+      typeof options.overrideUrlRegex === 'string'
+        ? options.overrideUrlRegex.trim() || undefined
+        : undefined,
     retry: readOptionRetry(options, method),
     responseType: readOptionType(options) ?? undefined,
     bodyJs: readOptionBodyJs(options) ?? undefined,
@@ -630,7 +640,12 @@ export async function parseBookList(
     // URL 字段按 Legado isUrl 语义只取首个值，其余字段默认按多值合并
     const coverRaw = await extract('coverUrl', rules.coverUrl ?? '', { mergeHtmlValues: false });
     const coverUrl = coverRaw ? resolveRuleUrl(baseUrl, coverRaw) || null : null;
-    const bookUrlRaw = await extract('bookUrl', rules.bookUrl ?? '', { mergeHtmlValues: false });
+    const bookUrlRule = rules.bookUrl ?? '';
+    const bookUrlRaw = await extract(
+      'bookUrl',
+      item.kind === 'json' ? bindBookUrlId(bookUrlRule, item.value) : bookUrlRule,
+      { mergeHtmlValues: false },
+    );
     const bookUrlResolved = bookUrlRaw ? resolveRuleUrl(baseUrl, bookUrlRaw) : '';
     const bookUrl = bookUrlResolved || baseUrl;
 

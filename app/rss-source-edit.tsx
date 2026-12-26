@@ -5,9 +5,12 @@ import { Alert, StyleSheet, Switch, View } from 'react-native';
 
 import { AppButton } from '@/components/ui/AppButton';
 import { AppText } from '@/components/ui/AppText';
+import { Chip } from '@/components/ui/Chip';
+import { SourceDisclosureHeader } from '@/features/source/components/SourceDisclosureHeader';
 import { FormField } from '@/components/ui/FormField';
 import { IconButton } from '@/components/ui/IconButton';
 import { Screen } from '@/components/ui/Screen';
+import { isScriptHeader } from '@/engine/source/legadoHeader';
 import { loadRssSourceVariables, saveRssSourceVariables } from '@/services/rssSession';
 import {
   RSS_SOURCE_FIELD_DEFAULTS,
@@ -27,34 +30,56 @@ import { getErrorMessage } from '@/utils/errors';
  * 列表规则留空时按标准 RSS/Atom 解析，填写时要求同时给出标题与链接规则。
  */
 
+const LAYOUTS = ['列表', '单列', '双列', '瀑布', '三列'];
+const ADVANCED_GROUPS = [
+  {
+    title: '登录与请求',
+    fields: [
+      ['loginUrl', '登录地址或脚本'],
+      ['loginUi', '登录表单'],
+      ['loginCheckJs', '登录检查脚本'],
+      ['concurrentRate', '请求限速', '填毫秒数，或填 2/1000 表示每秒最多两次请求'],
+      ['coverDecodeJs', '封面解码脚本'],
+    ],
+    toggles: [['enabledCookieJar', '自动保存响应 Cookie']],
+  },
+  {
+    title: '网页与起始页',
+    fields: [
+      [
+        'startHtml',
+        '起始页 HTML',
+        '可填 HTML 或返回 HTML 的脚本。留空进入列表，单 URL 源优先打开网址。',
+      ],
+      ['startStyle', '起始页 CSS'],
+      ['startJs', '起始页脚本'],
+      ['style', '正文 CSS'],
+      ['preloadJs', '页面加载前脚本'],
+      ['injectJs', '页面加载后脚本'],
+      [
+        'contentWhitelist',
+        '资源白名单',
+        '用逗号分隔网址前缀或正则表达式。填写黑名单后只使用黑名单。',
+      ],
+      ['contentBlacklist', '资源黑名单'],
+      ['shouldOverrideUrlLoading', '跳转拦截脚本', '通过 url 读取目标地址，返回 true 拦截。'],
+    ],
+    toggles: [
+      ['enableJs', '允许网页运行 JavaScript'],
+      ['loadWithBaseUrl', '按原网址解析相对链接'],
+      ['cacheFirst', '打开网页时优先使用缓存'],
+      ['showWebLog', '记录网页控制台日志'],
+    ],
+  },
+] as const;
+
 function toDraft(target: RssSource | null): RssSourceDraft {
   if (!target) {
     return { sourceUrl: '', ...RSS_SOURCE_FIELD_DEFAULTS };
   }
 
-  return {
-    sourceUrl: target.sourceUrl,
-    sourceName: target.sourceName,
-    sourceIcon: target.sourceIcon,
-    sourceGroup: target.sourceGroup,
-    sourceComment: target.sourceComment,
-    variableComment: target.variableComment,
-    sortUrl: target.sortUrl,
-    singleUrl: target.singleUrl,
-    ruleArticles: target.ruleArticles,
-    ruleNextPage: target.ruleNextPage,
-    ruleTitle: target.ruleTitle,
-    rulePubDate: target.rulePubDate,
-    ruleDescription: target.ruleDescription,
-    ruleImage: target.ruleImage,
-    ruleLink: target.ruleLink,
-    ruleContent: target.ruleContent,
-    header: target.header,
-    charset: target.charset,
-    jsLib: target.jsLib,
-    type: target.type,
-    enabled: target.enabled,
-  };
+  const { id: _id, order: _order, ...draft } = target;
+  return draft;
 }
 
 function parseHeaderText(text: string): Record<string, string> {
@@ -92,6 +117,7 @@ export default function RssSourceEditScreen() {
   const target = editingId ? (sources.find((source) => source.id === editingId) ?? null) : null;
   const missingSource = editingId !== null && loaded && target === null;
 
+  const [expanded, setExpanded] = useState<string | null>(null);
   const [patch, setPatch] = useState<Partial<RssSourceDraft>>({});
   const [headerPatch, setHeaderPatch] = useState<string | null>(null);
   const [variablesText, setVariablesText] = useState('');
@@ -131,7 +157,10 @@ export default function RssSourceEditScreen() {
   const draft = useMemo(() => ({ ...toDraft(target), ...patch }), [patch, target]);
   const headerText =
     headerPatch ??
-    (target && Object.keys(target.header).length > 0 ? JSON.stringify(target.header, null, 2) : '');
+    (target?.headerScript ||
+      (target && Object.keys(target.header).length > 0
+        ? JSON.stringify(target.header, null, 2)
+        : ''));
 
   const goBack = () => {
     if (router.canGoBack()) {
@@ -166,10 +195,11 @@ export default function RssSourceEditScreen() {
       return;
     }
 
+    const headerScript = isScriptHeader(headerText) ? headerText.trim() : '';
     let header: Record<string, string>;
 
     try {
-      header = headerText.trim() ? parseHeaderText(headerText) : {};
+      header = !headerScript && headerText.trim() ? parseHeaderText(headerText) : {};
     } catch (error) {
       Alert.alert('请求头有误', error instanceof Error ? error.message : '请检查 JSON 格式');
       return;
@@ -215,7 +245,7 @@ export default function RssSourceEditScreen() {
       }
     }
 
-    const payload: RssSourceDraft = { ...draft, sourceUrl, header };
+    const payload: RssSourceDraft = { ...draft, sourceUrl, header, headerScript };
 
     // 改地址会把已转书籍的绑定一起迁走；先告知并确认，避免误改常见域名或协议前缀
     if (editingId && target && target.sourceUrl !== sourceUrl) {
@@ -400,12 +430,13 @@ export default function RssSourceEditScreen() {
           <View style={styles.switchLabel}>
             <AppText variant="body">单 URL 源</AppText>
             <AppText variant="caption1" color="secondaryLabel">
-              当前版本暂不支持，开关不会改变抓取行为
+              直接打开分类地址或订阅地址，跳过文章列表
             </AppText>
           </View>
           <Switch
+            accessibilityLabel="单 URL 源"
             value={draft.singleUrl}
-            disabled
+            onValueChange={(singleUrl) => updateDraft({ singleUrl })}
             trackColor={{ false: theme.colors.separator, true: theme.colors.accent }}
           />
         </View>
@@ -415,7 +446,7 @@ export default function RssSourceEditScreen() {
           value={headerText}
           onChangeText={setHeaderPatch}
           placeholder={'{\n  "Referer": "https://example.com"\n}'}
-          hint="JSON 对象，可留空"
+          hint="JSON 对象或请求头脚本，可留空"
           multiline
           autoCapitalize="none"
         />
@@ -429,6 +460,37 @@ export default function RssSourceEditScreen() {
         <AppText variant="caption1" color="tertiaryLabel">
           全部留空时按标准 RSS/Atom 解析；填写后按选择器或脚本抓取， 标题与链接规则必填。
         </AppText>
+
+        <View style={{ gap: theme.spacing.sm }}>
+          <AppText variant="body">列表样式</AppText>
+          <View style={styles.layoutChoices}>
+            {LAYOUTS.map((label, articleStyle) => (
+              <Chip
+                key={label}
+                label={label}
+                selected={draft.articleStyle === articleStyle}
+                onPress={() => updateDraft({ articleStyle })}
+              />
+            ))}
+          </View>
+        </View>
+        {(
+          [
+            ['enableReadRecord', '记录已读文章'],
+            ['preload', '接近列表底部时加载下一页'],
+          ] as const
+        ).map(([name, label]) => (
+          <View key={name} style={styles.switchRow}>
+            <AppText style={styles.switchLabel} variant="body">
+              {label}
+            </AppText>
+            <Switch
+              accessibilityLabel={label}
+              value={draft[name]}
+              onValueChange={(value) => updateDraft({ [name]: value })}
+            />
+          </View>
+        ))}
 
         <FormField
           label="列表 ruleArticles"
@@ -504,7 +566,15 @@ export default function RssSourceEditScreen() {
           value={draft.ruleContent}
           onChangeText={(ruleContent) => updateDraft({ ruleContent })}
           placeholder="例如 class.article@html"
-          hint="留空时使用 feed 自带正文或摘要"
+          hint="留空时标准订阅使用自带正文或摘要，自定义列表打开原网页"
+          multiline
+          autoCapitalize="none"
+        />
+
+        <FormField
+          label="正文下一页 nextContentUrl"
+          value={draft.nextContentUrl}
+          onChangeText={(nextContentUrl) => updateDraft({ nextContentUrl })}
           multiline
           autoCapitalize="none"
         />
@@ -548,6 +618,44 @@ export default function RssSourceEditScreen() {
         </View>
       </View>
 
+      {ADVANCED_GROUPS.map((group) => (
+        <View key={group.title} style={{ gap: theme.spacing.md }}>
+          <SourceDisclosureHeader
+            title={group.title}
+            meta={expanded === group.title ? '收起' : '展开'}
+            expanded={expanded === group.title}
+            onPress={() => setExpanded((current) => (current === group.title ? null : group.title))}
+          />
+          {expanded === group.title ? (
+            <>
+              {group.toggles.map(([name, label]) => (
+                <View key={name} style={styles.switchRow}>
+                  <AppText variant="body" style={styles.switchLabel}>
+                    {label}
+                  </AppText>
+                  <Switch
+                    accessibilityLabel={label}
+                    value={draft[name]}
+                    onValueChange={(value) => updateDraft({ [name]: value })}
+                  />
+                </View>
+              ))}
+              {group.fields.map(([name, label, hint]) => (
+                <FormField
+                  key={name}
+                  label={label + ' ' + name}
+                  value={draft[name]}
+                  onChangeText={(value) => updateDraft({ [name]: value })}
+                  multiline={name !== 'concurrentRate'}
+                  autoCapitalize="none"
+                  hint={hint}
+                />
+              ))}
+            </>
+          ) : null}
+        </View>
+      ))}
+
       <AppButton
         label={editingId ? '保存修改' : '添加订阅源'}
         onPress={() => {
@@ -573,6 +681,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
   },
+  layoutChoices: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
   switchRow: {
     flexDirection: 'row',
     alignItems: 'center',

@@ -145,6 +145,7 @@ export default function TxtTocRulesScreen() {
     setDraft({
       name: rule.name,
       rule: rule.rule,
+      volumeRule: rule.volumeRule,
       example: rule.example,
     });
     setSampleText('');
@@ -177,6 +178,11 @@ export default function TxtTocRulesScreen() {
       return;
     }
 
+    const volume = draft.volumeRule?.trim();
+    if (volume && (volume.length > MAX_TXT_TOC_RULE_LENGTH || !isValidTxtTocRulePattern(volume))) {
+      Alert.alert('分卷正则有误', '请检查分卷正则的长度和写法。');
+      return;
+    }
     const payload: TxtTocRuleDraft = { ...draft, rule: pattern };
 
     if (editingId) {
@@ -452,6 +458,15 @@ export default function TxtTocRulesScreen() {
                     : '按行匹配，命中后整行作为章节标题'
                 }
                 multiline
+                autoCapitalize="none"
+              />
+
+              <FormField
+                label="分卷正则（可选）"
+                value={draft.volumeRule ?? ''}
+                onChangeText={(volumeRule) => setDraft((current) => ({ ...current, volumeRule }))}
+                placeholder="例如 ^第.+卷"
+                hint="在已识别的标题里匹配卷名，留空时自动识别"
                 autoCapitalize="none"
               />
 

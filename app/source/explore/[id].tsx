@@ -5,8 +5,12 @@ import { ActivityIndicator, Linking, Pressable, StyleSheet, View } from 'react-n
 import { AppText } from '@/components/ui/AppText';
 import { Card } from '@/components/ui/Card';
 import { Screen } from '@/components/ui/Screen';
-import { SourceWebPage } from '@/components/ui/SourceWebPage';
-import type { LegadoBrowserRequest, LegadoBrowserResult } from '@/engine/legado-js/types';
+import { SourceWebPage, type SourceWebPageRequest } from '@/components/ui/SourceWebPage';
+import type {
+  LegadoBrowserPageOptions,
+  LegadoBrowserRequest,
+  LegadoBrowserResult,
+} from '@/engine/legado-js/types';
 import type { ExploreEntry } from '@/engine/source/legadoExplore';
 import { hasRuleBookUrl, type SourceSearchBook } from '@/engine/source/legadoSearch';
 import { SourceEmptyState } from '@/features/source/components/SourceEmptyState';
@@ -43,12 +47,12 @@ export default function SourceExploreScreen() {
   const [pending, setPending] = useState(false);
   const requestRef = useRef<AbortController | null>(null);
   const bar = useMemo(() => buildExploreFilterBar(entries, infoMap), [entries, infoMap]);
-  const [webPage, setWebPage] = useState<{
-    url: string;
-    title: string;
-    html?: string;
-    resolve: ((result: LegadoBrowserResult) => void) | null;
-  } | null>(null);
+  const [webPage, setWebPage] = useState<
+    | (SourceWebPageRequest & {
+        resolve: ((result: LegadoBrowserResult) => void) | null;
+      })
+    | null
+  >(null);
   const [bookList, setBookList] = useState<BookListView | null>(null);
 
   const load = useCallback(async () => {
@@ -115,7 +119,7 @@ export default function SourceExploreScreen() {
       const signal = requestRef.current?.signal;
 
       try {
-        const { books } = await loadExploreBooks(sourceId, entry.url, signal);
+        const { books } = await loadExploreBooks(sourceId, entry, signal);
         if (!signal?.aborted) setBookList({ title: plainLabel(exploreEntryLabel(entry)), books });
       } catch (bookError) {
         if (!signal?.aborted) setError(getErrorMessage(bookError));
@@ -139,19 +143,22 @@ export default function SourceExploreScreen() {
     [],
   );
 
-  const openUrl = useCallback((url: string, title?: string, html?: string) => {
-    const target = url.trim();
+  const openUrl = useCallback(
+    (url: string, title?: string, html?: string, options?: LegadoBrowserPageOptions) => {
+      const target = url.trim();
 
-    // 书源的 startBrowser 与设置页保持一致，统一在应用内打开
-    if (target.startsWith('data:') || /^https?:\/\//i.test(target) || Boolean(html?.trim())) {
-      setWebPage({ url: target, title: title || '书源页面', html, resolve: null });
-      return;
-    }
+      // 书源的 startBrowser 与设置页保持一致，统一在应用内打开
+      if (target.startsWith('data:') || /^https?:\/\//i.test(target) || Boolean(html?.trim())) {
+        setWebPage({ url: target, title: title || '书源页面', html, ...options, resolve: null });
+        return;
+      }
 
-    void Linking.openURL(target).catch(() => {
-      setError(`无法打开链接：${target}`);
-    });
-  }, []);
+      void Linking.openURL(target).catch(() => {
+        setError(`无法打开链接：${target}`);
+      });
+    },
+    [],
+  );
 
   const changeEntry = async (entry: ExploreEntry, value?: string) => {
     const signal = requestRef.current?.signal;
@@ -234,7 +241,7 @@ export default function SourceExploreScreen() {
         <SourceEmptyState
           symbol="safari"
           title="该书源没有发现页"
-          description="书源没有配置 exploreUrl，只能通过搜索查找书籍"
+          description="书源没有可用的发现分类或首页模块，可以通过搜索查找书籍"
         />
       ) : null}
 

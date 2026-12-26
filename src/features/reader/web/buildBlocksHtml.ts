@@ -180,9 +180,35 @@ function blockStyleAttr(block: ChapterBlock, options: BlockStyleOptions = {}): s
   return parts.length > 0 ? ` style="${escapeAttribute(parts.join(';'))}"` : '';
 }
 
+function imageActionLabel(block: ChapterBlock): string {
+  if (block.imageAlt) return escapeAttribute(block.imageAlt);
+  const action = block.imageClick || block.imageJs || '';
+  if (/^\s*showCmt\s*\(/.test(action)) {
+    return /['"]本章说['"]\s*\)/.test(action) ? '查看本章说' : '查看段评';
+  }
+  return '打开图片操作';
+}
+
+/** 两个位置分别绑定本地章节字段，HTML 只携带展示地址。 */
+function renderChapterIcon(src: string, review: boolean): string {
+  const params = parseLegadoImageParams(src);
+  const url = params?.url ?? src;
+  if (!/^(?:https?:\/\/|data:image\/)/i.test(url)) return '';
+
+  const actionable = Boolean(params?.click?.trim() || params?.js?.trim());
+  const iconClass = review ? 'chapter-review-icon' : 'chapter-title-icon';
+  const image = `<img class="${iconClass}${actionable ? ' actionable' : ''}" src="${escapeAttribute(url)}" alt="" referrerpolicy="no-referrer" draggable="false">`;
+  if (!actionable) return image;
+
+  const label = review ? '查看章评' : '打开章节插图';
+  return `<button type="button" class="chapter-icon-action" aria-label="${label}">${image}</button>`;
+}
+
 export interface BuildBlocksHtmlOptions {
-  /** 章节图标地址（ruleContent.title 拆出的 imgUrl）；null 表示无图标 */
+  /** 章名前的插图，来自目录或脚本。 */
   titleImgUrl?: string | null;
+  /** 章名后的 MD3 段评图标。 */
+  reviewImg?: string | null;
   /** 段评段落计数（summary counts）：段落序号到评论数；无数据时不渲染段落气泡 */
   reviewCounts?: Readonly<Record<number, number>> | null;
   /** 段评段落标识数据（summary keys）：段落序号到 paraData */
@@ -214,14 +240,11 @@ export function buildBlocksHtml(
 
   if (title) {
     const titleImgUrl = options.titleImgUrl?.trim() ?? '';
-    const icon = parseLegadoImageParams(titleImgUrl);
-    const iconClass =
-      icon?.click || icon?.js ? 'chapter-title-icon actionable' : 'chapter-title-icon';
-    const iconHtml = titleImgUrl
-      ? `<img class="${iconClass}" src="${escapeAttribute(icon?.url ?? titleImgUrl)}" alt="" referrerpolicy="no-referrer" draggable="false">`
-      : '';
-
-    parts.push(`<h1 class="chapter-title">${iconHtml}${escapeHtml(title)}</h1>`);
+    const reviewImg = options.reviewImg?.trim() ?? '';
+    // 旧版本曾把同一段评写到 img_url，升级后只显示一次。
+    const artwork = titleImgUrl !== reviewImg ? renderChapterIcon(titleImgUrl, false) : '';
+    const review = renderChapterIcon(reviewImg, true);
+    parts.push(`<h1 class="chapter-title">${artwork}${escapeHtml(title)}${review}</h1>`);
   }
 
   blocks.forEach((block, index) => {
@@ -262,10 +285,15 @@ export function buildBlocksHtml(
       const imageStyleAttr =
         imageStyles.length > 0 ? ` style="${escapeAttribute(imageStyles.join(';'))}"` : '';
 
+      const image = `<img src="${escapeAttribute(block.imageSrc)}" alt="${escapeAttribute(
+        block.imageAlt ?? '',
+      )}"${imageStyleAttr} referrerpolicy="no-referrer" draggable="false">`;
+      const content =
+        block.imageClick || block.imageJs
+          ? `<button type="button" class="block-image-action" data-block-index="${index}" aria-label="${imageActionLabel(block)}">${image}</button>`
+          : image;
       parts.push(
-        `<figure class="${figureClass}"${figureStyle} data-block-index="${index}"><img src="${escapeAttribute(
-          block.imageSrc,
-        )}" alt="${escapeAttribute(block.imageAlt ?? '')}"${imageStyleAttr} referrerpolicy="no-referrer" draggable="false"></figure>`,
+        `<figure class="${figureClass}"${figureStyle} data-block-index="${index}">${content}</figure>`,
       );
       return;
     }
@@ -312,7 +340,7 @@ export function buildBlocksHtml(
 
     const inlineImage =
       block.imageStyle === 'TEXT' && block.imageSrc && (block.imageClick || block.imageJs)
-        ? `<span class="bubble inline-image" data-block-index="${index}"><img src="${escapeAttribute(block.imageSrc)}" alt="${escapeAttribute(block.imageAlt ?? '')}" referrerpolicy="no-referrer" draggable="false"></span>`
+        ? `<button type="button" class="bubble inline-image" data-block-index="${index}" aria-label="${imageActionLabel(block)}"><img src="${escapeAttribute(block.imageSrc)}" alt="" referrerpolicy="no-referrer" draggable="false"></button>`
         : '';
     const bubbles = block.bubbles.map(renderBubble).join('') + inlineImage;
     const paraIndex = block.paraIndex;

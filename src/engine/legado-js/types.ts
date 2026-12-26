@@ -9,6 +9,7 @@
 import type { SourceResponseHeaders } from '../network/client';
 import type { SourceWebViewRequest, SourceWebViewResult } from '../network/webView';
 import type { RuleItem } from '../rule';
+import type { ChapterTheme } from './readBookConfig';
 
 export interface LegadoHttpRequest {
   url: string;
@@ -38,6 +39,8 @@ export interface LegadoHttpRequest {
   webViewJs?: string;
   /** WebView 嗅探资源地址的正则（对应 Legado getStrResponseAwait 的 sourceRegex 参数） */
   sourceRegex?: string;
+  /** 后台 WebView 主文档跳转的匹配正则。 */
+  overrideUrlRegex?: string;
   /** 规则 URL 选项 followRedirects：false 时不跟随重定向 */
   followRedirects?: boolean;
   /**
@@ -70,6 +73,8 @@ export interface LegadoHttpRequest {
    * 书源脚本显式传入 skipRateLimit 时也走这里。
    */
   skipRateLimit?: boolean;
+  /** 规则请求经登录检查重发时，外层传输已占用书源并发名额。 */
+  sourceSlotHeld?: boolean;
 }
 
 export interface LegadoHttpResponse extends SourceResponseHeaders {
@@ -146,6 +151,8 @@ export interface LegadoScriptValues {
   baseUrl?: string;
   /** 搜索关键字，对应 key */
   key?: string;
+  /** RSS 搜索规则数据里的关键字，对应 Legado 的 searchKey 变量 */
+  searchKey?: string;
   /** JS 源 explore 函数的入口地址，对应 url（Legado JsSourceEngine 的绑定） */
   url?: string;
   /** 页码，对应 page；脚本全局注入时按整数处理（Legado evalJS 的 toIntOrNull） */
@@ -210,6 +217,8 @@ export interface LegadoScriptInput {
   values: LegadoScriptValues;
   /** 书源名称，对应 source.bookSourceName */
   sourceName: string;
+  /** MD3 首页模块只在本次请求中覆盖 source.getVariable()。 */
+  temporaryVariable?: string;
   /** 书源标识，对应 source.getKey */
   sourceUrl: string;
   /** 书源类型 bookSourceType，对应 source.bookSourceType / getBookType */
@@ -226,6 +235,12 @@ export type LegadoHttpSender = (
   request: LegadoHttpRequest,
   options?: { signal?: AbortSignal },
 ) => Promise<LegadoHttpResponse>;
+
+/** java.showBrowser 的页面初始化脚本与底部网页配置。 */
+export interface LegadoBrowserPageOptions {
+  preloadJs?: string;
+  config?: string;
+}
 
 /** 书源要求打开的网页（java.startBrowserAwait / java.startBrowser） */
 export interface LegadoBrowserRequest {
@@ -301,6 +316,7 @@ export interface LegadoLoginRequest {
 }
 
 export interface LegadoScriptOptions {
+  chapterTheme?: ChapterTheme;
   input: LegadoScriptInput;
   state: LegadoSessionState;
   /**
@@ -322,7 +338,12 @@ export interface LegadoScriptOptions {
    */
   openBrowser?: LegadoBrowserHandler;
   /** 打开网页浏览（不等待结果），对应 java.startBrowser */
-  onOpenUrl?: (url: string, title?: string, html?: string) => void;
+  onOpenUrl?: (
+    url: string,
+    title?: string,
+    html?: string,
+    options?: LegadoBrowserPageOptions,
+  ) => void;
   /** 书源脚本触发宿主动作（java.refreshExplore / searchBook / reLoginView / refreshTocUrl / reGetBook / refreshBookInfo / refreshBookToc / refreshContent / openVideoPlayer / chapter.update） */
   onSourceAction?: (action: LegadoJsAction) => void;
   /** source.putConcurrent(value)：书源脚本运行时修改并发限速 */

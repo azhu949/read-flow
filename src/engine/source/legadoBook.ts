@@ -4,8 +4,8 @@ import { AppError, isScriptAbortError } from '@/utils/errors';
 
 import { formatIntro } from '../legado-js/htmlFormat';
 import { requestBytes } from '../network/client';
-import { resolveRuleUrl, resolveUrl } from '../network/url';
-import { waitForSourceRateLimit } from '../network/sourceRateLimit';
+import { getOrigin, resolveRuleUrl, resolveUrl } from '../network/url';
+import { runSourceRequest } from '../network/sourceRateLimit';
 import { base64EncodeBytes } from '../legado-js/encoding';
 import { toByteList } from '../legado-js/javaBridge';
 import {
@@ -40,6 +40,7 @@ import {
 import { protectSpecialContent } from '../rule/specialContent';
 import {
   getLegadoBookKind,
+  isThemeAware,
   legadoBookTypeOf,
   type LegadoBookKind,
   type LegadoSourceConfig,
@@ -163,6 +164,8 @@ export interface LegadoChapterContext {
   wordCount?: string | null;
   /** 章节图标地址（chapter.putImgUrl 写入） */
   imgUrl?: string | null;
+  /** 正文标题附带的段评图标，与 chapter.putImgUrl 的插图独立。 */
+  reviewImg?: string | null;
   /** 音频章节歌词（chapter.putLyric / ruleContent.subContent 写入） */
   lyric?: string | null;
   /** 视频章节弹幕（chapter.putDanmaku / ruleContent.subContent 写入） */
@@ -275,6 +278,12 @@ export function createLegadoChapterContext(
     tag: contextText(input.tag, base.tag),
     wordCount: contextText(input.wordCount, base.wordCount),
     imgUrl: contextText(input.imgUrl, base.imgUrl),
+    reviewImg:
+      input.reviewImg === undefined
+        ? typeof base.reviewImg === 'string'
+          ? base.reviewImg
+          : null
+        : input.reviewImg,
     lyric: contextText(input.lyric, base.lyric),
     danmaku: contextText(input.danmaku, base.danmaku),
     // chapter.putVariable / putLyric / putDanmaku 写入章内变量表；同一次正文解析的
@@ -924,6 +933,7 @@ export async function parseCatalog(
         charset: config.charset ?? undefined,
         sourceUrl: config.sourceUrl || undefined,
         concurrentRate: config.concurrentRate,
+        concurrencyLimit: config.concurrencyLimit,
         signal: options.signal,
         runScript: catalogContext.runner,
         scriptValues: { ...(catalogContext.values ?? {}), baseUrl: url },
@@ -1367,26 +1377,6 @@ export async function parseCatalog(
   return unique;
 }
 
-/**
- * 段评气泡占位符。
- *
- * 书源把段评气泡做成 `<img src="data:image/svg+xml;base64,<svg>,{...}">`，
- * 直接把标签剥掉会把气泡和评论数一起丢掉。这里先替换成
- * `{{DP|评论数|评论地址}}`，由阅读页渲染成可点的气泡。
- */
-const BUBBLE_IMAGE = /<img\b[^>]*src="data:image\/svg\+xml;base64,([A-Za-z0-9+/=]+),[^>]*>/gi;
-
-/**
- * 章节末尾的「本章说」入口。
- *
- * 书源把它写成外链图片并附带点击脚本：
- * `<img src="https://.../chapter_review_svg?...&img=1,{'type':'qtbzs','click':
- * "showCmt('/get_review?...','番茄','本章说')",'style':'FULL'}">`。
- * 识别出点击脚本的图片转成和段评一样的占位符，由阅读页显示成可点的「本章说」；
- * 普通正文配图保留给 extractContentImages 转成图片块。
- */
-const REVIEW_IMAGE = /<img\b[^>]*src="(https?:\/\/[^"]*)"[^>]*>/gi;
-
 const CONTENT_IMAGE_TAG = /<img\b[^>]*>/gi;
 
 /** 透明占位图或无效地址，懒加载站点常把它放在 src 上，真实地址在 data-src 等属性里 */
@@ -1489,46 +1479,6 @@ function extractContentImages(
   });
 }
 
-function extractBubbles(
-  html: string,
-  origin: string,
-  imageStyle: ContentImageStyle | null = null,
-): string {
-  const base = /^https?:\/\//i.test(origin) ? origin.replace(/\/+$/, '') : '';
-
-  const resolve = (path: string): string =>
-    base && path.startsWith('/') ? `${base}${path}` : path;
-
-  const withBubbles = html
-
-    .replace(BUBBLE_IMAGE, (tag: string, payload: string) => {
-      const path = /showCmt\('([^']+)'/.exec(tag)?.[1] ?? '';
-
-      if (!path) {
-        return tag;
-      }
-
-      // 保留书源按「段评设置」生成的原始 SVG（样式、颜色、自定义模板都在其中），
-      // 阅读页直接渲染，避免自行画一套样式。
-      return `{{DP|${resolve(path)}|${payload}}}`;
-    })
-    .replace(REVIEW_IMAGE, (tag: string) => {
-      const path = /showCmt\('([^']+)'/.exec(tag)?.[1] ?? '';
-
-      if (!path) {
-        // 普通正文配图，保留给 extractContentImages 处理
-        return tag;
-      }
-
-      // 本章说是一张服务端生成的 SVG，取 src 里逗号前的图片地址
-      const image = /src="(https?:[^",]+)/.exec(tag)?.[1] ?? '';
-
-      return `{{MS|${resolve(path)}|${image}}}`;
-    });
-
-  return extractContentImages(withBubbles, origin, imageStyle);
-}
-
 /**
  * 应用书源级 `ruleContent.replaceRegex`。
  *
@@ -1576,8 +1526,10 @@ export interface ParsedSourceContent {
   content: string;
   /** ruleContent.title 解析出的章节标题；未配置或解析为空时为 null */
   title: string | null;
-  /** ruleContent.title 拆出的章节图标地址（相对路径按正文 baseUrl 绝对化）；无或不可信时为 null */
+  /** 由 chapter.putImgUrl 或 JS 源单独指定的章名插图。 */
   imgUrl: string | null;
+  /** 标题规则未命中时省略，纯文字标题显式清除旧段评。 */
+  reviewImg?: string | null;
   /** ruleContent.imageStyle 规范化后的图片样式；默认样式时为 null */
   imageStyle: ContentImageStyle | null;
   /** 章节变量表 JSON（chapter.putVariable 写入），歌词与弹幕单独成列不重复存；未写入时为 null */
@@ -1961,7 +1913,7 @@ function renderContentPage(
   useHtml: UseHtmlProtection,
 ): string {
   // <usehtml> 片段内部保留完整 HTML，先占位保护，避免被 htmlToText 剥标签，
-  // 也避免内部的 <img> 被 extractBubbles 当成正文图片提前转换。
+  // 也避免内部的 <img> 被 extractContentImages 当成正文图片提前转换。
   // 占位符一直保留到全章归一化与图片解密之后才还原：逐行 trim 与去空行只作用于普通文本，
   // 块内缩进与空行原样保留；imageDecode 只处理正文图片占位符，块内 <img> 不参与解密
   // （与 Android 在 HtmlFormatter.formatKeepImg 之前占位、之后还原一致）
@@ -1969,7 +1921,9 @@ function renderContentPage(
   // 先把段评气泡与正文图片替换成占位符，再由 htmlToText 去掉其余标签，
   // 否则图片会随 <img> 一起被剥掉。内联标签转成不可见标记，
   // 阅读页据此按高亮标签规则给指定内容着色。
-  const marked = extractBubbles(protectedText, baseUrl, imageStyle);
+  // 段评和本章说都保留原始图片参数。只提取 showCmt 的首个网址会丢掉
+  // 平台、评论类型、初始化请求与弹层配置。旧 DP/MS 标记仍由阅读页解析。
+  const marked = extractContentImages(protectedText, baseUrl, imageStyle);
   const rendered = marked.includes('<') ? htmlToTextWithTagMarks(marked) : marked;
 
   return rendered;
@@ -2333,7 +2287,7 @@ function findContentTitleRelativeStart(value: string, tailStart: number): number
 function splitContentTitleImage(raw: string): { title: string; imgUrl: string } | null {
   // URL 后面的图片动作不是标题的一部分，也不参与尾部 URL 字符匹配。
   const params = parseLegadoImageParams(raw);
-  const value = params?.option ? params.url : raw;
+  const value = params?.url ?? raw;
   const length = value.length;
 
   if (length === 0) {
@@ -2398,7 +2352,7 @@ function decodeMarkerPart(value: string): string {
 
 interface ParsedContentTitle {
   title: string | null;
-  imgUrl: string | null;
+  reviewImg?: string | null;
 }
 
 /**
@@ -2434,7 +2388,7 @@ async function resolveContentTitle(
   const trimmedRule = rule.trim();
 
   if (!trimmedRule) {
-    return { title: null, imgUrl: null };
+    return { title: null };
   }
 
   try {
@@ -2447,38 +2401,31 @@ async function resolveContentTitle(
     const value = extracted?.trim() ?? '';
 
     if (!value) {
-      return { title: null, imgUrl: null };
+      return { title: null };
     }
 
     const split = splitContentTitleImage(value);
-    // 标题与图片地址共用一格时按 AppPattern.imgRegex 拆分，无匹配时整体作为候选
     const candidate = (split ? split.title : value).trim();
-    const rawImgUrl = split ? split.imgUrl.trim() : '';
-    // 协议白名单与正文图片一致：http(s)、data:image/ 与相对路径按当前正文 baseUrl 绝对化
-    const imgUrl = rawImgUrl ? resolveTitleImageUrl(rawImgUrl, baseUrl) : null;
-    const chapterTitle = context.values?.chapter?.title;
-    const existingTitle = typeof chapterTitle === 'string' ? chapterTitle.trim() : '';
-    const acceptable = isAcceptableContentTitle(candidate);
-
-    // 轨迹输出同时体现拆分后的标题与 imgUrl，便于调试标题规则
+    const reviewImg = split ? resolveTitleImageUrl(split.imgUrl, baseUrl) : null;
+    // MD3 允许只返回图标，保留目录章名。错误或被截断的结果不能清除旧图标。
+    const imageOnly = !candidate && Boolean(reviewImg);
+    const accepted = imageOnly || (isAcceptableContentTitle(candidate) && (!split || !!reviewImg));
     context.trace?.({
       field: 'ruleContent.title',
       rule: trimmedRule,
-      status: acceptable ? 'success' : 'empty',
-      output: `标题：${acceptable ? candidate : '（未采用）'}；imgUrl：${imgUrl ?? '无'}`,
-      note: acceptable
-        ? null
-        : candidate.length > CONTENT_TITLE_MAX_LENGTH
-          ? `候选标题 ${candidate.length} 字符，超过上限 ${CONTENT_TITLE_MAX_LENGTH}${existingTitle ? '，已回退目录原标题' : '，已忽略该标题'}`
-          : `候选标题含换行（共 ${candidate.split(/\r\n|\r|\n/).length} 行）${existingTitle ? '，已回退目录原标题' : '，已忽略该标题'}`,
+      status: accepted ? 'success' : 'empty',
+      output: `标题：${accepted && candidate ? candidate : '（保留原名）'}；段评图标：${reviewImg ? '有' : accepted ? '清除' : '保留'}`,
+      note: accepted ? null : '标题过长、含换行或图标地址无效，保留原有标题和段评图标',
     });
+    if (!accepted) return { title: null };
 
-    if (acceptable) {
-      return { title: candidate, imgUrl };
+    // 后续 replaceRegex 等规则应立即看到本次标题和图标，持久化仍由正文写事务决定。
+    const chapter = context.values?.chapter;
+    if (chapter) {
+      if (candidate) chapter.title = candidate;
+      chapter.reviewImg = reviewImg;
     }
-
-    // 不可信候选直接放弃标题；图片地址仍保留，写回时按「无值不覆盖」单独更新
-    return { title: null, imgUrl };
+    return { title: candidate || null, reviewImg };
   } catch (error) {
     if (isScriptAbortError(error)) {
       throw error;
@@ -2490,7 +2437,7 @@ async function resolveContentTitle(
       status: 'error',
       error: error instanceof Error ? error.message : '正文标题规则执行失败',
     });
-    return { title: null, imgUrl: null };
+    return { title: null };
   }
 }
 
@@ -2540,6 +2487,7 @@ async function resolveSubContentText(
     charset: config.charset ?? undefined,
     sourceUrl: config.sourceUrl || undefined,
     concurrentRate: config.concurrentRate,
+    concurrencyLimit: config.concurrencyLimit,
     signal: options.signal,
     runScript: context.runner,
     scriptValues: { ...(context.values ?? {}), baseUrl: value },
@@ -2662,7 +2610,13 @@ export async function decodeSourceCover(
   src: string | null,
   config: Pick<
     LegadoSourceConfig,
-    'coverDecodeJs' | 'headerText' | 'header' | 'charset' | 'sourceUrl' | 'concurrentRate'
+    | 'coverDecodeJs'
+    | 'headerText'
+    | 'header'
+    | 'charset'
+    | 'sourceUrl'
+    | 'concurrentRate'
+    | 'concurrencyLimit'
   >,
   context: RuleEvaluationContext,
   options: DecodeSourceCoverOptions = {},
@@ -2690,11 +2644,6 @@ export async function decodeSourceCover(
   };
 
   try {
-    await waitForSourceRateLimit(
-      config.sourceUrl || undefined,
-      config.concurrentRate,
-      options.signal,
-    );
     const headers = withSessionCookies(
       await resolveSourceHeaders(config.headerText, config.header, context.runner, {
         ...(context.values ?? {}),
@@ -2703,12 +2652,21 @@ export async function decodeSourceCover(
       context.cookieFor,
       src,
     );
-    const response = await requestBytes(src, {
-      headers,
-      throwOnHttpError: false,
-      maxBytes: COVER_DOWNLOAD_MAX_BYTES,
-      signal: options.signal,
-    });
+    const response = await runSourceRequest(
+      {
+        sourceUrl: config.sourceUrl,
+        concurrentRate: config.concurrentRate,
+        concurrencyLimit: config.concurrencyLimit,
+        signal: options.signal,
+      },
+      () =>
+        requestBytes(src, {
+          headers,
+          throwOnHttpError: false,
+          maxBytes: COVER_DOWNLOAD_MAX_BYTES,
+          signal: options.signal,
+        }),
+    );
 
     if (response.status < 200 || response.status >= 300 || response.bytes.length === 0) {
       recordTrace(
@@ -2778,13 +2736,13 @@ export async function decodeSourceCover(
 }
 
 /**
- * 应用 ruleContent.imageDecode：下载正文图片，交给脚本按字节数组解密后
- * 以 data URL 写回图片占位符。解密失败时保留原图地址。
+ * 下载需要解密或随配色变化的正文图片，以 data URL 与正文一起原子缓存。
+ * 无脚本时直接保留响应字节。失败或超过预算时保留原图地址。
  *
  * 图片下载按网络设置的并发数做受限并发，解密脚本仍逐张串行执行；
  * 单图与单章累计解密体积都有上限，超限的图片保留原图地址并记入 trace。
  */
-async function applyContentImageDecode(
+async function cacheContentImages(
   text: string,
   rule: string,
   config: LegadoSourceConfig,
@@ -2793,8 +2751,9 @@ async function applyContentImageDecode(
   options: ParseContentOptions,
 ): Promise<string> {
   const trimmedRule = rule.trim();
+  const themed = isThemeAware(config);
 
-  if (!trimmedRule || options.decodeImages === false) {
+  if ((!trimmedRule && !themed) || options.decodeImages === false) {
     return text;
   }
 
@@ -2851,12 +2810,27 @@ async function applyContentImageDecode(
     );
   }
 
-  const headersFor = (source: string): Record<string, string> =>
-    withSessionCookies(
-      staticHeaders ?? scriptedHeaderMap.get(source) ?? config.header,
-      context.cookieFor,
-      source,
-    );
+  const headersFor = (source: string): Record<string, string> => {
+    let headers = staticHeaders ?? scriptedHeaderMap.get(source) ?? config.header;
+    // 普通配图原由 WebKit 直接加载。跨站时不把正文站点的静态凭据带到图床。
+    if (!trimmedRule && getOrigin(source) !== getOrigin(config.sourceUrl || baseUrl)) {
+      headers = Object.fromEntries(
+        Object.entries(headers).filter(([key]) =>
+          /^(user-agent|referer|accept|accept-language)$/i.test(key),
+        ),
+      );
+    }
+    const requestHeaders = withSessionCookies(headers, context.cookieFor, source);
+    if (themed) {
+      const key = Object.keys(requestHeaders).find(
+        (name) => name.toLowerCase() === 'cache-control',
+      );
+      if (!key) requestHeaders['Cache-Control'] = 'no-cache';
+      else if (!/\bno-(cache|store)\b/i.test(requestHeaders[key]))
+        requestHeaders[key] += ', no-cache';
+    }
+    return requestHeaders;
+  };
 
   /** 解密后的图片：data URL 与原始字节数，用于单章累计体积核算 */
   type DecodedImage = { dataUrl: string; bytes: number };
@@ -2890,18 +2864,22 @@ async function applyContentImageDecode(
     }
 
     try {
-      await waitForSourceRateLimit(
-        config.sourceUrl || undefined,
-        config.concurrentRate,
-        options.signal,
-      );
       const headers = headersFor(source);
-      const response = await requestBytes(source, {
-        headers,
-        throwOnHttpError: false,
-        maxBytes: CONTENT_IMAGE_DOWNLOAD_MAX_BYTES,
-        signal: options.signal,
-      });
+      const response = await runSourceRequest(
+        {
+          sourceUrl: config.sourceUrl,
+          concurrentRate: config.concurrentRate,
+          concurrencyLimit: config.concurrencyLimit,
+          signal: options.signal,
+        },
+        () =>
+          requestBytes(source, {
+            headers,
+            throwOnHttpError: false,
+            maxBytes: CONTENT_IMAGE_DOWNLOAD_MAX_BYTES,
+            signal: options.signal,
+          }),
+      );
 
       if (response.status < 200 || response.status >= 300 || response.bytes.length === 0) {
         failure ??= `图片请求失败：HTTP ${response.status}${cookieHint(
@@ -2939,13 +2917,16 @@ async function applyContentImageDecode(
     }
 
     try {
-      const output = await context.runner(code, {
-        ...(context.values ?? {}),
-        baseUrl,
-        result: createScriptByteInput(bytes),
-        src: source,
-      });
-      const result = scriptOutputToImageBytes(output);
+      const result = trimmedRule
+        ? scriptOutputToImageBytes(
+            await context.runner(code, {
+              ...(context.values ?? {}),
+              baseUrl,
+              result: createScriptByteInput(bytes),
+              src: source,
+            }),
+          )
+        : bytes;
 
       if (!result) {
         failure ??= '图片解密脚本没有返回字节数组';
@@ -3090,7 +3071,9 @@ async function applyContentImageDecode(
       inlinedSources.add(resolved);
 
       const stylePart = style ? `|${style}` : '';
-      return `{{IMG|${encodeURIComponent(hit.dataUrl)}|${altEncoded}${stylePart}}}`;
+      // 带参数的图片额外保存原始地址，点击脚本应看到站点 URL，不应收到内联字节。
+      const original = themed && style?.includes('|') ? `|${srcEncoded}` : '';
+      return `{{IMG|${encodeURIComponent(hit.dataUrl)}|${altEncoded}${stylePart}${original}}}`;
     },
   );
 
@@ -3136,6 +3119,38 @@ async function applyContentImageDecode(
   return replaced;
 }
 
+/** 批量直接回存和 mainJs 返回的正文没有经过分页解析，单独抽取需要缓存的图片。 */
+export async function cacheDirectChapterImages(
+  text: string,
+  config: LegadoSourceConfig,
+  baseUrl: string,
+  context: RuleEvaluationContext,
+  options: ParseContentOptions = {},
+): Promise<string> {
+  const kind = getLegadoBookKind(config.bookSourceType);
+  if (
+    !isThemeAware(config) ||
+    options.decodeImages === false ||
+    (kind !== 'image' && kind !== 'text')
+  )
+    return text;
+  if (!/<img\b|\{\{IMG\|/i.test(text) && kind !== 'image') return text;
+  const protection = createUseHtmlProtection();
+  const style =
+    normalizeContentImageStyle(config.ruleContent.imageStyle) ?? (kind === 'image' ? 'FULL' : null);
+  const marked = extractContentImages(protectUseHtmlBlocks(text, protection), baseUrl, style);
+  const images = kind === 'image' ? convertBareImageLines(marked, baseUrl, style) : marked;
+  const cached = await cacheContentImages(
+    images,
+    config.ruleContent.imageDecode ?? '',
+    config,
+    context,
+    baseUrl,
+    options,
+  );
+  return finishUseHtmlBlocks(cached, protection).trim();
+}
+
 /**
  * 批量正文 java.cacheContent 和返回对象中直接附带的 content 后处理。
  *
@@ -3145,10 +3160,10 @@ async function applyContentImageDecode(
  */
 export async function finalizeBatchSourceContent(
   content: string,
-  config: Pick<LegadoSourceConfig, 'ruleContent'> &
-    Partial<Pick<LegadoSourceConfig, 'bookSourceType' | 'charset'>>,
+  config: LegadoSourceConfig,
   baseUrl: string,
   context: RuleEvaluationContext,
+  options: ParseContentOptions = {},
 ): Promise<ParsedSourceContent | null> {
   const replaceRule = (config.ruleContent.replaceRegex ?? '').trim();
   const bookKind = getLegadoBookKind(config.bookSourceType ?? 0);
@@ -3157,6 +3172,13 @@ export async function finalizeBatchSourceContent(
   if (bookKind === 'audio' || bookKind === 'video') {
     text = await resolveRuleMediaContent(content, baseUrl, context, config.charset);
   }
+
+  const parsedTitle = await resolveContentTitle(
+    content,
+    config.ruleContent.title ?? '',
+    context,
+    baseUrl,
+  );
 
   if (replaceRule) {
     text = text
@@ -3193,18 +3215,12 @@ export async function finalizeBatchSourceContent(
   }
 
   const chapterContext = asPlainRecord(context.values?.chapter);
-  const { title, imgUrl } = await resolveContentTitle(
-    content,
-    config.ruleContent.title ?? '',
-    context,
-    baseUrl,
-  );
   const chapterImgUrl = resolveChapterContextImgUrl(chapterContext, baseUrl);
 
   return {
-    content: normalized,
-    title,
-    imgUrl: imgUrl ?? chapterImgUrl,
+    content: await cacheDirectChapterImages(normalized, config, baseUrl, context, options),
+    ...parsedTitle,
+    imgUrl: chapterImgUrl,
     imageStyle: null,
     variables: serializeChapterVariables(chapterContext),
     lyric: readChapterContextText(chapterContext, 'lyric'),
@@ -3288,6 +3304,7 @@ export async function parseContentResult(
         charset: config.charset ?? undefined,
         sourceUrl: config.sourceUrl || undefined,
         concurrentRate: config.concurrentRate,
+        concurrencyLimit: config.concurrencyLimit,
         signal: options.signal,
         runScript: context.runner,
         scriptValues: { ...(context.values ?? {}), baseUrl: url },
@@ -3461,7 +3478,11 @@ export async function parseContentResult(
               followNext,
             };
           } catch (error) {
-            if (isScriptAbortError(error)) {
+            // 配色重抓时不能把断网造成的残章标为新配色，覆盖已有的完整离线正文。
+            if (
+              isScriptAbortError(error) ||
+              (isThemeAware(config) && error instanceof AppError && error.code === 'NETWORK_ERROR')
+            ) {
               throw error;
             }
 
@@ -3550,6 +3571,13 @@ export async function parseContentResult(
     }
   }
 
+  const parsedTitle = await resolveContentTitle(
+    content,
+    config.ruleContent.title ?? '',
+    context,
+    baseUrl,
+  );
+
   const text = pageTexts.join('\n');
   const replaceRegexRule = config.ruleContent.replaceRegex ?? '';
   let replacedText = text;
@@ -3594,7 +3622,7 @@ export async function parseContentResult(
     .filter((line) => line.length > 0)
     .join('\n');
 
-  normalized = await applyContentImageDecode(
+  normalized = await cacheContentImages(
     normalized,
     config.ruleContent.imageDecode ?? '',
     config,
@@ -3611,21 +3639,14 @@ export async function parseContentResult(
   // imageDecode 只处理正文图片占位符，块内 <img> 由阅读页按 HTML 块解析
   normalized = finishUseHtmlBlocks(normalized, useHtml);
 
-  const { title, imgUrl } = await resolveContentTitle(
-    content,
-    config.ruleContent.title ?? '',
-    context,
-    baseUrl,
-  );
   const finalChapter = asPlainRecord(context.values?.chapter);
-  // 脚本 chapter.putImgUrl 写入的图标作为 ruleContent.title 未拆出图标时的回落，
-  // 与 JS 源路径保持一致，并沿用标题图标的协议白名单校验
+  // 脚本插图与标题段评可同时存在，两者共用协议白名单。
   const chapterImgUrl = resolveChapterContextImgUrl(finalChapter, baseUrl);
 
   return {
     content: normalized,
-    title,
-    imgUrl: imgUrl ?? chapterImgUrl,
+    ...parsedTitle,
+    imgUrl: chapterImgUrl,
     imageStyle,
     variables: serializeChapterVariables(finalChapter),
     lyric: lyricFromSubContent ?? readChapterContextText(finalChapter, 'lyric'),

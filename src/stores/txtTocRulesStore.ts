@@ -40,6 +40,7 @@ function normalizeDraft(draft: TxtTocRuleDraft): TxtTocRuleDraft {
   return {
     name: draft.name.trim().slice(0, 120),
     // 与持久层同一上限，避免超长正则保存后重启被截断成非法写法而静默丢失
+    volumeRule: draft.volumeRule?.trim().slice(0, MAX_TXT_TOC_RULE_LENGTH),
     rule: draft.rule.trim().slice(0, MAX_TXT_TOC_RULE_LENGTH),
     example: draft.example.trim().slice(0, 200),
     // 编辑时草稿通常不带 enabled，保持原值而不是悄悄启用
@@ -54,6 +55,7 @@ function toRule(draft: TxtTocRuleDraft, order: number): TxtTocRule {
     ...createEmptyTxtTocRule(),
     name: normalized.name,
     rule: normalized.rule,
+    volumeRule: normalized.volumeRule,
     example: normalized.example,
     enabled: normalized.enabled ?? true,
     order,
@@ -94,6 +96,7 @@ export const useTxtTocRulesStore = create<TxtTocRulesState>((set, get) => ({
             ...rule,
             name: normalized.name,
             rule: normalized.rule,
+            volumeRule: normalized.volumeRule,
             example: normalized.example,
             enabled: normalized.enabled ?? rule.enabled,
           }

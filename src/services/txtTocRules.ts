@@ -28,6 +28,7 @@ const MAX_IMPORT_CHARS = 2_000_000;
 export interface TxtTocRuleDraft {
   name: string;
   rule: string;
+  volumeRule?: string;
   example: string;
   /** 不填表示启用 */
   enabled?: boolean;
@@ -74,6 +75,10 @@ export function normalizeTxtTocRules(value: unknown): TxtTocRule[] {
             typeof record.id === 'string' && record.id.length > 0 ? record.id : createId('txttoc'),
           name: typeof record.name === 'string' ? record.name.slice(0, MAX_NAME_LENGTH) : '',
           rule,
+          volumeRule:
+            typeof record.volumeRule === 'string'
+              ? record.volumeRule.trim().slice(0, MAX_RULE_LENGTH)
+              : undefined,
           example:
             typeof record.example === 'string' ? record.example.slice(0, MAX_EXAMPLE_LENGTH) : '',
           enabled: record.enabled !== false,
@@ -124,6 +129,7 @@ export async function saveTxtTocRules(
           id: rule.id,
           name: rule.name,
           rule: rule.rule,
+          volumeRule: rule.volumeRule,
           example: rule.example,
           enabled: rule.enabled,
           order: rule.order,
@@ -171,9 +177,11 @@ export function parseImportedTxtTocRules(raw: string): { rules: TxtTocRuleDraft[
     const rawRule =
       typeof record.rule === 'string'
         ? record.rule
-        : typeof record.pattern === 'string'
-          ? record.pattern
-          : '';
+        : typeof record.chapterRule === 'string'
+          ? record.chapterRule
+          : typeof record.pattern === 'string'
+            ? record.pattern
+            : '';
     // 先截断再校验，避免超长规则被截成非法正则
     const rule = rawRule.trim().slice(0, MAX_RULE_LENGTH);
 
@@ -185,6 +193,10 @@ export function parseImportedTxtTocRules(raw: string): { rules: TxtTocRuleDraft[
       {
         name: typeof record.name === 'string' ? record.name.slice(0, MAX_NAME_LENGTH) : '',
         rule,
+        volumeRule:
+          typeof record.volumeRule === 'string'
+            ? record.volumeRule.trim().slice(0, MAX_RULE_LENGTH)
+            : undefined,
         example:
           typeof record.example === 'string' ? record.example.slice(0, MAX_EXAMPLE_LENGTH) : '',
         enabled: record.enabled !== false && record.enable !== false,

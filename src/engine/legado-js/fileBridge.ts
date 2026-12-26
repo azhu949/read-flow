@@ -1,16 +1,16 @@
 /**
- * 书源脚本的文件桥接（java.importScript / java.cacheFile / java.downloadFile）。
+ * 书源脚本的文件、下载缓存与压缩包桥接。
  *
  * Legado 把下载与缓存文件放在私有 externalCache 目录，脚本传入的相对路径都
  * 相对该目录解析。ReadFlow 使用 expo-file-system 的 Paths.cache 作为缓存根，
  * 同步 API 直接完成读写；拒绝包含 `..` 或盘符的路径，避免越出缓存目录。
  */
 
-import { File, Paths } from 'expo-file-system';
+import { Directory, File, Paths } from 'expo-file-system';
 
-import { decodeResponseText } from '../network/charset';
+import { decodeBytesWithCharset, decodeResponseText } from '../network/charset';
+import { readArchive, safeFilePath, type ArchiveReplay } from './archiveBridge';
 import { md5Hex16 } from './crypto';
-import { hexToBytes } from './encoding';
 import { readOptionType, splitUrlOptions } from './urlOptions';
 
 /**
@@ -21,6 +21,9 @@ import { readOptionType, splitUrlOptions } from './urlOptions';
  * 超限按下载失败抛错，交给书源脚本自己的 try/catch 处理。
  */
 export const FILE_BRIDGE_MAX_BYTES = 8 * 1024 * 1024;
+
+/** 与其它应用缓存隔离，存储管理只清理此目录及已登记的下载文件。 */
+export const FILE_BRIDGE_DIRECTORY = 'readflow-source-files';
 
 /**
  * 文件书源（bookSourceType 为 3）的文件桥上限。
@@ -49,15 +52,13 @@ export interface FileBridgeDeps {
   setCacheRecord: (key: string, value: string) => void;
   /** 触发缓存索引加载（含孤儿清理），必须在写出新缓存文件之前调用 */
   ensureCacheLoaded: () => void;
+  deleteCacheRecord?: (key: string) => void;
+  archiveReplay?: ArchiveReplay;
+  /** 重放时仅对本轮隐藏文件，成功后再删除。 */
+  commitDelete?: (remove: () => void) => void;
+  canWrite?: () => boolean;
   /** 单个文件的写入上限（字节），缺省 FILE_BRIDGE_MAX_BYTES；解释器按书源类型解析后传入 */
   maxBytes?: number;
-}
-
-export interface FileBridge {
-  importScript: (path: unknown) => string;
-  cacheFile: (urlStr: unknown, saveTime?: unknown) => string;
-  downloadFile: (url: unknown) => string;
-  downloadFromContent: (content: unknown, url: unknown) => string;
 }
 
 interface CacheRecord {
@@ -209,9 +210,190 @@ function downloadRecordKey(filename: string): string {
   return `file:${filename}`;
 }
 
-export function createFileBridge(deps: FileBridgeDeps): FileBridge {
+function decodeFile(bytes: Uint8Array | null, charset?: unknown): string {
+  if (!bytes) return '';
+  if (charset == null) return decodeResponseText(bytes).text;
+  const text = decodeBytesWithCharset(bytes, String(charset));
+  if (text !== null) return text;
+  const error = new Error(`不支持的字符集：${String(charset)}`);
+  error.name = 'UnsupportedCharsetException';
+  throw error;
+}
+
+/** 先校验长度再分配，避免大文件经过 number[] 中转。 */
+function binaryBytes(hex: string, max: number): Uint8Array {
+  if (hex.length > max * 2) throw new RangeError(`下载内容超过上限 ${describeByteLimit(max)}`);
+  if (hex.length % 2 || /[^0-9a-f]/i.test(hex)) throw new TypeError('无效的十六进制数据');
+  const bytes = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < bytes.length; i++) {
+    bytes[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return bytes;
+}
+
+export function createFileBridge(deps: FileBridgeDeps) {
   const maxBytes = deps.maxBytes ?? FILE_BRIDGE_MAX_BYTES;
-  const cacheText = (path: unknown): string => readCacheText(String(path ?? ''));
+  const replay = deps.archiveReplay ?? { decoded: [] };
+  const removed = new Set<string>();
+  const canWrite = () => deps.canWrite?.() !== false;
+  const hidden = (path: string) => {
+    for (const item of removed) if (path === item || path.startsWith(item + '/')) return true;
+    return false;
+  };
+
+  // 缓存根还存有应用的音频、图片等。只允许访问文件桥登记的根文件和专用子目录。
+  const physical = (path: string) => {
+    if (
+      /^[a-f0-9]{16}\.[a-zA-Z0-9]+$/.test(path) &&
+      [downloadRecordKey(path), path.slice(0, 16)].some(
+        (key) => readCacheRecordPath(deps.getCacheRecord(key)) === '/' + path,
+      )
+    )
+      return path;
+    return FILE_BRIDGE_DIRECTORY + '/' + path;
+  };
+  const info = (path: string) =>
+    hidden(path)
+      ? { exists: false, isDirectory: null }
+      : Paths.info(Paths.join(Paths.cache, physical(path)));
+  const readBytes = (path: string): Uint8Array | null => {
+    const stat = info(path);
+    if (!stat.exists) return null;
+    if (stat.isDirectory) throw new Error('不能将目录作为文件读取');
+    const file = resolveCacheFile(physical(path));
+    if (file.size > maxBytes) throw new RangeError('文件内容超过上限');
+    return file.bytesSync();
+  };
+  const pathOf = (value: unknown) => safeFilePath(String(value ?? '').trim());
+  const list = (path: string) => {
+    if (!info(path).isDirectory) return null;
+    return new Directory(Paths.cache, physical(path))
+      .list()
+      .map((entry) => entry.name)
+      .filter((name) => !hidden(path + '/' + name))
+      .sort();
+  };
+  const remove = (path: string): boolean => {
+    if (!canWrite()) return false;
+    const stat = info(path);
+    if (!stat.exists) return false;
+    const target = physical(path);
+    const commit = () => {
+      if (!removed.has(path)) return;
+      const entry = stat.isDirectory
+        ? new Directory(Paths.cache, target)
+        : resolveCacheFile(target);
+      if (entry.exists) entry.delete();
+      if (target === path) {
+        deps.deleteCacheRecord?.(downloadRecordKey(path));
+        if (readCacheRecordPath(deps.getCacheRecord(path.slice(0, 16))) === '/' + path) {
+          deps.deleteCacheRecord?.(path.slice(0, 16));
+        }
+      }
+    };
+    removed.add(path);
+    if (deps.commitDelete) deps.commitDelete(commit);
+    else commit();
+    return true;
+  };
+  const getFile = (value: unknown): Record<string, unknown> => {
+    const path = pathOf(value);
+    const name = path.slice(path.lastIndexOf('/') + 1);
+    // 不向脚本泄露原生 File / Directory 或真实沙箱地址。
+    return {
+      name,
+      path,
+      getName: () => name,
+      getPath: () => path,
+      getAbsolutePath: () => '/' + path,
+      toString: () => path,
+      exists: () => info(path).exists,
+      isFile: () => {
+        const stat = info(path);
+        return stat.exists && !stat.isDirectory;
+      },
+      isDirectory: () => info(path).isDirectory === true,
+      length: () => (info(path).isDirectory === false ? resolveCacheFile(physical(path)).size : 0),
+      list: () => list(path),
+      listFiles: () => list(path)?.map((child) => getFile(path + '/' + child)) ?? null,
+      delete: () => remove(path),
+    };
+  };
+  const readTxtFile = (value: unknown, charset?: unknown) =>
+    decodeFile(readBytes(pathOf(value)), charset);
+  const readFile = (value: unknown) => {
+    const bytes = readBytes(pathOf(value));
+    return bytes ? Array.from(bytes) : null;
+  };
+  const getTxtInFolder = (value: unknown) => {
+    if (!value || !canWrite()) return '';
+    const path = pathOf(value);
+    if (!info(path).isDirectory) return '';
+    const texts: string[] = [];
+    let remaining = maxBytes;
+    const visit = (folder: string) => {
+      for (const name of list(folder) ?? []) {
+        const child = safeFilePath(folder + '/' + name);
+        if (info(child).isDirectory) visit(child);
+        else {
+          const data = readBytes(child);
+          if (!data) continue;
+          remaining -= data.length;
+          if (remaining < 0) throw new RangeError('目录内容超过上限');
+          texts.push(decodeFile(data));
+        }
+      }
+    };
+    visit(path);
+    remove(path);
+    return texts.join('\n');
+  };
+
+  const unArchiveFile = (value: unknown): string => {
+    if (!value || !canWrite()) return '';
+    const path = pathOf(value);
+    const bytes = readBytes(path);
+    if (!bytes) {
+      const error = new Error(`压缩文件不存在：${path}`);
+      error.name = 'FileNotFoundException';
+      throw error;
+    }
+    const entries = readArchive(bytes, maxBytes, replay);
+    const folder = 'ArchiveTemp/' + md5Hex16(path.slice(path.lastIndexOf('/') + 1));
+    const target = physical(folder);
+    // 先写临时目录，条目冲突或写满时保留上次解包结果。
+    const temp = new Directory(Paths.cache, target + '.tmp');
+    if (temp.exists) temp.delete();
+    temp.create({ intermediates: true });
+    try {
+      for (const [name, data] of entries) {
+        if (data) writeCacheBytes(target + '.tmp/' + name, data, maxBytes);
+        else new Directory(temp, name).create({ intermediates: true, idempotent: true });
+      }
+      const dir = new Directory(Paths.cache, target);
+      if (dir.exists) dir.delete();
+      temp.moveSync(dir);
+    } catch (error) {
+      if (temp.exists) temp.delete();
+      throw error;
+    }
+    for (const item of removed)
+      if (item === folder || item.startsWith(folder + '/')) removed.delete(item);
+    return folder;
+  };
+
+  const archiveMember = (input: unknown, member: unknown) => {
+    const source = String(input ?? '');
+    const hex = /^https?:\/\//i.test(source) ? deps.requestBinary(source) : source;
+    const path = safeFilePath(String(member ?? ''), true);
+    return readArchive(binaryBytes(hex, maxBytes), maxBytes, replay, path).get(path) ?? null;
+  };
+  const archiveText = (input: unknown, member: unknown, charset?: unknown) =>
+    decodeFile(archiveMember(input, member), charset);
+  const archiveBytes = (input: unknown, member: unknown) => {
+    const data = archiveMember(input, member);
+    return data ? Array.from(data) : null;
+  };
 
   /** 登记 downloadFile 产物，供孤儿清理识别；键与 cacheFile 的 md5 键区分，不影响其过期语义 */
   const registerDownloadedFile = (filename: string): void => {
@@ -227,14 +409,16 @@ export function createFileBridge(deps: FileBridgeDeps): FileBridge {
     const optionType = readOptionType(options);
     const type = optionType && /^[a-zA-Z0-9]+$/.test(optionType) ? optionType : getSuffix(urlText);
     const filename = `${md5Hex16(urlText)}.${type}`;
-    const bytes = hexToBytes(deps.requestBinary(urlText));
+    const bytes = binaryBytes(deps.requestBinary(urlText), maxBytes);
 
     writeCacheBytes(`/${filename}`, bytes, maxBytes);
+    removed.delete(filename);
 
     return filename;
   };
 
   const downloadFile = (url: unknown): string => {
+    if (!canWrite()) return '';
     const urlText = String(url ?? '');
 
     if (!urlText.trim()) {
@@ -251,6 +435,7 @@ export function createFileBridge(deps: FileBridgeDeps): FileBridge {
 
   /** 已废弃的 downloadFile(contentHex, url) 重载：仅 URL 选项带 type 时写入十六进制内容 */
   const downloadFromContent = (content: unknown, url: unknown): string => {
+    if (!canWrite()) return '';
     const urlText = String(url ?? '');
     const optionType = urlText ? readOptionType(splitUrlOptions(urlText).options) : null;
 
@@ -259,17 +444,19 @@ export function createFileBridge(deps: FileBridgeDeps): FileBridge {
     }
 
     const filename = `${md5Hex16(urlText)}.${optionType}`;
-    const bytes = hexToBytes(String(content ?? ''));
+    const bytes = binaryBytes(String(content ?? ''), maxBytes);
 
     // 写新文件前先加载索引并完成孤儿清理，与 downloadFile 保持一致
     deps.ensureCacheLoaded();
     writeCacheBytes(`/${filename}`, bytes, maxBytes);
+    removed.delete(filename);
     registerDownloadedFile(filename);
 
     return `/${filename}`;
   };
 
   const cacheFile = (urlStr: unknown, saveTime?: unknown): string => {
+    if (!canWrite()) return '';
     const urlText = String(urlStr ?? '');
 
     if (!urlText.trim()) {
@@ -279,7 +466,11 @@ export function createFileBridge(deps: FileBridgeDeps): FileBridge {
     const key = md5Hex16(urlText);
     const record = parseCacheRecord(deps.getCacheRecord(key));
 
-    if (record && (record.expireAt <= 0 || hostDateNow() < record.expireAt)) {
+    if (
+      record &&
+      !hidden(pathOf(record.path)) &&
+      (record.expireAt <= 0 || hostDateNow() < record.expireAt)
+    ) {
       const bytes = readCacheBytes(record.path);
 
       if (bytes) {
@@ -297,12 +488,12 @@ export function createFileBridge(deps: FileBridgeDeps): FileBridge {
 
     deps.setCacheRecord(key, JSON.stringify({ path, expireAt }));
 
-    return cacheText(path);
+    return readCacheText(path);
   };
 
   const importScript = (path: unknown): string => {
     const target = String(path ?? '').trim();
-    const content = target.startsWith('http') ? cacheFile(target) : cacheText(target);
+    const content = target.startsWith('http') ? cacheFile(target) : readTxtFile(target);
 
     if (!content.trim()) {
       throw new Error(`${target} 内容获取失败或者为空`);
@@ -311,5 +502,27 @@ export function createFileBridge(deps: FileBridgeDeps): FileBridge {
     return content;
   };
 
-  return { importScript, cacheFile, downloadFile, downloadFromContent };
+  return {
+    importScript,
+    cacheFile,
+    downloadFile,
+    downloadFromContent,
+    getFile,
+    readFile,
+    readTxtFile,
+    getTxtInFolder,
+    deleteFile: (path: unknown) => remove(pathOf(path)),
+    unArchiveFile,
+    unzipFile: unArchiveFile,
+    unrarFile: unArchiveFile,
+    un7zFile: unArchiveFile,
+    getZipStringContent: archiveText,
+    getRarStringContent: archiveText,
+    get7zStringContent: archiveText,
+    getZipByteArrayContent: archiveBytes,
+    getRarByteArrayContent: archiveBytes,
+    get7zByteArrayContent: archiveBytes,
+  };
 }
+
+export type FileBridge = ReturnType<typeof createFileBridge>;

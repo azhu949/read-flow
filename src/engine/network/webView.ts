@@ -40,7 +40,7 @@ export interface SourceWebViewRequest {
 export interface SourceWebViewResult {
   /** 页面最终地址 */
   url: string;
-  /** JS 执行结果，或嗅探到的地址（未命中时为空串） */
+  /** JS 执行结果，或首个匹配的地址。捕获一直未命中时以超时错误结束。 */
   body: string;
   /** 页面 document.cookie，供写回 CookieJar */
   cookie?: string;

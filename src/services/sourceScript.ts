@@ -1,10 +1,12 @@
 import { loadBookSource } from '@/services/bookSources';
+import { captureChapterTheme, type ChapterTheme } from '@/engine/legado-js/readBookConfig';
 import { appendSourceDebugLog } from '@/services/sourceDebugLogs';
 import {
   isSameSessionState,
   loadSourceSession,
   mergeRuntimeSessionChanges,
   persistRuntimeSession,
+  type SourceSessionKey,
 } from '@/services/sourceSession';
 import { AppError, getErrorMessage, isScriptAbortError, toAppError } from '@/utils/errors';
 
@@ -24,6 +26,7 @@ import {
 } from '@/engine/legado-js/transport';
 import type {
   LegadoBrowserHandler,
+  LegadoBrowserPageOptions,
   LegadoHttpSender,
   LegadoJsAction,
   LegadoLoginRequest,
@@ -46,11 +49,13 @@ import {
   createResponseObject,
   createRuleVariableView,
   jarCookieFor,
+  readLoginHeaderMap,
   readResponseMetadata,
   readScriptGInt,
   runLegadoScript,
 } from '@/engine/legado-js/interpreter';
-import { parseConcurrentRate, waitForSourceRateLimit } from '@/engine/network/sourceRateLimit';
+import { parseConcurrentRate, runSourceRequest } from '@/engine/network/sourceRateLimit';
+import { isLoginHeaderSite } from '@/engine/network/url';
 import {
   buildWebJsRuleScript,
   scriptValueToText,
@@ -58,8 +63,10 @@ import {
   type RuleWebJsRequest,
 } from '@/engine/rule/script';
 import {
+  isThemeAware,
   readLegadoSourceConfig,
   resolveSourceLoginScript,
+  sourceHeaderProxy,
   type LegadoSourceConfig,
 } from '@/engine/source/legadoConfig';
 import {
@@ -85,11 +92,25 @@ import {
  */
 
 export interface SourceRuntime {
+  chapterTheme?: ChapterTheme;
+  temporaryVariable?: string;
+  sessionKey?: SourceSessionKey;
   source: BookSource;
   config: LegadoSourceConfig;
   state: LegadoSessionState;
   /** 创建运行时的会话基线，结束时只把相对基线真正改动的条目合并回数据库 */
   initialSession: LegadoSessionState;
+}
+
+/** 仅在进入正文阶段时调用。后续分页和重放都通过同一运行时读取快照。 */
+export function bindChapterTheme(
+  runtime: SourceRuntime,
+  theme?: ChapterTheme,
+): ChapterTheme | undefined {
+  runtime.chapterTheme = isThemeAware(runtime.config)
+    ? (theme ?? captureChapterTheme())
+    : undefined;
+  return runtime.chapterTheme;
 }
 
 export async function loadSourceRuntime(sourceId: string): Promise<SourceRuntime> {
@@ -135,7 +156,12 @@ export interface RuleRunnerHooks {
   /** 打开书源网页并取回最终 HTML，未传时使用全局网页弹层 */
   openBrowser?: LegadoBrowserHandler;
   /** 打开书源网页浏览 */
-  onOpenUrl?: (url: string, title?: string, html?: string) => void;
+  onOpenUrl?: (
+    url: string,
+    title?: string,
+    html?: string,
+    options?: LegadoBrowserPageOptions,
+  ) => void;
   /** 图片验证码输入，未传时使用全局验证码弹窗 */
   requestVerificationCode?: (imageUrl: string) => Promise<string>;
   /** 规则执行时附带本次输入，供目录区分章节原值与脚本修改的快照。 */
@@ -278,7 +304,7 @@ export async function flushSourceRuntime(runtime: SourceRuntime): Promise<void> 
 
 async function saveRuntimeSession(runtime: SourceRuntime): Promise<void> {
   const next = await persistRuntimeSession(
-    runtime.source.id,
+    runtime.sessionKey ?? runtime.source.id,
     runtime.initialSession,
     runtime.state,
   );
@@ -374,6 +400,7 @@ function createLoggedSender(
   signal?: AbortSignal,
   rateLimit?: {
     sourceUrl?: string;
+    concurrencyLimit?: number;
     concurrentRate?: string;
     /** 动态读取当前 concurrentRate：脚本里 source.putConcurrent 修改后立即生效 */
     getConcurrentRate?: () => string;
@@ -381,22 +408,29 @@ function createLoggedSender(
 ): LegadoHttpSender {
   return async (request) => {
     throwIfCancelled(signal);
-    // 书源 concurrentRate：脚本里的 java.ajax 等请求与规则请求共用同一书源限速。
-    // 同一逻辑请求的重试由宿主带上 skipRateLimit，避免一次请求反复占用额度。
-    if (!request.skipRateLimit) {
-      const concurrentRate = rateLimit?.getConcurrentRate
-        ? rateLimit.getConcurrentRate()
-        : rateLimit?.concurrentRate;
-      await waitForSourceRateLimit(rateLimit?.sourceUrl, concurrentRate, signal);
-    }
-    throwIfCancelled(signal);
-
-    const startedAt = Date.now();
+    let startedAt = Date.now();
     const cookie = maskCookieHeader(request.headers);
     const target = `${request.method} ${truncateLogText(maskSensitiveUrl(request.url), 300)}`;
 
     try {
-      const response = await fetchHttpSender(request, { signal });
+      const send = () => {
+        startedAt = Date.now();
+        return fetchHttpSender(request, { signal });
+      };
+      // ajaxAll 的 skipRateLimit 只跳过时间窗口。登录检查补发已在 transport 取得名额。
+      const response = await (request.sourceSlotHeld
+        ? send()
+        : runSourceRequest(
+            {
+              sourceUrl: rateLimit?.sourceUrl,
+              concurrencyLimit: rateLimit?.concurrencyLimit,
+              concurrentRate: request.skipRateLimit
+                ? undefined
+                : (rateLimit?.getConcurrentRate?.() ?? rateLimit?.concurrentRate),
+              signal,
+            },
+            send,
+          ));
       const elapsedMs = Date.now() - startedAt;
       const headerLines = Object.entries(sanitizeRequestHeaders(request.headers)).map(
         ([name, value]) => `  ${name}: ${truncateLogText(value, 240)}`,
@@ -503,7 +537,12 @@ export interface RunSourceScriptOptions {
   loginRequest?: LegadoLoginRequest;
   onLog?: (message: string) => void;
   onToast?: (message: string) => void;
-  onOpenUrl?: (url: string, title?: string, html?: string) => void;
+  onOpenUrl?: (
+    url: string,
+    title?: string,
+    html?: string,
+    options?: LegadoBrowserPageOptions,
+  ) => void;
   /** 打开书源网页并取回最终 HTML 或页面结果，未传时使用全局网页弹层 */
   openBrowser?: LegadoBrowserHandler;
   /** 图片验证码输入，未传时使用全局验证码弹窗 */
@@ -633,11 +672,13 @@ export async function runSourceScript(
   const stateSink: { current: LegadoSessionState | null } = { current: null };
 
   const scriptOptions: LegadoScriptOptions = {
+    chapterTheme: runtime.chapterTheme,
     input: {
       lib: runtime.config.jsLib,
       code,
       values: options.values ?? {},
       sourceName: runtime.source.name,
+      temporaryVariable: runtime.temporaryVariable,
       sourceUrl: runtime.source.url,
       bookSourceType: runtime.config.bookSourceType,
       loginUi: runtime.config.loginUi,
@@ -651,6 +692,7 @@ export async function runSourceScript(
     send: createLoggedSender(runtime.source.id, options.onHttpExchange, options.signal, {
       sourceUrl: runtime.source.url,
       getConcurrentRate: () => runtime.config.concurrentRate,
+      concurrencyLimit: runtime.config.concurrencyLimit,
     }),
     // 书源声明了 enabledCookieJar 时，响应里的 Set-Cookie 要被保存并在后续
     // 请求中自动带上，与 Legado 的 CookieJar 行为一致。
@@ -662,7 +704,10 @@ export async function runSourceScript(
     onLog: options.onLog,
     onToast: options.onToast,
     onWarning: (message) => logger.warn('[legado-session]', message),
-    onOpenUrl: options.onOpenUrl ?? openSourceBrowserPage,
+    onOpenUrl:
+      options.onOpenUrl ??
+      ((url, title, html, pageOptions) =>
+        openSourceBrowserPage(url, title, html, pageOptions, options.signal)),
     onSourceAction: (action) => {
       if (!isDuplicateLegadoAction(actions, action)) {
         actions.push(action);
@@ -690,6 +735,10 @@ export async function runSourceScript(
     // 依赖它；按相对基线的差异合并，保留并发请求写入的 Cookie 与会话变量。
     // persist 只控制是否落库。
     runtime.state = mergeRuntimeSessionChanges(baseState, result.state, runtime.state);
+    // 重放时解释器会复制文章，后续字段只能沿用成功轮次的变量。
+    if (options.values?.rssArticle && result.rssArticle) {
+      Object.assign(options.values.rssArticle, result.rssArticle);
+    }
 
     if (options.persist !== false) {
       await saveRuntimeSession(runtime);
@@ -715,6 +764,12 @@ export async function runSourceScript(
 export interface RuntimeRequestHooks {
   onSourceAction?: RuleRunnerHooks['onSourceAction'];
   onHttpExchange?: (exchange: SourceScriptHttpExchange) => void;
+  /** 在每次发送前，按 URL 脚本的最终地址和登录检查当前轮的会话更新请求头。 */
+  resolveHeaders?: (
+    runtime: SourceRuntime,
+    targetUrl: string,
+    headers: Record<string, string>,
+  ) => Record<string, string>;
   /** 登录检查脚本的总超时，独立于每次 HTTP 请求的读取超时。 */
   timeoutMs?: number;
 }
@@ -836,6 +891,8 @@ export async function requestRuntimeSourceContent(
   const parentRunner: RuntimeRuleRunner | undefined = options.runScript;
   const requestOptionsFor = (local: SourceRuntime): SourceContentRequestOptions => ({
     ...options,
+    sourceUrl: local.source.url || options.sourceUrl,
+    concurrencyLimit: local.config.concurrencyLimit,
     urlTemplateEvaluated: needsTemplate || options.urlTemplateEvaluated,
     runScript:
       local === runtime
@@ -843,8 +900,27 @@ export async function requestRuntimeSourceContent(
         : (parentRunner?.withRuntime?.(local, options.signal) ?? parentRunner),
     // 检查脚本需要看到真实非 2xx 状态与响应正文。
     ...(checkScript ? { allowNon2xxResponse: true } : {}),
+    resolveSourceProxy: (targetUrl) => {
+      const sourceUrl = local.source.url;
+      const login = isLoginHeaderSite(
+        sourceUrl,
+        targetUrl,
+        options.scriptValues?.baseUrl || sourceUrl,
+      )
+        ? readLoginHeaderMap(local.state, sourceUrl)
+        : undefined;
+      return (
+        sourceHeaderProxy(login) ??
+        sourceHeaderProxy(options.headers) ??
+        sourceHeaderProxy(local.config.header)
+      );
+    },
     applyCookies: (headers, targetUrl) =>
-      withSessionCookies(headers, (cookieUrl) => jarCookieFor(local.state, cookieUrl), targetUrl),
+      withSessionCookies(
+        hooks.resolveHeaders?.(local, targetUrl, headers) ?? headers,
+        (cookieUrl) => jarCookieFor(local.state, cookieUrl),
+        targetUrl,
+      ),
     onSetCookie:
       local.config.enabledCookieJar !== false
         ? (targetUrl, setCookie) => applyResponseCookies(local.state, targetUrl, setCookie)

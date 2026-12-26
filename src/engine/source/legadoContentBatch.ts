@@ -38,6 +38,7 @@ export interface ContentBatchChapter {
   start?: number | null;
   end?: number | null;
   imgUrl?: string | null;
+  reviewImg?: string | null;
   lyric?: string | null;
   danmaku?: string | null;
   variableMap?: Record<string, unknown>;
@@ -82,6 +83,7 @@ export function createContentBatchChapterContexts(
       index: chapter.index,
       tag: chapter.tag ?? null,
       wordCount: chapter.wordCount ?? null,
+      reviewImg: chapter.reviewImg,
       ...(chapter.imgUrl ? { imgUrl: chapter.imgUrl } : {}),
       ...(chapter.lyric ? { lyric: chapter.lyric } : {}),
       ...(chapter.danmaku ? { danmaku: chapter.danmaku } : {}),

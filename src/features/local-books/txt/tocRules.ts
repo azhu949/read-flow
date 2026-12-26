@@ -12,6 +12,7 @@ export interface TxtTocRule {
   name: string;
   /** 逐行匹配的正则字符串 */
   rule: string;
+  volumeRule?: string;
   /** 说明用的示例标题，不参与解析 */
   example: string;
   enabled: boolean;
@@ -99,6 +100,7 @@ export function matchTxtChapterTitle(line: string, rule: string): string | null 
 export interface TxtTocMatch {
   /** 原文本中的行号，从 0 开始 */
   lineIndex: number;
+  volumeRule?: string;
   title: string;
 }
 
@@ -131,7 +133,7 @@ export function findTxtChapterTitleLines(
       const title = matchTxtChapterTitle(text, rule.rule);
 
       if (title !== null) {
-        matches.push({ lineIndex, title });
+        matches.push({ lineIndex, title, volumeRule: rule.volumeRule });
         return;
       }
     }

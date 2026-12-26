@@ -111,7 +111,38 @@ body {
   break-inside: avoid;
   page-break-inside: avoid;
 }
-.chapter-title-icon {
+.chapter-icon-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  vertical-align: middle;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  color: inherit;
+  background: transparent;
+  font: inherit;
+  cursor: pointer;
+  -webkit-appearance: none;
+  appearance: none;
+}
+.block-image-action, .inline-image {
+  font: inherit;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  max-width: 100%;
+  -webkit-appearance: none;
+  appearance: none;
+}
+.chapter-icon-action:focus-visible, .block-image-action:focus-visible, .inline-image:focus-visible {
+  outline: 2px solid currentColor;
+}
+.chapter-icon-action:active { opacity: 0.65; }
+.chapter-title-icon, .chapter-review-icon {
   display: inline-block;
   height: calc(var(--font-size) * var(--title-scale));
   width: auto;
@@ -122,6 +153,11 @@ body {
   object-fit: contain;
   break-inside: avoid;
 }
+.chapter-review-icon {
+  margin: 0 0 0 0.35em;
+  max-width: 2.6em;
+}
+.chapter-icon-action .actionable { margin: 0; }
 .para {
   margin: 0 var(--pad-x) var(--para-gap);
   font-family: var(--font-family);
@@ -473,11 +509,11 @@ body {
 <body>
 <div id="stage">
   <div id="base"><div id="track"></div></div>
-  <div id="leaf">
+  <div id="leaf" aria-hidden="true" inert>
     <div id="leafTrack"></div>
     <div id="leafShadow"></div>
   </div>
-  <div id="turn">
+  <div id="turn" aria-hidden="true" inert>
     <div id="turnPage"><div id="turnTrack"></div></div>
     <div id="turnShade"></div>
   </div>
@@ -2541,13 +2577,15 @@ body {
     var current = node;
 
     while (current && current !== stage) {
+      if (current.classList && (current.classList.contains('chapter-icon-action') ||
+          current.classList.contains('inline-image') || current.classList.contains('block-image-action'))) {
+        return current.querySelector('img');
+      }
       if (current.tagName === 'IMG') {
         var parent = current.parentNode;
-
-        if (current.classList.contains('chapter-title-icon') && current.classList.contains('actionable')) {
-          return current;
-        }
-        if (parent && parent.classList && (parent.classList.contains('block-image') || parent.classList.contains('inline-image'))) {
+        if (parent && parent.classList && (parent.classList.contains('block-image') ||
+            parent.classList.contains('inline-image') || parent.classList.contains('block-image-action') ||
+            parent.classList.contains('chapter-icon-action'))) {
           return current;
         }
 
@@ -2897,11 +2935,15 @@ body {
         var blockIndex = blockAttr === null ? -1 : parseInt(blockAttr, 10);
         var rawSrc = image.getAttribute('src') || '';
 
+        var titleIcon = image.classList.contains('chapter-title-icon');
+        var reviewIcon = image.classList.contains('chapter-review-icon');
         post({
           type: 'image',
-          titleIcon: image.classList.contains('chapter-title-icon'),
-          // data URL 体积大，不跨桥传递，RN 侧按 block 下标回查原图地址
-          src: rawSrc.indexOf('data:') === 0 ? '' : rawSrc,
+          titleIcon: titleIcon,
+          reviewIcon: reviewIcon,
+          contentKey: state.contentKey,
+          // 动作图片与 data URL 都由 RN 按位置回查，避免在消息里复制带参数的请求地址。
+          src: titleIcon || reviewIcon || figure.tagName === 'BUTTON' || rawSrc.indexOf('data:') === 0 ? '' : rawSrc,
           alt: image.getAttribute('alt') || '',
           block: isNaN(blockIndex) ? -1 : blockIndex,
         });
@@ -2966,6 +3008,7 @@ body {
       clearSelection(false);
       clearPendingTap();
       showMarks();
+      state.contentKey = payload.contentKey;
       track.innerHTML = payload.html + '<div class="track-end"></div>';
       leafTrack.innerHTML = track.innerHTML;
       turnTrack.innerHTML = track.innerHTML;

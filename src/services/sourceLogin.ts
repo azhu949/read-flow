@@ -1,4 +1,8 @@
-import type { LegadoBrowserHandler, LegadoSessionState } from '@/engine/legado-js/types';
+import type {
+  LegadoBrowserHandler,
+  LegadoBrowserPageOptions,
+  LegadoSessionState,
+} from '@/engine/legado-js/types';
 import { scriptValueToText } from '@/engine/rule/script';
 import { isJsSource, resolveSourceLoginScript } from '@/engine/source/legadoConfig';
 import {
@@ -14,7 +18,14 @@ import { AppError, getErrorMessage } from '@/utils/errors';
 
 import { loadJsSourceMeta } from './jsSource';
 import { loadSourceRuntime, runSourceScript, type SourceRuntime } from './sourceScript';
-import { resetSourceSession, saveSourceSession } from './sourceSession';
+import {
+  resetSourceSession,
+  updateSourceSession,
+  saveSourceSession,
+  type SourceSessionKey,
+} from './sourceSession';
+import { createRssRuntime } from './rssRuntime';
+import { loadRssSources } from './rssSources';
 
 /**
  * 书源登录。
@@ -412,7 +423,15 @@ export interface SourceLoginV2State {
   stateJson: string;
 }
 
+async function loadLoginRuntime(key: SourceSessionKey): Promise<SourceRuntime> {
+  if (typeof key === 'string') return loadSourceRuntime(key);
+  const source = (await loadRssSources()).find((item) => item.id === key.rssId);
+  if (!source) throw new AppError('VALIDATION_FAILED', '订阅源不存在或已被删除');
+  return createRssRuntime(source);
+}
+
 export interface SourceLoginStatus {
+  sourceName: string;
   /** 是否有可渲染的登录界面或可执行的登录操作（表单、v2 UI、登录脚本或已登录态） */
   hasLoginUi: boolean;
   /** 书源是否声明了登录入口（loginUrl 非空、声明登录表单或存在 login() 脚本） */
@@ -673,10 +692,10 @@ export interface SourceLoginV2RenderResult {
 
 /** 登录 UI v2：按 stateJson（默认空对象）渲染 rows 与界面字段 */
 export async function renderSourceLoginV2(
-  sourceId: string,
+  sourceId: SourceSessionKey,
   stateJson = '{}',
 ): Promise<SourceLoginV2RenderResult> {
-  const runtime = await loadSourceRuntime(sourceId);
+  const runtime = await loadLoginRuntime(sourceId);
   const normalizedState = stateJson.trim() || '{}';
   const rows = await renderLoginUiV2Rows(runtime, normalizedState);
 
@@ -697,7 +716,12 @@ export interface SourceLoginV2ActionInput {
   stateJson?: string;
   form?: Record<string, string>;
   onToast?: (message: string) => void;
-  onOpenUrl?: (url: string, title?: string, html?: string) => void;
+  onOpenUrl?: (
+    url: string,
+    title?: string,
+    html?: string,
+    options?: LegadoBrowserPageOptions,
+  ) => void;
   openBrowser?: LegadoBrowserHandler;
 }
 
@@ -720,10 +744,10 @@ export interface SourceLoginV2ActionResult {
 
 /** 登录 UI v2：执行 loginAction(action,state,form) 并落库 login 命令 */
 export async function submitSourceLoginV2Action(
-  sourceId: string,
+  sourceId: SourceSessionKey,
   input: SourceLoginV2ActionInput,
 ): Promise<SourceLoginV2ActionResult> {
-  const runtime = await loadSourceRuntime(sourceId);
+  const runtime = await loadLoginRuntime(sourceId);
   const loginScript = requireLoginUiV2Script(runtime);
   const stateJson = input.stateJson?.trim() || '{}';
   const form = input.form ?? {};
@@ -834,7 +858,8 @@ async function resolveSessionLoginVerdict(
 
   const checkScript = runtime.config.loginCheckJs.trim();
 
-  if (checkScript) {
+  // RSS 的 loginCheckJs 处理 StrResponse，登录面板没有请求结果，不能凭空调用它。
+  if (checkScript && !runtime.sessionKey) {
     try {
       const result = await runSourceScript(runtime, checkScript, { persist: false });
       const text = scriptValueToText(result.value).trim();
@@ -861,8 +886,10 @@ async function resolveSessionLoginVerdict(
   return { loggedIn, hint };
 }
 
-export async function readSourceLoginStatus(sourceId: string): Promise<SourceLoginStatus> {
-  const runtime = await loadSourceRuntime(sourceId);
+export async function readSourceLoginStatus(
+  sourceId: SourceSessionKey,
+): Promise<SourceLoginStatus> {
+  const runtime = await loadLoginRuntime(sourceId);
   const loginUrl = resolveSourceLoginScript(runtime.config);
   const loginUiText = await resolveLoginUiText(runtime);
   let fields: LoginUiField[] = [];
@@ -905,6 +932,7 @@ export async function readSourceLoginStatus(sourceId: string): Promise<SourceLog
   const webLoginUrl = isHttpUrl(runtime.config.loginUrl) ? runtime.config.loginUrl.trim() : null;
 
   return {
+    sourceName: runtime.source.name,
     // hasLoginUi 只表示存在可渲染的登录界面或可执行的登录操作；
     // 声明了 loginUrl 但无法在应用内渲染或执行时，由登录页按 hasLoginEntry / webLoginUrl 展示说明卡。
     hasLoginUi: fields.length > 0 || loginUiV2 !== null || hasLoginScript || loggedIn,
@@ -923,7 +951,12 @@ export async function readSourceLoginStatus(sourceId: string): Promise<SourceLog
 export interface SourceLoginInput {
   values: Record<string, string>;
   onToast?: (message: string) => void;
-  onOpenUrl?: (url: string, title?: string, html?: string) => void;
+  onOpenUrl?: (
+    url: string,
+    title?: string,
+    html?: string,
+    options?: LegadoBrowserPageOptions,
+  ) => void;
   openBrowser?: LegadoBrowserHandler;
 }
 
@@ -934,10 +967,10 @@ export interface SourceLoginResult {
 }
 
 export async function loginSource(
-  sourceId: string,
+  sourceId: SourceSessionKey,
   input: SourceLoginInput,
 ): Promise<SourceLoginResult> {
-  const runtime = await loadSourceRuntime(sourceId);
+  const runtime = await loadLoginRuntime(sourceId);
   const messages: string[] = [];
 
   runtime.state.loginInfo = { ...runtime.state.loginInfo, ...input.values };
@@ -988,14 +1021,24 @@ export async function loginSource(
   }
 }
 
-export async function logoutSource(sourceId: string): Promise<void> {
-  const runtime = await loadSourceRuntime(sourceId);
+export async function logoutSource(sourceId: SourceSessionKey): Promise<void> {
+  const runtime = await loadLoginRuntime(sourceId);
   const messages: string[] = [];
   const code = buildLogoutCode(resolveSourceLoginScript(runtime.config), runtime.config.jsLib);
 
   if (!code) {
-    const cleared = await resetSourceSession(sourceId);
-    await saveSourceSession(sourceId, { ...cleared, loginInfo: {} });
+    if (typeof sourceId === 'string') {
+      await resetSourceSession(sourceId);
+    } else {
+      // RSS 自定义变量也是用户在编辑器里保存的配置，退出登录时保留。
+      await updateSourceSession(sourceId, (state) => ({
+        ...state,
+        cookies: {},
+        locals: {},
+        loginInfo: {},
+        infoMap: {},
+      }));
+    }
     return;
   }
 
@@ -1007,7 +1050,12 @@ export async function logoutSource(sourceId: string): Promise<void> {
 
 export interface SourceActionOptions {
   onToast?: (message: string) => void;
-  onOpenUrl?: (url: string, title?: string, html?: string) => void;
+  onOpenUrl?: (
+    url: string,
+    title?: string,
+    html?: string,
+    options?: LegadoBrowserPageOptions,
+  ) => void;
   openBrowser?: LegadoBrowserHandler;
   /** 界面上已填写但尚未保存的 loginUi 取值，按钮脚本通过 result 读取 */
   values?: Record<string, string>;
@@ -1017,11 +1065,11 @@ export interface SourceActionOptions {
 
 /** 执行 loginUi 中按钮声明的脚本，例如注册、查看账号信息 */
 export async function runSourceAction(
-  sourceId: string,
+  sourceId: SourceSessionKey,
   action: string,
   options: SourceActionOptions = {},
 ): Promise<string> {
-  const runtime = await loadSourceRuntime(sourceId);
+  const runtime = await loadLoginRuntime(sourceId);
   const messages: string[] = [];
   const loginInfo = { ...runtime.state.loginInfo, ...options.values };
 
@@ -1068,13 +1116,13 @@ export interface SourceLoginFieldResult {
  * 因此需要把最新取值作为 infoMap 注入脚本，执行后统一落库。
  */
 export async function applySourceLoginField(
-  sourceId: string,
+  sourceId: SourceSessionKey,
   field: LoginUiField,
   value: string,
   values: Record<string, string>,
   options: SourceActionOptions = {},
 ): Promise<SourceLoginFieldResult> {
-  const runtime = await loadSourceRuntime(sourceId);
+  const runtime = await loadLoginRuntime(sourceId);
   const infoMap: Record<string, string> = { ...values, [field.name]: value };
 
   runtime.state.loginInfo = { ...runtime.state.loginInfo, ...infoMap };

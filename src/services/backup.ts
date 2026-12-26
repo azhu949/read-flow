@@ -1862,7 +1862,8 @@ async function restoreEditedChapters(
            content = excluded.content,
            byte_size = excluded.byte_size,
            cached_at = excluded.cached_at,
-           edited_by_user = 1`,
+           edited_by_user = 1,
+           theme_fingerprint = NULL`,
         [chapter.id, item.content, item.content, item.cachedAt],
       );
       await db.runAsync('UPDATE chapters SET is_cached = 1 WHERE id = ?', [chapter.id]);

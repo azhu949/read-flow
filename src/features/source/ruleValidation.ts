@@ -1,3 +1,4 @@
+import { parseSourceModules } from '@/engine/source/legadoModules';
 import {
   findUrlOptionsSeparator,
   parseLooseJson,
@@ -466,6 +467,22 @@ export function validateSourceRuleValues(
     push('base', 'exploreUrl', '发现地址 exploreUrl', validateUrlField(values.exploreUrl, false));
   }
 
+  const checkModules = (raw: string, key: 'homepageModules' | 'relatedBooks') => {
+    let error: string | null = null;
+    parseSourceModules(raw, key, (message) => {
+      error ??= message;
+    });
+    return error;
+  };
+  if (changed(values.homepageModules, original?.homepageModules)) {
+    push(
+      'base',
+      'homepageModules',
+      '首页模块 homepageModules',
+      checkModules(values.homepageModules, 'homepageModules'),
+    );
+  }
+
   if (changed(values.charset, original?.charset)) {
     push('base', 'charset', '字符集 charset', validateCharset(values.charset));
   }
@@ -500,7 +517,18 @@ export function validateSourceRuleValues(
       const originalValue = originalRules[field.key] ?? '';
 
       if (changed(value, originalValue)) {
-        push(group.key, field.key, field.label, validateRuleValue(value));
+        push(
+          group.key,
+          field.key,
+          field.label,
+          field.key === 'relatedBooks'
+            ? checkModules(value, 'relatedBooks')
+            : field.key === 'themeAware'
+              ? !value.trim() || /^(true|false|0|1)$/i.test(value.trim())
+                ? null
+                : '请填写 true、false、1 或 0'
+              : validateRuleValue(value),
+        );
       }
     });
   });

@@ -1,11 +1,11 @@
+import { parseHtml, textOf, type HtmlNode } from '@/engine/rule/html';
 import { decodeInlineHtml } from './html';
 import type { EpubArchive } from './zip';
 
 /**
  * EPUB 包描述文件（container.xml + OPF）与目录（nav / NCX）解析。
  *
- * 只用正则处理 XML：EPUB 的这几个文件结构固定，
- * 引入完整 XML 解析器对包体积与性能都不划算。
+ * 包描述文件按标签取值。嵌套目录复用现有 HTML/XML 解析器，保留无链接父节点。
  */
 
 export interface EpubManifestItem {
@@ -170,64 +170,75 @@ export function parseOpf(xml: string, opfPath: string): EpubPackage {
   };
 }
 
-/** 把目录条目合并进映射，已存在的路径不覆盖 */
-export function mergeToc(target: Map<string, string>, source: Map<string, string>): void {
-  source.forEach((title, path) => {
-    if (!target.has(path)) {
-      target.set(path, title);
-    }
+export interface EpubTocEntry {
+  title: string;
+  parent?: EpubTocEntry;
+}
+
+export type EpubToc = Map<string, EpubTocEntry>;
+
+export function mergeToc(target: EpubToc, source: EpubToc): void {
+  source.forEach((entry, path) => {
+    if (!target.has(path)) target.set(path, entry);
   });
 }
 
-/** EPUB3 nav 文档中的 toc 列表 */
-export function parseNavToc(html: string, navPath: string): Map<string, string> {
-  const result = new Map<string, string>();
-  const navMatch =
-    /<nav\b[^>]*(?:epub:type\s*=\s*["']toc["']|role\s*=\s*["']doc-toc["'])[^>]*>([\s\S]*?)<\/nav\s*>/i.exec(
-      html,
-    );
-  const body = navMatch?.[1] ?? html;
-  const anchorPattern = /<a\b[^>]*>([\s\S]*?)<\/a\s*>/gi;
-  const baseDir = dirname(navPath);
-  let anchorMatch: RegExpExecArray | null = anchorPattern.exec(body);
-
-  while (anchorMatch) {
-    const tag = anchorMatch[0];
-    const hrefMatch = /href\s*=\s*(?:"([^"]+)"|'([^']+)')/i.exec(tag);
-    const href = hrefMatch?.[1] ?? hrefMatch?.[2];
-    const title = decodeInlineHtml(anchorMatch[1] ?? '');
-
-    if (href && title.length > 0) {
-      const path = resolveZipPath(baseDir, href);
-      result.set(path, title);
-    }
-
-    anchorMatch = anchorPattern.exec(body);
-  }
-
-  return result;
+function tag(node: HtmlNode): string {
+  return (node.rawTagName ?? '').toLowerCase().split(':').pop() ?? '';
 }
 
-/** EPUB2 NCX 目录 */
-export function parseNcxToc(xml: string, ncxPath: string): Map<string, string> {
-  const result = new Map<string, string>();
-  const baseDir = dirname(ncxPath);
-  const segments = xml.split(/<navPoint\b/i).slice(1);
-
-  segments.forEach((segment) => {
-    const textMatch = /<text\b[^>]*>([\s\S]*?)<\/text\s*>/i.exec(segment);
-    const contentMatch = /<content\b[^>]*>/i.exec(segment);
-    const src = contentMatch ? readAttribute(contentMatch[0], 'src') : null;
-    const title = textMatch?.[1] ? decodeInlineHtml(textMatch[1]) : '';
-
-    if (src && title.length > 0) {
-      const path = resolveZipPath(baseDir, src);
-
-      if (!result.has(path)) {
-        result.set(path, title);
+function readToc(root: HtmlNode, baseDir: string, ncx: boolean): EpubToc {
+  const result: EpubToc = new Map();
+  const visit = (node: HtmlNode, parent?: EpubTocEntry, depth = 0): void => {
+    if (depth > 96) return;
+    let container = parent;
+    const name = tag(node);
+    if (name === (ncx ? 'navpoint' : 'li')) {
+      const label = node.children.find((child) =>
+        ncx ? tag(child) === 'navlabel' : ['a', 'span'].includes(tag(child)),
+      );
+      const title = label ? textOf(label).trim() : '';
+      const link = ncx ? node.children.find((child) => tag(child) === 'content') : label;
+      const href = link?.getAttribute(ncx ? 'src' : 'href');
+      if (title) {
+        container = { title, parent };
+        if (href && !href.startsWith('#')) {
+          const path = resolveZipPath(baseDir, href);
+          // 阅读器按文件分章，多个 fragment 共用首个目录入口。
+          if (!result.has(path)) result.set(path, container);
+        }
       }
     }
-  });
-
+    for (const child of node.children) visit(child, container, depth + 1);
+  };
+  visit(root);
   return result;
+}
+
+export function parseNavToc(html: string, navPath: string): EpubToc {
+  const root = parseHtml(html);
+  const navs = root.querySelectorAll('nav');
+  const toc = navs.find(
+    (node) =>
+      node.getAttribute('epub:type')?.split(/\s+/).includes('toc') ||
+      node.getAttribute('role') === 'doc-toc',
+  );
+  const section = toc ?? navs[0] ?? root;
+  const result = readToc(section, dirname(navPath), false);
+  if (!result.size) {
+    // 兼容只有锚点、没有列表的旧式目录。
+    for (const a of section.querySelectorAll('a')) {
+      const href = a.getAttribute('href');
+      const title = textOf(a).trim();
+      if (href && title) {
+        const path = resolveZipPath(dirname(navPath), href);
+        if (!result.has(path)) result.set(path, { title });
+      }
+    }
+  }
+  return result;
+}
+
+export function parseNcxToc(xml: string, ncxPath: string): EpubToc {
+  return readToc(parseHtml(xml, { xml: true }), dirname(ncxPath), true);
 }

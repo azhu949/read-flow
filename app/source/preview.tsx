@@ -32,9 +32,11 @@ import { Card } from '@/components/ui/Card';
 import { Screen } from '@/components/ui/Screen';
 import { SegmentedControl, type SegmentOption } from '@/components/ui/SegmentedControl';
 import type { Book } from '@/domain';
-import type { SourceChapter } from '@/engine/source/legadoBook';
+import { createLegadoBookContext, type SourceChapter } from '@/engine/source/legadoBook';
 import { validateLegadoBookType } from '@/engine/source/legadoConfig';
 import { BookInfoEditModal } from '@/features/book/components/BookInfoEditModal';
+import { BookIntroduction } from '@/features/book/components/BookIntroduction';
+import { RelatedBooks } from '@/features/book/components/RelatedBooks';
 import { BookCover } from '@/features/bookshelf/components/BookCover';
 import { SourceEmptyState } from '@/features/source/components/SourceEmptyState';
 import { BookshelfGlass } from '@/features/bookshelf/components/BookshelfGlass';
@@ -334,6 +336,17 @@ export default function SourcePreviewScreen() {
   }, []);
 
   const detail = data?.detail ?? null;
+  const relatedBook = useMemo(
+    () =>
+      data &&
+      createLegadoBookContext({
+        ...data.detail,
+        bookUrl: data.finalBookUrl,
+        latestChapterTitle: data.detail.lastChapter,
+        totalChapterNum: data.chapters.length,
+      }),
+    [data],
+  );
   const chapters = useMemo(() => data?.chapters ?? [], [data]);
   const chapterCount = chapters.filter((chapter) => !chapter.isVolume).length;
   /** 文件书源只有下载链接、没有章节目录，加入书架必然失败，入口要禁用并说明原因 */
@@ -753,22 +766,8 @@ export default function SourcePreviewScreen() {
             />
           </Card>
 
-          {displayIntro ? (
-            <View style={{ marginTop: theme.layout.sectionGap }}>
-              <AppText
-                variant="title3"
-                style={{ marginLeft: theme.spacing.xs, marginBottom: theme.spacing.sm }}
-              >
-                简介
-              </AppText>
-
-              <Card>
-                <AppText variant="subheadline" color="secondaryLabel">
-                  {displayIntro}
-                </AppText>
-              </Card>
-            </View>
-          ) : null}
+          {displayIntro ? <BookIntroduction sourceId={sourceId} intro={displayIntro} /> : null}
+          {relatedBook ? <RelatedBooks sourceId={sourceId} book={relatedBook} /> : null}
         </>
       )}
 

@@ -90,6 +90,9 @@ CREATE TABLE IF NOT EXISTS chapters (
   title TEXT NOT NULL,
   url TEXT,
   img_url TEXT,
+  review_img TEXT,
+  toc_level INTEGER NOT NULL DEFAULT 0,
+  toc_headings TEXT,
   variables TEXT,
   resource_url TEXT,
   start_pos INTEGER,
@@ -113,7 +116,8 @@ CREATE TABLE IF NOT EXISTS chapter_contents (
   content TEXT NOT NULL,
   byte_size INTEGER,
   cached_at INTEGER NOT NULL,
-  edited_by_user INTEGER NOT NULL DEFAULT 0
+  edited_by_user INTEGER NOT NULL DEFAULT 0,
+  theme_fingerprint TEXT
 );`;
 
 const readingProgress = `

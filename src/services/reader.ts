@@ -1,11 +1,17 @@
 import {
   createRepositories,
   getDatabase,
+  type ChapterContentPatch,
   type ChapterExtrasPatch,
   type Repositories,
 } from '@/database';
 import { hostOfUrl, jarCookieFor } from '@/engine/legado-js/interpreter';
-import { fallbackBookType, validateLegadoBookType } from '@/engine/source/legadoConfig';
+import { captureChapterTheme, isCurrentChapterTheme } from '@/engine/legado-js/readBookConfig';
+import {
+  fallbackBookType,
+  sourceUsesChapterTheme,
+  validateLegadoBookType,
+} from '@/engine/source/legadoConfig';
 import type { LegadoChapterUpdate, LegadoJsAction } from '@/engine/legado-js/types';
 import {
   resolveSourceHeaders,
@@ -22,6 +28,7 @@ import {
 import { scheduleChapterCacheLimitCleanup } from '@/services/chapterCacheLimit';
 import {
   parseChapterVariables,
+  planChapterContentPatch,
   planChapterExtrasPatch,
   readChapterExtras,
 } from '@/services/chapterExtras';
@@ -51,6 +58,8 @@ async function withRepositories<T>(task: (repositories: Repositories) => Promise
 
 export interface BookDetailData {
   book: Book;
+  /** 仅开启 themeAware 时存在，用于识别阅读页内存中的旧正文和预读状态。 */
+  chapterThemeFingerprint?: string;
   chapters: Chapter[];
   progress: ReadingProgress | null;
   bookmarks: Bookmark[];
@@ -66,23 +75,29 @@ export async function loadBookDetail(bookId: string): Promise<BookDetailData> {
         throw new AppError('NOT_FOUND', '书籍不存在或已被删除');
       }
 
+      const source =
+        book.format === 'online' && book.sourceId
+          ? await repositories.sources.getById(book.sourceId)
+          : null;
+      const chapterThemeFingerprint = sourceUsesChapterTheme(source?.rawConfig)
+        ? captureChapterTheme().fingerprint
+        : undefined;
       const [chapters, progress, bookmarks] = await Promise.all([
-        repositories.chapters.listByBook(bookId),
+        repositories.chapters.listByBook(bookId, chapterThemeFingerprint),
         repositories.progress.get(bookId),
         repositories.bookmarks.listByBook(bookId),
       ]);
 
-      if (book.format === 'online' && !validateLegadoBookType(book.sourceType)) {
-        const source = book.sourceId ? await repositories.sources.getById(book.sourceId) : null;
-        return {
-          book: { ...book, sourceType: fallbackBookType(source?.rawConfig) },
-          chapters,
-          progress,
-          bookmarks,
-        };
-      }
-
-      return { book, chapters, progress, bookmarks };
+      return {
+        book:
+          book.format === 'online' && !validateLegadoBookType(book.sourceType)
+            ? { ...book, sourceType: fallbackBookType(source?.rawConfig) }
+            : book,
+        chapterThemeFingerprint,
+        chapters,
+        progress,
+        bookmarks,
+      };
     });
   } catch (error) {
     throw toAppError(error, 'DATABASE_QUERY_FAILED', '读取书籍详情失败');
@@ -120,26 +135,35 @@ export interface LoadChapterInput {
   forceRefresh?: boolean;
   /** 目录脚本触发的刷新可能跨越换源或离开阅读页，过期后不再写入原章节 ID。 */
   isCurrent?: () => boolean;
-  /** 正文规则 ruleContent.title 修正章节标题后回调（数据库已同步） */
-  onChapterTitle?: (title: string) => void;
-  /** 正文规则 ruleContent.title 拆出章节图标地址后回调（数据库已同步） */
-  onChapterImgUrl?: (imgUrl: string) => void;
-  /** 正文规则解析出的歌词/弹幕写回数据库后回调（仅包含实际变更的字段，数据库已同步） */
-  onChapterExtras?: (extras: { lyric?: string; danmaku?: string }) => void;
+  /** 正文和章节字段已一起提交。仅回传本次写入的字段。 */
+  onChapterUpdate?: (patch: ChapterContentPatch) => void;
   /** 缺口 72：正文脚本触发的宿主动作（updateChapter / refresh* / openVideoPlayer） */
   onSourceAction?: (action: LegadoJsAction) => void;
 }
 
 export async function loadChapterContent(input: LoadChapterInput): Promise<string | null> {
   try {
-    const record = await withRepositories((repositories) =>
-      repositories.chapters.getContentState(input.chapter.id),
-    );
+    const requestActive = input.isCurrent ?? (() => true);
+    if (!requestActive()) return null;
+    const repositories = createRepositories(await getDatabase());
+    const record = await repositories.chapters.getContentState(input.chapter.id);
+    if (!requestActive()) return null;
     const cached = record?.content ?? null;
 
     // 手动编辑过的章节即使强制刷新也保留手改内容，需要先恢复原文
-    if (cached !== null && (!input.forceRefresh || record?.editedByUser)) {
-      return cached;
+    if (record?.editedByUser) return cached;
+    if (record && !input.forceRefresh) {
+      if (input.book.format !== 'online' || !input.book.sourceId || !input.chapter.url) {
+        return cached;
+      }
+      const source = await repositories.sources.getById(input.book.sourceId);
+      if (!requestActive()) return null;
+      if (
+        !sourceUsesChapterTheme(source?.rawConfig) ||
+        (record.themeFingerprint && isCurrentChapterTheme(record.themeFingerprint))
+      ) {
+        return cached;
+      }
     }
 
     // RSS 转书籍没有书源，正文按订阅源的 ruleContent 或 feed 条目抓取
@@ -164,9 +188,7 @@ export async function loadChapterContent(input: LoadChapterInput): Promise<strin
         return cached ?? result.text;
       }
 
-      await withRepositories((repositories) =>
-        repositories.chapters.saveContent(input.chapter.id, result.text),
-      );
+      await repositories.chapters.saveContent(input.chapter.id, result.text);
 
       return result.text;
     }
@@ -175,55 +197,51 @@ export async function loadChapterContent(input: LoadChapterInput): Promise<strin
       return cached;
     }
 
-    const isCurrent = input.isCurrent ?? (() => true);
+    let fetched;
+    try {
+      fetched = await fetchOnlineChapter(input.book.sourceId, input.chapter.url, {
+        book: input.book,
+        chapter: input.chapter,
+        onSourceAction: input.onSourceAction,
+        isCurrent: requestActive,
+      });
+    } catch (error) {
+      if (!requestActive()) return null;
+      // 重新配色时书源失效或断网，旧正文仍可阅读。保留旧指纹，下次打开会再次尝试更新。
+      if (
+        cached !== null &&
+        !input.forceRefresh &&
+        !(error instanceof AppError && error.code === 'CANCELLED')
+      ) {
+        return repositories.chapters.getContent(input.chapter.id);
+      }
+      throw error;
+    }
+    const isCurrent = () => requestActive() && isCurrentChapterTheme(fetched.themeFingerprint);
+
+    const { chapters } = repositories;
     if (!isCurrent()) {
       return null;
     }
-    const fetched = await fetchOnlineChapter(input.book.sourceId, input.chapter.url, {
-      book: input.book,
-      chapter: input.chapter,
-      onSourceAction: input.onSourceAction,
-    });
-
-    return await withRepositories(async ({ chapters }) => {
-      if (!isCurrent()) {
-        return null;
+    // 回落的章节地址和空正文不写入缓存。提交成功后才更新阅读会话。
+    if (!fetched.contentFromEmptyRule && fetched.content.trim()) {
+      const patch = planChapterContentPatch(input.chapter, fetched);
+      const saved = await chapters.saveContent(input.chapter.id, fetched.content, {
+        expectedUrl: input.chapter.url,
+        chapterPatch: patch,
+        themeFingerprint: fetched.themeFingerprint,
+        isCurrent,
+      });
+      if (!saved) {
+        // 抓取期间手改优先。目录已替换时不要把其他章节的正文带回旧会话。
+        const latest = await chapters.getContentState(input.chapter.id);
+        return isCurrent() && latest?.editedByUser ? latest.content : null;
       }
-      // 回落的章节地址和空正文不写入缓存。先存正文，再回调标题，避免重排时重复请求。
-      if (!fetched.contentFromEmptyRule && fetched.content.trim()) {
-        await chapters.saveContent(input.chapter.id, fetched.content);
-        scheduleChapterCacheLimitCleanup({ protectChapterIds: [input.chapter.id] });
-      }
+      scheduleChapterCacheLimitCleanup({ protectChapterIds: [input.chapter.id] });
+      if (isCurrent() && Object.keys(patch).length > 0) input.onChapterUpdate?.(patch);
+    }
 
-      if (isCurrent() && fetched.title && fetched.title !== input.chapter.title) {
-        await chapters.updateTitle(input.chapter.id, fetched.title);
-        if (isCurrent()) {
-          input.onChapterTitle?.(fetched.title);
-        }
-      }
-
-      const nextImgUrl = fetched.imgUrl?.trim() ?? '';
-      if (isCurrent() && nextImgUrl && nextImgUrl !== (input.chapter.imgUrl ?? '')) {
-        await chapters.updateImgUrl(input.chapter.id, nextImgUrl);
-        if (isCurrent()) {
-          input.onChapterImgUrl?.(nextImgUrl);
-        }
-      }
-
-      // 章节变量、歌词与弹幕只在非空且与旧值不同时写回。
-      const patch = planChapterExtrasPatch(readChapterExtras(input.chapter), fetched);
-      if (isCurrent() && Object.keys(patch).length > 0) {
-        await chapters.updateChapterExtras(input.chapter.id, patch);
-        if (isCurrent() && (patch.lyric || patch.danmaku)) {
-          input.onChapterExtras?.({
-            ...(patch.lyric ? { lyric: patch.lyric } : {}),
-            ...(patch.danmaku ? { danmaku: patch.danmaku } : {}),
-          });
-        }
-      }
-
-      return isCurrent() ? fetched.content : null;
-    });
+    return isCurrent() ? fetched.content : null;
   } catch (error) {
     throw toAppError(error, 'UNKNOWN', `读取章节内容失败：${getErrorMessage(error)}`);
   }

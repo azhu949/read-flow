@@ -253,6 +253,8 @@ export interface ChapterVideoPlayerProps {
   onOpenExternal?: (url: string) => void;
   /** 解析或播放失败回调 */
   onError?: (message: string) => void;
+  /** 订阅等动态资源需要重新抓取地址与凭证。普通章节仍在本地重新加载。 */
+  onRetry?: () => void;
   /** 点击画面空白处：阅读页用来切换顶栏 / 底栏显隐 */
   onToggleChrome?: () => void;
   /** 浮层标题栏的关闭按钮；章节内嵌播放时不传 */
@@ -294,6 +296,7 @@ export function ChapterVideoPlayer({
   onFullscreenChange,
   onOpenExternal,
   onError,
+  onRetry,
   onToggleChrome,
   onClose,
   lyric = null,
@@ -917,9 +920,9 @@ export function ChapterVideoPlayer({
             {message}
           </AppText>
 
-          {resolved || (resolveError && resolveError !== PLAYBACK_HEADER_ERROR) ? (
+          {onRetry || resolved || (resolveError && resolveError !== PLAYBACK_HEADER_ERROR) ? (
             <Pressable
-              onPress={retry}
+              onPress={onRetry ?? retry}
               hitSlop={8}
               accessibilityRole="button"
               accessibilityLabel="重新加载视频"
@@ -1092,7 +1095,7 @@ export function ChapterVideoPlayer({
             </Pressable>
 
             <Pressable
-              onPress={retry}
+              onPress={onRetry ?? retry}
               hitSlop={8}
               accessibilityRole="button"
               accessibilityLabel="重新加载视频"

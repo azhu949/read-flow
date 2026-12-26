@@ -1,11 +1,17 @@
 import { File } from 'expo-file-system';
 
-import { createRepositories, getDatabase, type Repositories } from '@/database';
+import {
+  createRepositories,
+  getDatabase,
+  type ChapterContentPatch,
+  type Repositories,
+} from '@/database';
 import type { Book, Chapter } from '@/domain';
+import { isCurrentChapterTheme } from '@/engine/legado-js/readBookConfig';
 import { decodeTextFile } from '@/features/local-books/txt/decoding';
 import { parseTxtChapters } from '@/features/local-books/txt/parser';
 import { scheduleChapterCacheLimitCleanup } from '@/services/chapterCacheLimit';
-import { readChapterExtras, writeBackChapterExtras } from '@/services/chapterExtras';
+import { planChapterContentPatch } from '@/services/chapterExtras';
 import { fetchOnlineChapter } from '@/services/onlineBook';
 import { loadTxtTocRules } from '@/services/txtTocRules';
 import { AppError, getErrorMessage, toAppError } from '@/utils/errors';
@@ -61,6 +67,7 @@ export async function saveChapterEdit(chapterId: string, content: string): Promi
 }
 
 export interface RestoreChapterInput {
+  onChapterUpdate?: (patch: ChapterContentPatch) => void;
   book: Book;
   chapter: Chapter;
 }
@@ -95,42 +102,22 @@ export async function restoreChapterContent(input: RestoreChapterInput): Promise
         throw new AppError('VALIDATION_FAILED', '书源未配置正文规则，无法恢复原文');
       }
 
-      if (fetched.title && fetched.title !== chapter.title) {
-        await withRepositories((repositories) =>
-          repositories.chapters.updateTitle(chapter.id, fetched.title ?? ''),
-        );
-      }
-
-      // 图标地址与标题同源，无值时保留章节原有图标
-      const nextImgUrl = fetched.imgUrl?.trim() ?? '';
-
-      if (nextImgUrl && nextImgUrl !== (chapter.imgUrl ?? '')) {
-        await withRepositories((repositories) =>
-          repositories.chapters.updateImgUrl(chapter.id, nextImgUrl),
-        );
-      }
-
-      // 章节变量、歌词与弹幕只在非空且与旧值不同时写回，空值不覆盖旧值
-      await withRepositories((repositories) =>
-        writeBackChapterExtras(
-          repositories.chapters,
-          chapter.id,
-          readChapterExtras(chapter),
-          fetched,
-        ),
-      );
-
-      if (fetched.content.trim().length === 0) {
+      if (!fetched.content.trim()) {
         throw new AppError('VALIDATION_FAILED', '书源没有返回本章正文');
       }
-
-      await withRepositories((repositories) =>
+      const patch = planChapterContentPatch(chapter, fetched);
+      const saved = await withRepositories((repositories) =>
         repositories.chapters.saveContent(chapter.id, fetched.content, {
-          editedByUser: false,
+          expectedUrl: chapter.url ?? undefined,
+          chapterPatch: patch,
           overwriteEdited: true,
+          themeFingerprint: fetched.themeFingerprint,
+          isCurrent: () => isCurrentChapterTheme(fetched.themeFingerprint),
         }),
       );
+      if (!saved) throw new AppError('CANCELLED', '章节或阅读配色已变化，请重新恢复原文');
       scheduleChapterCacheLimitCleanup({ protectChapterIds: [chapter.id] });
+      if (Object.keys(patch).length > 0) input.onChapterUpdate?.(patch);
 
       return fetched.content;
     }

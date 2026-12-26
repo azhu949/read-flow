@@ -36,6 +36,7 @@ import { runSourceContentBatch } from '@/services/onlineBook';
 import { loadExploreBooks, loadExploreEntries } from '@/services/sourceExplore';
 import { loadSourceCatalog, loadSourceContent } from '@/services/sourcePreview';
 import {
+  bindChapterTheme,
   createRuleRunner,
   flushSourceRuntime,
   loadSourceRuntime,
@@ -107,19 +108,8 @@ export async function testSourceSearch(
       requestUrl = request.url;
 
       const response = await requestRuntimeSourceContent(activeRuntime, request.url, {
-        method: request.method,
-        headers: request.headers,
-        body: request.body,
+        ...request,
         charset: request.charset ?? undefined,
-        encodeCharset: request.encodeCharset,
-        webView: request.webView,
-        webViewDelayMs: request.webViewDelayMs,
-        webViewJs: request.webViewJs,
-        retry: request.retry,
-        responseType: request.responseType,
-        bodyJs: request.bodyJs,
-        timeoutMs: request.timeoutMs,
-        followRedirects: request.followRedirects,
         runScript: runner,
         scriptValues: { key: trimmed, page: 1, baseUrl: source.url },
         sourceUrl: source.url,
@@ -315,7 +305,7 @@ export async function probeSourceExplore(
       return skippedProbe('发现分类都没有可用地址');
     }
 
-    const result = await loadExploreBooks(sourceId, entry.url, options.signal, 1);
+    const result = await loadExploreBooks(sourceId, entry, options.signal, 1);
     const count = result.books.length;
     const entryName = entry.title.trim() || entry.url;
 
@@ -498,6 +488,7 @@ export async function probeSourceContentBatch(
   try {
     runtime = await loadSourceRuntime(sourceId);
     const activeRuntime = runtime;
+    bindChapterTheme(activeRuntime);
     const jsSource = isJsSource(activeRuntime.config);
     const batchLimit = jsSource
       ? jsSourceBatchSize(await loadJsSourceMeta(activeRuntime, { signal: options.signal }))

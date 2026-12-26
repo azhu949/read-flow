@@ -207,3 +207,73 @@ export async function waitForSourceRateLimit(
 export function resetSourceRateLimits(): void {
   records.clear();
 }
+
+interface PendingRequest {
+  limit: number;
+  start: () => void;
+}
+
+interface RequestQueue {
+  running: number;
+  pending: PendingRequest[];
+}
+
+const queues = new Map<string, RequestQueue>();
+
+function drainQueue(key: string, queue: RequestQueue) {
+  while (queue.pending.length && queue.running < queue.pending[0]!.limit) {
+    queue.running++;
+    queue.pending.shift()!.start();
+  }
+  if (!queue.running && !queue.pending.length) queues.delete(key);
+}
+
+/** 先排队再按发起时间限速。只包住单次传输，响应脚本内的嵌套请求不占用外层名额。 */
+export async function runSourceRequest<T>(
+  options: {
+    sourceUrl?: string;
+    concurrencyLimit?: number;
+    concurrentRate?: string;
+    signal?: AbortSignal;
+  },
+  send: () => Promise<T>,
+): Promise<T> {
+  const { signal, concurrencyLimit = 0, concurrentRate } = options;
+  const key = options.sourceUrl?.trim() ?? '';
+  if (signal?.aborted) throw new AppError('CANCELLED', '已取消书源请求');
+  let queue: RequestQueue | undefined;
+  if (key && Number.isSafeInteger(concurrencyLimit) && concurrencyLimit > 0) {
+    const current = queues.get(key) ?? { running: 0, pending: [] };
+    queues.set(key, current);
+    queue = current;
+    await new Promise<void>((resolve, reject) => {
+      const cancel = () => {
+        const index = current.pending.indexOf(item);
+        if (index < 0) return;
+        current.pending.splice(index, 1);
+        reject(new AppError('CANCELLED', '已取消书源请求'));
+        drainQueue(key, current);
+      };
+      const item = {
+        limit: concurrencyLimit,
+        start: () => {
+          signal?.removeEventListener('abort', cancel);
+          resolve();
+        },
+      };
+      current.pending.push(item);
+      signal?.addEventListener('abort', cancel, { once: true });
+      drainQueue(key, current);
+    });
+  }
+  try {
+    if (concurrentRate) await waitForSourceRateLimit(key, concurrentRate, signal);
+    if (signal?.aborted) throw new AppError('CANCELLED', '已取消书源请求');
+    return await send();
+  } finally {
+    if (queue) {
+      queue.running--;
+      drainQueue(key, queue);
+    }
+  }
+}

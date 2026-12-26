@@ -182,8 +182,7 @@ function httpSubDomainOf(value: string | null | undefined): string {
  *
  * 对齐 Legado AnalyzeUrl.isLoginHeaderSite：登录头只发给与书源同二级域名的请求，
  * 相对地址按 baseUrl 判定；无法判定域名时保持原行为（仍附带登录头）。
- * 只能以初始 URL 判定，@js 改写后的跨域跳转不在保护范围内，需要跨域携带认证头时
- * 由 URL 选项 headers 显式指定。
+ * URL 脚本可改写目标，调用方应在改写后重新判定。跨站请求需要的头由规则显式指定。
  */
 export function isLoginHeaderSite(
   sourceUrl: string | null | undefined,

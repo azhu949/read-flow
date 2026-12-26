@@ -299,6 +299,14 @@ export function templateTriggersRegexMode(rule: string): boolean {
     return false;
   }
 
+  // `$.@get:{key}` 是 JSONPath 模板的一部分。它在求值后应继续按 JSON
+  // 路径读取，而不是被当成隐式正则模板直接返回 `$.value`。
+  const prefix = rule.slice(0, match.index).trimEnd();
+
+  if (/(?:^|:)\s*\$(?:\.|\[)/.test(prefix)) {
+    return false;
+  }
+
   return match.index === 0 || !rule.slice(0, match.index).includes('##');
 }
 

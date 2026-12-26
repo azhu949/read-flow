@@ -1,5 +1,6 @@
 import { createRepositories, getDatabase } from '@/database';
 import { requestText } from '@/engine/network/client';
+import { isScriptHeader } from '@/engine/source/legadoHeader';
 import { createId } from '@/utils/id';
 
 /**
@@ -23,37 +24,10 @@ const MAX_IMPORT_CHARS = 4_000_000;
 /** 解码前的字节上限：content-length 超限时直接拒绝，避免先缓冲整个响应 */
 const MAX_IMPORT_BYTES = 4_000_000;
 
-export interface RssSource {
+export interface RssSource extends RssSourceDraft {
   id: string;
-  /** 源地址：标准 feed 地址或站点首页 */
-  sourceUrl: string;
-  sourceName: string;
-  sourceIcon: string;
-  sourceGroup: string;
-  sourceComment: string;
-  /** 源变量说明，对应 Legado 的 variableComment */
-  variableComment: string;
-  enabled: boolean;
-  /** 分类/列表页地址，留空使用 sourceUrl */
-  sortUrl: string;
-  /** 单 URL 源，没有分类列表 */
-  singleUrl: boolean;
-  /** 列表规则；为空时走标准 RSS/Atom 解析 */
-  ruleArticles: string;
-  ruleNextPage: string;
-  ruleTitle: string;
-  rulePubDate: string;
-  ruleDescription: string;
-  ruleImage: string;
-  ruleLink: string;
-  /** 正文规则，为空时优先使用 feed 自带正文或描述 */
-  ruleContent: string;
-  header: Record<string, string>;
-  charset: string;
-  jsLib: string;
-  /** 0 网页，1 图片，2 视频；当前只按网页文章处理 */
-  type: number;
   order: number;
+  enabled: boolean;
 }
 
 export interface RssSourceDraft {
@@ -76,6 +50,33 @@ export interface RssSourceDraft {
   header: Record<string, string>;
   charset: string;
   jsLib: string;
+  /** Legado 脚本请求头，静态请求头仍以对象存储 */
+  headerScript: string;
+  loginUrl: string;
+  loginUi: string;
+  loginCheckJs: string;
+  enabledCookieJar: boolean;
+  concurrentRate: string;
+  coverDecodeJs: string;
+  enableReadRecord: boolean;
+  articleStyle: number;
+  nextContentUrl: string;
+  contentWhitelist: string;
+  contentBlacklist: string;
+  shouldOverrideUrlLoading: string;
+  style: string;
+  enableJs: boolean;
+  loadWithBaseUrl: boolean;
+  injectJs: string;
+  preloadJs: string;
+  startHtml: string;
+  startStyle: string;
+  startJs: string;
+  showWebLog: boolean;
+  preload: boolean;
+  cacheFirst: boolean;
+  searchUrl: string;
+  lastUpdateTime: number;
   type: number;
   /** 不填表示启用 */
   enabled?: boolean;
@@ -100,6 +101,32 @@ export const RSS_SOURCE_FIELD_DEFAULTS: Omit<RssSourceDraft, 'sourceUrl'> = {
   header: {},
   charset: '',
   jsLib: '',
+  headerScript: '',
+  loginUrl: '',
+  loginUi: '',
+  loginCheckJs: '',
+  enabledCookieJar: true,
+  concurrentRate: '',
+  coverDecodeJs: '',
+  enableReadRecord: true,
+  articleStyle: 0,
+  nextContentUrl: '',
+  contentWhitelist: '',
+  contentBlacklist: '',
+  shouldOverrideUrlLoading: '',
+  style: '',
+  enableJs: true,
+  loadWithBaseUrl: true,
+  injectJs: '',
+  preloadJs: '',
+  startHtml: '',
+  startStyle: '',
+  startJs: '',
+  showWebLog: false,
+  preload: false,
+  cacheFirst: false,
+  searchUrl: '',
+  lastUpdateTime: 0,
   type: 0,
 };
 
@@ -122,11 +149,16 @@ function readText(value: unknown, limit: number): string {
 }
 
 function readBoolean(value: unknown, fallback: boolean): boolean {
-  return typeof value === 'boolean' ? value : fallback;
+  if (typeof value === 'boolean') return value;
+  const raw = String(value).trim().toLowerCase();
+  if (raw === 'true' || raw === '1') return true;
+  if (raw === 'false' || raw === '0') return false;
+  return fallback;
 }
 
 function readNumber(value: unknown, fallback: number): number {
-  return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+  const number = typeof value === 'string' && value.trim() ? Number(value) : value;
+  return typeof number === 'number' && Number.isFinite(number) ? number : fallback;
 }
 
 /** header 在 Legado 导出里是 JSON 字符串，本地存对象 */
@@ -188,6 +220,10 @@ export function normalizeRssSourceDraft(
     return null;
   }
 
+  const script = (value: unknown) => (typeof value === 'string' ? value.slice(0, 200_000) : '');
+  const headerText = script(record.header).trim();
+  const headerScript = isScriptHeader(headerText) ? headerText : script(record.headerScript);
+  const articleStyle = readNumber(record.articleStyle, 0);
   const draft: RssSourceDraft = {
     sourceUrl,
     sourceName: readText(record.sourceName ?? record.name, MAX_NAME_LENGTH) || sourceUrl,
@@ -195,7 +231,7 @@ export function normalizeRssSourceDraft(
     sourceGroup: readText(record.sourceGroup ?? record.group, MAX_NAME_LENGTH),
     sourceComment: readText(record.sourceComment ?? record.comment, MAX_COMMENT_LENGTH),
     variableComment: readText(record.variableComment, MAX_VARIABLE_COMMENT_LENGTH),
-    sortUrl: readText(record.sortUrl, MAX_URL_LENGTH),
+    sortUrl: script(record.sortUrl).trim(),
     singleUrl: readBoolean(record.singleUrl, false),
     ruleArticles: readText(record.ruleArticles, MAX_RULE_LENGTH),
     ruleNextPage: readText(record.ruleNextPage, MAX_RULE_LENGTH),
@@ -205,11 +241,41 @@ export function normalizeRssSourceDraft(
     ruleImage: readText(record.ruleImage, MAX_RULE_LENGTH),
     ruleLink: readText(record.ruleLink, MAX_RULE_LENGTH),
     ruleContent: readText(record.ruleContent, MAX_RULE_LENGTH),
-    header: parseRssHeader(record.header),
+    header: headerScript ? {} : parseRssHeader(record.header),
+    headerScript,
     charset: readText(record.charset, 40),
-    jsLib: typeof record.jsLib === 'string' ? record.jsLib.slice(0, 200_000) : '',
+    jsLib: script(record.jsLib),
+    loginUrl: script(record.loginUrl).trim(),
+    loginUi:
+      typeof record.loginUi === 'object' && record.loginUi
+        ? script(JSON.stringify(record.loginUi))
+        : script(record.loginUi),
+    loginCheckJs: script(record.loginCheckJs),
+    enabledCookieJar: readBoolean(record.enabledCookieJar, true),
+    concurrentRate: readText(String(record.concurrentRate ?? ''), 100),
+    coverDecodeJs: script(record.coverDecodeJs),
+    enableReadRecord: readBoolean(record.enableReadRecord, true),
+    articleStyle:
+      Number.isInteger(articleStyle) && articleStyle >= 0 && articleStyle <= 4 ? articleStyle : 0,
+    nextContentUrl: readText(record.nextContentUrl, MAX_RULE_LENGTH),
+    contentWhitelist: script(record.contentWhitelist).trim(),
+    contentBlacklist: script(record.contentBlacklist).trim(),
+    shouldOverrideUrlLoading: script(record.shouldOverrideUrlLoading),
+    style: script(record.style),
+    enableJs: readBoolean(record.enableJs, true),
+    loadWithBaseUrl: readBoolean(record.loadWithBaseUrl, true),
+    injectJs: script(record.injectJs),
+    preloadJs: script(record.preloadJs),
+    startHtml: script(record.startHtml),
+    startStyle: script(record.startStyle),
+    startJs: script(record.startJs),
+    showWebLog: readBoolean(record.showWebLog, false),
+    preload: readBoolean(record.preload, false),
+    cacheFirst: readBoolean(record.cacheFirst, false),
+    searchUrl: script(record.searchUrl).trim(),
+    lastUpdateTime: readNumber(record.lastUpdateTime, 0),
     type: readNumber(record.type, 0),
-    enabled: record.enabled !== false && record.enable !== false,
+    enabled: readBoolean(record.enabled, true) && readBoolean(record.enable, true),
   };
 
   if (options.requireRuleFields && draft.ruleArticles && (!draft.ruleTitle || !draft.ruleLink)) {
@@ -245,28 +311,9 @@ export function normalizeRssSources(value: unknown): RssSource[] {
       return [
         {
           id: typeof record.id === 'string' && record.id.length > 0 ? record.id : createId('rss'),
-          sourceUrl: draft.sourceUrl,
-          sourceName: draft.sourceName,
-          sourceIcon: draft.sourceIcon,
-          sourceGroup: draft.sourceGroup,
-          sourceComment: draft.sourceComment,
-          variableComment: draft.variableComment,
+          ...draft,
           enabled: draft.enabled ?? true,
-          sortUrl: draft.sortUrl,
-          singleUrl: draft.singleUrl,
-          ruleArticles: draft.ruleArticles,
-          ruleNextPage: draft.ruleNextPage,
-          ruleTitle: draft.ruleTitle,
-          rulePubDate: draft.rulePubDate,
-          ruleDescription: draft.ruleDescription,
-          ruleImage: draft.ruleImage,
-          ruleLink: draft.ruleLink,
-          ruleContent: draft.ruleContent,
-          header: draft.header,
-          charset: draft.charset,
-          jsLib: draft.jsLib,
-          type: draft.type,
-          order: readNumber(record.order, index),
+          order: readNumber(record.order ?? record.customOrder, index),
         },
       ];
     })
@@ -328,36 +375,7 @@ export async function saveRssSources(sources: readonly RssSource[]): Promise<voi
   const db = await getDatabase();
   const repositories = createRepositories(db);
 
-  await repositories.settings.set(
-    SOURCES_KEY,
-    JSON.stringify(
-      sources.map((source) => ({
-        id: source.id,
-        sourceUrl: source.sourceUrl,
-        sourceName: source.sourceName,
-        sourceIcon: source.sourceIcon,
-        sourceGroup: source.sourceGroup,
-        sourceComment: source.sourceComment,
-        variableComment: source.variableComment,
-        enabled: source.enabled,
-        sortUrl: source.sortUrl,
-        singleUrl: source.singleUrl,
-        ruleArticles: source.ruleArticles,
-        ruleNextPage: source.ruleNextPage,
-        ruleTitle: source.ruleTitle,
-        rulePubDate: source.rulePubDate,
-        ruleDescription: source.ruleDescription,
-        ruleImage: source.ruleImage,
-        ruleLink: source.ruleLink,
-        ruleContent: source.ruleContent,
-        header: source.header,
-        charset: source.charset,
-        jsLib: source.jsLib,
-        type: source.type,
-        order: source.order,
-      })),
-    ),
-  );
+  await repositories.settings.set(SOURCES_KEY, JSON.stringify(sources));
 
   sourcesCache = sources.map((source) => ({ ...source }));
 }

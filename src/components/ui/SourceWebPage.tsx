@@ -3,10 +3,12 @@ import { useCallback, useEffect, useRef, useState, type ComponentType, type Ref 
 import {
   ActivityIndicator,
   Modal,
+  PixelRatio,
   Pressable,
   StyleSheet,
   View,
   type StyleProp,
+  type GestureResponderEvent,
   type ViewStyle,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
@@ -27,6 +29,7 @@ interface WebViewProps {
   source: { uri?: string; html?: string; baseUrl?: string };
   originWhitelist?: string[];
   javaScriptEnabled?: boolean;
+  injectedJavaScriptBeforeContentLoaded?: string;
   domStorageEnabled?: boolean;
   sharedCookiesEnabled?: boolean;
   setSupportMultipleWindows?: boolean;
@@ -42,11 +45,18 @@ interface WebViewProps {
 const WebView = RawWebView as unknown as ComponentType<WebViewProps>;
 
 export interface SourceWebPageRequest {
+  /** 让队列中连续两次打开相同地址的请求也各自挂载新页面。 */
+  requestId?: number;
   /** data:text/html 伪地址，或真实的 http(s) 地址 */
   url: string;
   title: string;
   /** startBrowser / startBrowserAwait 传入的初始 HTML，优先于地址加载 */
   html?: string;
+  /** showBrowser 页面初始化时执行的脚本 */
+  preloadJs?: string;
+  notice?: string;
+  /** showBrowser 的底部网页配置 JSON */
+  config?: string;
 }
 
 interface SourceWebPageProps {
@@ -99,6 +109,131 @@ function decodeDataPage(url: string): string | null {
   }
 }
 
+interface BrowserPageConfig {
+  widthPercentage?: number;
+  heightPercentage?: number;
+  dialogHeight?: number;
+  maxWidth?: number;
+  maxHeight?: number;
+  shouldDimBackground?: boolean;
+  backgroundDimAmount?: number;
+  expandedCornersRadius?: number;
+  dismissOnTouchOutside?: boolean;
+  isDraggable?: boolean;
+  isHideable?: boolean;
+}
+
+function parseBrowserPageConfig(value: string | undefined): BrowserPageConfig {
+  if (!value?.trim()) {
+    return {};
+  }
+
+  try {
+    const parsed: unknown = JSON.parse(value);
+
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return {};
+    }
+
+    const source = parsed as Record<string, unknown>;
+    const config: BrowserPageConfig = {};
+    const numberKeys = [
+      'widthPercentage',
+      'heightPercentage',
+      'dialogHeight',
+      'maxWidth',
+      'maxHeight',
+      'backgroundDimAmount',
+      'expandedCornersRadius',
+    ] as const;
+
+    for (const key of numberKeys) {
+      const raw = source[key];
+      if (typeof raw !== 'number' && (typeof raw !== 'string' || !raw.trim())) {
+        continue;
+      }
+      const number = Number(raw);
+
+      if (
+        Number.isFinite(number) &&
+        (number > 0 || (key === 'backgroundDimAmount' && number === 0))
+      ) {
+        config[key] = number;
+      }
+    }
+
+    for (const key of [
+      'shouldDimBackground',
+      'dismissOnTouchOutside',
+      'isDraggable',
+      'isHideable',
+    ] as const) {
+      if (typeof source[key] === 'boolean') config[key] = source[key];
+    }
+
+    return config;
+  } catch {
+    return {};
+  }
+}
+
+/** Android 配置使用 0..1 比例，同时兼容旧书源的百分数写法。 */
+function percentage(value?: number): `${number}%` | undefined {
+  if (!value || value > 100) {
+    return undefined;
+  }
+  return `${value <= 1 ? value * 100 : value}%`;
+}
+
+function pixels(value?: number): number | undefined {
+  return value === undefined ? undefined : value / PixelRatio.get();
+}
+
+function buildPreloadScript(
+  preloadJs: string | undefined,
+  pageId: number,
+  capture: boolean,
+): string | undefined {
+  if (!preloadJs?.trim()) {
+    return undefined;
+  }
+
+  // showBrowser 的预载有时直接引用 java。网页只获得本弹层内的提示和关闭能力，
+  // 不导出书源运行时、登录态、HTTP、脚本执行或任意路由。等待结果的页面不启用。
+  const bridge = capture
+    ? ''
+    : `
+    function send(type, text) {
+      window.ReactNativeWebView.postMessage(JSON.stringify({type:type, id:${pageId}, text:text}));
+    }
+    function toast(value) { send('rf-source-notice', String(value == null ? '' : value).slice(0, 512)); }
+    window.java = {toast:toast, longToast:toast};
+    window.close = function () { send('rf-source-close'); };
+  `;
+  return `(function(){${bridge}})(); (function(){${preloadJs}\n})(); true;`;
+}
+
+function PageNotice({ text }: { text: string }) {
+  const [visible, setVisible] = useState(true);
+  useEffect(() => {
+    const timer = setTimeout(() => setVisible(false), 3200);
+    return () => clearTimeout(timer);
+  }, []);
+  if (!visible) return null;
+  return (
+    <View style={styles.notice} pointerEvents="none">
+      <AppText
+        variant="footnote"
+        numberOfLines={3}
+        style={styles.noticeText}
+        accessibilityLiveRegion="polite"
+      >
+        {text}
+      </AppText>
+    </View>
+  );
+}
+
 /**
  * 书源网页弹层。
  *
@@ -111,12 +246,23 @@ export function SourceWebPage({ page, capture = false, captureHint, onClose }: S
   const webRef = useRef<WebViewHandle>(null);
   const settledRef = useRef(false);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const [loadedUrl, setLoadedUrl] = useState<string | null>(null);
+  const captureIdRef = useRef(0);
+  const activePageRef = useRef(page);
+  const dragStart = useRef(0);
+  const [drag, setDrag] = useState<{ page: SourceWebPageRequest; offset: number } | null>(null);
+  const [notice, setNotice] = useState<{
+    page: SourceWebPageRequest;
+    text: string;
+    sequence: number;
+  } | null>(null);
+  const [loadedPage, setLoadedPage] = useState<SourceWebPageRequest | null>(null);
 
   useEffect(() => {
+    activePageRef.current = page;
     settledRef.current = false;
 
     return () => {
+      activePageRef.current = null;
       if (timerRef.current) {
         clearTimeout(timerRef.current);
         timerRef.current = null;
@@ -125,6 +271,18 @@ export function SourceWebPage({ page, capture = false, captureHint, onClose }: S
   }, [page]);
 
   const dataHtml = page ? decodeDataPage(page.url) : null;
+  const pageConfig = parseBrowserPageConfig(page?.config);
+  const pageId = page?.requestId ?? 0;
+  const preloadScript = buildPreloadScript(page?.preloadJs, pageId, capture);
+  const currentNotice = notice && notice.page === page ? notice : null;
+  const noticeText = currentNotice?.text ?? page?.notice;
+  const width = percentage(pageConfig.widthPercentage) ?? '100%';
+  const height =
+    percentage(pageConfig.heightPercentage) ?? pixels(pageConfig.dialogHeight) ?? '100%';
+  const dimAmount =
+    pageConfig.shouldDimBackground === false
+      ? 0
+      : Math.min(1, pageConfig.backgroundDimAmount ?? 0.45);
   const html = dataHtml ?? (page?.html && page.html.trim() ? page.html : null);
   const source =
     html !== null
@@ -135,11 +293,11 @@ export function SourceWebPage({ page, capture = false, captureHint, onClose }: S
       : page
         ? { uri: page.url }
         : null;
-  const loading = page !== null && loadedUrl !== page.url;
+  const loading = page !== null && loadedPage !== page;
 
   const settle = useCallback(
     (resultHtml: string, meta?: { cookie?: string; url?: string }) => {
-      if (settledRef.current) {
+      if (settledRef.current || activePageRef.current !== page) {
         return;
       }
 
@@ -152,8 +310,28 @@ export function SourceWebPage({ page, capture = false, captureHint, onClose }: S
 
       onClose(resultHtml, meta);
     },
-    [onClose],
+    [onClose, page],
   );
+
+  // 手势只属于标题栏，不与网页滚动或关闭按钮争用。
+  const dragHandlers =
+    page && pageConfig.isDraggable && pageConfig.isHideable !== false
+      ? {
+          onTouchStart: (event: GestureResponderEvent) => {
+            dragStart.current = event.nativeEvent.pageY;
+          },
+          onMoveShouldSetResponder: (event: GestureResponderEvent) =>
+            event.nativeEvent.pageY - dragStart.current > 8,
+          onResponderMove: (event: GestureResponderEvent) => {
+            setDrag({ page, offset: Math.max(0, event.nativeEvent.pageY - dragStart.current) });
+          },
+          onResponderTerminate: () => setDrag(null),
+          onResponderRelease: (event: GestureResponderEvent) => {
+            setDrag(null);
+            if (event.nativeEvent.pageY - dragStart.current >= 72) settle('');
+          },
+        }
+      : undefined;
 
   const finish = useCallback(() => {
     // 只是浏览的页面不需要回传内容，直接关掉
@@ -162,123 +340,175 @@ export function SourceWebPage({ page, capture = false, captureHint, onClose }: S
       return;
     }
 
+    if (settledRef.current || timerRef.current !== null) return;
+    const captureId = ++captureIdRef.current;
     const resultScript = [
-      '(function(){try{',
-      'var ck=document.cookie;',
-      'var payload={type:"rf-source-page",html:document.documentElement.outerHTML,url:location.href};',
-      'payload["cookie"]=ck;',
+      '(function(){',
+      `var payload={type:"rf-source-page",id:${captureId},html:document.documentElement.outerHTML,url:location.href};`,
+      'try{payload.cookie=document.cookie;}catch(_){}',
       'window.ReactNativeWebView.postMessage(JSON.stringify(payload));',
-      '}catch(e){window.ReactNativeWebView.postMessage(document.documentElement.outerHTML);}})(); true;',
+      '})(); true;',
     ].join('');
-    webRef.current.injectJavaScript(resultScript);
-
-    // 注入失败时回传页面原始内容：书源解析到的是打开时的默认值，
-    // 不会把它误当成"用户清空了设置"。
+    // 注入未响应时保留页面初始内容，避免把默认值误当成用户清空。
     timerRef.current = setTimeout(() => settle(html ?? ''), 2500);
+    webRef.current.injectJavaScript(resultScript);
   }, [capture, html, settle]);
 
   return (
-    <Modal visible={page !== null} animationType="slide" onRequestClose={finish}>
-      <SafeAreaView
-        style={[styles.container, { backgroundColor: theme.colors.background }]}
-        edges={['top', 'bottom']}
-      >
-        <View
+    <Modal
+      visible={page !== null}
+      animationType="slide"
+      onRequestClose={() => settle('')}
+      transparent
+    >
+      <View style={[styles.modalRoot, { backgroundColor: `rgba(0, 0, 0, ${dimAmount})` }]}>
+        {pageConfig.dismissOnTouchOutside ? (
+          <Pressable
+            style={StyleSheet.absoluteFill}
+            onPress={() => settle('')}
+            accessibilityRole="button"
+            accessibilityLabel="关闭书源页面"
+          />
+        ) : null}
+        <SafeAreaView
           style={[
-            styles.header,
+            styles.container,
             {
-              borderBottomColor: theme.colors.separator,
-              paddingHorizontal: theme.spacing.md,
-              paddingVertical: theme.spacing.sm,
+              backgroundColor: theme.colors.background,
+              width,
+              height,
+              maxWidth: pixels(pageConfig.maxWidth) ?? '100%',
+              maxHeight: pixels(pageConfig.maxHeight) ?? '100%',
+              borderTopLeftRadius: pageConfig.expandedCornersRadius,
+              borderTopRightRadius: pageConfig.expandedCornersRadius,
+              transform: drag && drag.page === page ? [{ translateY: drag.offset }] : undefined,
             },
           ]}
+          edges={['top', 'bottom']}
         >
-          <AppText variant="headline" numberOfLines={1} style={styles.title}>
-            {page?.title || '书源页面'}
-          </AppText>
-
-          <Pressable
-            onPress={finish}
-            accessibilityRole="button"
-            accessibilityLabel="关闭"
-            hitSlop={8}
+          <View
+            {...dragHandlers}
+            style={[
+              styles.header,
+              {
+                borderBottomColor: theme.colors.separator,
+                paddingHorizontal: theme.spacing.md,
+                paddingVertical: theme.spacing.sm,
+              },
+            ]}
           >
-            <X size={20} strokeWidth={2.2} color={theme.colors.secondaryLabel} />
-          </Pressable>
-        </View>
+            <AppText variant="headline" numberOfLines={1} style={styles.title}>
+              {page?.title || '书源页面'}
+            </AppText>
 
-        {capture ? (
-          <AppText
-            variant="caption1"
-            color="tertiaryLabel"
-            style={{ paddingHorizontal: theme.spacing.md, paddingTop: theme.spacing.xs }}
-          >
-            {captureHint ?? '页面里的修改需要点「完成并返回」才会交给书源'}
-          </AppText>
-        ) : null}
+            <Pressable
+              onPress={() => settle('')}
+              accessibilityRole="button"
+              accessibilityLabel="关闭"
+              hitSlop={8}
+            >
+              <X size={20} strokeWidth={2.2} color={theme.colors.secondaryLabel} />
+            </Pressable>
+          </View>
 
-        <View style={styles.body}>
-          {page && source ? (
-            <WebView
-              ref={webRef}
-              source={source}
-              originWhitelist={['*']}
-              javaScriptEnabled
-              domStorageEnabled
-              sharedCookiesEnabled
-              setSupportMultipleWindows={false}
-              onLoadEnd={() => setLoadedUrl(page.url)}
-              onMessage={(event) => {
-                const raw = event.nativeEvent.data;
+          {capture ? (
+            <AppText
+              variant="caption1"
+              color="tertiaryLabel"
+              style={{ paddingHorizontal: theme.spacing.md, paddingTop: theme.spacing.xs }}
+            >
+              {captureHint ?? '页面里的修改需要点「完成并返回」才会交给书源'}
+            </AppText>
+          ) : null}
 
-                try {
-                  const parsed: unknown = JSON.parse(raw);
-
+          <View style={styles.body}>
+            {page && source ? (
+              <WebView
+                key={page.requestId ?? page.url}
+                ref={webRef}
+                source={source}
+                originWhitelist={['*']}
+                javaScriptEnabled
+                injectedJavaScriptBeforeContentLoaded={preloadScript}
+                domStorageEnabled
+                sharedCookiesEnabled
+                setSupportMultipleWindows={false}
+                onLoadEnd={() => {
+                  if (activePageRef.current === page) setLoadedPage(page);
+                }}
+                onMessage={(event) => {
+                  if (activePageRef.current !== page || settledRef.current) return;
                   if (
-                    parsed &&
-                    typeof parsed === 'object' &&
-                    (parsed as { type?: unknown }).type === 'rf-source-page'
-                  ) {
-                    const result = parsed as {
-                      html?: unknown;
-                      cookie?: unknown;
-                      url?: unknown;
-                    };
-
-                    settle(typeof result.html === 'string' ? result.html : raw, {
-                      cookie: typeof result.cookie === 'string' ? result.cookie : undefined,
-                      url: typeof result.url === 'string' ? result.url : undefined,
-                    });
+                    capture
+                      ? timerRef.current === null
+                      : !preloadScript || event.nativeEvent.data.length > 4096
+                  )
+                    return;
+                  let result: Record<string, unknown>;
+                  try {
+                    result = JSON.parse(event.nativeEvent.data);
+                  } catch {
                     return;
                   }
-                } catch {
-                  // 非 JSON 消息按页面 HTML 处理
-                }
+                  if (!capture) {
+                    if (result?.id !== pageId) return;
+                    if (result.type === 'rf-source-close') settle('');
+                    if (result.type === 'rf-source-notice' && typeof result.text === 'string') {
+                      const text = result.text.trim().slice(0, 512);
+                      if (text)
+                        setNotice((previous) => ({
+                          page,
+                          text,
+                          sequence: (previous?.sequence ?? 0) + 1,
+                        }));
+                    }
+                    return;
+                  }
+                  if (
+                    result?.type !== 'rf-source-page' ||
+                    result.id !== captureIdRef.current ||
+                    typeof result.html !== 'string'
+                  )
+                    return;
+                  settle(result.html, {
+                    cookie: typeof result.cookie === 'string' ? result.cookie : undefined,
+                    url: typeof result.url === 'string' ? result.url : undefined,
+                  });
+                }}
+                style={styles.web}
+              />
+            ) : null}
 
-                settle(raw);
-              }}
-              style={styles.web}
-            />
-          ) : null}
+            {loading ? (
+              <View style={styles.loading} pointerEvents="none">
+                <ActivityIndicator color={theme.colors.accent} />
+              </View>
+            ) : null}
+            {noticeText ? (
+              <PageNotice
+                key={`${pageId}:${currentNotice?.sequence ?? 0}:${noticeText}`}
+                text={noticeText}
+              />
+            ) : null}
+          </View>
 
-          {loading ? (
-            <View style={styles.loading} pointerEvents="none">
-              <ActivityIndicator color={theme.colors.accent} />
-            </View>
-          ) : null}
-        </View>
-
-        <View style={{ padding: theme.spacing.md }}>
-          <AppButton fullWidth label="完成并返回" onPress={finish} />
-        </View>
-      </SafeAreaView>
+          <View style={{ padding: theme.spacing.md }}>
+            <AppButton fullWidth label={capture ? '完成并返回' : '关闭'} onPress={finish} />
+          </View>
+        </SafeAreaView>
+      </View>
     </Modal>
   );
 }
 
 const styles = StyleSheet.create({
-  container: {
+  modalRoot: {
     flex: 1,
+    alignItems: 'center',
+    justifyContent: 'flex-end',
+  },
+  container: {
+    overflow: 'hidden',
   },
   header: {
     flexDirection: 'row',
@@ -306,4 +536,15 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
+  notice: {
+    position: 'absolute',
+    alignSelf: 'center',
+    bottom: 12,
+    maxWidth: '90%',
+    paddingVertical: 8,
+    paddingHorizontal: 14,
+    borderRadius: 12,
+    backgroundColor: 'rgba(0,0,0,0.82)',
+  },
+  noticeText: { color: '#fff', textAlign: 'center' },
 });

@@ -2,10 +2,12 @@ import type { Chapter } from '@/domain';
 import type { SqlDatabase } from '../sqlite';
 import type {
   ChapterCatalogMeta,
+  ChapterContentPatch,
   ChapterContentState,
   ChapterExtrasPatch,
   ChapterInput,
   ChapterRepository,
+  SaveChapterContentOptions,
 } from './types';
 
 interface ChapterRow {
@@ -15,6 +17,9 @@ interface ChapterRow {
   title: string;
   url: string | null;
   img_url: string | null;
+  review_img: string | null;
+  toc_level: number;
+  toc_headings: string | null;
   variables: string | null;
   resource_url: string | null;
   start_pos: number | null;
@@ -24,12 +29,25 @@ interface ChapterRow {
   volume: string | null;
   chapter_updated_at: string | null;
   is_cached: number;
+  theme_cached?: number;
   created_at: number;
   updated_at: number;
 }
 
 function normalizeChapterTitle(title: string): string {
   return title.replace(/\s+/g, ' ').trim();
+}
+
+function readTocHeadings(raw: string | null): string[] | undefined {
+  if (!raw) return undefined;
+  try {
+    const headings: unknown = JSON.parse(raw);
+    if (Array.isArray(headings) && headings.every((value) => typeof value === 'string'))
+      return headings;
+  } catch {
+    // 元数据损坏不阻断阅读。
+  }
+  return undefined;
 }
 
 function mapChapterRow(row: ChapterRow): Chapter {
@@ -40,6 +58,9 @@ function mapChapterRow(row: ChapterRow): Chapter {
     title: row.title,
     url: row.url,
     imgUrl: row.img_url ?? null,
+    reviewImg: row.review_img ?? null,
+    tocLevel: row.toc_level ?? 0,
+    tocHeadings: readTocHeadings(row.toc_headings),
     variables: row.variables ?? null,
     resourceUrl: row.resource_url ?? null,
     start: row.start_pos ?? null,
@@ -48,7 +69,7 @@ function mapChapterRow(row: ChapterRow): Chapter {
     danmaku: row.danmaku ?? null,
     volume: row.volume,
     chapterUpdatedAt: row.chapter_updated_at,
-    isCached: row.is_cached === 1,
+    isCached: (row.theme_cached ?? row.is_cached) === 1,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -71,6 +92,9 @@ export async function insertChapter(
     now: number;
     /** 目录阶段携带的章节扩展字段；缺省不写入 */
     imgUrl?: string | null;
+    reviewImg?: string | null;
+    tocLevel?: number;
+    tocHeadings?: string[];
     resourceUrl?: string | null;
     variables?: string | null;
     start?: number | null;
@@ -82,9 +106,9 @@ export async function insertChapter(
   await db.runAsync(
     `INSERT INTO chapters (
       id, book_id, chapter_index, title, url, volume, chapter_updated_at,
-      img_url, variables, resource_url, start_pos, end_pos,
+      img_url, review_img, toc_level, toc_headings, variables, resource_url, start_pos, end_pos,
       is_cached, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       id,
       input.bookId,
@@ -94,6 +118,9 @@ export async function insertChapter(
       input.volume,
       input.chapterUpdatedAt,
       input.imgUrl ?? null,
+      input.reviewImg ?? null,
+      input.tocLevel ?? 0,
+      input.tocHeadings?.length ? JSON.stringify(input.tocHeadings) : null,
       input.variables ?? null,
       input.resourceUrl ?? null,
       input.start ?? null,
@@ -123,12 +150,20 @@ export async function replaceChaptersInTransaction(
   const now = Date.now();
   let inserted = 0;
   const preserveEdited = options?.preserveEdited !== false;
+  const reviews = new Map<number, { title: string; review_img: string }>();
   const preservedById = new Map<
     string,
     { id: string; title: string; url: string | null; content: string; cached_at: number }
   >();
 
   if (preserveEdited) {
+    // MD3 的目录刷新按序号和章名匹配，允许章节地址更新。显式替换原书时不继承。
+    const rows = await db.getAllAsync<{ chapter_index: number; title: string; review_img: string }>(
+      'SELECT chapter_index, title, review_img FROM chapters WHERE book_id = ? AND review_img IS NOT NULL',
+      [bookId],
+    );
+    for (const row of rows) reviews.set(row.chapter_index, row);
+
     // 暂存手改正文：章节 id 按序号生成，重建后仅在序号、标题与地址都一致时回填，避免错绑到新章
     const preservedEdited = await db.getAllAsync<{
       id: string;
@@ -163,6 +198,7 @@ export async function replaceChaptersInTransaction(
 
     const id = `${bookId}-c${index + 1}`;
     const preserved = preservedById.get(id);
+    const review = reviews.get(index);
     const sameChapter =
       preserved !== undefined &&
       normalizeChapterTitle(preserved.title) === normalizeChapterTitle(chapter.title) &&
@@ -178,6 +214,9 @@ export async function replaceChaptersInTransaction(
       content: chapter.content,
       now,
       imgUrl: chapter.imgUrl ?? null,
+      tocLevel: chapter.tocLevel,
+      tocHeadings: chapter.tocHeadings,
+      reviewImg: review?.title === chapter.title ? review.review_img : null,
       resourceUrl: chapter.resourceUrl ?? null,
       variables: chapter.variables ?? null,
       start: chapter.start ?? null,
@@ -204,13 +243,52 @@ export async function replaceChaptersInTransaction(
   return inserted;
 }
 
+/** 正文写入与脚本的单独更新共用字段映射，未传入的列保持原值。 */
+async function updateChapterFields(
+  db: SqlDatabase,
+  chapterId: string,
+  patch: ChapterContentPatch,
+  cachedAt?: number,
+): Promise<void> {
+  const assignments: string[] = [];
+  const values: (string | number | null)[] = [];
+  const assign = (column: keyof ChapterRow, value: string | null | undefined) => {
+    if (value === undefined) return;
+    assignments.push(`${column} = ?`);
+    values.push(value?.trim() || null);
+  };
+
+  if (cachedAt !== undefined) assignments.push('is_cached = 1');
+  if (patch.title?.trim()) assign('title', normalizeChapterTitle(patch.title));
+  assign('review_img', patch.reviewImg);
+  assign('variables', patch.variables);
+  assign('lyric', patch.lyric);
+  assign('danmaku', patch.danmaku);
+  assign('img_url', patch.imgUrl);
+  if (assignments.length === 0) return;
+
+  await db.runAsync(`UPDATE chapters SET ${assignments.join(', ')}, updated_at = ? WHERE id = ?`, [
+    ...values,
+    cachedAt ?? Date.now(),
+    chapterId,
+  ]);
+}
+
 export function createChapterRepository(db: SqlDatabase): ChapterRepository {
   return {
-    async listByBook(bookId: string): Promise<Chapter[]> {
-      const rows = await db.getAllAsync<ChapterRow>(
-        'SELECT * FROM chapters WHERE book_id = ? ORDER BY chapter_index ASC',
-        [bookId],
-      );
+    async listByBook(bookId: string, themeFingerprint?: string): Promise<Chapter[]> {
+      const rows = themeFingerprint
+        ? await db.getAllAsync<ChapterRow>(
+            `SELECT c.*, CASE WHEN cc.edited_by_user = 1 OR cc.theme_fingerprint = ?
+                         THEN 1 ELSE 0 END AS theme_cached
+               FROM chapters c LEFT JOIN chapter_contents cc ON cc.chapter_id = c.id
+              WHERE c.book_id = ? ORDER BY c.chapter_index ASC`,
+            [themeFingerprint, bookId],
+          )
+        : await db.getAllAsync<ChapterRow>(
+            'SELECT * FROM chapters WHERE book_id = ? ORDER BY chapter_index ASC',
+            [bookId],
+          );
 
       return rows.map(mapChapterRow);
     },
@@ -234,8 +312,12 @@ export function createChapterRepository(db: SqlDatabase): ChapterRepository {
     },
 
     async getContentState(chapterId: string): Promise<ChapterContentState | null> {
-      const row = await db.getFirstAsync<{ content: string; edited_by_user: number }>(
-        'SELECT content, edited_by_user FROM chapter_contents WHERE chapter_id = ? LIMIT 1',
+      const row = await db.getFirstAsync<{
+        content: string;
+        edited_by_user: number;
+        theme_fingerprint: string | null;
+      }>(
+        'SELECT content, edited_by_user, theme_fingerprint FROM chapter_contents WHERE chapter_id = ? LIMIT 1',
         [chapterId],
       );
 
@@ -243,7 +325,11 @@ export function createChapterRepository(db: SqlDatabase): ChapterRepository {
         return null;
       }
 
-      return { content: row.content, editedByUser: row.edited_by_user === 1 };
+      return {
+        content: row.content,
+        editedByUser: row.edited_by_user === 1,
+        themeFingerprint: row.theme_fingerprint,
+      };
     },
 
     async replaceChapters(
@@ -307,6 +393,8 @@ export function createChapterRepository(db: SqlDatabase): ChapterRepository {
             content: chapter.content,
             now,
             imgUrl: chapter.imgUrl ?? null,
+            tocLevel: chapter.tocLevel,
+            tocHeadings: chapter.tocHeadings,
             resourceUrl: chapter.resourceUrl ?? null,
             variables: chapter.variables ?? null,
             start: chapter.start ?? null,
@@ -399,35 +487,7 @@ export function createChapterRepository(db: SqlDatabase): ChapterRepository {
     },
 
     async updateChapterExtras(chapterId: string, patch: ChapterExtrasPatch): Promise<void> {
-      const assignments: string[] = [];
-      const values: (string | number | null)[] = [];
-      const assign = (
-        column: 'variables' | 'lyric' | 'danmaku' | 'img_url',
-        value: string | null | undefined,
-      ): void => {
-        if (value === undefined) {
-          return;
-        }
-
-        // 空串按无值写入；是否覆盖旧值由调用方按「空值不覆盖」决定
-        const normalized = value?.trim() ?? '';
-        assignments.push(`${column} = ?`);
-        values.push(normalized || null);
-      };
-
-      assign('variables', patch.variables);
-      assign('lyric', patch.lyric);
-      assign('danmaku', patch.danmaku);
-      assign('img_url', patch.imgUrl);
-
-      if (assignments.length === 0) {
-        return;
-      }
-
-      await db.runAsync(
-        `UPDATE chapters SET ${assignments.join(', ')}, updated_at = ? WHERE id = ?`,
-        [...values, Date.now(), chapterId],
-      );
+      await updateChapterFields(db, chapterId, patch);
     },
 
     async clearContents(bookId: string): Promise<number> {
@@ -476,32 +536,50 @@ export function createChapterRepository(db: SqlDatabase): ChapterRepository {
     async saveContent(
       chapterId: string,
       content: string,
-      options?: { editedByUser?: boolean; overwriteEdited?: boolean },
-    ): Promise<void> {
+      options?: SaveChapterContentOptions,
+    ): Promise<boolean> {
       const now = Date.now();
+      let saved = false;
       const editedByUser = options?.editedByUser === true ? 1 : 0;
       // 手改正文优先：非用户编辑写入默认不覆盖已手改行，「恢复原文」等场景显式放行
       const allowOverwrite = editedByUser === 1 || options?.overwriteEdited === true ? 1 : 0;
 
       await db.withTransactionAsync(async () => {
+        if (options?.expectedUrl !== undefined) {
+          const target = await db.getFirstAsync<{ id: string }>(
+            'SELECT id FROM chapters WHERE id = ? AND url = ?',
+            [chapterId, options.expectedUrl],
+          );
+          if (!target) return;
+        }
+        if (options?.isCurrent && !options.isCurrent()) return;
         // byte_size 按 UTF-8 字节数记录，供存储统计直接累加而不用读正文
-        await db.runAsync(
-          `INSERT INTO chapter_contents (chapter_id, content, byte_size, cached_at, edited_by_user)
-           VALUES (?, ?, LENGTH(CAST(? AS BLOB)), ?, ?)
+        const result = await db.runAsync(
+          `INSERT INTO chapter_contents (chapter_id, content, byte_size, cached_at, edited_by_user, theme_fingerprint)
+           VALUES (?, ?, LENGTH(CAST(? AS BLOB)), ?, ?, ?)
            ON CONFLICT(chapter_id) DO UPDATE SET
              content = excluded.content,
              byte_size = excluded.byte_size,
              cached_at = excluded.cached_at,
-             edited_by_user = excluded.edited_by_user
+             edited_by_user = excluded.edited_by_user,
+             theme_fingerprint = excluded.theme_fingerprint
            WHERE ? = 1 OR chapter_contents.edited_by_user = 0`,
-          [chapterId, content, content, now, editedByUser, allowOverwrite],
+          [
+            chapterId,
+            content,
+            content,
+            now,
+            editedByUser,
+            editedByUser ? null : (options?.themeFingerprint ?? null),
+            allowOverwrite,
+          ],
         );
 
-        await db.runAsync('UPDATE chapters SET is_cached = 1, updated_at = ? WHERE id = ?', [
-          now,
-          chapterId,
-        ]);
+        if (!result.changes) return;
+        await updateChapterFields(db, chapterId, options?.chapterPatch ?? {}, now);
+        saved = true;
       });
+      return saved;
     },
   };
 }

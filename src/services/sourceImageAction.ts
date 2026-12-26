@@ -10,7 +10,7 @@
  * 脚本异常统一捕获为 { ok: false, error }，只记日志、不向上抛出，避免影响阅读。
  */
 
-import type { LegadoJsAction } from '@/engine/legado-js/types';
+import type { LegadoBrowserPageOptions, LegadoJsAction } from '@/engine/legado-js/types';
 import { parseLegadoImageParams } from '@/engine/source/legadoImageParams';
 import type { Book, Chapter } from '@/domain';
 import { AppError, getErrorMessage } from '@/utils/errors';
@@ -26,7 +26,12 @@ export interface SourceImageActionHooks {
   /** 书源脚本触发宿主动作的回调（refreshExplore / searchBook / reLoginView 等） */
   onSourceAction?: (action: LegadoJsAction) => void;
   /** 打开书源网页浏览，未传时走全局网页弹层 */
-  onOpenUrl?: (url: string, title?: string, html?: string) => void;
+  onOpenUrl?: (
+    url: string,
+    title?: string,
+    html?: string,
+    options?: LegadoBrowserPageOptions,
+  ) => void;
   /** 外部取消信号 */
   signal?: AbortSignal;
 }

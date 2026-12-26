@@ -57,6 +57,8 @@ export interface ChapterBlock {
   headingLevel?: number;
   /** 图片地址：EPUB 为 data URL，在线正文为远程地址 */
   imageSrc?: string;
+  /** 内联图片点击时交给书源的原始 HTTP 地址。 */
+  imageActionSrc?: string;
   imageAlt?: string;
   /** 在线正文图片样式（书源 ruleContent.imageStyle 或图片参数 style） */
   imageStyle?: ChapterImageStyle;
@@ -164,7 +166,7 @@ const BUBBLE_MARKER = /\{\{(DP|MS)\|([^|}]*)\|([^}]*)\}\}/g;
  * 正文图片占位符：地址、替代文字与第 5 段图片参数已经过 encodeURIComponent，避免分隔符冲突；
  * 第 3 段可带图片样式，第 4 段（可空）带原始图片参数文本，旧 3/4 段标记仍按原规则解析。
  */
-const IMAGE_MARKER = /\{\{IMG\|([^|]*)\|([^|]*)(?:\|([^|}]*))?(?:\|([^}]*))?\}\}/g;
+const IMAGE_MARKER = /\{\{IMG\|([^|]*)\|([^|]*)(?:\|([^|}]*))?(?:\|([^|}]*))?(?:\|([^}]*))?\}\}/g;
 
 /** 图片参数 width 只接受简单 CSS 长度，未知值忽略，避免任意文本进入样式属性 */
 function normalizeImageOptionWidth(value: string | null | undefined): string | undefined {
@@ -673,6 +675,11 @@ export function formatChapterContent(
           paramText ? `${rawImageSrc},${paramText}` : rawImageSrc,
         );
         const imageSrc = parsedImage ? parsedImage.url : rawImageSrc;
+        const original = decodeMarkerPart(match[5] ?? '');
+        const imageActionSrc =
+          /^https?:\/\//i.test(original) && imageSrc.startsWith('data:image/')
+            ? original
+            : undefined;
         // 阅读菜单的「铺满 / 单图」优先于书源写在占位符上的默认样式
         let imageStyle: ChapterImageStyle | undefined = options.imageStyle ?? markerStyle;
         let imageAlign: EpubImageAlign | undefined;
@@ -698,6 +705,7 @@ export function formatChapterContent(
               : { text: '', bubbles: [], paraIndex: currentParaIndex };
           Object.assign(target, {
             imageSrc,
+            imageActionSrc,
             imageAlt,
             imageStyle,
             imageClick,
@@ -720,6 +728,7 @@ export function formatChapterContent(
             bubbles: [],
             kind: 'image',
             imageSrc,
+            ...(imageActionSrc ? { imageActionSrc } : {}),
             imageAlt,
             ...(imageStyle ? { imageStyle } : {}),
             ...(imageAlign ? { imageAlign } : {}),

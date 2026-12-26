@@ -108,20 +108,37 @@ export function base64Encode(text: string): string {
   return base64EncodeBytes(utf8Encode(text));
 }
 
+const BASE64_DECODE = new Int8Array(128).fill(-1);
+for (let index = 0; index < BASE64_ALPHABET.length; index += 1) {
+  BASE64_DECODE[BASE64_ALPHABET.charCodeAt(index)] = index;
+}
+
 export function base64DecodeToBytes(value: string): Uint8Array {
-  const normalized = value.replace(/[^A-Za-z0-9+/=]/g, '');
-  const bytes: number[] = [];
-  let buffer = 0;
-  let bits = 0;
+  let end = value.length;
+  let length = 0;
 
-  for (let index = 0; index < normalized.length; index += 1) {
-    const char = normalized[index] ?? '';
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
 
-    if (char === '=') {
+    if (code === 61) {
+      end = index;
       break;
     }
 
-    const digit = BASE64_ALPHABET.indexOf(char);
+    if (code < 128 && BASE64_DECODE[code] >= 0) {
+      length += 1;
+    }
+  }
+
+  // 按结果长度一次性分配，避免把大响应逐字节写入 number[] 后再复制成 Uint8Array。
+  const bytes = new Uint8Array(Math.floor((length * 6) / 8));
+  let buffer = 0;
+  let bits = 0;
+  let offset = 0;
+
+  for (let index = 0; index < end; index += 1) {
+    const code = value.charCodeAt(index);
+    const digit = code < 128 ? (BASE64_DECODE[code] ?? -1) : -1;
 
     if (digit < 0) {
       continue;
@@ -132,11 +149,12 @@ export function base64DecodeToBytes(value: string): Uint8Array {
 
     if (bits >= 8) {
       bits -= 8;
-      bytes.push((buffer >> bits) & 0xff);
+      bytes[offset] = (buffer >> bits) & 0xff;
+      offset += 1;
     }
   }
 
-  return Uint8Array.from(bytes);
+  return offset === bytes.length ? bytes : bytes.subarray(0, offset);
 }
 
 export function base64Decode(value: string): string {

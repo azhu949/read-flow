@@ -1,4 +1,4 @@
-import type { ChapterExtrasPatch, ChapterRepository } from '@/database';
+import type { ChapterContentPatch, ChapterExtrasPatch } from '@/database';
 import type { Chapter } from '@/domain';
 
 /**
@@ -71,6 +71,7 @@ export function chapterScriptExtras(chapter: Chapter) {
     start: chapter.start ?? null,
     end: chapter.end ?? null,
     imgUrl: chapter.imgUrl ?? '',
+    reviewImg: chapter.reviewImg ?? null,
     lyric: chapter.lyric ?? '',
     danmaku: chapter.danmaku ?? '',
     variableMap: buildChapterVariableMap(chapter),
@@ -107,21 +108,18 @@ export function planChapterExtrasPatch(
   return patch;
 }
 
-/** 写回章节扩展字段，返回是否真的写入 */
-export async function writeBackChapterExtras(
-  repository: Pick<ChapterRepository, 'updateChapterExtras'>,
-  chapterId: string,
-  previous: ChapterExtras,
-  next: { variables?: string | null; lyric?: string | null; danmaku?: string | null },
-): Promise<boolean> {
-  const patch = planChapterExtrasPatch(previous, next);
-
-  if (Object.keys(patch).length === 0) {
-    return false;
-  }
-
-  await repository.updateChapterExtras(chapterId, patch);
-  return true;
+/** 单章、批量与恢复原文共用。只有标题规则的 reviewImg 支持显式清空。 */
+export function planChapterContentPatch(
+  chapter: Chapter,
+  next: ChapterExtras & { title: string | null; imgUrl?: string | null; reviewImg?: string | null },
+): ChapterContentPatch {
+  const patch: ChapterContentPatch = planChapterExtrasPatch(readChapterExtras(chapter), next);
+  const title = next.title?.replace(/\s+/g, ' ').trim();
+  const imgUrl = next.imgUrl?.trim();
+  if (title && title !== chapter.title) patch.title = title;
+  if (imgUrl && imgUrl !== chapter.imgUrl) patch.imgUrl = imgUrl;
+  if (next.reviewImg !== undefined) patch.reviewImg = next.reviewImg;
+  return patch;
 }
 
 function normalizeExtrasText(value: string | null | undefined): string | null {

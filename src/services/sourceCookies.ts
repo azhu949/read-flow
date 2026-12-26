@@ -2,7 +2,7 @@ import { applyResponseCookies } from '@/engine/legado-js/interpreter';
 import type { LegadoSessionState } from '@/engine/legado-js/types';
 import { AppError } from '@/utils/errors';
 
-import { loadSourceSession, updateSourceSession } from './sourceSession';
+import { loadSourceSession, updateSourceSession, type SourceSessionKey } from './sourceSession';
 
 /**
  * 书源 Cookie 管理。
@@ -94,7 +94,7 @@ export async function clearSourceCookies(sourceId: string): Promise<SourceCookie
  * 与后续请求读取 CookieJar 的口径一致。
  */
 export async function saveSourceCookiesFromPage(
-  sourceId: string,
+  sourceId: SourceSessionKey,
   url: string,
   cookie: string,
 ): Promise<void> {

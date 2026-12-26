@@ -31,19 +31,8 @@ export async function searchBookUrlForRefresh(
     const searchConfig = readLegadoSearchConfig(runtime.source.rawConfig);
     const request = await buildSearchRequest(runtime.source.url, searchConfig, nameText, runner);
     const response = await requestRuntimeSourceContent(runtime, request.url, {
-      method: request.method,
-      headers: request.headers,
-      body: request.body,
+      ...request,
       charset: request.charset ?? undefined,
-      encodeCharset: request.encodeCharset,
-      webView: request.webView,
-      webViewDelayMs: request.webViewDelayMs,
-      webViewJs: request.webViewJs,
-      retry: request.retry,
-      responseType: request.responseType,
-      bodyJs: request.bodyJs,
-      timeoutMs: request.timeoutMs,
-      followRedirects: request.followRedirects,
       runScript: runner,
       scriptValues: { key: nameText, page: 1, baseUrl: runtime.source.url },
       sourceUrl: runtime.source.url,

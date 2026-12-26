@@ -63,8 +63,13 @@ export const chapterSchema = z.object({
   index: z.number().int().nonnegative(),
   title: z.string().min(1),
   url: z.string().nullable(),
-  /** 正文规则 ruleContent.title 拆出的章节图标地址；无或旧数据为 null */
+  /** 章节插图，来自 JS 目录、chapter.putImgUrl 或旧版本缓存 */
   imgUrl: z.string().nullable(),
+  /** 正文标题附带的 MD3 段评图标，含书源点击参数 */
+  reviewImg: z.string().nullable().optional(),
+  /** 本地书目录深度，顶层为 0。无正文的 EPUB 父标题仅用于目录展示。 */
+  tocLevel: z.number().int().nonnegative().optional(),
+  tocHeadings: z.array(z.string()).optional(),
   /** 音频章节真实播放地址（章节对象 resourceUrl 带入）；无或旧数据为 null */
   resourceUrl: z.string().nullable().optional(),
   /** JS 源章节起始位置（BookChapter.start）；无或旧数据为 null */

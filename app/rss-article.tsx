@@ -9,7 +9,11 @@ import { WebView } from 'react-native-webview';
 import { AppText } from '@/components/ui/AppText';
 import { EmptyState } from '@/components/ui/EmptyState';
 import { IconButton } from '@/components/ui/IconButton';
-import { resolveRssChapterBody } from '@/services/rss';
+import { RssWebView } from '@/components/ui/RssWebView';
+import { ChapterVideoPlayer } from '@/features/reader/components/ChapterVideoPlayer';
+import { rssBrowserUrl } from '@/features/reader/utils/videoSource';
+import { resolveRssChapterBody, resolveRssVideo, type RssWebPage } from '@/services/rss';
+import { prepareRssWebRequest } from '@/services/rssRuntime';
 import {
   backfillRssFavoriteBody,
   loadRssFavorites,
@@ -17,7 +21,7 @@ import {
   toggleRssFavorite,
   type RssFavoriteArticle,
 } from '@/services/rssFavorites';
-import { loadRssSources } from '@/services/rssSources';
+import { loadRssSources, type RssSource } from '@/services/rssSources';
 import { useReaderSettingsStore } from '@/stores/readerSettingsStore';
 import { useAppTheme } from '@/theme';
 import { getErrorMessage } from '@/utils/errors';
@@ -62,7 +66,7 @@ html, body { margin: 0; padding: 0; background: ${input.background}; color: ${in
 body {
   padding: 18px 20px 48px;
   font-size: ${input.fontSize}px;
-  line-height: ${input.lineHeight};
+  line-height: ${input.lineHeight}px;
   font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif;
   word-break: break-word;
 }
@@ -75,9 +79,6 @@ p { margin: 0 0 0.85em; text-indent: 2em; white-space: pre-wrap; }
 }
 
 export default function RssArticleScreen() {
-  const theme = useAppTheme();
-  const router = useRouter();
-  const insets = useSafeAreaInsets();
   const params = useLocalSearchParams<{
     sourceId?: string;
     link?: string;
@@ -90,10 +91,37 @@ export default function RssArticleScreen() {
   const title = typeof params.title === 'string' ? params.title : '';
   const pubDate = typeof params.pubDate === 'string' ? params.pubDate : '';
 
+  return (
+    <ArticleContent
+      key={JSON.stringify([sourceId, link])}
+      {...{ sourceId, link, title, pubDate }}
+    />
+  );
+}
+
+function ArticleContent({
+  sourceId,
+  link,
+  title,
+  pubDate,
+}: {
+  sourceId: string;
+  link: string;
+  title: string;
+  pubDate: string;
+}) {
+  const theme = useAppTheme();
+  const router = useRouter();
+  const insets = useSafeAreaInsets();
   const fontSize = useReaderSettingsStore((state) => state.fontSize);
   const lineHeight = useReaderSettingsStore((state) => state.lineHeight);
 
   const [body, setBody] = useState('');
+  const [source, setSource] = useState<RssSource | null>(null);
+  const [webPage, setWebPage] = useState<RssWebPage | null>(null);
+  const [ruleHtml, setRuleHtml] = useState('');
+  const [video, setVideo] = useState<Awaited<ReturnType<typeof resolveRssVideo>> | null>(null);
+  const [fullscreen, setFullscreen] = useState(false);
   const [sourceName, setSourceName] = useState('');
   const [favorite, setFavorite] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -107,7 +135,8 @@ export default function RssArticleScreen() {
       return;
     }
 
-    let canceled = false;
+    const controller = new AbortController();
+    const { signal } = controller;
 
     const run = async () => {
       let snapshot: RssFavoriteArticle | undefined;
@@ -117,12 +146,12 @@ export default function RssArticleScreen() {
         const favorites = await loadRssFavorites();
         snapshot = favorites.find((item) => item.link === link);
       } catch (unknownError) {
-        if (!canceled) {
+        if (!signal.aborted) {
           Alert.alert('收藏数据读取失败', getErrorMessage(unknownError));
         }
       }
 
-      if (canceled) {
+      if (signal.aborted) {
         return;
       }
 
@@ -130,55 +159,79 @@ export default function RssArticleScreen() {
       setFavorite(snapshot !== undefined);
       setSourceName(snapshot?.sourceName ?? '');
 
-      if (snapshot?.body) {
-        setBody(snapshot.body);
-        setSummaryOnly(false);
-        setLoading(false);
-        void markRssArticleRead(link);
-        return;
-      }
-
       try {
-        const sources = await loadRssSources();
+        // 离线收藏仍可在源已删除或无法读取时打开。未知配置时不写阅读记录。
+        const sources = await loadRssSources().catch((err) => {
+          if (snapshot?.body) return [];
+          throw err;
+        });
+        if (signal.aborted) return;
+        const current = sources.find((item) => item.id === sourceId) ?? null;
+        setSource(current);
+        setWebPage(null);
+        setRuleHtml('');
+        setSourceName(snapshot?.sourceName || current?.sourceName || '');
 
-        if (canceled) {
-          return;
-        }
-
-        const source = sources.find((item) => item.id === sourceId) ?? null;
-
-        if (!source) {
-          throw new Error('订阅源不存在或已被删除，无法抓取正文');
-        }
-
-        setSourceName(snapshot?.sourceName || source.sourceName || '');
-
-        const result = await resolveRssChapterBody(source, link, {
+        const meta = {
           title: snapshot?.title || title || undefined,
           pubDate: snapshot?.pubDate || pubDate || null,
           summary: snapshot?.summary ?? null,
           image: snapshot?.image ?? null,
-        });
+        };
+        // 收藏的文字快照可能只是视频说明。重新解析媒体，不把临时地址和请求头写入收藏。
+        if (current?.type === 2) {
+          const result = await resolveRssVideo(current, link, meta, signal, reloadKey > 0);
+          if (signal.aborted) return;
+          setVideo(result);
+          setLoading(false);
+          return;
+        }
+        setVideo(null);
 
-        if (canceled) {
+        if (snapshot?.body) {
+          setBody(snapshot.body);
+          setSummaryOnly(false);
+          setLoading(false);
+          return;
+        }
+        if (!current) throw new Error('订阅源不存在或已被删除，无法抓取正文');
+        if (current.singleUrl || (current.ruleArticles && !current.ruleContent)) {
+          const request = await prepareRssWebRequest(current, link, signal);
+          if (!signal.aborted) {
+            setWebPage({ kind: 'web', request });
+            setLoading(false);
+          }
           return;
         }
 
-        if (!result.text) {
-          throw new Error('没有抓到正文，可以点右上角用浏览器打开原文');
+        const result = await resolveRssChapterBody(current, link, meta, { signal });
+
+        if (signal.aborted) {
+          return;
         }
 
+        if (!result.text && !result.html) {
+          if (current.ruleContent) throw new Error('没有抓到正文，可以点右上角用浏览器打开原文');
+          const request = await prepareRssWebRequest(current, link, signal);
+          if (!signal.aborted) {
+            setWebPage({ kind: 'web', request });
+            setLoading(false);
+          }
+          return;
+        }
+        if (result.html && /<[a-z][\s\S]*?>/i.test(result.html) && result.kind === 'rule') {
+          setRuleHtml(result.html);
+        }
         setBody(result.text);
         setSummaryOnly(result.kind === 'summary');
         setLoading(false);
-        void markRssArticleRead(link);
 
         // 摘要不是正文，不能写进收藏快照，否则之后即使有全文也看不到
-        if (result.kind !== 'summary') {
+        if (result.kind !== 'summary' && result.text) {
           void backfillRssFavoriteBody(link, result.text);
         }
       } catch (unknownError) {
-        if (!canceled) {
+        if (!signal.aborted) {
           setError(getErrorMessage(unknownError));
           setLoading(false);
         }
@@ -187,9 +240,7 @@ export default function RssArticleScreen() {
 
     void run();
 
-    return () => {
-      canceled = true;
-    };
+    return () => controller.abort();
   }, [link, pubDate, reloadKey, sourceId, title]);
 
   const html = useMemo(
@@ -206,6 +257,13 @@ export default function RssArticleScreen() {
       }),
     [body, fontSize, lineHeight, pubDate, sourceName, theme.colors, title],
   );
+
+  const reload = () => {
+    setFullscreen(false);
+    setLoading(true);
+    setError(null);
+    setReloadKey((current) => current + 1);
+  };
 
   const goBack = () => {
     if (router.canGoBack()) {
@@ -238,18 +296,20 @@ export default function RssArticleScreen() {
     }
   };
 
-  const openOriginal = () => {
-    if (!link) {
-      return;
-    }
-
-    // feed 里的链接不可信：只允许 http(s)，避免把 javascript:/file:/自定义 scheme 交给系统浏览器
-    if (!/^https?:\/\//i.test(link)) {
+  const openExternalUrl = (target: string) => {
+    const url = rssBrowserUrl(target);
+    if (!url) {
       Alert.alert('无法打开原文', '链接格式不支持，仅支持 http 或 https 地址。');
       return;
     }
 
-    void WebBrowser.openBrowserAsync(link).catch(() => undefined);
+    void WebBrowser.openBrowserAsync(url).catch((err) =>
+      Alert.alert('无法打开原文', getErrorMessage(err)),
+    );
+  };
+
+  const openOriginal = () => {
+    openExternalUrl(link);
   };
 
   return (
@@ -257,6 +317,7 @@ export default function RssArticleScreen() {
       <View
         style={[
           styles.header,
+          fullscreen && { display: 'none' },
           {
             paddingTop: insets.top + 6,
             backgroundColor: theme.colors.surface,
@@ -300,20 +361,31 @@ export default function RssArticleScreen() {
             color="secondaryLabel"
             style={{ marginTop: theme.spacing.sm }}
           >
-            正在获取正文
+            {source?.type === 2 ? '正在获取视频' : '正在获取正文'}
           </AppText>
         </View>
       ) : error ? (
         <EmptyState
           icon={Rss}
-          title="正文加载失败"
+          title={source?.type === 2 ? '视频加载失败' : '正文加载失败'}
           description={error}
           actionLabel="重试"
-          onActionPress={() => {
-            setLoading(true);
-            setError(null);
-            setReloadKey((current) => current + 1);
+          onActionPress={reload}
+        />
+      ) : video ? (
+        <ChapterVideoPlayer
+          key={reloadKey}
+          title={title || '视频'}
+          content={video.content}
+          fallbackUrl={rssBrowserUrl(link)}
+          headers={video.headers}
+          accent={theme.colors.accent}
+          onRetry={reload}
+          onFullscreenChange={setFullscreen}
+          onPlayStart={() => {
+            if (source?.enableReadRecord) void markRssArticleRead(link);
           }}
+          onOpenExternal={openExternalUrl}
         />
       ) : (
         <>
@@ -333,19 +405,18 @@ export default function RssArticleScreen() {
             </View>
           ) : null}
 
-          <WebView
-            source={{ html }}
-            originWhitelist={['*']}
-            javaScriptEnabled={false}
-            setSupportMultipleWindows={false}
-            scrollEnabled
-            bounces={false}
-            overScrollMode="never"
-            showsHorizontalScrollIndicator={false}
-            showsVerticalScrollIndicator={false}
-            style={{ backgroundColor: theme.colors.background }}
-            containerStyle={{ backgroundColor: theme.colors.background }}
-          />
+          {source ? (
+            <RssWebView
+              key={link + reloadKey}
+              source={source}
+              page={webPage ?? { kind: 'article', url: link, html: ruleHtml || html }}
+              onRead={() => {
+                if (source.enableReadRecord) void markRssArticleRead(link);
+              }}
+            />
+          ) : (
+            <WebView source={{ html }} javaScriptEnabled={false} />
+          )}
         </>
       )}
     </View>

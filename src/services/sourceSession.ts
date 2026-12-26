@@ -13,10 +13,13 @@ import { enqueueBookSourceWrite } from './bookSourceWriteQueue';
  * 以 source.session.<书源 id> 为键，避免为了脚本运行时再扩一张表。
  */
 
-const KEY_PREFIX = 'source.session.';
+/** 书源和订阅源可以有相同的 id，持久化时必须显式指定命名空间。 */
+export type SourceSessionKey = string | { rssId: string };
 
-function settingKey(sourceId: string): string {
-  return `${KEY_PREFIX}${sourceId}`;
+function settingKey(sourceId: SourceSessionKey): string {
+  return typeof sourceId === 'string'
+    ? `source.session.${sourceId}`
+    : `rss.session.${sourceId.rssId}`;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -94,7 +97,7 @@ export function parseSessionState(text: string | null): LegadoSessionState {
   }
 }
 
-export async function loadSourceSession(sourceId: string): Promise<LegadoSessionState> {
+export async function loadSourceSession(sourceId: SourceSessionKey): Promise<LegadoSessionState> {
   try {
     const db = await getDatabase();
     const repositories = createRepositories(db);
@@ -107,7 +110,7 @@ export async function loadSourceSession(sourceId: string): Promise<LegadoSession
 }
 
 export async function saveSourceSession(
-  sourceId: string,
+  sourceId: SourceSessionKey,
   state: LegadoSessionState,
 ): Promise<void> {
   return enqueueBookSourceWrite(async () => {
@@ -130,7 +133,7 @@ export async function saveSourceSession(
  * 避免并发清理 Cookie、变量或脚本写回互相覆盖。
  */
 export async function updateSourceSession(
-  sourceId: string,
+  sourceId: SourceSessionKey,
   update: (state: LegadoSessionState) => LegadoSessionState,
 ): Promise<LegadoSessionState> {
   return enqueueBookSourceWrite(async () => {
@@ -153,7 +156,7 @@ export async function updateSourceSession(
   });
 }
 
-export async function resetSourceSession(sourceId: string): Promise<LegadoSessionState> {
+export async function resetSourceSession(sourceId: SourceSessionKey): Promise<LegadoSessionState> {
   return enqueueBookSourceWrite(async () => {
     try {
       const db = await getDatabase();
@@ -326,7 +329,7 @@ export function mergeRuntimeSessionChanges(
 }
 
 export async function persistRuntimeSession(
-  sourceId: string,
+  sourceId: SourceSessionKey,
   base: LegadoSessionState,
   current: LegadoSessionState,
 ): Promise<LegadoSessionState> {

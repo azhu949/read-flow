@@ -1,6 +1,7 @@
 import { useRouter } from 'expo-router';
-import { useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Alert,
   FlatList,
   Pressable,
   ScrollView,
@@ -16,6 +17,9 @@ import { hasRuleBookUrl, type SourceSearchBook } from '@/engine/source/legadoSea
 import { BookCover } from '@/features/bookshelf/components/BookCover';
 import { SourceEmptyState } from '@/features/source/components/SourceEmptyState';
 import { SourceGlassIconButton } from '@/features/source/components/SourceGlassIconButton';
+import { loadHomepageCustomSets, type HomepageCustomSet } from '@/services/homepageCustomSets';
+import { homepageEntryKey } from '@/services/homepageSetFeed';
+import { getErrorMessage } from '@/utils/errors';
 import type {
   ExploreAggregatedBook,
   ExploreAggregatedBookSource,
@@ -24,14 +28,22 @@ import type {
 import { useAppTheme } from '@/theme';
 
 import { ExploreControls } from './components/ExploreControls';
+import { HomepageCustomSetManager } from './components/HomepageCustomSetManager';
+import { HomepageSetFeed } from './components/HomepageSetFeed';
 import { PillTabs, type PillTab } from './components/PillTabs';
 import { SourcePickerSheet, type SourcePickerItem } from './components/SourcePickerSheet';
 import { buildExploreFilterBar } from './exploreFilterBar';
+import {
+  classifyExploreModuleLayout,
+  limitExploreBooks,
+  resolveExploreLayout,
+} from './exploreLayout';
 import { useExploreAggregate } from './useExploreAggregate';
 import { useExploreFeed } from './useExploreFeed';
 
 const SYMBOL_PATTERN = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}\u{2B00}-\u{2BFF}]/gu;
 
+const SETS_TAB_KEY = '__homepage_sets__';
 const AGGREGATE_TAB_KEY = '__aggregate__';
 const RANKING_TAB_KEY = '__ranking__';
 const CATEGORY_TAB_PREFIX = 'category:';
@@ -70,8 +82,14 @@ export function ExplorePane({ active }: ExplorePaneProps) {
   const feed = useExploreFeed(active);
   const { width } = useWindowDimensions();
 
-  const [view, setView] = useState<'source' | 'aggregate'>('source');
+  const [view, setView] = useState<'source' | 'aggregate' | 'sets'>('source');
   const [sourcePicker, setSourcePicker] = useState<ExploreAggregatedBook | null>(null);
+  const [customSets, setCustomSets] = useState<HomepageCustomSet[]>([]);
+  const [selectedSetId, setSelectedSetId] = useState<string | null>(null);
+  const [setsError, setSetsError] = useState<string | null>(null);
+  const setsRequest = useRef(0);
+  const selectedSet = customSets.find((set) => set.id === selectedSetId) ?? customSets[0];
+  const [customSetManagerOpen, setCustomSetManagerOpen] = useState(false);
   // 聚合修改了后台保留的单源会话时，再次打开需要同步分类、筛选值与第一页。
   const staleSourceRef = useRef<string | null>(null);
   const bar = useMemo(
@@ -83,6 +101,48 @@ export function ExplorePane({ active }: ExplorePaneProps) {
     feed.sources,
     feed.sourceStatus,
   );
+
+  const reloadCustomSets = useCallback(() => {
+    const request = ++setsRequest.current;
+    return loadHomepageCustomSets().then(
+      (sets) => {
+        if (request !== setsRequest.current) return;
+        setCustomSets(sets);
+        setSetsError(null);
+      },
+      (error) => {
+        if (request !== setsRequest.current) return;
+        setSetsError(getErrorMessage(error));
+        throw error;
+      },
+    );
+  }, []);
+
+  useEffect(() => {
+    if (active) void reloadCustomSets().catch(() => undefined);
+  }, [active, reloadCustomSets]);
+
+  const openManager = async () => {
+    try {
+      if (!customSets.length || setsError) await reloadCustomSets();
+      setCustomSetManagerOpen(true);
+    } catch (error) {
+      Alert.alert('读取合集失败', getErrorMessage(error));
+    }
+  };
+
+  const currentCustomModule = useMemo(() => {
+    if (
+      view !== 'source' ||
+      !feed.activeSourceId ||
+      !feed.activeEntry ||
+      feed.categoryStatus !== 'success'
+    )
+      return null;
+    const moduleKey = homepageEntryKey(feed.activeEntry);
+    if (!moduleKey) return null;
+    return { sourceId: feed.activeSourceId, moduleKey, title: feed.activeEntryTitle || moduleKey };
+  }, [view, feed.activeEntry, feed.activeSourceId, feed.activeEntryTitle, feed.categoryStatus]);
 
   const changing =
     view === 'aggregate' ? aggregate.pending : feed.filterPending || feed.actionPending;
@@ -100,14 +160,36 @@ export function ExplorePane({ active }: ExplorePaneProps) {
   const columnGap = theme.spacing.md;
   const itemWidth = Math.max(88, Math.floor((contentWidth - columnGap * 2) / 3));
   const coverHeight = Math.round(itemWidth * 1.42);
+  const sourceLayout = useMemo(() => resolveExploreLayout(feed.activeEntry), [feed.activeEntry]);
+  const sourceLayoutKind = useMemo(
+    () => classifyExploreModuleLayout(feed.activeEntry),
+    [feed.activeEntry],
+  );
+  const sourceColumns =
+    sourceLayoutKind === 'card' || sourceLayoutKind === 'ranking' ? 1 : sourceLayout.columns;
+  const sourceGap = sourceLayout.gap ?? columnGap;
+  const sourceItemWidth = Math.max(
+    88,
+    Math.floor((contentWidth - sourceGap * (sourceColumns - 1)) / sourceColumns),
+  );
+  const sourceCoverHeight = Math.round(sourceItemWidth / sourceLayout.aspectRatio);
+  const sourceBooks = useMemo(
+    () => limitExploreBooks(feed.books, sourceLayout),
+    [feed.books, sourceLayout],
+  );
 
   const busy =
     feed.sourceStatus === 'loading' ||
     (view === 'aggregate'
       ? aggregate.categoryStatus === 'loading' || aggregate.booksStatus === 'loading'
-      : feed.categoryStatus === 'loading' || feed.booksStatus === 'loading');
+      : view === 'source' && (feed.categoryStatus === 'loading' || feed.booksStatus === 'loading'));
 
   const handleRefresh = () => {
+    if (view === 'sets') {
+      void feed.refresh({ reloadCategories: false });
+      void reloadCustomSets().catch(() => undefined);
+      return;
+    }
     if (view !== 'aggregate') {
       void feed.refresh();
       return;
@@ -122,15 +204,15 @@ export function ExplorePane({ active }: ExplorePaneProps) {
     })();
   };
 
-  const openPreview = (book: SourceSearchBook) => {
-    if (!feed.activeSourceId || !hasRuleBookUrl(book)) {
+  const openPreview = (book: SourceSearchBook, sourceId = feed.activeSourceId) => {
+    if (!sourceId || !hasRuleBookUrl(book)) {
       return;
     }
 
     router.push({
       pathname: '/source/preview',
       params: {
-        sourceId: feed.activeSourceId,
+        sourceId,
         bookUrl: book.bookUrl,
         title: book.name,
         bookType: book.type,
@@ -247,7 +329,7 @@ export function ExplorePane({ active }: ExplorePaneProps) {
         <SourceEmptyState
           symbol="safari"
           title="该书源没有可用的发现分类"
-          description="exploreUrl 没有返回带地址的分类，可以换一个书源试试"
+          description="没有可用的发现分类或首页模块，可以换一个书源试试"
         />
       );
     }
@@ -324,6 +406,249 @@ export function ExplorePane({ active }: ExplorePaneProps) {
       );
     }
 
+    const renderGridBook = (book: SourceSearchBook, index: number) => {
+      const canOpen = hasRuleBookUrl(book);
+
+      return (
+        <Pressable
+          onPress={() => openPreview(book)}
+          disabled={!canOpen}
+          accessibilityRole="button"
+          accessibilityLabel={`查看 ${book.name}`}
+          style={({ pressed }) => [
+            styles.gridItem,
+            {
+              width: sourceItemWidth,
+              marginBottom: theme.spacing.xl,
+              opacity: pressed ? 0.7 : canOpen ? 1 : 0.6,
+            },
+          ]}
+        >
+          <BookCover
+            title={book.name}
+            author={book.author ?? undefined}
+            coverUrl={book.coverUrl}
+            toneIndex={index}
+            width={sourceItemWidth}
+            height={sourceCoverHeight}
+            borderRadius={theme.radius.xs}
+          />
+
+          <AppText variant="subheadline" numberOfLines={2} style={{ marginTop: theme.spacing.sm }}>
+            {book.name}
+          </AppText>
+
+          <AppText
+            variant="caption1"
+            color="secondaryLabel"
+            numberOfLines={1}
+            style={{ marginTop: 2 }}
+          >
+            {book.author ?? '佚名'}
+          </AppText>
+        </Pressable>
+      );
+    };
+
+    const renderCardBook = (book: SourceSearchBook, index: number) => {
+      const canOpen = hasRuleBookUrl(book);
+      const cardCoverWidth = 82;
+      const cardCoverHeight = Math.round(cardCoverWidth / sourceLayout.aspectRatio);
+
+      return (
+        <Pressable
+          onPress={() => openPreview(book)}
+          disabled={!canOpen}
+          accessibilityRole="button"
+          accessibilityLabel={`查看 ${book.name}`}
+          style={({ pressed }) => [
+            styles.cardItem,
+            {
+              marginBottom: sourceGap,
+              opacity: pressed ? 0.7 : canOpen ? 1 : 0.6,
+            },
+          ]}
+        >
+          <BookCover
+            title={book.name}
+            author={book.author ?? undefined}
+            coverUrl={book.coverUrl}
+            toneIndex={index}
+            width={cardCoverWidth}
+            height={cardCoverHeight}
+            borderRadius={theme.radius.xs}
+          />
+          <View style={styles.cardText}>
+            <AppText variant="headline" numberOfLines={2}>
+              {book.name}
+            </AppText>
+            <AppText variant="footnote" color="secondaryLabel" numberOfLines={1}>
+              {book.author ?? '佚名'}
+            </AppText>
+            {book.latestChapter ? (
+              <AppText variant="caption1" color="tertiaryLabel" numberOfLines={2}>
+                {book.latestChapter}
+              </AppText>
+            ) : null}
+          </View>
+        </Pressable>
+      );
+    };
+
+    const renderRankingBook = (book: SourceSearchBook, index: number) => {
+      const canOpen = hasRuleBookUrl(book);
+      const rankingCoverWidth = 54;
+      const rankingCoverHeight = Math.round(rankingCoverWidth / sourceLayout.aspectRatio);
+
+      return (
+        <Pressable
+          onPress={() => openPreview(book)}
+          disabled={!canOpen}
+          accessibilityRole="button"
+          accessibilityLabel={`第 ${index + 1} 名 ${book.name}`}
+          style={({ pressed }) => [
+            styles.rankingItem,
+            { opacity: pressed ? 0.7 : canOpen ? 1 : 0.6 },
+          ]}
+        >
+          <AppText variant="title3" color={index < 3 ? 'accent' : 'secondaryLabel'}>
+            {index + 1}
+          </AppText>
+          <BookCover
+            title={book.name}
+            author={book.author ?? undefined}
+            coverUrl={book.coverUrl}
+            toneIndex={index}
+            width={rankingCoverWidth}
+            height={rankingCoverHeight}
+            borderRadius={theme.radius.xs}
+          />
+          <View style={styles.cardText}>
+            <AppText variant="headline" numberOfLines={2}>
+              {book.name}
+            </AppText>
+            <AppText variant="footnote" color="secondaryLabel" numberOfLines={1}>
+              {book.author ?? '佚名'}
+            </AppText>
+            {book.latestChapter ? (
+              <AppText variant="caption1" color="tertiaryLabel" numberOfLines={1}>
+                {book.latestChapter}
+              </AppText>
+            ) : null}
+          </View>
+        </Pressable>
+      );
+    };
+
+    const renderBanner = () => {
+      const bannerWidth = Math.max(180, Math.floor(contentWidth * 0.72));
+      const bannerCoverWidth = Math.max(96, Math.floor(bannerWidth * 0.34));
+      const bannerCoverHeight = Math.round(bannerCoverWidth / sourceLayout.aspectRatio);
+
+      return (
+        <ScrollView
+          horizontal
+          decelerationRate="fast"
+          snapToInterval={bannerWidth + sourceGap}
+          showsHorizontalScrollIndicator={false}
+          contentContainerStyle={{ gap: sourceGap, paddingBottom: theme.spacing.huge }}
+          accessibilityLabel="首页推荐轮播"
+        >
+          {sourceBooks.map((book, index) => {
+            const canOpen = hasRuleBookUrl(book);
+
+            return (
+              <Pressable
+                key={`${book.bookUrl ?? book.name}-${index}`}
+                onPress={() => openPreview(book)}
+                disabled={!canOpen}
+                accessibilityRole="button"
+                accessibilityLabel={`查看 ${book.name}`}
+                style={({ pressed }) => [
+                  styles.bannerItem,
+                  {
+                    width: bannerWidth,
+                    opacity: pressed ? 0.7 : canOpen ? 1 : 0.6,
+                  },
+                ]}
+              >
+                <BookCover
+                  title={book.name}
+                  author={book.author ?? undefined}
+                  coverUrl={book.coverUrl}
+                  toneIndex={index}
+                  width={bannerCoverWidth}
+                  height={bannerCoverHeight}
+                  borderRadius={theme.radius.xs}
+                />
+                <View style={styles.cardText}>
+                  <AppText variant="headline" numberOfLines={2}>
+                    {book.name}
+                  </AppText>
+                  <AppText variant="footnote" color="secondaryLabel" numberOfLines={1}>
+                    {book.author ?? '佚名'}
+                  </AppText>
+                  {book.latestChapter ? (
+                    <AppText variant="caption1" color="tertiaryLabel" numberOfLines={2}>
+                      {book.latestChapter}
+                    </AppText>
+                  ) : null}
+                </View>
+              </Pressable>
+            );
+          })}
+        </ScrollView>
+      );
+    };
+
+    const renderBooks = () => {
+      if (sourceLayoutKind === 'banner') {
+        return renderBanner();
+      }
+
+      if (sourceLayoutKind === 'card') {
+        return (
+          <FlatList
+            data={sourceBooks}
+            keyExtractor={(book, index) => `${book.bookUrl ?? book.name}-${index}`}
+            style={styles.grid}
+            contentInsetAdjustmentBehavior="automatic"
+            showsVerticalScrollIndicator={false}
+            contentContainerStyle={{ paddingBottom: theme.spacing.huge }}
+            renderItem={({ item, index }) => renderCardBook(item, index)}
+          />
+        );
+      }
+
+      if (sourceLayoutKind === 'ranking') {
+        return (
+          <FlatList
+            data={sourceBooks}
+            keyExtractor={(book, index) => `${book.bookUrl ?? book.name}-${index}`}
+            style={styles.grid}
+            contentInsetAdjustmentBehavior="automatic"
+            showsVerticalScrollIndicator={false}
+            contentContainerStyle={{ paddingBottom: theme.spacing.huge }}
+            renderItem={({ item, index }) => renderRankingBook(item, index)}
+          />
+        );
+      }
+
+      return (
+        <FlatList
+          data={sourceBooks}
+          keyExtractor={(book, index) => `${book.bookUrl ?? book.name}-${index}`}
+          numColumns={sourceColumns}
+          style={styles.grid}
+          contentInsetAdjustmentBehavior="automatic"
+          showsVerticalScrollIndicator={false}
+          columnWrapperStyle={sourceColumns > 1 ? { gap: sourceGap } : undefined}
+          contentContainerStyle={{ paddingBottom: theme.spacing.huge }}
+          renderItem={({ item, index }) => renderGridBook(item, index)}
+        />
+      );
+    };
+
     return (
       <>
         <View style={[styles.listHeader, { marginTop: theme.spacing.sm }]}>
@@ -339,60 +664,7 @@ export function ExplorePane({ active }: ExplorePaneProps) {
           {renderPageControls()}
         </View>
 
-        <FlatList
-          data={feed.books}
-          keyExtractor={(book, index) => `${book.bookUrl ?? book.name}-${index}`}
-          numColumns={3}
-          style={styles.grid}
-          // 书城是原生 Tab 页，底部留白交给系统按悬浮 Tab 栏的高度自动补上
-          contentInsetAdjustmentBehavior="automatic"
-          showsVerticalScrollIndicator={false}
-          columnWrapperStyle={{ gap: columnGap }}
-          contentContainerStyle={{ paddingBottom: theme.spacing.huge }}
-          renderItem={({ item, index }) => (
-            <Pressable
-              onPress={() => openPreview(item)}
-              disabled={!hasRuleBookUrl(item)}
-              accessibilityRole="button"
-              accessibilityLabel={`查看 ${item.name}`}
-              style={({ pressed }) => [
-                styles.gridItem,
-                {
-                  width: itemWidth,
-                  marginBottom: theme.spacing.xl,
-                  opacity: pressed ? 0.7 : hasRuleBookUrl(item) ? 1 : 0.6,
-                },
-              ]}
-            >
-              <BookCover
-                title={item.name}
-                author={item.author ?? undefined}
-                coverUrl={item.coverUrl}
-                toneIndex={index}
-                width={itemWidth}
-                height={coverHeight}
-                borderRadius={theme.radius.xs}
-              />
-
-              <AppText
-                variant="subheadline"
-                numberOfLines={2}
-                style={{ marginTop: theme.spacing.sm }}
-              >
-                {item.name}
-              </AppText>
-
-              <AppText
-                variant="caption1"
-                color="secondaryLabel"
-                numberOfLines={1}
-                style={{ marginTop: 2 }}
-              >
-                {item.author ?? '佚名'}
-              </AppText>
-            </Pressable>
-          )}
-        />
+        {renderBooks()}
       </>
     );
   };
@@ -573,12 +845,47 @@ export function ExplorePane({ active }: ExplorePaneProps) {
       );
     }
 
+    if (view === 'sets') {
+      if (setsError) {
+        return (
+          <SourceEmptyState
+            symbol="exclamationmark.triangle"
+            title="读取合集失败"
+            description={setsError}
+            actionLabel="重试"
+            onAction={handleRefresh}
+          />
+        );
+      }
+      if (!selectedSet?.modules.length) {
+        return (
+          <SourceEmptyState
+            symbol="books.vertical"
+            title={selectedSet ? '这个合集还没有模块' : '还没有合集'}
+            description="在单个书源中选好发现分类，再点右上角的管理合集加入。"
+            actionLabel={selectedSet && feed.sources.length ? '选择发现分类' : '管理合集'}
+            onAction={() =>
+              selectedSet && feed.sources.length ? setView('source') : void openManager()
+            }
+          />
+        );
+      }
+      return active ? (
+        <HomepageSetFeed
+          key={selectedSet.id}
+          set={selectedSet}
+          sources={feed.sources}
+          onOpen={(sourceId, book) => openPreview(book, sourceId)}
+        />
+      ) : null;
+    }
+
     if (feed.sources.length === 0) {
       return (
         <SourceEmptyState
           symbol="safari"
           title="暂无发现书源"
-          description="书源需要启用发现能力并配置 exploreUrl，才能在书城发现内容"
+          description="请启用书源的发现功能，并配置发现地址或首页模块"
           actionLabel="去书源页"
           onAction={() => router.push('/(tabs)/sources')}
         />
@@ -594,6 +901,7 @@ export function ExplorePane({ active }: ExplorePaneProps) {
 
   const sourceTabs: PillTab[] = [
     { key: AGGREGATE_TAB_KEY, label: '聚合', selected: view === 'aggregate' },
+    { key: SETS_TAB_KEY, label: '我的合集', selected: view === 'sets' },
     ...feed.sources.map((source) => ({
       key: source.id,
       label: source.name,
@@ -602,20 +910,30 @@ export function ExplorePane({ active }: ExplorePaneProps) {
   ];
 
   const categoryTabs: PillTab[] =
-    view === 'aggregate' && aggregate.categories.length > 0
-      ? [
-          ...(aggregate.hasRanking
-            ? [{ key: RANKING_TAB_KEY, label: '榜单', selected: selection?.kind === 'ranking' }]
-            : []),
-          ...aggregateCategories.map((category) => ({
-            key: `${CATEGORY_TAB_PREFIX}${category.key}`,
-            label: `${plainLabel(category.title)} · ${category.sourceIds.length} 源`,
-            selected: selection?.kind === 'category' && selection.key === category.key,
-          })),
-        ]
-      : [];
+    view === 'sets'
+      ? customSets.map((set) => ({
+          key: set.id,
+          label: set.name,
+          selected: set.id === selectedSet?.id,
+        }))
+      : view === 'aggregate' && aggregate.categories.length > 0
+        ? [
+            ...(aggregate.hasRanking
+              ? [{ key: RANKING_TAB_KEY, label: '榜单', selected: selection?.kind === 'ranking' }]
+              : []),
+            ...aggregateCategories.map((category) => ({
+              key: `${CATEGORY_TAB_PREFIX}${category.key}`,
+              label: `${plainLabel(category.title)} · ${category.sourceIds.length} 源`,
+              selected: selection?.kind === 'category' && selection.key === category.key,
+            })),
+          ]
+        : [];
 
   const handleSourceTab = (key: string) => {
+    if (key === SETS_TAB_KEY) {
+      setView('sets');
+      return;
+    }
     if (key === AGGREGATE_TAB_KEY) {
       setView('aggregate');
       return;
@@ -627,6 +945,10 @@ export function ExplorePane({ active }: ExplorePaneProps) {
   };
 
   const handleCategoryTab = (key: string) => {
+    if (view === 'sets') {
+      setSelectedSetId(key);
+      return;
+    }
     if (key === RANKING_TAB_KEY) {
       aggregate.selectRanking();
       return;
@@ -674,20 +996,42 @@ export function ExplorePane({ active }: ExplorePaneProps) {
   return (
     <View style={styles.root}>
       <View style={[styles.toolbar, { marginTop: theme.spacing.lg }]}>
-        <AppText variant="footnote" color="secondaryLabel">
-          {view === 'aggregate' ? '多源聚合发现' : '多书源发现'}
+        <AppText
+          variant="footnote"
+          color="secondaryLabel"
+          numberOfLines={1}
+          style={styles.listTitle}
+        >
+          {view === 'sets'
+            ? selectedSet?.name || '我的合集'
+            : view === 'aggregate'
+              ? '多源聚合发现'
+              : '多书源发现'}
         </AppText>
 
-        <SourceGlassIconButton
-          symbol="arrow.clockwise"
-          label="刷新发现"
-          onPress={handleRefresh}
-          busy={busy}
-          disabled={changing}
-        />
+        <View style={styles.toolbarActions}>
+          <Pressable
+            onPress={() => void openManager()}
+            disabled={changing}
+            accessibilityRole="button"
+            accessibilityLabel="管理首页合集"
+            hitSlop={8}
+          >
+            <AppText variant="footnote" color={changing ? 'tertiaryLabel' : 'accent'}>
+              管理合集
+            </AppText>
+          </Pressable>
+          <SourceGlassIconButton
+            symbol="arrow.clockwise"
+            label="刷新发现"
+            onPress={handleRefresh}
+            busy={busy}
+            disabled={changing}
+          />
+        </View>
       </View>
 
-      {feed.sources.length > 0 ? (
+      {feed.sources.length > 0 || customSets.length > 0 || view === 'sets' ? (
         <PillTabs
           tabs={sourceTabs}
           onSelect={handleSourceTab}
@@ -723,7 +1067,7 @@ export function ExplorePane({ active }: ExplorePaneProps) {
             />
           </ScrollView>
         ) : null
-      ) : aggregateBars.length > 0 ? (
+      ) : view === 'aggregate' && aggregateBars.length > 0 ? (
         <ScrollView
           key={selection?.kind === 'category' ? selection.key : RANKING_TAB_KEY}
           keyboardShouldPersistTaps="handled"
@@ -756,6 +1100,20 @@ export function ExplorePane({ active }: ExplorePaneProps) {
           onClose={() => setSourcePicker(null)}
         />
       ) : null}
+      {customSetManagerOpen ? (
+        <HomepageCustomSetManager
+          sets={customSets}
+          sourceNames={new Map(feed.sources.map((source) => [source.id, source.name]))}
+          currentModule={currentCustomModule}
+          onClose={() => setCustomSetManagerOpen(false)}
+          onOpen={(id) => {
+            setSelectedSetId(id);
+            setView('sets');
+            setCustomSetManagerOpen(false);
+          }}
+          onChanged={reloadCustomSets}
+        />
+      ) : null}
     </View>
   );
 }
@@ -784,6 +1142,11 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'space-between',
   },
+  toolbarActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 14,
+  },
   body: {
     flex: 1,
   },
@@ -808,4 +1171,29 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   gridItem: {},
+  cardItem: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    paddingHorizontal: 4,
+  },
+  rankingItem: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    minHeight: 92,
+    paddingHorizontal: 4,
+  },
+  bannerItem: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 14,
+    padding: 12,
+    borderRadius: 16,
+    backgroundColor: 'rgba(127, 127, 127, 0.10)',
+  },
+  cardText: {
+    flex: 1,
+    gap: 4,
+  },
 });

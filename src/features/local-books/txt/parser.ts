@@ -9,12 +9,14 @@
 import {
   DEFAULT_TXT_TOC_RULES,
   findTxtChapterTitleLines,
+  getTxtTocRuleRegex,
   type TxtTocRule,
 } from '@/features/local-books/txt/tocRules';
 
 export interface ParsedChapter {
   title: string;
   content: string;
+  tocLevel: number;
 }
 
 export function parseTxtChapters(
@@ -28,7 +30,7 @@ export function parseTxtChapters(
 
   if (matches.length === 0) {
     const content = normalized.trim();
-    return content.length > 0 ? [{ title: fallbackTitle, content }] : [];
+    return content.length > 0 ? [{ title: fallbackTitle, content, tocLevel: 0 }] : [];
   }
 
   const chapters: ParsedChapter[] = [];
@@ -38,10 +40,11 @@ export function parseTxtChapters(
     const preface = lines.slice(0, firstMatch.lineIndex).join('\n').trim();
 
     if (preface.length > 0) {
-      chapters.push({ title: '前言', content: preface });
+      chapters.push({ title: '前言', content: preface, tocLevel: 0 });
     }
   }
 
+  let inVolume = false;
   matches.forEach((match, index) => {
     const nextMatch = matches[index + 1];
     const end = nextMatch ? nextMatch.lineIndex : lines.length;
@@ -57,7 +60,14 @@ export function parseTxtChapters(
     const content = contentLines.join('\n').trim();
 
     if (content.length > 0) {
-      chapters.push({ title: match.title, content });
+      const volumePattern = match.volumeRule && getTxtTocRuleRegex(match.volumeRule);
+      // 单独分卷规则优先。否则识别常用卷名与后面紧接下一标题的空章。
+      const volume = volumePattern
+        ? volumePattern.test(match.title)
+        : /^第\s*[0-9零〇一二三四五六七八九十百千万两]+\s*[卷部]/.test(match.title) ||
+          (Boolean(nextMatch) && content === match.title);
+      chapters.push({ title: match.title, content, tocLevel: volume || !inVolume ? 0 : 1 });
+      if (volume) inVolume = true;
     }
   });
 

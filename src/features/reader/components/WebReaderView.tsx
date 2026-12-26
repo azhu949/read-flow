@@ -57,6 +57,7 @@ export interface ReaderImageInfo {
   alt: string;
   block: number;
   titleIcon?: boolean;
+  reviewIcon?: boolean;
 }
 
 export interface ReaderLayoutInfo {
@@ -226,9 +227,12 @@ export interface WebReaderHandle {
 interface WebReaderViewProps {
   /** 章节标识，变化时重新注入正文 */
   chapterKey: string;
+  /** 主题源在切色后重建独立的 WebKit 资源缓存，不改写站点签名 URL。 */
+  chapterTheme?: string;
   title: string;
-  /** 章节标题图标地址（ruleContent.title 拆出的 imgUrl）；null 表示无图标 */
+  /** 章名前的插图和章名后的段评图标分别绑定点击动作。 */
   titleImgUrl?: string | null;
+  reviewImg?: string | null;
   blocks: readonly ChapterBlock[];
   /** 打开章节时定位的页；'last' 表示末页 */
   startPage: number | 'last';
@@ -300,8 +304,10 @@ function toScriptArgument(value: unknown): string {
 export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(function WebReaderView(
   {
     chapterKey,
+    chapterTheme,
     title,
     titleImgUrl = null,
+    reviewImg = null,
     blocks,
     startPage,
     startRatio = 0,
@@ -350,8 +356,8 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
   const sentContentRef = useRef<string | null>(null);
 
   const html = useMemo(
-    () => buildBlocksHtml(title, blocks, { titleImgUrl, reviewCounts, reviewParaData }),
-    [blocks, reviewCounts, reviewParaData, title, titleImgUrl],
+    () => buildBlocksHtml(title, blocks, { titleImgUrl, reviewImg, reviewCounts, reviewParaData }),
+    [blocks, reviewCounts, reviewParaData, title, titleImgUrl, reviewImg],
   );
   const textLength = useMemo(() => measureBlocksTextLength(blocks), [blocks]);
   // 分页内部切换翻页动画不需要重新注入正文，只有分页/滚动切换才算换布局
@@ -759,6 +765,7 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
       inject(
         `window.__reader.setContent(${toScriptArgument({
           html: current.html,
+          contentKey: current.key,
           textLength: current.textLength,
           startPage,
           ratio,
@@ -958,8 +965,11 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
       }
 
       if (type === 'image') {
+        // 切章期间旧 WebView 消息不能执行新章节的图片动作。
+        if (payload.contentKey !== contentKey) return;
         onOpenImage?.({
           titleIcon: payload.titleIcon === true,
+          reviewIcon: payload.reviewIcon === true,
           src: typeof payload.src === 'string' ? payload.src : '',
           alt: typeof payload.alt === 'string' ? payload.alt : '',
           block: typeof payload.block === 'number' ? payload.block : -1,
@@ -967,6 +977,7 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
       }
     },
     [
+      contentKey,
       onBoundary,
       onLayoutInfo,
       onOpenImage,
@@ -996,6 +1007,8 @@ export const WebReaderView = forwardRef<WebReaderHandle, WebReaderViewProps>(fun
   return (
     <View style={styles.container}>
       <WebView
+        key={chapterTheme}
+        incognito={Boolean(chapterTheme)}
         ref={webRef}
         source={source}
         originWhitelist={['*']}

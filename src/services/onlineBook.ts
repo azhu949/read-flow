@@ -1,8 +1,14 @@
 import { createRepositories, getDatabase } from '@/database';
 import type { Book, Chapter } from '@/domain';
 import { hostOfUrl, jarCookieFor } from '@/engine/legado-js/interpreter';
+import {
+  captureChapterTheme,
+  isCurrentChapterTheme,
+  type ChapterTheme,
+} from '@/engine/legado-js/readBookConfig';
 import type { LegadoJsAction, LegadoScriptValues } from '@/engine/legado-js/types';
 import {
+  cacheDirectChapterImages,
   createLegadoBookContext,
   createLegadoChapterContext,
   finalizeBatchSourceContent,
@@ -16,6 +22,7 @@ import {
   getLegadoBookKind,
   isJsSource,
   legadoBookTypeOf,
+  sourceUsesChapterTheme,
   validateLegadoBookType,
 } from '@/engine/source/legadoConfig';
 import { jsSourceBatchSize } from '@/engine/source/jsSource';
@@ -31,11 +38,7 @@ import { getOrigin, resolveRuleUrl } from '@/engine/network/url';
 import { scriptValueToText } from '@/engine/rule/script';
 import { deleteBookCoverFile, materializeBookCover } from '@/services/bookCover';
 import { scheduleChapterCacheLimitCleanup } from '@/services/chapterCacheLimit';
-import {
-  chapterScriptExtras,
-  readChapterExtras,
-  writeBackChapterExtras,
-} from '@/services/chapterExtras';
+import { chapterScriptExtras, planChapterContentPatch } from '@/services/chapterExtras';
 import { appendSourceDebugLog } from '@/services/sourceDebugLogs';
 import { loadJsSourceMeta, runJsSourceContent, runJsSourceContentBatch } from '@/services/jsSource';
 import { loadSourceCatalog, type SourceCatalogPreview } from '@/services/sourcePreview';
@@ -46,6 +49,7 @@ import {
   type SourceCallbackResult,
 } from '@/services/sourceCallback';
 import {
+  bindChapterTheme,
   createRuleRunner,
   flushSourceRuntime,
   isDuplicateLegadoAction,
@@ -1187,6 +1191,23 @@ function buildBatchChapterContext(
   });
 }
 
+/** 只对实际阅读和下载的 JS 源正文处理配图，预览和测源不发图片请求。 */
+async function cacheJsChapterImages(
+  runtime: SourceRuntime,
+  parsed: ParsedSourceContent,
+  book: Record<string, unknown>,
+  chapter: Record<string, unknown>,
+  chapterUrl: string,
+): Promise<ParsedSourceContent> {
+  if (!runtime.chapterTheme) return parsed;
+  const content = await cacheDirectChapterImages(parsed.content, runtime.config, chapterUrl, {
+    runner: createRuleRunner(runtime),
+    values: { book, chapter },
+    cookieFor: (url) => jarCookieFor(runtime.state, hostOfUrl(url)),
+  });
+  return { ...parsed, content };
+}
+
 /** 纯 JS 单文件书源的批量正文：执行 mainJs 的 getContentBatch 并按章节 index 收集回存结果 */
 async function cacheJsOnlineChapterBatch(
   runtime: SourceRuntime,
@@ -1202,6 +1223,20 @@ async function cacheJsOnlineChapterBatch(
     );
     const baseUrl = runtime.config.sourceUrl || runtime.source.url || book.originUrl || '';
     const saved = await runJsSourceContentBatch(runtime, chapterInputs, bookContext, { baseUrl });
+    if (runtime.chapterTheme) {
+      for (const chapter of batchChapters) {
+        const parsed = saved.get(chapter.index);
+        if (!parsed) continue;
+        const result = await cacheJsChapterImages(
+          runtime,
+          parsed,
+          bookContext,
+          buildOnlineChapterContext(chapter, book),
+          chapter.url,
+        );
+        saved.set(chapter.index, result);
+      }
+    }
 
     if (saved.size < chapterInputs.length) {
       await appendSourceDebugLog({
@@ -1256,6 +1291,7 @@ export async function runSourceContentBatch(
   runtime: SourceRuntime,
   options: ContentBatchRunOptions,
 ): Promise<ContentBatchRunResult> {
+  if (!runtime.chapterTheme) bindChapterTheme(runtime);
   const config = runtime.config;
   const runner = createRuleRunner(runtime, { signal: options.signal });
   const bookUrl =
@@ -1285,10 +1321,17 @@ export async function runSourceContentBatch(
           ? resolveBatchMediaBaseUrl(chapter, options.baseUrl, bookUrl)
           : resolveRuleUrl(options.baseUrl, chapter.url) || chapter.url;
 
-      return finalizeBatchSourceContent(raw, config, absoluteUrl, {
-        runner,
-        values: { book: options.bookContext, chapter: chapterContext },
-      });
+      return finalizeBatchSourceContent(
+        raw,
+        config,
+        absoluteUrl,
+        {
+          runner,
+          values: { book: options.bookContext, chapter: chapterContext },
+          cookieFor: (url) => jarCookieFor(runtime.state, hostOfUrl(url)),
+        },
+        { signal: options.signal, decodeImages: Boolean(options.persistedChapters) },
+      );
     },
     parseChapterFromTarget: async (chapter, target, values) => {
       const url = target.url || chapter.url;
@@ -1331,6 +1374,8 @@ export async function runSourceContentBatch(
         },
         {
           firstPageUrl: response.url,
+          signal: options.signal,
+          decodeImages: Boolean(options.persistedChapters),
           requestContent: (targetUrl, requestOptions) =>
             requestRuntimeSourceContent(runtime, targetUrl, requestOptions),
         },
@@ -1352,6 +1397,7 @@ async function cacheOnlineChapterBatch(
   sourceId: string,
   book: Book,
   batchChapters: readonly (Chapter & { url: string })[],
+  theme?: ChapterTheme,
 ): Promise<Map<number, ParsedSourceContent>> {
   if (batchChapters.length < 2) {
     return new Map();
@@ -1362,6 +1408,9 @@ async function cacheOnlineChapterBatch(
   try {
     runtime = await loadSourceRuntime(sourceId);
     const activeRuntime = runtime;
+    if (bindChapterTheme(activeRuntime, theme)?.fingerprint !== theme?.fingerprint) {
+      return new Map();
+    }
 
     if (isJsSource(activeRuntime.config)) {
       return await cacheJsOnlineChapterBatch(activeRuntime, book, batchChapters);
@@ -1415,6 +1464,8 @@ async function cacheOnlineChapterBatch(
 }
 
 export interface CacheBookContentOptions {
+  /** 仅启动时的书架后台下载受 noShelfWarm 限制。 */
+  shelfWarm?: boolean;
   /** 只缓存这些章节；省略时缓存全部未缓存章节 */
   chapterIds?: readonly string[];
   onProgress?: (done: number, total: number) => void;
@@ -1481,7 +1532,9 @@ async function runCacheOnlineBookContent(
     }
 
     const sourceId = book.sourceId;
-    const chapters = await repositories.chapters.listByBook(bookId);
+    const source = await repositories.sources.getById(sourceId);
+    const theme = sourceUsesChapterTheme(source?.rawConfig) ? captureChapterTheme() : undefined;
+    const chapters = await repositories.chapters.listByBook(bookId, theme?.fingerprint);
     const allowed = options.chapterIds ? new Set(options.chapterIds) : null;
     const requestedOrder = options.chapterIds
       ? new Map(options.chapterIds.map((id, order) => [id, order]))
@@ -1511,6 +1564,7 @@ async function runCacheOnlineBookContent(
     let cached = 0;
     let failed = 0;
     let canceled = false;
+    const isCurrent = () => !options.shouldCancel?.() && isCurrentChapterTheme(theme?.fingerprint);
     const failedChapterIds: string[] = [];
     let requestCount = 0;
 
@@ -1521,6 +1575,10 @@ async function runCacheOnlineBookContent(
       const probeRuntime = await loadSourceRuntime(sourceId);
 
       try {
+        bindChapterTheme(probeRuntime, theme);
+        if (options.shelfWarm && probeRuntime.config.noShelfWarm) {
+          return { cached: 0, failed: 0, canceled: false, failedChapterIds: [] };
+        }
         batchLimit = isJsSource(probeRuntime.config)
           ? jsSourceBatchSize(await loadJsSourceMeta(probeRuntime))
           : contentBatchSize(probeRuntime.config);
@@ -1536,13 +1594,29 @@ async function runCacheOnlineBookContent(
         await delay(CACHE_REQUEST_INTERVAL_MS);
       }
 
-      if (options.shouldCancel?.()) {
+      if (!isCurrent()) {
         canceled = true;
         return false;
       }
 
       requestCount += 1;
       return true;
+    };
+
+    // 批量回存、批量缺章兜底和普通单章共用写入保护。正文与章节字段在同一事务内保存。
+    const storeChapter = async (
+      chapter: Chapter,
+      parsed: ParsedSourceContent | OnlineChapterResult,
+    ): Promise<'cached' | 'skipped'> => {
+      if (!isCurrent()) return 'skipped';
+      const saved = await repositories.chapters.saveContent(chapter.id, parsed.content, {
+        expectedUrl: chapter.url ?? undefined,
+        chapterPatch: planChapterContentPatch(chapter, parsed),
+        themeFingerprint: theme?.fingerprint,
+        isCurrent,
+      });
+      if (saved === false || !isCurrent()) return 'skipped';
+      return 'cached';
     };
 
     const cacheSingleChapter = async (
@@ -1555,54 +1629,27 @@ async function runCacheOnlineBookContent(
         const fetched = await fetchOnlineChapter(sourceId, chapter.url, {
           book,
           chapter,
+          chapterTheme: theme,
+          isCurrent,
           nextChapterUrl: nextChapter?.url ?? '',
         });
 
-        const state = await repositories.chapters.getContentState(chapter.id);
-
-        // 抓取期间读者可能已手改本章，手改正文优先，跳过保存
-        if (state?.editedByUser) {
-          return 'skipped';
-        }
-
-        // 文本书源未配置正文规则时回落的是章节地址，跳过缓存并计入失败，等待规则修复后重试
-        if (fetched.contentFromEmptyRule) {
+        if (!isCurrent() || fetched.themeFingerprint !== theme?.fingerprint) return 'skipped';
+        // 空规则可能回落成章节地址，不能用它覆盖离线正文。
+        if (fetched.contentFromEmptyRule || !fetched.content.trim()) {
           failedChapterIds.push(chapter.id);
           return 'failed';
         }
-
-        // 标题按仓储写入时的规范化规则比较，避免仅空白差异触发多余的 UPDATE
-        const nextTitle = fetched.title ? normalizeCatalogTitle(fetched.title) : '';
-
-        if (nextTitle && nextTitle !== normalizeCatalogTitle(chapter.title)) {
-          await repositories.chapters.updateTitle(chapter.id, nextTitle);
-        }
-
-        // 图标地址与标题同源，但无值时不覆盖已有图标，避免书源临时失败清空旧数据
-        const nextImgUrl = fetched.imgUrl?.trim() ?? '';
-
-        if (nextImgUrl && nextImgUrl !== (chapter.imgUrl ?? '')) {
-          await repositories.chapters.updateImgUrl(chapter.id, nextImgUrl);
-        }
-
-        await repositories.chapters.saveContent(chapter.id, fetched.content);
-
-        // 章节变量、歌词与弹幕只在非空且与旧值不同时写回，空值不覆盖旧值
-        await writeBackChapterExtras(
-          repositories.chapters,
-          chapter.id,
-          readChapterExtras(chapter),
-          fetched,
-        );
-        return 'cached';
+        return await storeChapter(chapter, fetched);
       } catch {
+        if (!isCurrent()) return 'skipped';
         failedChapterIds.push(chapter.id);
         return 'failed';
       }
     };
 
     for (let index = 0; index < pending.length; index += 1) {
-      if (options.shouldCancel?.()) {
+      if (!isCurrent()) {
         canceled = true;
         break;
       }
@@ -1637,11 +1684,11 @@ async function runCacheOnlineBookContent(
             break;
           }
 
-          const savedBatch = await cacheOnlineChapterBatch(sourceId, book, batchChapters);
+          const savedBatch = await cacheOnlineChapterBatch(sourceId, book, batchChapters, theme);
           let stopBatch = false;
 
           for (const batchChapter of batchChapters) {
-            if (options.shouldCancel?.()) {
+            if (!isCurrent()) {
               canceled = true;
               stopBatch = true;
               break;
@@ -1650,38 +1697,10 @@ async function runCacheOnlineBookContent(
             const parsed = savedBatch.get(batchChapter.index);
             let saved = false;
 
-            if (parsed) {
+            if (parsed?.content.trim()) {
               try {
-                const state = await repositories.chapters.getContentState(batchChapter.id);
-
-                // 批量回存同样不能覆盖读者手改正文
-                if (state?.editedByUser) {
-                  saved = true;
-                } else {
-                  // 标题按仓储写入时的规范化规则比较，避免仅空白差异触发多余的 UPDATE
-                  const nextTitle = parsed.title ? normalizeCatalogTitle(parsed.title) : '';
-
-                  if (nextTitle && nextTitle !== normalizeCatalogTitle(batchChapter.title)) {
-                    await repositories.chapters.updateTitle(batchChapter.id, nextTitle);
-                  }
-
-                  // 图标地址与标题同源，但无值时不覆盖已有图标，避免书源临时失败清空旧数据
-                  const nextImgUrl = parsed.imgUrl?.trim() ?? '';
-
-                  if (nextImgUrl && nextImgUrl !== (batchChapter.imgUrl ?? '')) {
-                    await repositories.chapters.updateImgUrl(batchChapter.id, nextImgUrl);
-                  }
-
-                  await repositories.chapters.saveContent(batchChapter.id, parsed.content);
-                  await writeBackChapterExtras(
-                    repositories.chapters,
-                    batchChapter.id,
-                    readChapterExtras(batchChapter),
-                    parsed,
-                  );
-                  cached += 1;
-                  saved = true;
-                }
+                if ((await storeChapter(batchChapter, parsed)) === 'cached') cached += 1;
+                saved = true;
               } catch {
                 saved = false;
               }
@@ -1733,7 +1752,7 @@ async function runCacheOnlineBookContent(
 
     options.onProgress?.(cached + failed, pending.length);
 
-    return { cached, failed, canceled, failedChapterIds };
+    return { cached, failed, canceled: canceled || !isCurrent(), failedChapterIds };
   } catch (error) {
     if (error instanceof AppError) {
       throw error;
@@ -1770,10 +1789,13 @@ async function resolveNextOnlineChapterUrl(bookId: string, chapter: Chapter): Pr
  */
 export interface OnlineChapterResult {
   content: string;
+  themeFingerprint?: string;
   /** ruleContent.title 解析出的章节标题；未配置或解析为空时为 null */
   title: string | null;
-  /** ruleContent.title 拆出的章节图标地址；无或不可信时为 null */
+  /** 独立章名插图。 */
   imgUrl?: string | null;
+  /** 标题规则附带的段评图标。undefined 不变，null 清除。 */
+  reviewImg?: string | null;
   /** 章节变量表 JSON（chapter.putVariable 写入）；无则为 null */
   variables: string | null;
   /** 音频章歌词（chapter.putLyric 或 ruleContent.subContent）；无则为 null */
@@ -1787,6 +1809,9 @@ export interface OnlineChapterResult {
 }
 
 export interface FetchOnlineChapterContext {
+  /** 批量任务的单章兜底沿用同一配色。 */
+  chapterTheme?: ChapterTheme;
+  isCurrent?: () => boolean;
   book?: Book;
   chapter?: Chapter;
   /** 下一章地址；未传时按本地目录推算（后一章，没有则回到第一章） */
@@ -1804,10 +1829,31 @@ export async function fetchOnlineChapter(
   chapterUrl: string,
   context: FetchOnlineChapterContext = {},
 ): Promise<OnlineChapterResult> {
+  // MD3 最多补发两次。每次从首页重来，不能把新旧配色的分页拼到一起。
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    if (context.isCurrent && !context.isCurrent()) break;
+    const result = await fetchOnlineChapterOnce(sourceId, chapterUrl, context);
+    if (isCurrentChapterTheme(result.themeFingerprint)) return result;
+    if (context.chapterTheme) break;
+  }
+  throw new AppError('CANCELLED', '阅读配色或章节已切换，请重新加载');
+}
+
+async function fetchOnlineChapterOnce(
+  sourceId: string,
+  chapterUrl: string,
+  context: FetchOnlineChapterContext,
+): Promise<OnlineChapterResult> {
   const runtime = await loadSourceRuntime(sourceId);
+  const theme = bindChapterTheme(runtime, context.chapterTheme);
+  const themeFingerprint = theme?.fingerprint;
   const actions: LegadoJsAction[] = [];
   const collectAction = (action: LegadoJsAction): void => {
-    if (isDuplicateLegadoAction(actions, action)) {
+    if (
+      isDuplicateLegadoAction(actions, action) ||
+      !isCurrentChapterTheme(themeFingerprint) ||
+      context.isCurrent?.() === false
+    ) {
       return;
     }
 
@@ -1835,6 +1881,7 @@ export async function fetchOnlineChapter(
       ) {
         return {
           content: chapterMeta.tag ?? chapterMeta.chapterUpdatedAt ?? '',
+          themeFingerprint,
           title: null,
           imgUrl: null,
           variables: null,
@@ -1861,7 +1908,7 @@ export async function fetchOnlineChapter(
         { url: chapterUrl },
         context.chapter ? buildOnlineChapterContext(context.chapter, context.book) : {},
       );
-      const parsedJsContent = await runJsSourceContent(
+      const rawContent = await runJsSourceContent(
         runtime,
         {
           book: jsBookContext,
@@ -1871,9 +1918,17 @@ export async function fetchOnlineChapter(
         },
         { onSourceAction: collectAction },
       );
+      const parsedJsContent = await cacheJsChapterImages(
+        runtime,
+        rawContent,
+        jsBookContext,
+        jsChapterContext,
+        chapterUrl,
+      );
 
       return {
         content: parsedJsContent.content,
+        themeFingerprint,
         title: parsedJsContent.title,
         imgUrl: parsedJsContent.imgUrl,
         variables: parsedJsContent.variables,
@@ -1900,6 +1955,7 @@ export async function fetchOnlineChapter(
 
       return {
         content: chapterUrl,
+        themeFingerprint,
         title: null,
         imgUrl: null,
         variables: null,
@@ -1928,6 +1984,7 @@ export async function fetchOnlineChapter(
       // 分卷章节没有正文页，直接返回其 tag
       return {
         content: chapterMeta.tag ?? chapterMeta.chapterUpdatedAt ?? '',
+        themeFingerprint,
         title: null,
         imgUrl: null,
         variables: null,
@@ -2017,8 +2074,10 @@ export async function fetchOnlineChapter(
 
     return {
       content: parsed.content,
+      themeFingerprint,
       title: parsed.title,
       imgUrl: parsed.imgUrl,
+      reviewImg: parsed.reviewImg,
       variables: parsed.variables,
       lyric: parsed.lyric,
       danmaku: parsed.danmaku,

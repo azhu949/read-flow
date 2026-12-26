@@ -8,7 +8,11 @@
  * - payAction 绑定 book / chapter / title / baseUrl / result / src，返回绝对地址或 true。
  */
 
-import type { LegadoBrowserHandler, LegadoJsAction } from '@/engine/legado-js/types';
+import type {
+  LegadoBrowserHandler,
+  LegadoBrowserPageOptions,
+  LegadoJsAction,
+} from '@/engine/legado-js/types';
 import { readOptionCharset, splitUrlOptions } from '@/engine/legado-js/urlOptions';
 import { createLegadoBookContext, createLegadoChapterContext } from '@/engine/source/legadoBook';
 import {
@@ -62,7 +66,12 @@ export type SourceCallbackEvent =
 export interface SourceCallbackHooks {
   signal?: AbortSignal;
   timeoutMs?: number;
-  onOpenUrl?: (url: string, title?: string, html?: string) => void;
+  onOpenUrl?: (
+    url: string,
+    title?: string,
+    html?: string,
+    options?: LegadoBrowserPageOptions,
+  ) => void;
   openBrowser?: LegadoBrowserHandler;
   onSourceAction?: (action: LegadoJsAction) => void;
 }

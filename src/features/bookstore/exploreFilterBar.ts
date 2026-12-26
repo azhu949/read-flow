@@ -1,6 +1,7 @@
 import {
   classifyExploreEntry,
   defaultExploreFilterValue,
+  exploreEntryId,
   initialExploreFilterValues,
   readStoredExploreFilterValue,
   type ExploreBarKind,
@@ -140,7 +141,7 @@ export function buildExploreFilterBar(
           ...base,
           kind: 'category',
           url: entry.url,
-          selected: entry.url === activeUrl,
+          selected: exploreEntryId(entry) === activeUrl,
         });
       }
       return;

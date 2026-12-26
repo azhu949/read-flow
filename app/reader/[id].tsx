@@ -43,9 +43,18 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { ActionSheet } from '@/components/ui/ActionSheet';
 import { AppText } from '@/components/ui/AppText';
 import { SegmentedControl } from '@/components/ui/SegmentedControl';
+import { CatalogDisclosure } from '@/features/reader/components/CatalogDisclosure';
+import {
+  buildCatalogItems,
+  filterCatalogItems,
+  toggleCatalogBranch,
+  type CatalogListItem,
+} from '@/features/reader/utils/chapterCatalog';
+import type { ChapterContentPatch } from '@/database';
 import type { Bookmark, Chapter, ChapterHighlight } from '@/domain';
 import type { LegadoChapterUpdate, LegadoJsAction } from '@/engine/legado-js/types';
 import { parseLegadoImageParams } from '@/engine/source/legadoImageParams';
+import { chapterThemeFingerprint, isCurrentChapterTheme } from '@/engine/legado-js/readBookConfig';
 import { isMediaManifestText } from '@/engine/source/legadoMediaSource';
 import { BookCover } from '@/features/bookshelf/components/BookCover';
 import { coverToneIndex } from '@/features/bookshelf/utils/coverTone';
@@ -150,6 +159,7 @@ import {
   SOURCE_CALLBACK_EVENTS,
 } from '@/services/sourceCallback';
 import { consumeBookSourceSwitch } from '@/services/sourceSwitch';
+import { openSourceBrowserPage } from '@/services/sourceBrowser';
 import { runSourceImageAction } from '@/services/sourceImageAction';
 import { appendSourceDebugLog } from '@/services/sourceDebugLogs';
 import {
@@ -212,21 +222,10 @@ import { formatPercent, formatRelativeTime } from '@/utils/format';
 import { logger } from '@/utils/logger';
 
 const CATALOG_ROW_HEIGHT = 62;
-const CATALOG_VOLUME_ROW_HEIGHT = 40;
+const CATALOG_VOLUME_ROW_HEIGHT = 44;
 /** 参考预下载批量避开当前章前后两章，邻近章节仍由阅读触发的单章链路处理 */
 const AUTO_CACHE_NEIGHBOR_GUARD = 2;
 
-/** 目录里的一行：分卷标题或章节 */
-interface CatalogListItem {
-  key: string;
-  kind: 'volume' | 'chapter';
-  title: string;
-  /** 章节副标题：序号、更新时间 */
-  subtitle: string | null;
-  chapterIndex: number | null;
-  /** 正文已缓存，右侧显示下载图标 */
-  cached: boolean;
-}
 /** 正文与安全区的固定间距；工具栏是浮层，不参与布局 */
 const PAGE_EDGE_GAP = 4;
 /** 页脚允许贴近屏幕底部，按这个值收缩底部安全区 */
@@ -531,6 +530,7 @@ export default function ReaderScreen() {
   } | null>(null);
   const [viewerImage, setViewerImage] = useState<{
     uri: string;
+    themeFingerprint?: string;
     alt: string;
     referer: string | null;
   } | null>(null);
@@ -563,8 +563,8 @@ export default function ReaderScreen() {
   /** 书源开启 customButton 时的来源 id；用于决定目录菜单是否显示「书源按钮」 */
   const [customButtonSourceId, setCustomButtonSourceId] = useState<string | null>(null);
 
-  // 离开阅读页时中止仍在执行的图片点击脚本
-  useEffect(() => abortImageAction, [abortImageAction]);
+  // 推入另一页时阅读器可能仍挂载，失焦也要撤回已经排队的图片弹层。
+  useFocusEffect(useCallback(() => abortImageAction, [abortImageAction]));
 
   // 字体数据与文件地址绑定，地址一变旧数据自动失效，无需在 effect 里同步清空
   const customFontData =
@@ -643,6 +643,8 @@ export default function ReaderScreen() {
   );
 
   const [catalogOpen, setCatalogOpen] = useState(false);
+  const [collapsedBranches, setCollapsedBranches] = useState<Set<string>>(() => new Set());
+  const positionedCatalog = useRef<number | null>(null);
   const [catalogTab, setCatalogTab] = useState<'catalog' | 'bookmarks' | 'highlights'>('catalog');
   /** 目录面板右上角「更多」菜单：缓存全部、更新目录、清除缓存 */
   const [catalogMenuOpen, setCatalogMenuOpen] = useState(false);
@@ -773,7 +775,9 @@ export default function ReaderScreen() {
   const isPagedRef = useRef(isPaged);
   const scrollPercentRef = useRef(0);
   const chapterLoadingRef = useRef(false);
-  const chapterCacheRef = useRef(new Map<string, string | null>());
+  // 主题源只记预读标记（undefined），不在内存长期保留内联图片或离线回落的旧正文。
+  // has() 用于防止重复预读，get() 返回 undefined 时，切章由仓储重新核对配色。
+  const chapterCacheRef = useRef(new Map<string, string | null | undefined>());
   /** 从换源页返回后，等新会话加载完成再恢复正文 */
   const pendingSourceSwitchRef = useRef(false);
   const modeRef = useRef(mode);
@@ -1187,6 +1191,9 @@ export default function ReaderScreen() {
   }, [pageIndex]);
 
   const session = sessionState?.bookId === bookId ? sessionState.data : null;
+  const sessionTheme = session?.chapterThemeFingerprint;
+  const readerThemeFingerprint = sessionTheme ? chapterThemeFingerprint(palette) : undefined;
+  const changingChapterTheme = sessionTheme !== readerThemeFingerprint;
   const sessionErrorMessage = sessionError?.bookId === bookId ? sessionError.message : null;
   const sessionSourceId =
     session?.book.format === 'online' ? (session.book.sourceId ?? null) : null;
@@ -1244,74 +1251,9 @@ export default function ReaderScreen() {
     };
   }, [sessionSourceId]);
 
-  /** 正文规则 ruleContent.title 修正章节标题后，同步内存会话与目录展示 */
-  const handleChapterTitle = useCallback(
-    (chapterId: string, title: string) => {
-      const current = sessionRef.current;
-
-      if (!current) {
-        return;
-      }
-
-      const target = current.chapters.find((chapter) => chapter.id === chapterId);
-
-      if (!target || target.title === title) {
-        return;
-      }
-
-      const data: ReaderSession = {
-        ...current,
-        chapters: current.chapters.map((chapter) =>
-          chapter.id === chapterId ? { ...chapter, title } : chapter,
-        ),
-      };
-
-      sessionRef.current = data;
-      setSessionState((prev) => (prev && prev.bookId === bookId ? { bookId, data } : prev));
-    },
-    [bookId],
-  );
-
-  /** 正文规则 ruleContent.title 拆出章节图标后，同步内存会话并刷新标题图标 */
-  const handleChapterImgUrl = useCallback(
-    (chapterId: string, imgUrl: string) => {
-      const current = sessionRef.current;
-
-      if (!current) {
-        return;
-      }
-
-      const target = current.chapters.find((chapter) => chapter.id === chapterId);
-
-      if (!target || target.imgUrl === imgUrl) {
-        return;
-      }
-
-      const data: ReaderSession = {
-        ...current,
-        chapters: current.chapters.map((chapter) =>
-          chapter.id === chapterId ? { ...chapter, imgUrl } : chapter,
-        ),
-      };
-
-      sessionRef.current = data;
-      setSessionState((prev) => (prev && prev.bookId === bookId ? { bookId, data } : prev));
-    },
-    [bookId],
-  );
-
-  /** 缺口 72：书源 updateChapter 动作落库后同步内存会话（标题、图标、变量表、歌词/弹幕） */
+  /** 正文和书源动作共用一次会话更新，避免分开更新标题、插图与段评时重复重排。 */
   const applyChapterUpdateToSession = useCallback(
-    (
-      chapterId: string,
-      patch: {
-        title?: string;
-        imgUrl?: string | null;
-        variables?: string | null;
-        lyric?: string | null;
-        danmaku?: string | null;
-      },
-    ) => {
+    (chapterId: string, patch: ChapterContentPatch) => {
       const current = sessionRef.current;
 
       if (!current) {
@@ -1320,18 +1262,16 @@ export default function ReaderScreen() {
 
       const target = current.chapters.find((chapter) => chapter.id === chapterId);
 
-      if (!target) {
+      if (
+        !target ||
+        !Object.keys(patch).some((key) => {
+          const field = key as keyof ChapterContentPatch;
+          return patch[field] !== undefined && target[field] !== patch[field];
+        })
+      )
         return;
-      }
 
-      const nextChapter: Chapter = {
-        ...target,
-        ...(patch.title ? { title: patch.title } : {}),
-        ...(patch.imgUrl !== undefined ? { imgUrl: patch.imgUrl } : {}),
-        ...(patch.variables !== undefined ? { variables: patch.variables } : {}),
-        ...(patch.lyric !== undefined ? { lyric: patch.lyric } : {}),
-        ...(patch.danmaku !== undefined ? { danmaku: patch.danmaku } : {}),
-      };
+      const nextChapter: Chapter = { ...target, ...patch };
       const data: ReaderSession = {
         ...current,
         chapters: current.chapters.map((chapter) =>
@@ -1356,14 +1296,6 @@ export default function ReaderScreen() {
     [applyChapterUpdateToSession],
   );
 
-  /** 正文规则解析出的歌词/弹幕落库后同步内存会话 */
-  const handleChapterExtras = useCallback(
-    (chapterId: string, extras: { lyric?: string; danmaku?: string }) => {
-      applyChapterUpdateToSession(chapterId, extras);
-    },
-    [applyChapterUpdateToSession],
-  );
-
   // 0 章书（例如旧版本转出来的空订阅源书籍）没有可读章节，
   // 直接给出错误提示，否则正文分支永远停在加载指示器上。
   const sessionChapterEmpty = session !== null && session.chapters.length === 0;
@@ -1382,7 +1314,10 @@ export default function ReaderScreen() {
   /** 音视频播放共用的在线书源 id：播放请求头按书源 + 目标地址匹配 */
   const videoBookSourceId =
     session?.book.format === 'online' ? (session.book.sourceId ?? null) : null;
-  const activeContent = chapterContent?.chapterId === currentChapter?.id ? chapterContent : null;
+  const activeContent =
+    !changingChapterTheme && chapterContent?.chapterId === currentChapter?.id
+      ? chapterContent
+      : null;
   const contentText = activeContent?.text ?? null;
   const contentError = activeContent?.error ?? null;
   // 等本章正文（含批量回存缓存）加载结束，再决定是否回退到目录地址。
@@ -1572,7 +1507,12 @@ export default function ReaderScreen() {
   }, [session]);
 
   useEffect(() => {
-    if (pendingSourceSwitchRef.current || !currentChapter || !session?.book) {
+    if (
+      changingChapterTheme ||
+      pendingSourceSwitchRef.current ||
+      !currentChapter ||
+      !session?.book
+    ) {
       return;
     }
 
@@ -1587,9 +1527,8 @@ export default function ReaderScreen() {
     loadChapterContent({
       book,
       chapter: currentChapter,
-      onChapterTitle: (title) => handleChapterTitle(currentChapter.id, title),
-      onChapterImgUrl: (imgUrl) => handleChapterImgUrl(currentChapter.id, imgUrl),
-      onChapterExtras: (extras) => handleChapterExtras(currentChapter.id, extras),
+      isCurrent: () => active && isCurrentChapterTheme(sessionTheme),
+      onChapterUpdate: (patch) => applyChapterUpdateToSession(currentChapter.id, patch),
       onSourceAction: (action) => dispatchReaderSourceActionRef.current(action, currentChapter.id),
     })
       .then((text) => {
@@ -1619,23 +1558,34 @@ export default function ReaderScreen() {
       active = false;
     };
   }, [
+    changingChapterTheme,
+    sessionTheme,
     chapterContent,
     currentChapter,
     contentToken,
-    handleChapterExtras,
-    handleChapterImgUrl,
-    handleChapterTitle,
+    applyChapterUpdateToSession,
     session,
   ]);
 
   // 始终预取紧邻章节，自动预读范围内的其余近章也走单章链路。
   useEffect(() => {
-    if (pendingSourceSwitchRef.current || !currentChapter || !session || !chapterContent?.text) {
+    if (
+      changingChapterTheme ||
+      pendingSourceSwitchRef.current ||
+      !currentChapter ||
+      !session ||
+      !chapterContent?.text
+    ) {
       return;
     }
 
     const book = session.book;
     const index = chapterIndexRef.current;
+    const isCurrent = () =>
+      sessionRef.current?.book.sourceId === book.sourceId &&
+      sessionRef.current?.book.id === book.id &&
+      !pendingSourceSwitchRef.current &&
+      isCurrentChapterTheme(sessionTheme);
     const timer = setTimeout(() => {
       const neighbors = [index - 1, index + 1];
       if (autoCacheEnabled && !cacheBusy) {
@@ -1655,12 +1605,13 @@ export default function ReaderScreen() {
         void loadChapterContent({
           book,
           chapter,
-          onChapterTitle: (title) => handleChapterTitle(chapter.id, title),
-          onChapterImgUrl: (imgUrl) => handleChapterImgUrl(chapter.id, imgUrl),
-          onChapterExtras: (extras) => handleChapterExtras(chapter.id, extras),
+          isCurrent,
+          onChapterUpdate: (patch) => applyChapterUpdateToSession(chapter.id, patch),
         })
           .then((text) => {
-            chapterCacheRef.current.set(chapter.id, text);
+            if (isCurrent() && text !== null) {
+              chapterCacheRef.current.set(chapter.id, sessionTheme ? undefined : text);
+            }
           })
           .catch(() => undefined);
       });
@@ -1672,12 +1623,12 @@ export default function ReaderScreen() {
     autoCacheEnabled,
     autoCachePreviousCount,
     cacheBusy,
+    changingChapterTheme,
     chapterContent,
     currentChapter,
-    handleChapterExtras,
-    handleChapterImgUrl,
-    handleChapterTitle,
+    applyChapterUpdateToSession,
     session,
+    sessionTheme,
   ]);
 
   const videoTarget =
@@ -1956,14 +1907,14 @@ export default function ReaderScreen() {
             ? await loadChapterContent({
                 book: current.book,
                 chapter,
-                onChapterTitle: (title) => handleChapterTitle(chapter.id, title),
-                onChapterImgUrl: (imgUrl) => handleChapterImgUrl(chapter.id, imgUrl),
-                onChapterExtras: (extras) => handleChapterExtras(chapter.id, extras),
+                isCurrent: () => isCurrentChapterTheme(current.chapterThemeFingerprint),
+                onChapterUpdate: (patch) => applyChapterUpdateToSession(chapter.id, patch),
                 onSourceAction: (action) =>
                   dispatchReaderSourceActionRef.current(action, chapter.id),
               })
             : cached;
-        chapterCacheRef.current.set(chapter.id, text);
+        if (!isCurrentChapterTheme(current.chapterThemeFingerprint)) return null;
+        chapterCacheRef.current.set(chapter.id, current.chapterThemeFingerprint ? undefined : text);
       } catch {
         return null;
       }
@@ -2050,9 +2001,7 @@ export default function ReaderScreen() {
     abortImageAction,
     chineseTypography,
     clearPageStarts,
-    handleChapterExtras,
-    handleChapterImgUrl,
-    handleChapterTitle,
+    applyChapterUpdateToSession,
     replaceDisabledIds,
     replaceRules,
     takeReadingSeconds,
@@ -2307,14 +2256,14 @@ export default function ReaderScreen() {
             ? await loadChapterContent({
                 book: current.book,
                 chapter,
-                onChapterTitle: (title) => handleChapterTitle(chapter.id, title),
-                onChapterImgUrl: (imgUrl) => handleChapterImgUrl(chapter.id, imgUrl),
-                onChapterExtras: (extras) => handleChapterExtras(chapter.id, extras),
+                isCurrent: () => isCurrentChapterTheme(current.chapterThemeFingerprint),
+                onChapterUpdate: (patch) => applyChapterUpdateToSession(chapter.id, patch),
                 onSourceAction: (action) =>
                   dispatchReaderSourceActionRef.current(action, chapter.id),
               })
             : cached;
-        chapterCacheRef.current.set(chapter.id, text);
+        if (!isCurrentChapterTheme(current.chapterThemeFingerprint)) return;
+        chapterCacheRef.current.set(chapter.id, current.chapterThemeFingerprint ? undefined : text);
         error = text === null ? '本章正文尚未缓存' : null;
       } catch (loadError) {
         error = getErrorMessage(loadError);
@@ -2322,6 +2271,7 @@ export default function ReaderScreen() {
         chapterLoadingRef.current = false;
       }
 
+      if (!isCurrentChapterTheme(current.chapterThemeFingerprint)) return;
       setChapterContent({ chapterId: chapter.id, text, error });
 
       if (text === null && !chapterPlaybackFallback(chapter)) {
@@ -2355,9 +2305,7 @@ export default function ReaderScreen() {
     },
     [
       abortImageAction,
-      handleChapterExtras,
-      handleChapterImgUrl,
-      handleChapterTitle,
+      applyChapterUpdateToSession,
       stopSpeechRaw,
       clearPageStarts,
       setCatalogOpen,
@@ -2784,8 +2732,10 @@ export default function ReaderScreen() {
    * 两种情况下都尽量保持当前阅读位置。
    */
   const refreshChapter = useCallback(
-    async (isCurrent: () => boolean = () => true) => {
+    async (requestActive: () => boolean = () => true) => {
       const current = sessionRef.current;
+      const isCurrent = () =>
+        requestActive() && isCurrentChapterTheme(current?.chapterThemeFingerprint);
       const chapter = current?.chapters[chapterIndexRef.current];
 
       if (!current || !chapter || chapterLoadingRef.current) {
@@ -2825,9 +2775,7 @@ export default function ReaderScreen() {
           chapter,
           forceRefresh: true,
           isCurrent,
-          onChapterTitle: (title) => handleChapterTitle(chapter.id, title),
-          onChapterImgUrl: (imgUrl) => handleChapterImgUrl(chapter.id, imgUrl),
-          onChapterExtras: (extras) => handleChapterExtras(chapter.id, extras),
+          onChapterUpdate: (patch) => applyChapterUpdateToSession(chapter.id, patch),
           onSourceAction: (action) =>
             isCurrent() && dispatchReaderSourceActionRef.current(action, chapter.id),
         });
@@ -2840,7 +2788,7 @@ export default function ReaderScreen() {
           return;
         }
 
-        chapterCacheRef.current.set(chapter.id, text);
+        chapterCacheRef.current.set(chapter.id, current.chapterThemeFingerprint ? undefined : text);
 
         if (isPaged) {
           setWebStartPage(restorePage);
@@ -2862,13 +2810,16 @@ export default function ReaderScreen() {
         setRefreshing(false);
       }
     },
-    [handleChapterExtras, handleChapterImgUrl, handleChapterTitle, isPaged, stopSpeech],
+    [applyChapterUpdateToSession, isPaged, stopSpeech],
   );
 
   /** 保存或恢复正文后重新注入 WebView，并尽量保持当前阅读位置 */
   const applyEditedContent = useCallback(
     (chapterId: string, text: string) => {
-      chapterCacheRef.current.set(chapterId, text);
+      chapterCacheRef.current.set(
+        chapterId,
+        sessionRef.current?.chapterThemeFingerprint ? undefined : text,
+      );
 
       const currentChapterId = sessionRef.current?.chapters[chapterIndexRef.current]?.id ?? null;
 
@@ -2989,7 +2940,11 @@ export default function ReaderScreen() {
     setEditorRestoring(true);
 
     try {
-      const text = await restoreChapterContent({ book: current.book, chapter });
+      const text = await restoreChapterContent({
+        book: current.book,
+        chapter,
+        onChapterUpdate: (patch) => applyChapterUpdateToSession(chapter.id, patch),
+      });
       applyEditedContent(target.chapterId, text);
       setEditorTarget(null);
     } catch (error) {
@@ -2997,7 +2952,13 @@ export default function ReaderScreen() {
     } finally {
       setEditorRestoring(false);
     }
-  }, [applyEditedContent, editorRestoring, editorSaving, editorTarget]);
+  }, [
+    applyChapterUpdateToSession,
+    applyEditedContent,
+    editorRestoring,
+    editorSaving,
+    editorTarget,
+  ]);
 
   /** 从数据库重新读取会话，刷新目录里的缓存状态 */
   const refreshSessionFromDatabase = useCallback(async () => {
@@ -4312,6 +4273,7 @@ export default function ReaderScreen() {
           setCatalogTab('catalog');
           setCatalogKeyword('');
           setCatalogMenuOpen(false);
+          setCollapsedBranches(new Set());
           setCatalogOpen(true);
           void refreshSessionFromDatabase().catch(() => undefined);
           break;
@@ -4440,79 +4402,42 @@ export default function ReaderScreen() {
     [],
   );
 
-  const catalogItems = useMemo<CatalogListItem[]>(() => {
-    const chapters = session?.chapters ?? [];
-    const items: CatalogListItem[] = [];
-    let currentVolume: string | null = null;
-
-    chapters.forEach((chapter, index) => {
-      if (chapter.volume && chapter.volume !== currentVolume) {
-        currentVolume = chapter.volume;
-        items.push({
-          key: `volume-${index}`,
-          kind: 'volume',
-          title: chapter.volume,
-          subtitle: null,
-          chapterIndex: null,
-          cached: false,
-        });
-      }
-
-      const subtitleParts = [`第 ${index + 1} 章`];
-
-      if (chapter.chapterUpdatedAt) {
-        subtitleParts.push(chapter.chapterUpdatedAt);
-      }
-
-      items.push({
-        key: chapter.id,
-        kind: 'chapter',
-        title: chapter.title,
-        subtitle: subtitleParts.join(' · '),
-        chapterIndex: index,
-        cached: chapter.isCached,
-      });
-    });
-
-    return items;
-  }, [session]);
+  const catalogKeywordText = catalogKeyword.trim().toLowerCase();
+  const catalogItems = useMemo(
+    () => buildCatalogItems(session?.chapters ?? []),
+    [session?.chapters],
+  );
+  const visibleCatalogItems = useMemo(
+    () => filterCatalogItems(catalogItems, collapsedBranches, catalogKeywordText),
+    [catalogItems, collapsedBranches, catalogKeywordText],
+  );
 
   const catalogLayout = useMemo(() => {
+    const layout: { length: number; offset: number }[] = [];
     let offset = 0;
-
-    return catalogItems.map((item) => {
+    for (const item of visibleCatalogItems) {
       const length = item.kind === 'volume' ? CATALOG_VOLUME_ROW_HEIGHT : CATALOG_ROW_HEIGHT;
-      const entry = { length, offset };
+      layout.push({ length, offset });
       offset += length;
-      return entry;
-    });
-  }, [catalogItems]);
+    }
+    return layout;
+  }, [visibleCatalogItems]);
 
-  const catalogCurrentIndex = useMemo(() => {
-    const target = Math.max(chapterIndex - 2, 0);
-    const found = catalogItems.findIndex(
-      (item) => item.kind === 'chapter' && item.chapterIndex === target,
-    );
-
-    return found >= 0 ? found : 0;
-  }, [catalogItems, chapterIndex]);
-
-  // initialScrollIndex 只在列表首次挂载时生效，每次打开目录都重新定位到当前章
+  // 仅在打开目录或结束搜索时定位，用户折叠分支时保持当前位置。
   useEffect(() => {
-    if (!catalogOpen || catalogItems.length === 0 || catalogKeyword.trim().length > 0) {
+    if (!catalogOpen || catalogKeywordText) {
+      positionedCatalog.current = null;
       return;
     }
-
+    if (positionedCatalog.current === chapterIndex) return;
+    const index = visibleCatalogItems.findIndex((item) => item.chapterIndex === chapterIndex);
+    if (index < 0) return;
     const timer = setTimeout(() => {
-      catalogListRef.current?.scrollToIndex({
-        index: catalogCurrentIndex,
-        animated: false,
-        viewPosition: 0.25,
-      });
+      positionedCatalog.current = chapterIndex;
+      catalogListRef.current?.scrollToIndex({ index, animated: false, viewPosition: 0.25 });
     }, 60);
-
     return () => clearTimeout(timer);
-  }, [catalogCurrentIndex, catalogItems.length, catalogKeyword, catalogOpen]);
+  }, [chapterIndex, visibleCatalogItems, catalogKeywordText, catalogOpen]);
 
   // 目录滚动位置由 Animated 监听回写，拖动滚动条时作为起点偏移
   useEffect(() => {
@@ -4525,23 +4450,7 @@ export default function ReaderScreen() {
     };
   }, [catalogScrollY]);
 
-  /** 目录搜索：分卷标题不参与匹配，与书源预览页的抽屉一致 */
-  const catalogKeywordText = catalogKeyword.trim().toLowerCase();
-  const visibleCatalogItems = useMemo(
-    () =>
-      catalogKeywordText
-        ? catalogItems.filter(
-            (item) =>
-              item.kind === 'chapter' && item.title.toLowerCase().includes(catalogKeywordText),
-          )
-        : catalogItems,
-    [catalogItems, catalogKeywordText],
-  );
-
-  /** 目录抽屉里的书籍信息 */
   const sessionBook = session?.book ?? null;
-
-  /** 右侧滚动条：滑块长度按内容比例换算，位置由 Animated 驱动 */
   const catalogRuler = computeTocScrollRuler(catalogContentHeight, catalogViewportHeight);
   const showCatalogScrollbar = catalogRuler.range > 2 && catalogRuler.thumb > 0;
   const catalogThumbTranslate = catalogScrollY.interpolate({
@@ -4567,14 +4476,56 @@ export default function ReaderScreen() {
     catalogListRef.current?.scrollToOffset({ offset: nextOffset, animated: false });
   };
 
-  // 切换书籍时重置自动缓存的尝试记录
+  // 切色时保留阅读位置，重新读取当前配色下的目录命中状态。旧请求不得更新新会话。
+  useEffect(() => {
+    if (!changingChapterTheme || !bookId || !readerThemeFingerprint) return;
+    let active = true;
+    abortImageAction();
+    chapterCacheRef.current.clear();
+    const restorePage = modeRef.current === 'scroll' ? 0 : pageIndexRef.current;
+    const restoreRatio = modeRef.current === 'scroll' ? scrollRatioRef.current : 0;
+    void loadReaderSession(bookId)
+      .then((data) => {
+        if (
+          !active ||
+          pendingSourceSwitchRef.current ||
+          sessionRef.current?.book.sourceId !== sessionSourceId ||
+          !isCurrentChapterTheme(readerThemeFingerprint)
+        ) {
+          return;
+        }
+        stopSpeech();
+        setViewerImage(null);
+        setWebStartPage(restorePage);
+        setWebStartRatio(restoreRatio);
+        setChapterContent(null);
+        setContentToken((token) => token + 1);
+        sessionRef.current = data;
+        setSessionState({ bookId, data });
+      })
+      .catch((error) => {
+        if (active) setSessionError({ bookId, message: getErrorMessage(error) });
+      });
+    return () => {
+      active = false;
+    };
+  }, [
+    abortImageAction,
+    bookId,
+    changingChapterTheme,
+    readerThemeFingerprint,
+    sessionSourceId,
+    stopSpeech,
+  ]);
+
+  // 切换书籍或阅读配色时重置自动缓存的尝试记录
   useEffect(() => {
     autoCacheAttemptedRef.current.clear();
-  }, [bookId]);
+  }, [bookId, readerThemeFingerprint]);
 
   // 正文就绪后自动预读后续与前向章节；同一时间只跑一个任务，切章时取消上一批
   useEffect(() => {
-    if (!isOnlineBook || !autoCacheEnabled || cacheBusy) {
+    if (changingChapterTheme || !isOnlineBook || !autoCacheEnabled || cacheBusy) {
       return;
     }
 
@@ -4645,6 +4596,7 @@ export default function ReaderScreen() {
     autoCacheTick,
     bookId,
     cacheBusy,
+    changingChapterTheme,
     chapterContent,
     chapterIndex,
     currentChapter,
@@ -4784,7 +4736,7 @@ export default function ReaderScreen() {
         ]}
       >
         {isVideoBook && currentChapter ? (
-          chapterContent === null || chapterContent.chapterId !== currentChapter.id ? (
+          !activeContent ? (
             <View style={styles.centered}>
               <ActivityIndicator color={palette.mutedText} />
             </View>
@@ -4840,10 +4792,12 @@ export default function ReaderScreen() {
         ) : displayFormatted ? (
           <View style={styles.pagedBody}>
             <WebReaderView
+              chapterTheme={sessionTheme}
               ref={webReaderRef}
               chapterKey={`${currentChapter?.id ?? ''}#${contentToken}`}
               title={displayFormatted.title}
               titleImgUrl={currentChapter?.imgUrl ?? null}
+              reviewImg={currentChapter?.reviewImg ?? null}
               blocks={displayFormatted.blocks}
               startPage={webStartPage}
               startRatio={webStartRatio}
@@ -4886,12 +4840,16 @@ export default function ReaderScreen() {
               }
               onOpenImage={(info) => {
                 // 点击脚本只从本地章节或正文块取，WebView 仅回传点击位置。
-                const titleIcon = info.titleIcon
-                  ? parseLegadoImageParams(currentChapter?.imgUrl ?? '')
-                  : null;
+                const iconSrc = info.reviewIcon
+                  ? currentChapter?.reviewImg
+                  : currentChapter?.imgUrl;
+                const isIcon = info.titleIcon || info.reviewIcon;
+                const titleIcon = isIcon ? parseLegadoImageParams(iconSrc ?? '') : null;
+                if (isIcon && (!titleIcon || !(titleIcon.click || titleIcon.js))) return;
                 const block = titleIcon
                   ? {
                       imageSrc: titleIcon.url,
+                      imageActionSrc: titleIcon.url,
                       imageParams: titleIcon.rawOption,
                       imageClick: titleIcon.click,
                       imageJs: titleIcon.js,
@@ -4910,6 +4868,7 @@ export default function ReaderScreen() {
                 const chapter = sessionRef.current?.chapters[chapterIndexRef.current];
                 const viewerPayload = {
                   uri,
+                  themeFingerprint: sessionTheme,
                   alt: block?.imageAlt ?? info.alt,
                   referer: chapter?.url ?? null,
                 };
@@ -4919,10 +4878,10 @@ export default function ReaderScreen() {
                 const sourceId = session?.book.format === 'online' ? session.book.sourceId : null;
                 const book = sessionRef.current?.book ?? session?.book;
 
-                if (hasImageAction && sourceId && book) {
-                  const actionSrc = `${uri}${block?.imageParams ? `,${block.imageParams}` : ''}`;
-                  // 再次点击图片时中止上一次尚未结束的脚本
-                  abortImageAction();
+                abortImageAction();
+                if (block && hasImageAction && sourceId && book) {
+                  const actionUri = block.imageActionSrc ?? uri;
+                  const actionSrc = `${actionUri}${block.imageParams ? `,${block.imageParams}` : ''}`;
                   const controller = new AbortController();
 
                   imageActionAbortRef.current = controller;
@@ -4951,6 +4910,8 @@ export default function ReaderScreen() {
                     dispatchReaderSourceActionRef.current(action, startChapterId);
                   };
 
+                  // 解释器在最终轮集中提交提示和跳转。连续弹原生 Alert 会阻挡 iOS 呈现网页。
+                  const notices: string[] = [];
                   void runSourceImageAction({
                     sourceId,
                     src: actionSrc,
@@ -4959,15 +4920,22 @@ export default function ReaderScreen() {
                     hooks: {
                       signal: controller.signal,
                       onToast: (message) => {
-                        if (!isImageActionActive()) {
-                          return;
-                        }
-
                         const text = message.trim();
-
-                        if (text) {
-                          Alert.alert('提示', text);
-                        }
+                        if (text && isImageActionActive()) notices.push(text);
+                      },
+                      onOpenUrl: (url, title, html, options) => {
+                        if (!isImageActionActive()) return;
+                        openSourceBrowserPage(
+                          url,
+                          title,
+                          html,
+                          {
+                            ...options,
+                            notice: notices.at(-1),
+                          },
+                          controller.signal,
+                        );
+                        notices.length = 0;
                       },
                       onSourceAction: dispatchAction,
                     },
@@ -4984,8 +4952,9 @@ export default function ReaderScreen() {
                       // 宿主动作可能已由 onSourceAction 即时分发，这里按去重后的清单再兜底处理一次
                       result.actions.forEach(dispatchAction);
 
-                      if (imageActionAbortRef.current === controller) {
-                        imageActionAbortRef.current = null;
+                      // 非阻塞弹层可能仍在队列中，保留 signal 到下一次点击、切章或离页。
+                      if (result.ok && !result.cancelled && notices.length) {
+                        Alert.alert('提示', notices.join('\n'));
                       }
 
                       if (!result.ok) {
@@ -5608,6 +5577,7 @@ export default function ReaderScreen() {
                       setCatalogTab('catalog');
                       setCatalogKeyword('');
                       setCatalogMenuOpen(false);
+                      setCollapsedBranches(new Set());
                       setCatalogOpen(true);
                       void refreshSessionFromDatabase().catch(() => undefined);
                     }}
@@ -5962,28 +5932,45 @@ export default function ReaderScreen() {
                       renderItem={({ item, index }) => {
                         const last = index === visibleCatalogItems.length - 1;
 
+                        const branch = item.hasChildren && !catalogKeywordText;
+                        const toggle = branch ? (
+                          <CatalogDisclosure
+                            item={item}
+                            color={palette.text}
+                            collapsed={collapsedBranches.has(item.key)}
+                            onToggle={() =>
+                              setCollapsedBranches((prev) => toggleCatalogBranch(prev, item.key))
+                            }
+                          />
+                        ) : null;
+                        const rowStyle = {
+                          paddingLeft:
+                            (branch ? 6 : 16) +
+                            (catalogKeywordText ? 0 : Math.min(5, item.level) * 14),
+                          borderBottomWidth: last ? 0 : StyleSheet.hairlineWidth,
+                          borderBottomColor: palette.separator,
+                        };
                         if (item.kind === 'volume') {
                           return (
                             <View
                               style={[
                                 styles.catalogVolumeRow,
-                                {
-                                  borderBottomWidth: last ? 0 : StyleSheet.hairlineWidth,
-                                  borderBottomColor: palette.separator,
-                                  backgroundColor: palette.separator,
-                                },
+                                rowStyle,
+                                { backgroundColor: palette.separator },
                               ]}
                             >
-                              <AppText
-                                numberOfLines={1}
-                                style={{
-                                  color: palette.mutedText,
-                                  fontSize: 12,
-                                  fontWeight: '600',
-                                }}
-                              >
-                                {item.title}
-                              </AppText>
+                              {toggle ?? (
+                                <AppText
+                                  numberOfLines={1}
+                                  style={{
+                                    color: palette.mutedText,
+                                    fontSize: 12,
+                                    fontWeight: '600',
+                                  }}
+                                >
+                                  {item.title}
+                                </AppText>
+                              )}
                             </View>
                           );
                         }
@@ -5991,47 +5978,52 @@ export default function ReaderScreen() {
                         const active = item.chapterIndex === chapterIndex;
 
                         return (
-                          <Pressable
-                            onPress={() => {
-                              setCatalogMenuOpen(false);
-                              setCatalogOpen(false);
-                              void goToChapter(item.chapterIndex ?? 0, 0);
-                            }}
-                            accessibilityRole="button"
-                            accessibilityLabel={`${item.title}${active ? '，当前章节' : ''}`}
-                            style={({ pressed }) => [
-                              styles.catalogRow,
-                              {
-                                borderBottomWidth: last ? 0 : StyleSheet.hairlineWidth,
-                                borderBottomColor: palette.separator,
-                                backgroundColor: pressed ? palette.separator : 'transparent',
-                              },
-                            ]}
-                          >
-                            <View style={styles.catalogText}>
-                              <AppText
-                                numberOfLines={1}
-                                style={{
-                                  color: active ? theme.colors.accent : palette.text,
-                                  fontSize: 15,
-                                }}
-                              >
-                                {item.title}
-                              </AppText>
-                              {item.subtitle ? (
+                          <View style={[styles.catalogRow, rowStyle]}>
+                            {toggle}
+                            <Pressable
+                              onPress={() => {
+                                setCatalogMenuOpen(false);
+                                setCatalogOpen(false);
+                                void goToChapter(item.chapterIndex ?? 0, 0);
+                              }}
+                              accessibilityRole="button"
+                              accessibilityLabel={`${item.title}${active ? '，当前章节' : ''}`}
+                              style={({ pressed }) => [
+                                {
+                                  flex: 1,
+                                  alignSelf: 'stretch',
+                                  flexDirection: 'row',
+                                  gap: 8,
+                                  alignItems: 'center',
+                                  backgroundColor: pressed ? palette.separator : 'transparent',
+                                },
+                              ]}
+                            >
+                              <View style={styles.catalogText}>
                                 <AppText
                                   numberOfLines={1}
-                                  style={{ color: palette.mutedText, fontSize: 11, marginTop: 2 }}
+                                  style={{
+                                    color: active ? theme.colors.accent : palette.text,
+                                    fontSize: 15,
+                                  }}
                                 >
-                                  {item.subtitle}
+                                  {item.title}
                                 </AppText>
-                              ) : null}
-                            </View>
+                                {item.subtitle ? (
+                                  <AppText
+                                    numberOfLines={1}
+                                    style={{ color: palette.mutedText, fontSize: 11, marginTop: 2 }}
+                                  >
+                                    {item.subtitle}
+                                  </AppText>
+                                ) : null}
+                              </View>
 
-                            {item.cached ? (
-                              <CircleCheck size={16} color={palette.mutedText} strokeWidth={2} />
-                            ) : null}
-                          </Pressable>
+                              {item.cached ? (
+                                <CircleCheck size={16} color={palette.mutedText} strokeWidth={2} />
+                              ) : null}
+                            </Pressable>
+                          </View>
                         );
                       }}
                     />

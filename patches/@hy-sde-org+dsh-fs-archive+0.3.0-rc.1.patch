@@ -1,0 +1,96 @@
+diff --git a/node_modules/@hy-sde-org/dsh-fs-archive/package.json b/node_modules/@hy-sde-org/dsh-fs-archive/package.json
+index 7401699..2266581 100644
+--- a/node_modules/@hy-sde-org/dsh-fs-archive/package.json
++++ b/node_modules/@hy-sde-org/dsh-fs-archive/package.json
+@@ -10,6 +10,8 @@
+       "types": "./dist/index.d.ts",
+       "default": "./dist/index.js"
+     },
++    "./rar": "./dist/ar/rar.js",
++    "./sevenzip": "./dist/ar/sevenzip.js",
+     "./package.json": "./package.json"
+   },
+   "files": [
+diff --git a/node_modules/@hy-sde-org/dsh-fs-archive/dist/ar/paths.js b/node_modules/@hy-sde-org/dsh-fs-archive/dist/ar/paths.js
+index fc31424..72ce0bd 100644
+--- a/node_modules/@hy-sde-org/dsh-fs-archive/dist/ar/paths.js
++++ b/node_modules/@hy-sde-org/dsh-fs-archive/dist/ar/paths.js
+@@ -42,12 +42,12 @@ export function isArchiveDirectoryName(rawPath) {
+ }
+ /** Clamp an attacker-controlled path to a short preview for error messages. */
+ export function formatArchivePathForError(value) {
+-    if (Buffer.byteLength(value, 'utf-8') <= PATH_ERROR_PREVIEW_BYTES)
++    if (new TextEncoder().encode(value).length <= PATH_ERROR_PREVIEW_BYTES)
+         return value;
+     let end = 0;
+     let size = 0;
+     for (const char of value) {
+-        const charSize = Buffer.byteLength(char, 'utf-8');
++        const charSize = new TextEncoder().encode(char).length;
+         if (size + charSize > PATH_ERROR_PREVIEW_BYTES - 3)
+             break;
+         end += char.length;
+@@ -63,6 +63,6 @@ export function assertArchivePathBytes(size, field, maxPathBytes) {
+ }
+ /** {@link assertArchivePathBytes} for an already-decoded string. */
+ export function assertArchivePathString(value, field, maxPathBytes) {
+-    assertArchivePathBytes(Buffer.byteLength(value, 'utf-8'), field, maxPathBytes);
++    assertArchivePathBytes(new TextEncoder().encode(value).length, field, maxPathBytes);
+ }
+ //# sourceMappingURL=paths.js.map
+\ No newline at end of file
+diff --git a/node_modules/@hy-sde-org/dsh-fs-archive/dist/ar/rar.js b/node_modules/@hy-sde-org/dsh-fs-archive/dist/ar/rar.js
+index f2ade0c..5f52626 100644
+--- a/node_modules/@hy-sde-org/dsh-fs-archive/dist/ar/rar.js
++++ b/node_modules/@hy-sde-org/dsh-fs-archive/dist/ar/rar.js
+@@ -9,7 +9,12 @@ const RAR4_MARKER = Uint8Array.of(0x52, 0x61, 0x72, 0x21, 0x1a, 0x07, 0x00);
+ const RAR5_MARKER = Uint8Array.of(0x52, 0x61, 0x72, 0x21, 0x1a, 0x07, 0x01, 0x00);
+ const UTF8 = new TextDecoder('utf-8', { fatal: true });
+ // WHATWG maps the "latin1" label to windows-1252; bun-types only names the latter.
+-const LATIN1 = new TextDecoder('windows-1252');
++const LATIN1 = {
++    decode(bytes) {
++        const extra = '€\x81‚ƒ„…†‡ˆ‰Š‹Œ\x8dŽ\x8f\x90‘’“”•–—˜™š›œ\x9džŸ';
++        return Array.from(bytes, b => b >= 128 && b < 160 ? extra[b - 128] : String.fromCharCode(b)).join('');
++    }
++};
+ class RarMemberSource {
+     #archive;
+     #index;
+diff --git a/node_modules/@hy-sde-org/dsh-fs-archive/dist/ar/sevenzip.js b/node_modules/@hy-sde-org/dsh-fs-archive/dist/ar/sevenzip.js
+index ab07d8b..6fea293 100644
+--- a/node_modules/@hy-sde-org/dsh-fs-archive/dist/ar/sevenzip.js
++++ b/node_modules/@hy-sde-org/dsh-fs-archive/dist/ar/sevenzip.js
+@@ -5,7 +5,15 @@ import { assertArchivePathBytes, assertArchivePathString, normalizeArchiveEntryP
+ import { SevenZipFolderSource, } from "./sevenzip/decode.js";
+ const SIGNATURE = Uint8Array.of(0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c);
+ // WHATWG maps the "utf-16" label to the UTF-16LE decoder 7z names use.
+-const UTF16_LE = new TextDecoder('utf-16', { fatal: true });
++const UTF16_LE = {
++    decode(bytes) {
++        if (bytes.length % 2) throw new ArchiveError('Invalid UTF-16LE path');
++        let name = '';
++        for (let i = 0; i < bytes.length; i += 2)
++            name += String.fromCharCode(bytes[i] | bytes[i + 1] << 8);
++        return name;
++    }
++};
+ const UTF8 = new TextDecoder('utf-8', { fatal: true });
+ const FILETIME_EPOCH_MS = 11_644_473_600_000;
+ class HeaderReader {
+@@ -428,6 +436,8 @@ function parseFilesInfo(reader, external, options) {
+             metadata.antiFiles = readBoolVector(property, metadata.emptyStreams.filter(Boolean).length);
+         else if (id === 17)
+             metadata.names = parseNames(property, count, external, options.limits.maxPathBytes);
++        else if (id === 18 || id === 19)
++            parseTimes(property, count, external); // ctime / atime in libarchive archives
+         else if (id === 20)
+             metadata.mtimes = parseTimes(property, count, external);
+         else if (id === 21)
+@@ -643,4 +653,4 @@ export const readSevenZip = async (source, options) => {
+         throw new ArchiveError(`Invalid 7z archive: ${error instanceof Error ? error.message : String(error)}`);
+     }
+ };
+-//# sourceMappingURL=sevenzip.js.map
+\ No newline at end of file
++//# sourceMappingURL=sevenzip.js.map

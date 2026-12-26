@@ -4,9 +4,12 @@ import { bookSourceMetaMigration } from './book-source-meta';
 import { bookSourceTypeMigration } from './book-source-type';
 import { chapterByteSizeMigration } from './data-byte-size';
 import { chapterContentEditMigration } from './chapter-content-edit';
+import { chapterContentThemeMigration } from './chapter-content-theme';
 import { chapterExtrasMigration } from './chapter-extras';
 import { chapterImgUrlMigration } from './chapter-img-url';
 import { chapterResourceFieldsMigration } from './chapter-resource-fields';
+import { chapterReviewImgMigration } from './chapter-review-img';
+import { chapterTocLevelMigration } from './chapter-toc-level';
 import { highlightStyleNoteMigration } from './highlight-style-note';
 import { initialSchemaMigration } from './initial-schema';
 import { readingHistoryUniqueMigration } from './reading-history-unique';
@@ -16,10 +19,7 @@ import type { Migration } from './types';
 /**
  * 迁移注册表。
  *
- * 开发阶段只保留一条初始迁移；表结构变更时递增 `client.ts` 里的
- * `DEV_SCHEMA_VERSION`，不追加历史迁移。发布前需要改回逐版本追加的方式。
- *
- * 例外：纯数据修复（不改表结构）按版本追加迁移，例如修正历史行的统计口径。
+ * 初始建表包含最新列。已有安装按版本追加迁移，补列前需检查新库是否已包含该列。
  */
 export const MIGRATIONS: readonly Migration[] = [
   initialSchemaMigration,
@@ -35,6 +35,9 @@ export const MIGRATIONS: readonly Migration[] = [
   chapterResourceFieldsMigration,
   bookSourceMetaMigration,
   bookKindTocMigration,
+  chapterContentThemeMigration,
+  chapterReviewImgMigration,
+  chapterTocLevelMigration,
 ];
 
 export function getLatestSchemaVersion(migrations: readonly Migration[] = MIGRATIONS): number {

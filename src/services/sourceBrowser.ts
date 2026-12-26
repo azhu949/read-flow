@@ -1,4 +1,8 @@
-import type { LegadoBrowserRequest, LegadoBrowserResult } from '@/engine/legado-js/types';
+import type {
+  LegadoBrowserPageOptions,
+  LegadoBrowserRequest,
+  LegadoBrowserResult,
+} from '@/engine/legado-js/types';
 
 /**
  * 全局书源网页弹层。
@@ -12,10 +16,17 @@ import type { LegadoBrowserRequest, LegadoBrowserResult } from '@/engine/legado-
  */
 
 export interface SourceBrowserPage {
+  requestId: number;
   url: string;
   title: string;
   /** startBrowser 传入的初始 HTML */
   html?: string;
+  /** showBrowser 传入的页面初始化脚本 */
+  preloadJs?: string;
+  /** 打开网页时显示书源的最后一条提示，避免原生提示框盖住网页。 */
+  notice?: string;
+  /** showBrowser 传入的弹层配置 JSON */
+  config?: string;
   /** 是否需要把页面结果回传给调用方（startBrowserAwait） */
   capture: boolean;
   resolve?: (result: LegadoBrowserResult) => void;
@@ -33,7 +44,8 @@ let pageListener: PageListener | null = null;
 let verificationListener: VerificationListener | null = null;
 
 interface PendingPage {
-  page: Omit<SourceBrowserPage, 'resolve'>;
+  page: Omit<SourceBrowserPage, 'resolve' | 'requestId'>;
+  signal?: AbortSignal;
   resolve: (result: LegadoBrowserResult) => void;
   cleanupAbort: () => void;
   settled: boolean;
@@ -46,6 +58,7 @@ interface PendingVerification {
   settled: boolean;
 }
 
+let pageSequence = 0;
 let pageQueue: PendingPage[] = [];
 let activePage: PendingPage | null = null;
 let verificationQueue: PendingVerification[] = [];
@@ -99,7 +112,8 @@ function dispatchNextPage(): void {
       continue;
     }
 
-    if (!pageListener) {
+    // 同一脚本排了多张页面时，首个 abort 回调可能先触发队列推进。
+    if (!pageListener || next.signal?.aborted) {
       settlePage(next, { html: '' });
       continue;
     }
@@ -107,6 +121,7 @@ function dispatchNextPage(): void {
     activePage = next;
     pageListener({
       ...next.page,
+      requestId: ++pageSequence,
       resolve: (result) => finishPage(next, result),
     });
     return;
@@ -145,12 +160,13 @@ function cancelPage(entry: PendingPage): void {
 }
 
 function enqueuePage(
-  page: Omit<SourceBrowserPage, 'resolve'>,
+  page: Omit<SourceBrowserPage, 'resolve' | 'requestId'>,
   resolve: (result: LegadoBrowserResult) => void,
   signal?: AbortSignal,
 ): void {
   const entry: PendingPage = {
     page,
+    signal,
     resolve,
     cleanupAbort: () => undefined,
     settled: false,
@@ -322,15 +338,25 @@ export function openSourceBrowserAwait(
   });
 }
 
-export function openSourceBrowserPage(url: string, title?: string, html?: string): void {
+export function openSourceBrowserPage(
+  url: string,
+  title?: string,
+  html?: string,
+  options?: LegadoBrowserPageOptions & { notice?: string },
+  signal?: AbortSignal,
+): void {
   enqueuePage(
     {
       url,
       title: title || '书源页面',
       html,
+      preloadJs: options?.preloadJs,
+      notice: options?.notice,
+      config: options?.config,
       capture: false,
     },
     () => undefined,
+    signal,
   );
 }
 

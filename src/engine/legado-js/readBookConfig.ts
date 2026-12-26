@@ -6,8 +6,17 @@
  * 按 Legado 的键名输出近似配置，保证脚本能拿到完整字段。
  */
 
+import { Appearance } from 'react-native';
+
 import { useReaderSettingsStore } from '@/stores/readerSettingsStore';
-import { READER_CUSTOM_COLORS_DEFAULT, resolveReaderPalette } from '@/theme/readerTheme';
+import { useThemeStore, THEME_MODE_LABELS } from '@/stores/themeStore';
+import { getColors } from '@/theme/colors';
+import {
+  isDarkReaderBackground,
+  READER_CUSTOM_COLORS_DEFAULT,
+  resolveReaderPalette,
+  type ReaderPalette,
+} from '@/theme/readerTheme';
 
 const DEFAULT_BG_NIGHT = '#121212';
 const DEFAULT_TEXT_NIGHT = '#B9B9B9';
@@ -77,7 +86,7 @@ function pageAnimOf(mode: string): number {
   }
 }
 
-export function getReadBookConfig(): string {
+function currentReaderPalette() {
   const settings = useReaderSettingsStore.getState();
   const customTheme =
     settings.customThemes.find((theme) => theme.id === settings.activeCustomThemeId) ??
@@ -85,7 +94,28 @@ export function getReadBookConfig(): string {
   const customColors = customTheme
     ? { background: customTheme.background }
     : READER_CUSTOM_COLORS_DEFAULT;
-  const palette = resolveReaderPalette(settings.theme, customColors);
+  const theme =
+    settings.followSystemAppearance && Appearance.getColorScheme() === 'dark'
+      ? 'night'
+      : settings.theme;
+  return resolveReaderPalette(theme, customColors);
+}
+
+// 只用影响书源配色的字段。ReadFlow 目前只有纯色背景（bgType = 0）。
+export function chapterThemeFingerprint(
+  palette: Pick<ReaderPalette, 'background' | 'text'>,
+): string {
+  const background = normalizeHexColor(palette.background, '#FBF8F1');
+  const text = normalizeHexColor(palette.text, '#2A2723');
+  return `${isDarkReaderBackground(background) ? 'Night' : 'Day'}:0:${text}:${background}`;
+}
+
+export function isCurrentChapterTheme(fingerprint?: string): boolean {
+  return !fingerprint || fingerprint === chapterThemeFingerprint(currentReaderPalette());
+}
+
+function readBookConfig(palette = currentReaderPalette()) {
+  const settings = useReaderSettingsStore.getState();
   const bgStr = normalizeHexColor(palette.background, '#FBF8F1');
   const textColor = normalizeHexColor(palette.text, '#2A2723');
   const font = settings.customFonts.find((item) => item.id === settings.fontFamily);
@@ -177,5 +207,72 @@ export function getReadBookConfig(): string {
     footerMode: 0,
   };
 
-  return JSON.stringify(config);
+  return config;
 }
+
+/** 每次返回独立快照。脚本可直接访问属性，Map 方法不进入 JSON。 */
+function configMap(data: Record<string, unknown>) {
+  const keys = Object.keys(data);
+  const containsKey = (key: unknown) => keys.includes(String(key));
+  const methods = {
+    get: (key: unknown) => (containsKey(key) ? data[String(key)] : null),
+    getOrDefault: (key: unknown, fallback: unknown) =>
+      containsKey(key) ? data[String(key)] : fallback,
+    containsKey,
+    containsValue: (value: unknown) => Object.values(data).includes(value),
+    keySet: () => keys.slice(),
+    values: () => Object.values(data),
+    size: () => keys.length,
+    isEmpty: () => keys.length === 0,
+  };
+  for (const [name, value] of Object.entries(methods)) {
+    Object.defineProperty(data, name, { value });
+  }
+  return Object.freeze(data);
+}
+
+export function getThemeMode(): string {
+  const mode = useThemeStore.getState().mode;
+  return mode === 'system' ? '0' : mode === 'light' ? '1' : '2';
+}
+
+function themeConfig() {
+  const mode = useThemeStore.getState().mode;
+  const scheme =
+    mode === 'system' ? (Appearance.getColorScheme() === 'dark' ? 'dark' : 'light') : mode;
+  const colors = getColors(scheme);
+  const argb = (hex: string) => '#ff' + hex.slice(1).toLowerCase();
+  return {
+    themeName: THEME_MODE_LABELS[scheme],
+    isNightTheme: scheme === 'dark',
+    primaryColor: argb(colors.accent),
+    accentColor: argb(colors.accent),
+    backgroundColor: argb(colors.background),
+    bottomBackground: argb(colors.tabBar),
+    transparentNavBar: false,
+    backgroundImgPath: null,
+    backgroundImgBlur: 0,
+  };
+}
+
+/** 一轮请求（含分页、登录补发和图片脚本）独享。避免把可变的全局配置暴露给脚本。 */
+export function captureChapterTheme() {
+  const palette = currentReaderPalette();
+  return {
+    fingerprint: chapterThemeFingerprint(palette),
+    config: Object.freeze(readBookConfig(palette)),
+  };
+}
+
+export type ChapterTheme = ReturnType<typeof captureChapterTheme>;
+
+export const getReadBookConfig = (theme?: ChapterTheme) =>
+  JSON.stringify(theme?.config ?? readBookConfig());
+export const getReadBookConfigMap = (theme?: ChapterTheme) =>
+  configMap(
+    theme
+      ? { ...theme.config, reviewIconSvgTemplates: [...theme.config.reviewIconSvgTemplates] }
+      : readBookConfig(),
+  );
+export const getThemeConfig = () => JSON.stringify(themeConfig());
+export const getThemeConfigMap = () => configMap(themeConfig());

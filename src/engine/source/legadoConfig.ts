@@ -1,6 +1,6 @@
 import { AppError } from '@/utils/errors';
 
-import { parseLooseJson } from '../legado-js/urlOptions';
+import { parseLooseJson, readProxyHeader } from '../legado-js/urlOptions';
 import { tryCompileJavaRegex } from '../rule/javaRegex';
 import { migrateLegadoSourceConfig } from './legadoLegacy';
 
@@ -26,6 +26,10 @@ export interface LegadoSourceConfig {
   sourceUrl: string;
   /** 书源级并发限速（concurrentRate 原文），空串表示不限制 */
   concurrentRate: string;
+  /** reader-js 的同时在途请求数，独立于 concurrentRate 的时间窗口。 */
+  concurrencyLimit: number;
+  noShelfWarm: boolean;
+  noExport: boolean;
   header: Record<string, string>;
   /** 书源 header 原文，可能是 JSON 字符串或 @js: / <js> 脚本 */
   headerText: string;
@@ -58,6 +62,8 @@ export interface LegadoSourceConfig {
   loginCheckJs: string;
   /** 发现页地址，可能同样包含脚本 */
   exploreUrl: string;
+  /** MD3 首页模块定义，保留脚本和模块参数原文。 */
+  homepageModules: string;
   /** 发现筛选定义原文 exploreScreen（BookSource.exploreScreen） */
   exploreScreen: string;
   /** 是否监听事件并派发 ruleContent.callBackJs（BookSource.eventListener） */
@@ -78,6 +84,26 @@ export interface LegadoSourceConfig {
    * Rust 版 book_source.rs 只解析存储（RSS 订阅源另有消费），这里只读取承载，不改变请求行为。
    */
   singleUrl: boolean;
+}
+
+export function isThemeAware(config: Pick<LegadoSourceConfig, 'ruleContent'>): boolean {
+  return readLegadoBoolean(config.ruleContent.themeAware);
+}
+
+/** 浏览缓存时只读取开关，不必迁移整份规则或初始化脚本会话。 */
+export function sourceUsesChapterTheme(rawConfig?: string | null): boolean {
+  if (!rawConfig) return false;
+  try {
+    const source: unknown = JSON.parse(rawConfig);
+    return (
+      isRecord(source) &&
+      isRecord(source.ruleContent) &&
+      readLegadoBoolean(source.ruleContent.themeAware)
+    );
+  } catch {
+    // 已删除或配置损坏的书源仍可阅读本地正文。
+    return false;
+  }
 }
 
 export function getLegadoCallBackJs(config: Pick<LegadoSourceConfig, 'ruleContent'>): string {
@@ -222,8 +248,7 @@ function headerValueToString(value: unknown): string | null {
 /**
  * 合并一条请求头。
  *
- * 头名先清洗；非法头名丢弃；`proxy` 是 Legado 的代理地址而不是 HTTP 请求头，
- * 当前宿主不支持按书源设置出站代理，从 headers 中剔除；同名不区分大小写覆盖
+ * 头名先清洗；非法头名和代理配置不进入 HTTP 请求头；同名不区分大小写覆盖
  * （保留首次出现的键名写法）。
  */
 export function mergeSourceHeader(
@@ -242,6 +267,25 @@ export function mergeSourceHeader(
   headers[existingKey ?? name] = value;
 }
 
+// 书源头在补 UA、合并 Cookie、构建搜索请求时会被多次浅拷贝。Symbol 可随展开保留，
+// 不会成为 HTTP 头名，也不会出现在 Object.entries、日志 JSON 或脚本的 getHeaderMap 中。
+const SOURCE_PROXY = Symbol('sourceProxy');
+type SourceHeaders = Record<string, string> & { [SOURCE_PROXY]?: string };
+
+export function sourceHeaderProxy(headers?: SourceHeaders): string | undefined {
+  return headers?.[SOURCE_PROXY] ?? readProxyHeader(headers);
+}
+
+/** 将 URL 选项头覆盖到已解析的书源头，代理由 readUrlNetworkOptions 单独提取。 */
+export function mergeOptionHeaders(
+  source: SourceHeaders,
+  options: Record<string, string>,
+): SourceHeaders {
+  const headers = { ...source };
+  for (const [name, value] of Object.entries(options)) mergeSourceHeader(headers, name, value);
+  return headers;
+}
+
 /**
  * 解析书源请求头。
  *
@@ -256,16 +300,31 @@ export function parseSourceHeaders(value: unknown): Record<string, string> {
     return {};
   }
 
-  const headers: Record<string, string> = {};
+  const headers: SourceHeaders = {};
 
   Object.entries(parsed).forEach(([rawName, item]) => {
     const text = headerValueToString(item);
 
     if (text !== null) {
+      if (rawName.trim().toLowerCase() === 'proxy' && text.trim()) {
+        headers[SOURCE_PROXY] = text.trim();
+        return;
+      }
       mergeSourceHeader(headers, rawName, text);
     }
   });
 
+  return headers;
+}
+
+/** 书源的动态 header 可同时覆盖普通字段与静态代理。 */
+export function mergeScriptedHeaders(
+  source: SourceHeaders,
+  scripted: SourceHeaders,
+): SourceHeaders {
+  const headers = mergeOptionHeaders(source, scripted);
+  const proxy = sourceHeaderProxy(scripted);
+  if (proxy) headers[SOURCE_PROXY] = proxy;
   return headers;
 }
 
@@ -352,6 +411,11 @@ export function readLegadoSourceConfig(rawConfig: string): LegadoSourceConfig {
 
   // 旧版书源字段、旧 URL 语法与 Gson 宽松类型在这里统一迁移，下游只读新字段
   const config = migrateLegadoSourceConfig(parsed);
+  const limited = readLegadoBoolean(config.limited);
+  const rawLimit =
+    typeof config.concurrencyLimit === 'number' || typeof config.concurrencyLimit === 'string'
+      ? Math.trunc(Number(config.concurrencyLimit))
+      : 0;
   const rawRuleToc = isRecord(config.ruleToc) ? config.ruleToc : {};
   const rawRuleContent = isRecord(config.ruleContent) ? config.ruleContent : {};
   const contentBatchRaw = rawRuleContent.contentBatch;
@@ -366,6 +430,10 @@ export function readLegadoSourceConfig(rawConfig: string): LegadoSourceConfig {
     coverDecodeJs: typeof config.coverDecodeJs === 'string' ? config.coverDecodeJs : '',
     sourceUrl: typeof config.bookSourceUrl === 'string' ? config.bookSourceUrl.trim() : '',
     concurrentRate: readConcurrentRate(config.concurrentRate),
+    concurrencyLimit: Number.isSafeInteger(rawLimit) && rawLimit > 0 ? rawLimit : limited ? 3 : 0,
+    noShelfWarm:
+      limited || readLegadoBoolean(config.noShelfWarm) || readLegadoBoolean(config.noPrewarm),
+    noExport: limited || readLegadoBoolean(config.noExport),
     header: parseSourceHeaders(config.header),
     headerText: readHeaderText(config.header),
     charset:
@@ -392,6 +460,7 @@ export function readLegadoSourceConfig(rawConfig: string): LegadoSourceConfig {
     loginUi: readLoginUi(config.loginUi),
     loginCheckJs: typeof config.loginCheckJs === 'string' ? config.loginCheckJs : '',
     exploreUrl: typeof config.exploreUrl === 'string' ? config.exploreUrl : '',
+    homepageModules: typeof config.homepageModules === 'string' ? config.homepageModules : '',
     exploreScreen: typeof config.exploreScreen === 'string' ? config.exploreScreen : '',
     eventListener: readLegadoBoolean(config.eventListener),
     customButton: readLegadoBoolean(config.customButton),

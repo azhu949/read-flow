@@ -1,9 +1,18 @@
-import type { LegadoBrowserHandler, LegadoJsAction } from '@/engine/legado-js/types';
+import { cloneSessionState } from '@/engine/legado-js/interpreter';
+import type {
+  LegadoBrowserHandler,
+  LegadoBrowserPageOptions,
+  LegadoJsAction,
+} from '@/engine/legado-js/types';
 import {
+  findUrlOptionsSeparator,
   readOptionCharset,
   readOptionHeaders,
   splitUrlOptions,
 } from '@/engine/legado-js/urlOptions';
+import { resolveRuleUrl } from '@/engine/network/url';
+import { mergeHomepageEntries, parseSourceModules } from '@/engine/source/legadoModules';
+import { resolveUrlRule } from '@/engine/source/urlRule';
 import { resolveSourceHeaders } from '@/engine/source/legadoHeader';
 import { isJsSource, legadoBookTypeOf } from '@/engine/source/legadoConfig';
 import {
@@ -12,6 +21,7 @@ import {
   canExplorePagePaginate,
   classifyExploreEntry,
   initialExploreFilterValues,
+  isHomepageRanking,
   readLegadoExploreConfig,
   resolveExploreAction,
   resolveExploreBookRules,
@@ -22,6 +32,7 @@ import {
 import { parseBookList, type SourceSearchBook } from '@/engine/source/legadoSearch';
 import { hasUrlTemplate, renderUrlTemplate } from '@/engine/source/urlTemplate';
 import { AppError, getErrorMessage, isScriptAbortError } from '@/utils/errors';
+import { getNetworkSettings } from '@/services/networkSettings';
 
 import { loadJsSourceMeta, runJsSourceExplore } from './jsSource';
 
@@ -31,6 +42,7 @@ import {
   loadSourceRuntime,
   requestRuntimeSourceContent,
   runSourceScript,
+  type SourceRuntime,
 } from './sourceScript';
 import { loadSourceSession, updateSourceSession } from './sourceSession';
 import { appendSourceDebugLog } from './sourceDebugLogs';
@@ -51,8 +63,15 @@ export async function loadExploreEntries(
   }
 
   const runtime = await loadSourceRuntime(sourceId);
-  const config = readLegadoExploreConfig(runtime.source.rawConfig);
+  const config = readLegadoExploreConfig(runtime.config);
   let exploreUrlText = config.exploreUrl;
+  const modules = parseSourceModules(
+    runtime.config.homepageModules,
+    'homepageModules',
+    (message) => {
+      void appendSourceDebugLog({ sourceId, level: 'error', message }).catch(() => undefined);
+    },
+  );
 
   // 纯 JS 单文件书源的 exploreUrl 通常写在 mainJs 的 config 对象里，原始配置缺失时从元数据补齐
   if (isJsSource(runtime.config) && !exploreUrlText.trim()) {
@@ -70,7 +89,7 @@ export async function loadExploreEntries(
   }
 
   if (!exploreUrlText.trim()) {
-    return [];
+    return mergeHomepageEntries([], modules, '');
   }
 
   const refreshRequest: { requested: boolean } = { requested: false };
@@ -96,7 +115,7 @@ export async function loadExploreEntries(
       baseUrl: runtime.source.url,
     });
 
-    return entries;
+    return mergeHomepageEntries(entries, modules, exploreUrlText);
   } catch (error) {
     // 取消信号不包装成规则不支持，原样上抛交给调用方按停止处理
     if (options.signal?.aborted || isScriptAbortError(error)) {
@@ -113,6 +132,8 @@ export async function loadExploreEntries(
       detail: resolvedText || runtime.source.url,
     }).catch(() => undefined);
 
+    const fallback = mergeHomepageEntries([], modules, '');
+    if (fallback.length) return fallback;
     throw new AppError('RULE_UNSUPPORTED', `发现页加载失败：${getErrorMessage(error)}`, error);
   } finally {
     await flushSourceRuntime(runtime).catch(() => undefined);
@@ -127,18 +148,67 @@ export interface ExploreBooksResult {
 
 export async function loadExploreBooks(
   sourceId: string,
-  entryUrl: string,
+  entry: string | ExploreEntry,
   signal?: AbortSignal,
   page = 1,
 ): Promise<ExploreBooksResult> {
-  const runtime = await loadSourceRuntime(sourceId);
-  const config = readLegadoExploreConfig(runtime.source.rawConfig);
+  const entryUrl = typeof entry === 'string' ? entry : entry.url;
+  if (!entryUrl) throw new AppError('VALIDATION_FAILED', '该分类没有可用地址');
+  const homepage = typeof entry === 'string' ? undefined : entry.homepage;
+  const load = async (index: number) =>
+    requestExplorePage(await loadSourceRuntime(sourceId), entryUrl, signal, index, homepage);
+  const first = await load(page);
+  if (!homepage || typeof entry === 'string') {
+    return { books: first.books, canPaginate: first.canPaginate };
+  }
+  if (!isHomepageRanking(entry)) {
+    const infinite = homepage.type === 'waterfall' || homepage.type === 'infiniteGrid';
+    return { books: first.books, canPaginate: infinite && first.canPaginate };
+  }
+  // MD3 排行榜最多补至三页、二十本，翻页失败保留前面已取到的书。
+  const books = [...first.books];
+  for (let next = 2; first.canPaginate && books.length < 20 && next <= 3; next++) {
+    try {
+      const result = await load(next);
+      if (!result.books.length) break;
+      books.push(...result.books);
+    } catch (error) {
+      if (signal?.aborted || isScriptAbortError(error)) throw error;
+      break;
+    }
+  }
+  return { books: books.slice(0, 20), canPaginate: false };
+}
+
+/** 只对书源配置的模块地址执行脚本。列表项里的地址不能借此执行新代码。 */
+async function requestExplorePage(
+  runtime: SourceRuntime,
+  entryUrl: string,
+  signal: AbortSignal | undefined,
+  page: number,
+  homepage?: ExploreEntry['homepage'],
+  book?: Record<string, unknown>,
+): Promise<ExploreBooksResult & { resolvedUrl: string }> {
+  if (signal?.aborted) throw new AppError('CANCELLED', '已取消加载');
+  const sourceId = runtime.source.id;
+  runtime.temporaryVariable = homepage?.args;
+  const config = readLegadoExploreConfig(runtime.config);
   const runner = createRuleRunner(runtime, { signal });
   const safePage = Number.isFinite(page) && page >= 1 ? Math.floor(page) : 1;
+  const values = { baseUrl: runtime.source.url, page: safePage, book };
 
   try {
-    const canPaginate = canExplorePagePaginate(entryUrl, config.pageParam);
-    const rawEntryUrl = applyExplorePageUrl(entryUrl, safePage, config.pageParam);
+    const moduleUrl = homepage || book ? await resolveUrlRule(entryUrl, { runner, values }) : null;
+    const rule = moduleUrl?.text.trim() ?? entryUrl;
+    if (!rule) throw new AppError('RULE_UNSUPPORTED', '模块地址脚本没有返回可用地址');
+    const canPaginate = moduleUrl?.matched
+      ? /\bpage\b/.test(entryUrl)
+      : canExplorePagePaginate(rule, config.pageParam);
+    const rawEntryUrl = applyExplorePageUrl(
+      rule,
+      safePage,
+      moduleUrl?.matched ? null : config.pageParam,
+    );
     let requestEntryUrl = rawEntryUrl;
 
     // 分类地址里的 {{...}} 模板在请求入口求值；页码参数判定（supportsExplorePageParam）已基于原地址完成
@@ -148,9 +218,8 @@ export async function loadExploreBooks(
       const inlineCharset = readOptionCharset(inlineOptions) ?? '';
       const rendered = await renderUrlTemplate(rawEntryUrl, {
         runner,
-        page: safePage,
+        ...values,
         url: rawEntryUrl,
-        baseUrl: runtime.source.url,
         // 筛选条写入的 InfoMap：地址里的 {{infoMap[...]}} 表达式按当前选中值拼接参数
         infoMap: runtime.state.infoMap,
         charset: inlineCharset || config.charset || null,
@@ -162,6 +231,12 @@ export async function loadExploreBooks(
       }
     }
 
+    if (moduleUrl && !isJsSource(runtime.config)) {
+      const separator = findUrlOptionsSeparator(requestEntryUrl);
+      const path = separator < 0 ? requestEntryUrl : requestEntryUrl.slice(0, separator);
+      const suffix = separator < 0 ? '' : requestEntryUrl.slice(separator);
+      requestEntryUrl = resolveRuleUrl(runtime.source.url, path) + suffix;
+    }
     const { url, options } = splitUrlOptions(requestEntryUrl);
     readOptionHeaders(options);
 
@@ -176,18 +251,20 @@ export async function loadExploreBooks(
         detail: url,
       }).catch(() => undefined);
 
-      return { books, canPaginate };
+      return { books, canPaginate, resolvedUrl: url };
     }
 
-    const sourceHeaders = await resolveSourceHeaders(config.headerText, config.header, runner, {
-      baseUrl: runtime.source.url,
-      page: safePage,
-    });
+    const sourceHeaders = await resolveSourceHeaders(
+      config.headerText,
+      config.header,
+      runner,
+      values,
+    );
     const response = await requestRuntimeSourceContent(runtime, requestEntryUrl, {
       headers: sourceHeaders,
       charset: config.charset ?? undefined,
       runScript: runner,
-      scriptValues: { baseUrl: runtime.source.url, page: safePage },
+      scriptValues: values,
       sourceUrl: runtime.source.url,
       concurrentRate: runtime.config.concurrentRate,
       signal,
@@ -212,7 +289,7 @@ export async function loadExploreBooks(
       detail: url,
     }).catch(() => undefined);
 
-    return { books, canPaginate };
+    return { books, canPaginate, resolvedUrl: response.url };
   } catch (error) {
     if (signal?.aborted || isScriptAbortError(error)) {
       throw error;
@@ -229,6 +306,68 @@ export async function loadExploreBooks(
   } finally {
     await flushSourceRuntime(runtime).catch(() => undefined);
   }
+}
+
+export interface RelatedBookModule {
+  key: string;
+  title: string;
+  url: string;
+  resolvedUrl: string;
+  books: SourceSearchBook[];
+}
+
+/** 独立请求各模块，单个模块失败不影响目录。只在地址、请求头及登录检查中传入原书。 */
+export async function loadRelatedBooks(
+  sourceId: string,
+  book: Record<string, unknown>,
+  signal?: AbortSignal,
+): Promise<RelatedBookModule[]> {
+  if (signal?.aborted) throw new AppError('CANCELLED', '已取消加载');
+  const runtime = await loadSourceRuntime(sourceId);
+  const log = (message: string, detail?: string) =>
+    appendSourceDebugLog({ sourceId, level: detail ? 'error' : 'info', message, detail }).catch(
+      () => undefined,
+    );
+  const definitions = parseSourceModules(
+    runtime.config.ruleBookInfo.relatedBooks ?? '',
+    'relatedBooks',
+    (message) => {
+      void log('关联书籍配置无效', message);
+    },
+  );
+  if (!definitions.length) return [];
+  const load = async ({ key, title, url }: (typeof definitions)[number], index: number) => {
+    const label = `关联书籍 relatedBooks[${index + 1}] ${title}`;
+    try {
+      // 使用一次详情的会话快照，模块私有的 ruleData 和运行期限速调整不串入其它模块。
+      const local = {
+        ...runtime,
+        config: { ...runtime.config },
+        state: cloneSessionState(runtime.state),
+      };
+      const result = await requestExplorePage(local, url, signal, 1, undefined, book);
+      const books = result.books.filter((item) => item.bookUrl !== book.bookUrl);
+      await log(`${label} 获取 ${result.books.length} 本，过滤当前书籍后 ${books.length} 本`);
+      return books.length ? { key, title, url, resolvedUrl: result.resolvedUrl, books } : null;
+    } catch (error) {
+      if (signal?.aborted || (error instanceof AppError && error.code === 'CANCELLED')) throw error;
+      await log(`${label} 加载失败`, getErrorMessage(error));
+      return null;
+    }
+  };
+  const modules: (RelatedBookModule | null)[] = [];
+  let next = 0;
+  const worker = async () => {
+    while (next < definitions.length && !signal?.aborted) {
+      const index = next++;
+      const definition = definitions[index];
+      if (definition) modules[index] = await load(definition, index);
+    }
+  };
+  const concurrency = Math.max(1, getNetworkSettings().searchConcurrency || 1);
+  await Promise.all(Array.from({ length: Math.min(concurrency, definitions.length) }, worker));
+  if (signal?.aborted) throw new AppError('CANCELLED', '已取消加载');
+  return modules.filter((item) => item !== null);
 }
 
 /** 读取书源发现页 InfoMap（会话存储，供筛选条初始化与回显） */
@@ -287,7 +426,12 @@ export interface RunExploreActionOptions {
 export async function runExploreAction(
   sourceId: string,
   action: string,
-  onOpenUrl?: (url: string, title?: string, html?: string) => void,
+  onOpenUrl?: (
+    url: string,
+    title?: string,
+    html?: string,
+    options?: LegadoBrowserPageOptions,
+  ) => void,
   openBrowser?: LegadoBrowserHandler,
   options?: RunExploreActionOptions,
 ): Promise<string> {
@@ -359,7 +503,12 @@ export async function changeExploreEntry(
   value?: string,
   options: {
     signal?: AbortSignal;
-    onOpenUrl?: (url: string, title?: string, html?: string) => void;
+    onOpenUrl?: (
+      url: string,
+      title?: string,
+      html?: string,
+      options?: LegadoBrowserPageOptions,
+    ) => void;
     openBrowser?: LegadoBrowserHandler;
     reloadAfterAction?: boolean;
   } = {},

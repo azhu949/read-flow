@@ -1,0 +1,148 @@
+diff --git a/node_modules/react-native-webview/src/RNCWebViewNativeComponent.ts b/node_modules/react-native-webview/src/RNCWebViewNativeComponent.ts
+--- a/node_modules/react-native-webview/src/RNCWebViewNativeComponent.ts
++++ b/node_modules/react-native-webview/src/RNCWebViewNativeComponent.ts
+@@ -267,6 +267,8 @@
+     headers?: ReadonlyArray<Readonly<{ name: string; value: string }>>;
+     html?: string;
+     baseUrl?: string;
++    readFlowContentRules?: string;
++    readFlowCachePolicy?: string;
+   }>;
+   userAgent?: string;
+   injectedJavaScriptObject?: string;
+diff --git a/node_modules/react-native-webview/apple/RNCWebView.mm b/node_modules/react-native-webview/apple/RNCWebView.mm
+--- a/node_modules/react-native-webview/apple/RNCWebView.mm
++++ b/node_modules/react-native-webview/apple/RNCWebView.mm
+@@ -515,6 +515,12 @@
+     if (!newViewProps.newSource.method.empty()) {
+         [source setValue:RCTNSStringFromString(newViewProps.newSource.method) forKey:@"method"];
+     }
++    if (!newViewProps.newSource.readFlowContentRules.empty()) {
++        source[@"readFlowContentRules"] = RCTNSStringFromString(newViewProps.newSource.readFlowContentRules);
++    }
++    if (!newViewProps.newSource.readFlowCachePolicy.empty()) {
++        source[@"readFlowCachePolicy"] = RCTNSStringFromString(newViewProps.newSource.readFlowCachePolicy);
++    }
+     [_view setSource:source];
+ 
+     [super updateProps:props oldProps:oldProps];
+diff --git a/node_modules/react-native-webview/apple/RNCWebViewImpl.m b/node_modules/react-native-webview/apple/RNCWebViewImpl.m
+--- a/node_modules/react-native-webview/apple/RNCWebViewImpl.m
++++ b/node_modules/react-native-webview/apple/RNCWebViewImpl.m
+@@ -126,6 +126,8 @@
+ @property (nonatomic, strong) WKUserScript *injectedObjectJsonScript;
+ @property (nonatomic, strong) WKUserScript *atStartScript;
+ @property (nonatomic, strong) WKUserScript *atEndScript;
++@property (nonatomic, strong) WKContentRuleList *readFlowRules;
++@property (nonatomic, assign) NSUInteger readFlowVisit;
+ @end
+ 
+ @implementation RNCWebViewImpl
+@@ -849,6 +851,50 @@
+ 
+ - (void)visitSource
+ {
++  // Install resource filters before WKWebView starts loading, including when JS is off.
++  NSUInteger visit = ++_readFlowVisit;
++  WKUserContentController *controller = _webView.configuration.userContentController;
++  if (_readFlowRules) {
++    [controller removeContentRuleList:_readFlowRules];
++    _readFlowRules = nil;
++  }
++  NSString *rules = [RCTConvert NSString:_source[@"readFlowContentRules"]];
++  if (rules.length == 0) {
++    [self readFlowLoadSource];
++    return;
++  }
++  NSString *identifier = [@"readflow-rss-" stringByAppendingString:NSUUID.UUID.UUIDString];
++  WKContentRuleListStore *store = WKContentRuleListStore.defaultStore;
++  __weak RNCWebViewImpl *weakSelf = self;
++  [store compileContentRuleListForIdentifier:identifier encodedContentRuleList:rules
++                          completionHandler:^(WKContentRuleList *list, NSError *error) {
++    if (list) {
++      [store removeContentRuleListForIdentifier:identifier completionHandler:^(NSError *unused) {}];
++    }
++    RNCWebViewImpl *strongSelf = weakSelf;
++    if (!strongSelf || visit != strongSelf.readFlowVisit ||
++        controller != strongSelf.webView.configuration.userContentController) {
++      return;
++    }
++    if (!list) {
++      if (strongSelf->_onLoadingError) {
++        NSMutableDictionary *event = [strongSelf baseEvent];
++        [event addEntriesFromDictionary:@{
++          @"didFailProvisionalNavigation": @YES, @"domain": @"ReadFlowRSS",
++          @"code": @(error.code), @"description": @"WebKit 无法解析订阅源的资源过滤规则"
++        }];
++        strongSelf->_onLoadingError(event);
++      }
++      return;
++    }
++    strongSelf.readFlowRules = list;
++    [controller addContentRuleList:list];
++    [strongSelf readFlowLoadSource];
++  }];
++}
++
++- (void)readFlowLoadSource
++{
+   // Check for a static html source first
+   NSString *html = [RCTConvert NSString:_source[@"html"]];
+   if (html) {
+@@ -1957,6 +2003,11 @@
+ 
+ - (NSURLRequest *)requestForSource:(id)json {
+   NSURLRequest *request = [RCTConvert NSURLRequest:self.source];
++  if ([_source[@"readFlowCachePolicy"] isEqual:@"cacheFirst"] && [request.HTTPMethod isEqual:@"GET"]) {
++    NSMutableURLRequest *cachedRequest = [request mutableCopy];
++    cachedRequest.cachePolicy = NSURLRequestReturnCacheDataElseLoad;
++    request = cachedRequest;
++  }
+ 
+   // If sharedCookiesEnabled we automatically add all application cookies to the
+   // http request. This is automatically done on iOS 11+ in the WebView constructor.
+diff --git a/node_modules/react-native-webview/src/WebViewShared.tsx b/node_modules/react-native-webview/src/WebViewShared.tsx
+--- a/node_modules/react-native-webview/src/WebViewShared.tsx
++++ b/node_modules/react-native-webview/src/WebViewShared.tsx
+@@ -58,7 +58,16 @@
+         });
+       shouldStart = false;
+     } else if (onShouldStartLoadWithRequest) {
+-      shouldStart = onShouldStartLoadWithRequest(nativeEvent);
++      const decision = onShouldStartLoadWithRequest(nativeEvent);
++      if (typeof decision !== 'boolean') {
++        // WKWebView keeps the original navigation (including POST bodies) until the lock is resolved.
++        void decision.then(
++          allowed => loadRequest(allowed === true, url, lockIdentifier),
++          () => loadRequest(false, url, lockIdentifier),
++        );
++        return;
++      }
++      shouldStart = decision;
+     }
+ 
+     loadRequest(shouldStart, url, lockIdentifier);
+diff --git a/node_modules/react-native-webview/src/WebViewTypes.ts b/node_modules/react-native-webview/src/WebViewTypes.ts
+--- a/node_modules/react-native-webview/src/WebViewTypes.ts
++++ b/node_modules/react-native-webview/src/WebViewTypes.ts
+@@ -263,7 +263,7 @@
+   viewManager?: ViewManager;
+ }
+ 
+-export type OnShouldStartLoadWithRequest = (event: ShouldStartLoadRequest) => boolean;
++export type OnShouldStartLoadWithRequest = (event: ShouldStartLoadRequest) => boolean | Promise<boolean>;
+ 
+ export interface BasicAuthCredential {
+   /**
+diff --git a/node_modules/react-native-webview/lib/WebViewTypes.d.ts b/node_modules/react-native-webview/lib/WebViewTypes.d.ts
+--- a/node_modules/react-native-webview/lib/WebViewTypes.d.ts
++++ b/node_modules/react-native-webview/lib/WebViewTypes.d.ts
+@@ -169,7 +169,7 @@
+      */
+     viewManager?: ViewManager;
+ }
+-export type OnShouldStartLoadWithRequest = (event: ShouldStartLoadRequest) => boolean;
++export type OnShouldStartLoadWithRequest = (event: ShouldStartLoadRequest) => boolean | Promise<boolean>;
+ export interface BasicAuthCredential {
+     /**
+      * A username used for basic authentication.

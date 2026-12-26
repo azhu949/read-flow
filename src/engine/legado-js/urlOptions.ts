@@ -809,28 +809,23 @@ export function readOptionOrigin(options: Record<string, unknown>): string | nul
   return readOptionString(options.origin);
 }
 
-/**
- * URL 选项 proxy 地址。
- *
- * Legado 把 proxy 当作连接代理而不是 HTTP 请求头；书源 header / 登录 header 里的
- * proxy 仍在解析合并阶段丢弃（沿用第 27 项既有行为），这里只承载选项对象里的值。
- */
+/** URL 选项里的连接代理，优先于各层请求头中的代理。 */
 export function readOptionProxy(options: Record<string, unknown>): string | null {
   return readOptionString(options.proxy);
 }
 
-/** 从请求头表提取 proxy 值（大小写不敏感，取第一个非空值）：proxy 是连接代理地址，不进入最终请求头 */
+/** 与请求头合并规则一致，忽略头名两侧空白和大小写，后出现的非空值优先。 */
 export function readProxyHeader(headers?: Record<string, string>): string | undefined {
   if (!headers) {
     return undefined;
   }
 
-  for (const name of Object.keys(headers)) {
-    if (name.toLowerCase() !== 'proxy') {
+  for (const name of Object.keys(headers).reverse()) {
+    if (name.trim().toLowerCase() !== 'proxy') {
       continue;
     }
 
-    const value = (headers[name] ?? '').trim();
+    const value = String(headers[name] ?? '').trim();
 
     if (value.length > 0) {
       return value;
@@ -838,6 +833,33 @@ export function readProxyHeader(headers?: Record<string, string>): string | unde
   }
 
   return undefined;
+}
+
+/** 传给原生组件或 fetch 的头只保留字符串键，并排除 Legado 的连接配置。 */
+export function withoutProxyHeader(headers: Record<string, string>): Record<string, string> {
+  return Object.fromEntries(
+    Object.entries(headers).filter(([name]) => name.trim().toLowerCase() !== 'proxy'),
+  );
+}
+
+export interface UrlNetworkOptions {
+  dnsIp?: string;
+  proxy?: string;
+  serverID?: number;
+  origin?: string;
+}
+
+/** 搜索、评论等入口提前拆掉 URL 选项时，连接参数必须与普通规则请求一同保留。 */
+export function readUrlNetworkOptions(
+  options: Record<string, unknown>,
+  optionHeaders: Record<string, string>,
+): UrlNetworkOptions {
+  return {
+    dnsIp: readOptionDnsIp(options) ?? undefined,
+    proxy: readOptionProxy(options) ?? readProxyHeader(optionHeaders),
+    serverID: readOptionServerId(options) ?? undefined,
+    origin: readOptionOrigin(options) ?? undefined,
+  };
 }
 
 /** IPv4 点分四段数字（对齐 Legado parseIpLiteral：每段纯数字且在 0..255） */

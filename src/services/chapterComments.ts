@@ -21,7 +21,9 @@ import {
   readOptionRetry,
   readOptionTimeout,
   readOptionType,
+  readUrlNetworkOptions,
   splitUrlOptions,
+  type UrlNetworkOptions,
 } from '@/engine/legado-js/urlOptions';
 import { resolveRuleUrl, resolveUrl } from '@/engine/network/url';
 import type { RuleFieldOptions, RuleItem } from '@/engine/rule';
@@ -37,7 +39,7 @@ import {
   createLegadoChapterContext,
   createPageItem,
 } from '@/engine/source/legadoBook';
-import { isJsSource } from '@/engine/source/legadoConfig';
+import { isJsSource, mergeOptionHeaders } from '@/engine/source/legadoConfig';
 import { resolveSourceHeaders } from '@/engine/source/legadoHeader';
 import {
   effectiveReviewAuthorRule,
@@ -181,7 +183,7 @@ export interface ChapterCommentRepliesInput extends ChapterCommentRequest {
   reviewId: string;
 }
 
-interface ReviewRequest {
+interface ReviewRequest extends UrlNetworkOptions {
   url: string;
   method: 'GET' | 'POST';
   headers: Record<string, string>;
@@ -578,7 +580,11 @@ async function buildReviewRequest(
     runner,
     { ...scriptValues, baseUrl: url },
   );
-  const headers = attachSessionCookies({ ...sourceHeaders, ...optionHeaders }, runtime.state, url);
+  const headers = attachSessionCookies(
+    mergeOptionHeaders(sourceHeaders, optionHeaders),
+    runtime.state,
+    url,
+  );
   const optionCharset = readOptionCharset(urlOptions) ?? '';
   // charset=escape 只用于请求参数编码；响应解码使用真实的显式字符集或书源配置
   const encodeCharset = optionCharset || runtime.config.charset || null;
@@ -589,6 +595,7 @@ async function buildReviewRequest(
     : encodeCharset;
 
   return {
+    ...readUrlNetworkOptions(urlOptions, optionHeaders),
     url,
     method,
     headers,
@@ -612,16 +619,8 @@ async function sendReviewRequest(
   options: { page?: number; paragraph?: boolean } = {},
 ): Promise<SourceContentResponse> {
   return requestRuntimeSourceContent(runtime, request.url, {
-    method: request.method,
-    headers: request.headers,
-    body: request.body,
+    ...request,
     charset: request.charset ?? undefined,
-    encodeCharset: request.encodeCharset,
-    retry: request.retry,
-    responseType: request.responseType,
-    bodyJs: request.bodyJs,
-    timeoutMs: request.timeoutMs,
-    followRedirects: request.followRedirects,
     runScript: runner,
     scriptValues: buildScriptValues(input, options),
     sourceUrl: runtime.source.url,
@@ -667,18 +666,12 @@ async function loadCommentPage(
     });
 
     request = {
+      ...firstRequest,
       url,
       method: 'GET',
       headers: attachSessionCookies(headers, runtime.state, url),
       body: null,
-      charset: firstRequest.charset,
-      encodeCharset: firstRequest.encodeCharset,
       retry: firstRequest.retryExplicit ? firstRequest.retry : DEFAULT_OPTION_RETRY,
-      retryExplicit: firstRequest.retryExplicit,
-      responseType: firstRequest.responseType,
-      bodyJs: firstRequest.bodyJs,
-      timeoutMs: firstRequest.timeoutMs,
-      followRedirects: firstRequest.followRedirects,
     };
   }
 

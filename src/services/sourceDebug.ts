@@ -8,6 +8,7 @@ import {
   type SourceContentResponse,
 } from '@/engine/legado-js/transport';
 import { resolveRuleUrl } from '@/engine/network/url';
+import { loadRelatedBooks } from './sourceExplore';
 import type { LegadoJsAction, LegadoScriptValues } from '@/engine/legado-js/types';
 import type { RuleTraceRecorder } from '@/engine/rule/script';
 import { parseScriptRule, scriptValueToText } from '@/engine/rule/script';
@@ -45,6 +46,7 @@ import {
   runJsSourceSearch,
 } from '@/services/jsSource';
 import {
+  bindChapterTheme,
   createRuleRunner,
   createSourceRuntime,
   flushSourceRuntime,
@@ -597,6 +599,7 @@ async function debugJsSourceRuntime(
               errorMessage = '目录中没有可用的章节地址';
             } else {
               currentStage = 'content';
+              bindChapterTheme(runtime);
               requestUrl = maskSensitiveUrl(firstChapter.url);
               const nextChapter = readable[1] ?? readable[0];
               const chapterContext = createLegadoChapterContext({
@@ -744,6 +747,7 @@ export async function debugSource(
   let status: SourceDebugResult['status'] = 'success';
   let errorMessage: string | null = null;
   let runtime: SourceRuntime | null = null;
+  let relatedBook: Record<string, unknown> | null = null;
 
   try {
     const { source } = await loadBookSource(sourceId);
@@ -785,19 +789,8 @@ export async function debugSource(
         'search',
         request.url,
         {
-          method: request.method,
-          headers: request.headers,
-          body: request.body,
+          ...request,
           charset: request.charset ?? undefined,
-          encodeCharset: request.encodeCharset,
-          webView: request.webView,
-          webViewDelayMs: request.webViewDelayMs,
-          webViewJs: request.webViewJs,
-          retry: request.retry,
-          responseType: request.responseType,
-          bodyJs: request.bodyJs,
-          timeoutMs: request.timeoutMs,
-          followRedirects: request.followRedirects,
           runScript: runner,
           scriptValues: { key: trimmed, page: 1, baseUrl: source.url },
           urlTemplateEvaluated: true,
@@ -977,6 +970,7 @@ export async function debugSource(
             }
           }
 
+          if (fullConfig.ruleBookInfo.relatedBooks) relatedBook = bookContext;
           requestUrl = maskSensitiveUrl(tocUrl);
           currentStage = 'toc';
           let tocHtml = detailResponse.text;
@@ -1120,6 +1114,7 @@ export async function debugSource(
               errorMessage = '目录中没有可用的章节地址';
             } else {
               currentStage = 'content';
+              bindChapterTheme(activeRuntime);
               requestUrl = maskSensitiveUrl(firstChapter.url);
               const nextChapter = readableChapters[1] ?? readableChapters[0];
               const contentValues = {
@@ -1212,6 +1207,9 @@ export async function debugSource(
       await flushSourceRuntime(runtime).catch(() => undefined);
     }
   }
+
+  // 详情写入的书籍变量落库后再发起关联请求。可选模块只记录日志，不改变主链路结论。
+  if (relatedBook) await loadRelatedBooks(sourceId, relatedBook).catch(() => undefined);
 
   // 搜索未通过、缺少书籍地址等提前结束路径同样补齐依赖目录的探测跳过记录
   markDependentProbeSkipped(probes, depth, '前置链路未通过');

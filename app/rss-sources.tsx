@@ -25,6 +25,7 @@ import {
   fetchRssSourcesFromUrl,
   parseImportedRssSources,
 } from '@/services/rssSources';
+import { sourceHasLogin } from '@/services/sourceLogin';
 import { useRssSourcesStore } from '@/stores/rssSourcesStore';
 import { useAppTheme } from '@/theme';
 import { getErrorMessage } from '@/utils/errors';
@@ -190,30 +191,48 @@ export default function RssSourcesScreen() {
                 },
               ]}
             >
-              <Pressable
-                onPress={() => openEditor(source.id)}
-                accessibilityRole="button"
-                accessibilityLabel={`编辑订阅源 ${source.sourceName}`}
-                style={styles.sourceMain}
-              >
-                <AppText
-                  variant="body"
-                  numberOfLines={1}
-                  color={source.enabled ? 'label' : 'tertiaryLabel'}
+              <View style={styles.sourceMain}>
+                <Pressable
+                  onPress={() => openEditor(source.id)}
+                  accessibilityRole="button"
+                  accessibilityLabel={`编辑订阅源 ${source.sourceName}`}
                 >
-                  {source.sourceName || source.sourceUrl}
-                </AppText>
+                  <AppText
+                    variant="body"
+                    numberOfLines={1}
+                    color={source.enabled ? 'label' : 'tertiaryLabel'}
+                  >
+                    {source.sourceName || source.sourceUrl}
+                  </AppText>
 
-                <AppText
-                  variant="caption1"
-                  color="secondaryLabel"
-                  numberOfLines={1}
-                  style={{ marginTop: 2 }}
-                >
-                  {source.sourceGroup ? `${source.sourceGroup} · ` : ''}
-                  {source.sourceUrl}
-                </AppText>
-              </Pressable>
+                  <AppText
+                    variant="caption1"
+                    color="secondaryLabel"
+                    numberOfLines={1}
+                    style={{ marginTop: 2 }}
+                  >
+                    {source.sourceGroup ? `${source.sourceGroup} · ` : ''}
+                    {source.sourceUrl}
+                  </AppText>
+                </Pressable>
+                {sourceHasLogin(source.loginUrl, source.loginUi, source.loginUrl, source.jsLib) ? (
+                  <Pressable
+                    onPress={() =>
+                      router.push({
+                        pathname: '/source/login/[id]',
+                        params: { id: source.id, kind: 'rss' },
+                      })
+                    }
+                    accessibilityRole="button"
+                    accessibilityLabel={'登录订阅源 ' + source.sourceName}
+                    style={styles.login}
+                  >
+                    <AppText variant="footnote" color="accent">
+                      登录与设置
+                    </AppText>
+                  </Pressable>
+                ) : null}
+              </View>
 
               <Pressable
                 onPress={() => {
@@ -360,6 +379,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 10,
   },
+  login: { alignSelf: 'flex-start', paddingTop: 8, paddingBottom: 4 },
   sourceMain: {
     flex: 1,
   },

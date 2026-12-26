@@ -21,6 +21,12 @@ import {
 } from 'lucide-react-native';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Alert, FlatList, Modal, Pressable, StyleSheet, View } from 'react-native';
+import { CatalogDisclosure } from '@/features/reader/components/CatalogDisclosure';
+import {
+  buildCatalogItems,
+  filterCatalogItems,
+  toggleCatalogBranch,
+} from '@/features/reader/utils/chapterCatalog';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { ActionSheet, type ActionSheetOption } from '@/components/ui/ActionSheet';
@@ -36,6 +42,8 @@ import type { Book, BookStatus, ReadingProgress } from '@/domain';
 import type { LegadoJsAction } from '@/engine/legado-js/types';
 import { splitBookKind } from '@/engine/source/legadoBookFields';
 import { BookInfoEditModal } from '@/features/book/components/BookInfoEditModal';
+import { BookIntroduction } from '@/features/book/components/BookIntroduction';
+import { RelatedBooks } from '@/features/book/components/RelatedBooks';
 import { BookCover } from '@/features/bookshelf/components/BookCover';
 import { coverToneIndex } from '@/features/bookshelf/utils/coverTone';
 import { BookstoreSearchField } from '@/features/bookstore/components/BookstoreSearchField';
@@ -50,7 +58,11 @@ import {
   loadOnlineBookOfflineStats,
   type OnlineBookOfflineStats,
 } from '@/services/offlineBooks';
-import { formatRelocationNotice, refreshOnlineBook } from '@/services/onlineBook';
+import {
+  buildOnlineBookContext,
+  formatRelocationNotice,
+  refreshOnlineBook,
+} from '@/services/onlineBook';
 import { exportBookFile } from '@/services/bookExport';
 import { convertRssSourceToBook } from '@/services/rssToBook';
 import { findRssSourceByUrl } from '@/services/rssSources';
@@ -164,6 +176,7 @@ export default function BookDetailScreen() {
   /** 书源开启 customButton 时的来源 id；用于决定是否显示「书源按钮」入口 */
   const [customButtonSourceId, setCustomButtonSourceId] = useState<string | null>(null);
   const [catalogOpen, setCatalogOpen] = useState(false);
+  const [collapsedBranches, setCollapsedBranches] = useState<Set<string>>(() => new Set());
   const [catalogKeyword, setCatalogKeyword] = useState('');
   const [catalogSort, setCatalogSort] = useState<CatalogSortOrder>('asc');
   /** 删除成功后不再重新读取已不存在的书籍 */
@@ -265,6 +278,10 @@ export default function BookDetailScreen() {
   const localChapters = localData?.chapters ?? [];
   const offlineBookReady = book !== null && book.format === 'online' && Boolean(book.sourceId);
   const onlineSourceId = book?.format === 'online' ? (book.sourceId ?? null) : null;
+  const relatedBook = useMemo(
+    () => (book?.format === 'online' && book.originUrl ? buildOnlineBookContext(book) : null),
+    [book],
+  );
   const customButtonAvailable = onlineSourceId !== null && customButtonSourceId === onlineSourceId;
   const kindLabels = useMemo(() => splitBookKind(book?.kind), [book?.kind]);
 
@@ -312,19 +329,21 @@ export default function BookDetailScreen() {
     };
   }, [offlineRevision, offlineBookReady, book, missingParams, bootstrapStatus, loadOfflineInfo]);
   const catalogEntries = useMemo(
-    () => (localData?.chapters ?? []).map((chapter, readerIndex) => ({ chapter, readerIndex })),
+    () => buildCatalogItems(localData?.chapters ?? [], false),
     [localData],
   );
   const catalogKeywordText = catalogKeyword.trim().toLowerCase();
-  const visibleCatalogEntries = useMemo(() => {
-    const filtered = catalogKeywordText
-      ? catalogEntries.filter((entry) =>
-          entry.chapter.title.toLowerCase().includes(catalogKeywordText),
-        )
-      : catalogEntries;
-
-    return catalogSort === 'desc' ? [...filtered].reverse() : filtered;
-  }, [catalogEntries, catalogKeywordText, catalogSort]);
+  const flatCatalog = !!catalogKeywordText || catalogSort === 'desc';
+  const visibleCatalogEntries = useMemo(
+    () =>
+      filterCatalogItems(
+        catalogEntries,
+        collapsedBranches,
+        catalogKeywordText,
+        catalogSort === 'desc',
+      ),
+    [catalogEntries, collapsedBranches, catalogKeywordText, catalogSort],
+  );
 
   const goBack = () => {
     if (router.canGoBack()) {
@@ -482,6 +501,7 @@ export default function BookDetailScreen() {
   const openFullCatalog = () => {
     setCatalogKeyword('');
     setCatalogSort('asc');
+    setCollapsedBranches(new Set());
     setCatalogOpen(true);
   };
 
@@ -912,9 +932,11 @@ export default function BookDetailScreen() {
         ? '离线状态读取失败，点按重试'
         : offlineComplete
           ? `已离线 · 共 ${offlineTotal} 章 · 占用 ${formatFileSize(offlineBytes)}`
-          : offlinePending === 0 && offlineTotal > 0
-            ? `已缓存 ${offlineCached} / ${offlineTotal} 章，没有可下载的章节`
-            : `已缓存 ${offlineCached} / ${offlineTotal} 章${offlineBytes > 0 ? ` · 占用 ${formatFileSize(offlineBytes)}` : ''}`;
+          : offlineStats.outdatedChapters > 0
+            ? `已缓存 ${offlineCached} / ${offlineTotal} 章 · ${offlineStats.outdatedChapters} 章待更新配色`
+            : offlinePending === 0 && offlineTotal > 0
+              ? `已缓存 ${offlineCached} / ${offlineTotal} 章，没有可下载的章节`
+              : `已缓存 ${offlineCached} / ${offlineTotal} 章${offlineBytes > 0 ? ` · 占用 ${formatFileSize(offlineBytes)}` : ''}`;
 
   const offlineRowTrailing = activeOfflineTask
     ? activeOfflineTask.canceling
@@ -1151,6 +1173,8 @@ export default function BookDetailScreen() {
                         styles.catalogRow,
                         {
                           paddingHorizontal: theme.layout.cardPadding,
+                          paddingLeft:
+                            theme.layout.cardPadding + Math.min(5, chapter.tocLevel ?? 0) * 14,
                           borderBottomWidth:
                             index === previewChapters.length - 1 && !hasMoreChapters
                               ? 0
@@ -1341,15 +1365,11 @@ export default function BookDetailScreen() {
             />
           </Card>
 
-          <View style={{ marginTop: theme.layout.sectionGap }}>
-            <AppText variant="title3">简介</AppText>
+          <BookIntroduction sourceId={onlineSourceId} intro={book.intro} variant="footnote" />
 
-            <Card style={{ marginTop: theme.spacing.md }}>
-              <AppText variant="footnote" color={book.intro ? 'secondaryLabel' : 'tertiaryLabel'}>
-                {book.intro ?? '这本书还没有简介。'}
-              </AppText>
-            </Card>
-          </View>
+          {onlineSourceId && relatedBook ? (
+            <RelatedBooks sourceId={onlineSourceId} book={relatedBook} />
+          ) : null}
 
           <Card padded={false} style={{ marginTop: theme.layout.sectionGap }}>
             <ListRow
@@ -1400,7 +1420,7 @@ export default function BookDetailScreen() {
             <View style={styles.modalHeaderText}>
               <AppText variant="headline">全部目录</AppText>
               <AppText variant="footnote" color="secondaryLabel">
-                {catalogEntries.length > 0 ? `共 ${catalogEntries.length} 章` : '暂无章节'}
+                {catalogCount > 0 ? `共 ${catalogCount} 章` : '暂无章节'}
               </AppText>
             </View>
 
@@ -1437,8 +1457,8 @@ export default function BookDetailScreen() {
 
             <AppText variant="footnote" color="secondaryLabel">
               {catalogKeywordText
-                ? `匹配 ${visibleCatalogEntries.length} 章 / 共 ${catalogEntries.length} 章`
-                : `共 ${catalogEntries.length} 章`}
+                ? `匹配 ${visibleCatalogEntries.length} 章 / 共 ${catalogCount} 章`
+                : `共 ${catalogCount} 章`}
             </AppText>
           </View>
 
@@ -1456,36 +1476,66 @@ export default function BookDetailScreen() {
           ) : (
             <FlatList
               data={visibleCatalogEntries}
-              keyExtractor={(entry) => entry.chapter.id}
+              keyExtractor={(entry) => entry.key}
               keyboardShouldPersistTaps="handled"
               contentContainerStyle={{ paddingBottom: insets.bottom + theme.spacing.lg }}
-              renderItem={({ item, index }) => (
-                <Pressable
-                  onPress={() => openReaderAtChapter(item.readerIndex)}
-                  accessibilityRole="button"
-                  accessibilityLabel={`打开 ${item.chapter.title}`}
-                  style={({ pressed }) => [
-                    styles.catalogRow,
-                    {
-                      paddingHorizontal: theme.spacing.xl,
-                      borderBottomWidth:
-                        index === visibleCatalogEntries.length - 1 ? 0 : StyleSheet.hairlineWidth,
-                      borderBottomColor: theme.colors.separator,
-                      backgroundColor: pressed ? theme.colors.fill : 'transparent',
-                    },
-                  ]}
-                >
-                  <AppText variant="body" numberOfLines={1} style={styles.catalogRowTitle}>
-                    {item.chapter.title}
-                  </AppText>
-                  <SymbolView
-                    name="chevron.right"
-                    size={16}
-                    weight="semibold"
-                    tintColor={theme.colors.tertiaryLabel}
-                  />
-                </Pressable>
-              )}
+              renderItem={({ item, index }) => {
+                const branch = item.hasChildren && !flatCatalog;
+                const readerIndex = item.chapterIndex;
+                return (
+                  <View
+                    style={[
+                      styles.catalogRow,
+                      {
+                        paddingHorizontal: theme.spacing.xl,
+                        paddingLeft:
+                          (branch ? 6 : theme.spacing.xl) +
+                          (flatCatalog ? 0 : Math.min(5, item.level) * 14),
+                        paddingVertical: 0,
+                        borderBottomWidth:
+                          index === visibleCatalogEntries.length - 1 ? 0 : StyleSheet.hairlineWidth,
+                        borderBottomColor: theme.colors.separator,
+                      },
+                    ]}
+                  >
+                    {branch ? (
+                      <CatalogDisclosure
+                        item={item}
+                        color={theme.colors.secondaryLabel}
+                        collapsed={collapsedBranches.has(item.key)}
+                        onToggle={() =>
+                          setCollapsedBranches((prev) => toggleCatalogBranch(prev, item.key))
+                        }
+                      />
+                    ) : null}
+                    {readerIndex !== null ? (
+                      <Pressable
+                        onPress={() => openReaderAtChapter(readerIndex)}
+                        accessibilityRole="button"
+                        accessibilityLabel={`打开 ${item.title}`}
+                        style={({ pressed }) => ({
+                          flex: 1,
+                          minHeight: 50,
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          gap: 8,
+                          backgroundColor: pressed ? theme.colors.fill : 'transparent',
+                        })}
+                      >
+                        <AppText variant="body" numberOfLines={1} style={styles.catalogRowTitle}>
+                          {item.title}
+                        </AppText>
+                        <SymbolView
+                          name="chevron.right"
+                          size={16}
+                          weight="semibold"
+                          tintColor={theme.colors.tertiaryLabel}
+                        />
+                      </Pressable>
+                    ) : null}
+                  </View>
+                );
+              }}
             />
           )}
         </View>

@@ -1,6 +1,6 @@
 import { createRepositories, getDatabase } from '@/database';
 import type { BookSource } from '@/domain';
-import { parseSourceHeaders } from '@/engine/source/legadoConfig';
+import { parseSourceHeaders, sourceHeaderProxy } from '@/engine/source/legadoConfig';
 import { migrateLegadoSourceConfig } from '@/engine/source/legadoLegacy';
 import { enqueueBookSourceWrite } from '@/services/bookSourceWriteQueue';
 import { AppError } from '@/utils/errors';
@@ -64,6 +64,11 @@ export const SOURCE_RULE_GROUPS: readonly SourceRuleGroupDef[] = [
       { key: 'coverUrl', label: '封面 coverUrl' },
       { key: 'wordCount', label: '字数 wordCount' },
       { key: 'tocUrl', label: '目录地址 tocUrl' },
+      {
+        key: 'relatedBooks',
+        label: '关联书籍 relatedBooks',
+        hint: 'JSON 数组，每项填写 title 和 url。地址脚本可读取当前 book',
+      },
     ],
   },
   {
@@ -83,6 +88,11 @@ export const SOURCE_RULE_GROUPS: readonly SourceRuleGroupDef[] = [
     description: '章节正文的提取与净化规则',
     fields: [
       { key: 'content', label: '正文内容 content' },
+      {
+        key: 'themeAware',
+        label: '跟随阅读配色 themeAware',
+        hint: '填 true 或 1 启用，切换配色后重新获取正文和图片。留空或填 false 关闭。',
+      },
       {
         key: 'replaceRegex',
         label: '合并后替换 replaceRegex',
@@ -110,6 +120,7 @@ export const SOURCE_RULE_GROUPS: readonly SourceRuleGroupDef[] = [
 export interface SourceRuleValues {
   searchUrl: string;
   exploreUrl: string;
+  homepageModules: string;
   charset: string;
   /** 请求头 JSON 文本，编辑时按原文展示 */
   headerText: string;
@@ -135,7 +146,9 @@ function readRuleGroup(value: unknown): Record<string, string> {
   const rules: Record<string, string> = {};
 
   Object.entries(value).forEach(([key, item]) => {
-    if (typeof item === 'string') {
+    if (key === 'themeAware' && (typeof item === 'boolean' || typeof item === 'number')) {
+      rules[key] = String(item);
+    } else if (typeof item === 'string') {
       rules[key] = item;
     }
   });
@@ -169,6 +182,8 @@ function parseRawConfig(rawConfig: string): Record<string, unknown> {
  */
 function readHeaderText(value: unknown): string {
   const parsed = parseSourceHeaders(value);
+  const proxy = sourceHeaderProxy(parsed);
+  if (proxy) parsed.proxy = proxy;
 
   if (Object.keys(parsed).length > 0) {
     return JSON.stringify(parsed, null, 2);
@@ -188,6 +203,7 @@ export function readSourceRuleValues(rawConfig: string): SourceRuleValues {
   return {
     searchUrl: readText(config.searchUrl),
     exploreUrl: readText(config.exploreUrl),
+    homepageModules: readText(config.homepageModules),
     charset: readText(config.charset),
     headerText: readHeaderText(config.header),
     loginUrl: readText(config.loginUrl),
@@ -280,6 +296,10 @@ export async function saveSourceRuleValues(
 
       config.searchUrl = values.searchUrl.trim();
       config.exploreUrl = values.exploreUrl.trim();
+      if (values.homepageModules.trim() !== readText(config.homepageModules).trim()) {
+        if (values.homepageModules.trim()) config.homepageModules = values.homepageModules.trim();
+        else delete config.homepageModules;
+      }
 
       const charset = values.charset.trim();
 
@@ -341,7 +361,7 @@ export async function saveSourceRuleValues(
           changed = true;
 
           if (value) {
-            base[field.key] = value;
+            base[field.key] = field.key === 'themeAware' ? /^(true|1)$/i.test(value) : value;
           } else {
             delete base[field.key];
           }

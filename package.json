@@ -1,10 +1,12 @@
 {
   "name": "readflow",
-  "version": "0.1.10",
+  "version": "0.1.11",
   "license": "MIT",
   "main": "expo-router/entry",
   "dependencies": {
     "@expo/ui": "~58.1.1",
+    "@hy-sde-org/dsh-fs-archive": "0.3.0-rc.1",
+    "acorn": "^8.19.0",
     "expo": "~58.1.2",
     "expo-application": "~58.1.2",
     "expo-audio": "~58.0.12",
@@ -40,6 +42,7 @@
     "grapheme-regex": "^1.0.1",
     "lucide-react-native": "^1.89.0",
     "node-html-parser": "^9.0.17",
+    "patch-package": "8.0.1",
     "react": "19.3.0",
     "react-dom": "19.3.0",
     "react-native": "0.88.2",
@@ -76,6 +79,7 @@
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "verify": "npm run typecheck && npm run lint",
+    "postinstall": "patch-package --error-on-fail",
     "prepare": "husky"
   },
   "lint-staged": {

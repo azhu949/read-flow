@@ -7,15 +7,18 @@ import { Card } from '@/components/ui/Card';
 import { FormField } from '@/components/ui/FormField';
 import { MessageDialog } from '@/components/ui/MessageDialog';
 import { Screen } from '@/components/ui/Screen';
-import { SourceWebPage } from '@/components/ui/SourceWebPage';
+import { SourceWebPage, type SourceWebPageRequest } from '@/components/ui/SourceWebPage';
 import { SourceActionButton } from '@/features/source/components/SourceActionButton';
 import { SourceChoiceChip } from '@/features/source/components/SourceChoiceChip';
 import { SourceDisclosureHeader } from '@/features/source/components/SourceDisclosureHeader';
 import { SourceEmptyState } from '@/features/source/components/SourceEmptyState';
 import { SourceNavButton } from '@/features/source/components/SourceNavButton';
-import type { LegadoBrowserRequest, LegadoBrowserResult } from '@/engine/legado-js/types';
+import type {
+  LegadoBrowserPageOptions,
+  LegadoBrowserRequest,
+  LegadoBrowserResult,
+} from '@/engine/legado-js/types';
 import type { LoginUiV2Row } from '@/engine/source/loginUiV2';
-import { loadBookSource } from '@/services/bookSources';
 import { saveSourceCookiesFromPage } from '@/services/sourceCookies';
 import {
   applySourceLoginField,
@@ -49,8 +52,11 @@ function actionLabel(value: string): string {
 export default function SourceLoginScreen() {
   const theme = useAppTheme();
   const router = useRouter();
-  const params = useLocalSearchParams<{ id: string }>();
-  const sourceId = typeof params.id === 'string' ? params.id : '';
+  const params = useLocalSearchParams<{ id: string; kind?: string }>();
+  const sourceId = useMemo(() => {
+    const id = typeof params.id === 'string' ? params.id : '';
+    return id && params.kind === 'rss' ? { rssId: id } : id;
+  }, [params.id, params.kind]);
 
   const [sourceName, setSourceName] = useState('');
   const [status, setStatus] = useState<SourceLoginStatus | null>(null);
@@ -64,14 +70,14 @@ export default function SourceLoginScreen() {
     message: string;
     tone: 'default' | 'danger';
   } | null>(null);
-  const [webPage, setWebPage] = useState<{
-    url: string;
-    title: string;
-    html?: string;
-    /** 网页登录入口需要采集页面 Cookie，不能只在脚本等待页面结果时采集 */
-    capture?: boolean;
-    resolve: ((result: LegadoBrowserResult) => void) | null;
-  } | null>(null);
+  const [webPage, setWebPage] = useState<
+    | (SourceWebPageRequest & {
+        /** 网页登录入口需要采集页面 Cookie，不能只在脚本等待页面结果时采集 */
+        capture?: boolean;
+        resolve: ((result: LegadoBrowserResult) => void) | null;
+      })
+    | null
+  >(null);
   /** 本轮操作是否打开过网页：网页本身就是反馈，关闭后不再补弹窗 */
   const pageOpenedRef = useRef(false);
   /** 打开的是网页登录页：关闭后重新检查登录状态 */
@@ -84,12 +90,8 @@ export default function SourceLoginScreen() {
     }
 
     try {
-      const [{ source }, loginStatus] = await Promise.all([
-        loadBookSource(sourceId),
-        readSourceLoginStatus(sourceId),
-      ]);
-
-      setSourceName(source.name);
+      const loginStatus = await readSourceLoginStatus(sourceId);
+      setSourceName(loginStatus.sourceName);
       setStatus(loginStatus);
       // 默认值来自 loginUi，已被用户保存过的取值优先。
       setValues((previous) => ({
@@ -266,19 +268,23 @@ export default function SourceLoginScreen() {
     [],
   );
 
-  const openUrl = useCallback((url: string, title?: string, html?: string) => {
-    const target = url.trim();
+  const openUrl = useCallback(
+    (url: string, title?: string, html?: string, options?: LegadoBrowserPageOptions) => {
+      const target = url.trim();
 
-    // 书源的 startBrowser 与设置页保持一致，统一在应用内打开
-    if (target.startsWith('data:') || /^https?:\/\//i.test(target) || Boolean(html?.trim())) {
-      setWebPage({ url: target, title: title || '书源页面', html, resolve: null });
-      return;
-    }
+      // 书源的 startBrowser 与设置页保持一致，统一在应用内打开
+      if (target.startsWith('data:') || /^https?:\/\//i.test(target) || Boolean(html?.trim())) {
+        pageOpenedRef.current = true;
+        setWebPage({ url: target, title: title || '书源页面', html, ...options, resolve: null });
+        return;
+      }
 
-    void Linking.openURL(target).catch(() => {
-      setDialog({ title: '无法打开链接', message: target, tone: 'danger' });
-    });
-  }, []);
+      void Linking.openURL(target).catch(() => {
+        setDialog({ title: '无法打开链接', message: target, tone: 'danger' });
+      });
+    },
+    [],
+  );
 
   /** 打开书源的网页登录地址；网页关闭后同步页面可见 Cookie 并重新检查登录状态 */
   const openWebLogin = useCallback(
@@ -362,7 +368,7 @@ export default function SourceLoginScreen() {
     try {
       await logoutSource(sourceId);
       setValues({});
-      setDialog({ title: '已退出登录', message: '书源的登录凭证已清除', tone: 'default' });
+      setDialog({ title: '已退出登录', message: '登录凭证已清除', tone: 'default' });
       setStatus((previous) =>
         previous ? { ...previous, loggedIn: false, loginInfo: {}, hint: '尚未登录' } : previous,
       );
@@ -661,15 +667,19 @@ export default function SourceLoginScreen() {
         </Card>
       ) : null}
 
-      {status && !status.hasLoginUi && !status.loginUiError ? (
+      {status &&
+      !status.loggedIn &&
+      (webLoginUrl || (!status.hasLoginUi && !status.loginUiError)) ? (
         <View style={{ marginTop: theme.spacing.lg }}>
           {status.hasLoginEntry ? (
             <Card>
-              <AppText variant="subheadline">该书源声明了登录入口，但无法在应用内直接登录</AppText>
+              <AppText variant="subheadline">
+                {webLoginUrl ? '网页登录' : '登录配置无法执行'}
+              </AppText>
 
               <AppText variant="footnote" color="secondaryLabel" style={{ marginTop: 6 }}>
                 {webLoginUrl
-                  ? '该书源使用网页登录，请在网页中完成登录，返回后会同步页面可见 Cookie 并重新检查登录状态。'
+                  ? '请在网页中完成登录，再点「完成并返回」。'
                   : '登录界面为空或登录脚本无法在应用内执行，请检查书源的 loginUi 与 loginUrl 配置。'}
               </AppText>
 
@@ -683,8 +693,7 @@ export default function SourceLoginScreen() {
                   />
 
                   <AppText variant="caption1" color="tertiaryLabel">
-                    登录完成后点「完成并返回」，页面可读 Cookie
-                    会写入书源并重新检查登录状态；HttpOnly Cookie 无法自动回传。
+                    仅同步网页可读取的 Cookie。HttpOnly Cookie 无法自动回传。
                   </AppText>
                 </View>
               ) : null}
@@ -883,7 +892,7 @@ export default function SourceLoginScreen() {
       <SourceWebPage
         page={webPage}
         capture={webPage?.capture === true || webPage?.resolve != null}
-        captureHint="登录完成后点「完成并返回」：应用会读取页面可见 Cookie 写入书源并重新检查登录状态；HttpOnly Cookie 无法读取。"
+        captureHint="登录完成后点「完成并返回」：应用会读取页面可见 Cookie 写入当前源并重新检查登录状态；HttpOnly Cookie 无法读取。"
         onClose={(html, meta) => {
           const closedPage = webPage;
           webPage?.resolve?.({ html, cookie: meta?.cookie, url: meta?.url });

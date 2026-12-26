@@ -87,7 +87,7 @@ function bookStatusLabel(item: OfflineBookItem, task: OfflineBookTask | undefine
     return '未离线';
   }
 
-  return '部分缓存';
+  return item.outdatedChapters ? `${item.outdatedChapters} 章待更新配色` : '部分缓存';
 }
 
 function bookProgressRatio(item: OfflineBookItem, task: OfflineBookTask | undefined): number {
@@ -103,7 +103,7 @@ function bookProgressRatio(item: OfflineBookItem, task: OfflineBookTask | undefi
     return 0;
   }
 
-  return Math.min(1, item.cachedChapters / item.totalChapters);
+  return Math.min(1, (item.cachedChapters - item.outdatedChapters) / item.totalChapters);
 }
 
 export default function OfflineBooksScreen() {
@@ -393,7 +393,7 @@ export default function OfflineBooksScreen() {
       return;
     }
 
-    if (!isBookOffline(item)) {
+    if (item.cachedChapters < item.totalChapters) {
       Alert.alert(
         '缓存正文不完整',
         `《${item.title}》已缓存 ${item.cachedChapters} / ${item.totalChapters} 章。导出文件会按目录顺序标记未缓存章节，可先离线完整后再导出。`,

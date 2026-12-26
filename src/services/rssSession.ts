@@ -1,8 +1,8 @@
 import { createRepositories, getDatabase } from '@/database';
-import { cloneSessionState, createEmptySessionState } from '@/engine/legado-js/interpreter';
+import { createEmptySessionState } from '@/engine/legado-js/interpreter';
 import type { LegadoSessionState } from '@/engine/legado-js/types';
 
-import { mergeSessionChanges, parseSessionState } from './sourceSession';
+import { loadSourceSession, persistRuntimeSession, updateSourceSession } from './sourceSession';
 
 /**
  * RSS 运行时持久化。
@@ -15,16 +15,11 @@ import { mergeSessionChanges, parseSessionState } from './sourceSession';
  * 两种写入都串行执行，避免并发抓取时后写覆盖先写。
  */
 
-const SESSION_KEY_PREFIX = 'rss.session.';
 const ARTICLE_VARIABLES_KEY = 'rss.articleVariables';
 const MAX_ARTICLE_VARIABLES = 2000;
 const MAX_ARTICLE_VARIABLE_CHARS = 64 * 1024;
 /** 整表总容量上限（按 UTF-16 字符计），避免单条上限乘以条数上限把设置值撑到上百 MB */
 const MAX_ARTICLE_VARIABLE_TOTAL_CHARS = 2 * 1024 * 1024;
-
-function sessionKey(sourceId: string): string {
-  return `${SESSION_KEY_PREFIX}${sourceId}`;
-}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -44,63 +39,29 @@ function enqueueWrite<T>(task: () => Promise<T>): Promise<T> {
   return next;
 }
 
-export async function loadRssSession(sourceId: string): Promise<LegadoSessionState> {
-  const db = await getDatabase();
-  const repositories = createRepositories(db);
-  const value = await repositories.settings.get(sessionKey(sourceId));
-
-  return parseSessionState(value);
+export function loadRssSession(sourceId: string): Promise<LegadoSessionState> {
+  return loadSourceSession({ rssId: sourceId });
 }
 
-/**
- * 把运行时相对基线的改动合并进最新源会话。
- *
- * 只覆盖真正改动的条目，避免旧快照把并发清空或新写入的变量复活。
- */
-export async function persistRssRuntimeSession(
+export function persistRssRuntimeSession(
   sourceId: string,
   base: LegadoSessionState,
   current: LegadoSessionState,
 ): Promise<LegadoSessionState> {
-  return enqueueWrite(async () => {
-    const db = await getDatabase();
-    let next = cloneSessionState(current);
-
-    await db.withExclusiveTransactionAsync(async (tx) => {
-      const repositories = createRepositories(tx);
-      const key = sessionKey(sourceId);
-      const latest = parseSessionState(await repositories.settings.get(key));
-
-      next = cloneSessionState(mergeSessionChanges(base, current, latest));
-      await repositories.settings.set(key, JSON.stringify(next));
-    });
-
-    return next;
-  });
+  return persistRuntimeSession({ rssId: sourceId }, base, current);
 }
 
 export async function loadRssSourceVariables(sourceId: string): Promise<Record<string, unknown>> {
   const state = await loadRssSession(sourceId);
-
   return { ...state.variables };
 }
 
-/** 整体替换源变量，供编辑页的源变量文本框保存 */
+/** 与登录和请求使用同一个事务队列，只替换源变量。 */
 export async function saveRssSourceVariables(
   sourceId: string,
   variables: Record<string, unknown>,
 ): Promise<void> {
-  await enqueueWrite(async () => {
-    const db = await getDatabase();
-
-    await db.withExclusiveTransactionAsync(async (tx) => {
-      const repositories = createRepositories(tx);
-      const key = sessionKey(sourceId);
-      const state = parseSessionState(await repositories.settings.get(key));
-
-      await repositories.settings.set(key, JSON.stringify({ ...state, variables }));
-    });
-  });
+  await updateSourceSession({ rssId: sourceId }, (state) => ({ ...state, variables }));
 }
 
 export interface RssArticleVariableEntry {

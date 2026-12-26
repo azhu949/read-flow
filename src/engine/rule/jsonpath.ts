@@ -33,6 +33,12 @@ type Step =
 
 type Segment = { type: 'child'; step: Step } | { type: 'recursive'; step: Step };
 
+interface ParsedPath {
+  segments: Segment[];
+  /** 阻断性解析失败（路径不完整或括号未闭合），与合法的零步骤路径区分 */
+  failed: boolean;
+}
+
 const MAX_RECURSIVE_DEPTH = 100;
 
 const SYMBOL_COMPARISON_OPERATORS = ['==', '!=', '>=', '<=', '=~', '>', '<'];
@@ -519,9 +525,18 @@ function readDotKey(rule: string, start: number): { key: string; next: number } 
   return { key: rule.slice(start, end).trim(), next: end };
 }
 
-function parsePath(expression: string, report?: (message: string) => void): Segment[] {
+function parsePath(expression: string, report?: (message: string) => void): ParsedPath {
   const rule = normalizeExpression(expression);
+
+  // 递归下降或子路径不能以点结束。此前这类表达式会被截成已有前缀，
+  // 误把根对象或前缀对象作为匹配结果返回。
+  if (rule.endsWith('.')) {
+    report?.(`JSONPath 路径不完整：${expression.trim()}`);
+    return { segments: [], failed: true };
+  }
+
   const segments: Segment[] = [];
+  let failed = false;
   let index = rule.startsWith('$') || rule.startsWith('@') ? 1 : 0;
 
   while (index < rule.length) {
@@ -539,6 +554,7 @@ function parsePath(expression: string, report?: (message: string) => void): Segm
           const parsed = parseBracket(rule, index, report);
 
           if (!parsed) {
+            failed = true;
             break;
           }
 
@@ -572,6 +588,7 @@ function parsePath(expression: string, report?: (message: string) => void): Segm
         const parsed = parseBracket(rule, index, report);
 
         if (!parsed) {
+          failed = true;
           break;
         }
 
@@ -612,6 +629,7 @@ function parsePath(expression: string, report?: (message: string) => void): Segm
       const parsed = parseBracket(rule, index, report);
 
       if (!parsed) {
+        failed = true;
         break;
       }
 
@@ -641,7 +659,7 @@ function parsePath(expression: string, report?: (message: string) => void): Segm
     index = parsed.next > index ? parsed.next : index + 1;
   }
 
-  return segments;
+  return { segments, failed };
 }
 
 function operandText(value: unknown): string {
@@ -1117,7 +1135,12 @@ function resolveRelativePath(path: string, base: unknown): unknown[] {
   }
 
   const prefixed = value.startsWith('$') || value.startsWith('@') ? value : `$${value}`;
-  const segments = parsePath(prefixed);
+  const { segments, failed } = parsePath(prefixed);
+
+  if (failed) {
+    return [];
+  }
+
   let current: unknown[] = [base];
 
   segments.forEach((segment) => {
@@ -1725,15 +1748,10 @@ function resolveEmbeddedPath(root: unknown, inner: string, runner?: JsonPathScri
       .join('\n');
   }
 
-  for (const item of queryJsonPath(root, path, undefined, runner)) {
-    const text = templateValueText(item);
-
-    if (text) {
-      return text;
-    }
-  }
-
-  return '';
+  return queryJsonPath(root, path, undefined, runner)
+    .map((item) => templateValueText(item))
+    .filter((text) => text.length > 0)
+    .join('\n');
 }
 
 function renderEmbeddedPaths(
@@ -1798,7 +1816,7 @@ export function queryJsonPath(
   }
 
   const parseErrors: string[] = [];
-  const segments = parsePath(expression, (message) => {
+  const { segments } = parsePath(expression, (message) => {
     if (!parseErrors.includes(message)) {
       parseErrors.push(message);
     }
@@ -1809,7 +1827,7 @@ export function queryJsonPath(
   });
 
   if (segments.length === 0) {
-    return [value];
+    return parseErrors.length > 0 ? [] : [value];
   }
 
   let current: unknown[] = [value];

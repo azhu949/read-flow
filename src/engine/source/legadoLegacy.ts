@@ -38,6 +38,7 @@ const GSON_STRING_FIELDS = [
   'loginCheckJs',
   'coverDecodeJs',
   'exploreUrl',
+  'homepageModules',
   'exploreScreen',
   'searchUrl',
   'variableComment',
@@ -156,8 +157,10 @@ function normalizeGsonString(value: unknown): unknown {
   return value;
 }
 
-function normalizeRuleScalars(fields: UnknownRecord): void {
+function normalizeRuleScalars(fields: UnknownRecord, group: string): void {
   Object.keys(fields).forEach((key) => {
+    // MD3 导出使用布尔类型。编辑其他字段时需按原类型保留该开关。
+    if (group === 'ruleContent' && key === 'themeAware' && typeof fields[key] === 'boolean') return;
     fields[key] = normalizeGsonString(fields[key]);
   });
 }
@@ -494,7 +497,7 @@ function migrateRuleObject(
   });
 
   if (isRecord(current) || changed) {
-    normalizeRuleScalars(ruleObject);
+    normalizeRuleScalars(ruleObject, target);
     config[target] = ruleObject;
   }
 }

@@ -1,4 +1,9 @@
-import { classifyExploreEntry, type ExploreEntry } from '@/engine/source/legadoExplore';
+import {
+  classifyExploreEntry,
+  exploreEntryId,
+  isHomepageRanking,
+  type ExploreEntry,
+} from '@/engine/source/legadoExplore';
 import type { SourceSearchBook } from '@/engine/source/legadoSearch';
 import { normalizeSearchText, searchBookDedupKey } from '@/utils/searchRanking';
 import { AppError } from '@/utils/errors';
@@ -176,12 +181,12 @@ export function buildAggregateCategories(
         category = {
           key,
           title: entry.viewText?.trim() || entry.title,
-          ranking: isRankingTitle(entry.title),
+          ranking: isHomepageRanking(entry) || isRankingTitle(entry.title),
           entries: [],
           sourceIds: [],
         };
         groups.set(key, category);
-      } else if (!category.ranking && isRankingTitle(entry.title)) {
+      } else if (!category.ranking && (isHomepageRanking(entry) || isRankingTitle(entry.title))) {
         category.ranking = true;
       }
 
@@ -212,7 +217,7 @@ export function collectRankingEntries(
     }
 
     category.entries.forEach((item) => {
-      const dedupKey = `${item.ref.sourceId}|${item.entry.url}`;
+      const dedupKey = `${item.ref.sourceId}|${exploreEntryId(item.entry)}`;
 
       if (seen.has(dedupKey)) {
         return;
@@ -260,15 +265,10 @@ export async function loadAggregatedBooks(
     concurrency,
     async (item) => {
       try {
-        const previous = options.snapshot?.get(item.ref.sourceId)?.get(item.entry.url);
+        const previous = options.snapshot?.get(item.ref.sourceId)?.get(exploreEntryId(item.entry));
         if (previous) return { item, books: previous, ok: true };
 
-        const { books } = await loadExploreBooks(
-          item.ref.sourceId,
-          item.entry.url,
-          options.signal,
-          1,
-        );
+        const { books } = await loadExploreBooks(item.ref.sourceId, item.entry, options.signal, 1);
 
         if (isAggregateCanceled(options)) {
           throw new AppError('CANCELLED', '已取消聚合书籍加载');
@@ -306,7 +306,7 @@ export async function loadAggregatedBooks(
     if (ok && options.snapshot) {
       const source =
         options.snapshot.get(item.ref.sourceId) ?? new Map<string, SourceSearchBook[]>();
-      source.set(item.entry.url, books);
+      source.set(exploreEntryId(item.entry), books);
       options.snapshot.set(item.ref.sourceId, source);
     }
     books.forEach((book) => {

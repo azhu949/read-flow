@@ -300,6 +300,18 @@ export default function SourceRulesScreen() {
                 onEndEditing={() => markTouched(ruleFieldKey('base', 'exploreUrl'))}
               />
 
+              <RuleCodeField
+                label="首页模块 homepageModules"
+                value={values.homepageModules}
+                onChangeText={(homepageModules) => patchBase({ homepageModules })}
+                mode="json"
+                placeholder="书源首页模块 JSON 数组"
+                hint="在书城发现分类中展示，支持 title、type、url 和临时参数 args"
+                minHeight={86}
+                error={errorFor('base', 'homepageModules')}
+                onEndEditing={() => markTouched(ruleFieldKey('base', 'homepageModules'))}
+              />
+
               <FormField
                 label="字符集 charset"
                 value={values.charset}
@@ -359,7 +371,7 @@ export default function SourceRulesScreen() {
                   label={field.label}
                   value={values.rules[activeGroup.key][field.key] ?? ''}
                   onChangeText={(value) => patchRule(activeGroup.key, field.key, value)}
-                  mode="rule"
+                  mode={field.key === 'relatedBooks' ? 'json' : 'rule'}
                   placeholder={`${activeGroup.key}.${field.key}`}
                   hint={field.hint}
                   minHeight={MULTILINE_FIELDS.has(field.key) ? 96 : 48}

@@ -24,6 +24,7 @@ import { resolveSourceHeaders } from '@/engine/source/legadoHeader';
 import { stripReaderImageMarkers } from '@/features/reader/utils/formatChapter';
 import { stripTagMarks } from '@/features/reader/utils/tagMarks';
 import {
+  bindChapterTheme,
   createRuleRunner,
   flushSourceRuntime,
   legadoActionSignature,
@@ -635,6 +636,7 @@ export async function loadSourceContent(
 
   try {
     preview = await loadPreviewRuntime(sourceId, options);
+    bindChapterTheme(preview.runtime);
     throwIfCancelled(options);
 
     // 纯 JS 单文件书源：执行 mainJs 的 getContent

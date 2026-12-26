@@ -138,19 +138,8 @@ export async function searchAcrossSources(
           }
 
           const response = await requestRuntimeSourceContent(activeRuntime, request.url, {
-            method: request.method,
-            headers: request.headers,
-            body: request.body,
+            ...request,
             charset: request.charset ?? undefined,
-            encodeCharset: request.encodeCharset,
-            webView: request.webView,
-            webViewDelayMs: request.webViewDelayMs,
-            webViewJs: request.webViewJs,
-            retry: request.retry,
-            responseType: request.responseType,
-            bodyJs: request.bodyJs,
-            timeoutMs: request.timeoutMs,
-            followRedirects: request.followRedirects,
             runScript: runner,
             scriptValues: { key: trimmed, page: 1, baseUrl: source.url },
             sourceUrl: source.url,
@@ -266,19 +255,8 @@ export async function searchSourcePage(
       const config = readLegadoSearchConfig(source.rawConfig);
       const request = await buildSearchRequest(source.url, config, trimmed, runner, safePage);
       const response = await requestRuntimeSourceContent(activeRuntime, request.url, {
-        method: request.method,
-        headers: request.headers,
-        body: request.body,
+        ...request,
         charset: request.charset ?? undefined,
-        encodeCharset: request.encodeCharset,
-        webView: request.webView,
-        webViewDelayMs: request.webViewDelayMs,
-        webViewJs: request.webViewJs,
-        retry: request.retry,
-        responseType: request.responseType,
-        bodyJs: request.bodyJs,
-        timeoutMs: request.timeoutMs,
-        followRedirects: request.followRedirects,
         runScript: runner,
         scriptValues: { key: trimmed, page: safePage, baseUrl: source.url },
         sourceUrl: source.url,

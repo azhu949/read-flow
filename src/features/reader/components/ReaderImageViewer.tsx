@@ -20,6 +20,7 @@ import { getErrorMessage } from '@/utils/errors';
 export interface ReaderImageViewerImage {
   /** 图片地址：远程 http(s) 或内联 data URL */
   uri: string;
+  themeFingerprint?: string;
   alt: string;
   /** 用于远程图片加载与保存的 Referer，可为空 */
   referer?: string | null;
@@ -284,7 +285,13 @@ export function ReaderImageViewer({ image, onClose }: ReaderImageViewerProps) {
           >
             <Image
               key={reloadKey}
-              source={{ uri: image.uri, headers: refererHeader }}
+              source={{
+                uri: image.uri,
+                headers: refererHeader,
+                ...(image.themeFingerprint && /^https?:\/\//i.test(image.uri)
+                  ? { cacheKey: `${image.uri}|theme=${image.themeFingerprint}` }
+                  : {}),
+              }}
               style={{ width, height }}
               contentFit="contain"
               transition={0}

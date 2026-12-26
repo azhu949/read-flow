@@ -3,7 +3,7 @@ import { create } from 'zustand';
 import {
   RSS_SOURCE_LIMIT,
   createEmptyRssSource,
-  isValidRssSourceUrl,
+  normalizeRssSourceDraft,
   loadRssSources,
   saveRssSources,
   type RssSource,
@@ -69,43 +69,8 @@ function enqueueMutation<T>(task: () => Promise<T>): Promise<T> {
   return next;
 }
 
-function normalizeDraft(draft: RssSourceDraft): RssSourceDraft {
-  return {
-    ...draft,
-    sourceUrl: draft.sourceUrl.trim().slice(0, 2000),
-    sourceName: (draft.sourceName.trim() || draft.sourceUrl.trim()).slice(0, 80),
-    sourceIcon: draft.sourceIcon.trim().slice(0, 2000),
-    sourceGroup: draft.sourceGroup.trim().slice(0, 80),
-    sourceComment: draft.sourceComment.trim().slice(0, 400),
-    variableComment: draft.variableComment.trim().slice(0, 2000),
-    sortUrl: draft.sortUrl.trim().slice(0, 2000),
-    ruleArticles: draft.ruleArticles.trim().slice(0, 4000),
-    ruleNextPage: draft.ruleNextPage.trim().slice(0, 4000),
-    ruleTitle: draft.ruleTitle.trim().slice(0, 4000),
-    rulePubDate: draft.rulePubDate.trim().slice(0, 4000),
-    ruleDescription: draft.ruleDescription.trim().slice(0, 4000),
-    ruleImage: draft.ruleImage.trim().slice(0, 4000),
-    ruleLink: draft.ruleLink.trim().slice(0, 4000),
-    ruleContent: draft.ruleContent.trim().slice(0, 4000),
-    charset: draft.charset.trim().slice(0, 40),
-    jsLib: draft.jsLib.slice(0, 200_000),
-    header: draft.header,
-    type: draft.type,
-    singleUrl: draft.singleUrl,
-    enabled: draft.enabled,
-  };
-}
-
 function toSource(draft: RssSourceDraft, order: number): RssSource {
-  const normalized = normalizeDraft(draft);
-
-  return {
-    ...createEmptyRssSource(),
-    ...normalized,
-    sourceName: normalized.sourceName || normalized.sourceUrl,
-    enabled: normalized.enabled ?? true,
-    order,
-  };
+  return { ...createEmptyRssSource(), ...draft, enabled: draft.enabled ?? true, order };
 }
 
 export const useRssSourcesStore = create<RssSourcesState>((set, get) => {
@@ -172,9 +137,9 @@ export const useRssSourcesStore = create<RssSourcesState>((set, get) => {
         await ensureLoaded();
 
         const previous = get().sources;
-        const normalized = normalizeDraft(draft);
+        const normalized = normalizeRssSourceDraft(draft);
 
-        if (!isValidRssSourceUrl(normalized.sourceUrl)) {
+        if (!normalized) {
           return null;
         }
 
@@ -199,16 +164,22 @@ export const useRssSourcesStore = create<RssSourcesState>((set, get) => {
 
         const previous = get().sources;
 
-        if (!previous.some((source) => source.id === id)) {
+        const current = previous.find((source) => source.id === id);
+        if (!current) {
           return false;
         }
 
-        const normalized = normalizeDraft(draft);
+        const normalized = normalizeRssSourceDraft({
+          ...current,
+          ...draft,
+          enabled: draft.enabled ?? current.enabled,
+        });
+        if (!normalized) return false;
         const duplicated = previous.some(
           (source) => source.id !== id && source.sourceUrl === normalized.sourceUrl,
         );
 
-        if (!isValidRssSourceUrl(normalized.sourceUrl) || duplicated) {
+        if (duplicated) {
           return false;
         }
 
@@ -225,9 +196,7 @@ export const useRssSourcesStore = create<RssSourcesState>((set, get) => {
 
         // 地址变化时把已转书籍的 origin_url 一起迁走，否则旧书会永久断链、
         // 再次转书还会按新地址建出第二本书。
-        const current = previous.find((source) => source.id === id);
-        const renamedFrom =
-          current && current.sourceUrl !== normalized.sourceUrl ? current.sourceUrl : null;
+        const renamedFrom = current.sourceUrl !== normalized.sourceUrl ? current.sourceUrl : null;
 
         if (renamedFrom) {
           await updateRssBookOriginUrl(renamedFrom, normalized.sourceUrl);
@@ -314,9 +283,9 @@ export const useRssSourcesStore = create<RssSourcesState>((set, get) => {
             return;
           }
 
-          const normalized = normalizeDraft(draft);
+          const normalized = normalizeRssSourceDraft(draft);
 
-          if (!isValidRssSourceUrl(normalized.sourceUrl) || existing.has(normalized.sourceUrl)) {
+          if (!normalized || existing.has(normalized.sourceUrl)) {
             return;
           }
 

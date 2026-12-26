@@ -2,7 +2,7 @@ import { useFocusEffect } from 'expo-router';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import type { BookSource } from '@/domain';
-import type { ExploreEntry } from '@/engine/source/legadoExplore';
+import { exploreEntryId, type ExploreEntry } from '@/engine/source/legadoExplore';
 import type { SourceSearchBook } from '@/engine/source/legadoSearch';
 import { loadSources } from '@/services/bookSources';
 import { changeExploreEntry, loadExploreBooks, loadExploreState } from '@/services/sourceExplore';
@@ -31,6 +31,7 @@ export interface ExploreFeed {
   entries: ExploreEntry[];
   categoryStatus: AsyncStatus;
   categoryError: string | null;
+  activeEntry: ExploreEntry | null;
   activeEntryUrl: string | null;
   activeEntryTitle: string;
   /** 发现页筛选值（书源会话 InfoMap；筛选写入进行中时叠加乐观值） */
@@ -60,7 +61,17 @@ export interface ExploreFeed {
 
 function selectAvailableCategory(entries: ExploreEntry[], preferredUrl?: string | null) {
   const categories = entries.filter((entry) => classifyExploreEntry(entry) === 'category');
-  return categories.find((entry) => entry.url === preferredUrl) ?? categories[0];
+  return categories.find((entry) => exploreEntryId(entry) === preferredUrl) ?? categories[0];
+}
+
+/** 合集内容流实际消费的字段签名，内容未变时避免替换 sources 引用触发重载。 */
+function sourceListSignature(sources: readonly BookSource[]): string {
+  return sources
+    .map(
+      (source) =>
+        `${source.id}:${source.name}:${source.enabled ? 1 : 0}:${source.enabledExplore ? 1 : 0}`,
+    )
+    .join('|');
 }
 
 export function useExploreFeed(active: boolean): ExploreFeed {
@@ -74,8 +85,9 @@ export function useExploreFeed(active: boolean): ExploreFeed {
   const [entries, setEntries] = useState<ExploreEntry[]>([]);
   const [categoryStatus, setCategoryStatus] = useState<AsyncStatus>('idle');
   const [categoryError, setCategoryError] = useState<string | null>(null);
-  const [activeEntryUrl, setActiveEntryUrl] = useState<string | null>(null);
-  const [activeEntryTitle, setActiveEntryTitle] = useState('');
+  const [activeEntry, setActiveEntry] = useState<ExploreEntry | null>(null);
+  const activeEntryUrl = activeEntry ? exploreEntryId(activeEntry) : null;
+  const activeEntryTitle = activeEntry ? exploreEntryLabel(activeEntry) : '';
   const [infoMap, setInfoMap] = useState<Record<string, string>>({});
   /** 筛选写入进行中的键值：胶囊据此乐观选中，并显示 pending 态 */
   const [pendingFilter, setPendingFilter] = useState<{ key: string; value: string } | null>(null);
@@ -107,9 +119,17 @@ export function useExploreFeed(active: boolean): ExploreFeed {
   const changeRef = useRef<AbortController | null>(null);
   /** 与 activeSourceId 同步的引用，供异步回调判断当前书源 */
   const activeSourceIdRef = useRef<string | null>(null);
-  useEffect(() => () => changeRef.current?.abort(), []);
+  const sourcesSignatureRef = useRef('');
+  const booksAbortRef = useRef<AbortController | null>(null);
+  useEffect(
+    () => () => {
+      changeRef.current?.abort();
+      booksAbortRef.current?.abort();
+    },
+    [],
+  );
 
-  const loadBooks = useCallback(async (sourceId: string, entryUrl: string, pageNumber = 1) => {
+  const loadBooks = useCallback(async (sourceId: string, entry: ExploreEntry, pageNumber = 1) => {
     // 旧书源的迟到请求直接丢弃，避免把结果写给新书源视图
     if (activeSourceIdRef.current !== sourceId) {
       return;
@@ -117,6 +137,9 @@ export function useExploreFeed(active: boolean): ExploreFeed {
 
     const requestId = booksRequestRef.current + 1;
     booksRequestRef.current = requestId;
+    booksAbortRef.current?.abort();
+    const controller = new AbortController();
+    booksAbortRef.current = controller;
     const safePage = Number.isFinite(pageNumber) && pageNumber >= 1 ? Math.floor(pageNumber) : 1;
 
     setPage(safePage);
@@ -127,12 +150,16 @@ export function useExploreFeed(active: boolean): ExploreFeed {
     try {
       const { books: list, canPaginate } = await loadExploreBooks(
         sourceId,
-        entryUrl,
-        undefined,
+        entry,
+        controller.signal,
         safePage,
       );
 
-      if (booksRequestRef.current !== requestId || activeSourceIdRef.current !== sourceId) {
+      if (
+        controller.signal.aborted ||
+        booksRequestRef.current !== requestId ||
+        activeSourceIdRef.current !== sourceId
+      ) {
         return;
       }
 
@@ -140,7 +167,11 @@ export function useExploreFeed(active: boolean): ExploreFeed {
       setBooksStatus('success');
       setHasNext(canPaginate && list.length > 0);
     } catch (error) {
-      if (booksRequestRef.current !== requestId || activeSourceIdRef.current !== sourceId) {
+      if (
+        controller.signal.aborted ||
+        booksRequestRef.current !== requestId ||
+        activeSourceIdRef.current !== sourceId
+      ) {
         return;
       }
 
@@ -156,6 +187,7 @@ export function useExploreFeed(active: boolean): ExploreFeed {
 
       // 重拉分类时使旧书籍和筛选动作失效。
       booksRequestRef.current += 1;
+      booksAbortRef.current?.abort();
       changeRef.current?.abort();
       changeRef.current = null;
       setPendingFilter(null);
@@ -164,8 +196,7 @@ export function useExploreFeed(active: boolean): ExploreFeed {
       setCategoryStatus('loading');
       setCategoryError(null);
       setEntries([]);
-      setActiveEntryUrl(null);
-      setActiveEntryTitle('');
+      setActiveEntry(null);
       setBooks([]);
       setBooksStatus('idle');
       setBooksError(null);
@@ -181,9 +212,8 @@ export function useExploreFeed(active: boolean): ExploreFeed {
         setCategoryStatus('success');
         const selected = selectAvailableCategory(state.entries, preferredUrl);
         if (selected?.url) {
-          setActiveEntryUrl(selected.url);
-          setActiveEntryTitle(exploreEntryLabel(selected));
-          void loadBooks(sourceId, selected.url, 1);
+          setActiveEntry(selected);
+          void loadBooks(sourceId, selected, 1);
         }
       } catch (error) {
         if (categoryRequestRef.current !== requestId) {
@@ -200,6 +230,7 @@ export function useExploreFeed(active: boolean): ExploreFeed {
   const resetFeed = useCallback(() => {
     categoryRequestRef.current += 1;
     booksRequestRef.current += 1;
+    booksAbortRef.current?.abort();
     changeRef.current?.abort();
     changeRef.current = null;
     setPendingFilter(null);
@@ -207,8 +238,7 @@ export function useExploreFeed(active: boolean): ExploreFeed {
     setEntries([]);
     setCategoryStatus('idle');
     setCategoryError(null);
-    setActiveEntryUrl(null);
-    setActiveEntryTitle('');
+    setActiveEntry(null);
     setInfoMap({});
     setBooks([]);
     setBooksStatus('idle');
@@ -235,41 +265,49 @@ export function useExploreFeed(active: boolean): ExploreFeed {
     [activeEntryUrl, loadCategories, resetFeed],
   );
 
-  const loadSourceList = useCallback(async (): Promise<BookSource[] | null> => {
-    setSourceStatus('loading');
-    setSourceError(null);
+  const loadSourceList = useCallback(
+    async (force = false): Promise<BookSource[] | null> => {
+      setSourceStatus('loading');
+      setSourceError(null);
 
-    try {
-      const data = await loadSources({ enabledOnly: true, limit: MAX_EXPLORE_SOURCES });
-      const list = data.sources.filter((source) => source.enabledExplore);
-      const previousId = activeSourceIdRef.current;
-      const nextId =
-        previousId && list.some((source) => source.id === previousId)
-          ? previousId
-          : (list[0]?.id ?? null);
+      try {
+        const data = await loadSources({ enabledOnly: true, limit: MAX_EXPLORE_SOURCES });
+        const list = data.sources.filter((source) => source.enabledExplore);
+        const previousId = activeSourceIdRef.current;
+        const nextId =
+          previousId && list.some((source) => source.id === previousId)
+            ? previousId
+            : (list[0]?.id ?? null);
+        const signature = sourceListSignature(list);
 
-      setSources(list);
-      setSourceStatus('success');
-
-      if (nextId !== previousId) {
-        // 切源时同时取消旧源的筛选与按钮动作。
-        resetFeed();
-        activeSourceIdRef.current = nextId;
-        setActiveSourceId(nextId);
-
-        if (nextId) {
-          void loadCategories(nextId);
+        if (force || signature !== sourcesSignatureRef.current) {
+          sourcesSignatureRef.current = signature;
+          setSources(list);
         }
-      }
+        setSourceStatus('success');
 
-      return list;
-    } catch (error) {
-      setSources([]);
-      setSourceStatus('error');
-      setSourceError(getErrorMessage(error));
-      return null;
-    }
-  }, [loadCategories, resetFeed]);
+        if (nextId !== previousId) {
+          // 切源时同时取消旧源的筛选与按钮动作。
+          resetFeed();
+          activeSourceIdRef.current = nextId;
+          setActiveSourceId(nextId);
+
+          if (nextId) {
+            void loadCategories(nextId);
+          }
+        }
+
+        return list;
+      } catch (error) {
+        sourcesSignatureRef.current = '';
+        setSources([]);
+        setSourceStatus('error');
+        setSourceError(getErrorMessage(error));
+        return null;
+      }
+    },
+    [loadCategories, resetFeed],
+  );
 
   // 进入发现页时才读取书源；切回书城或重新聚焦时刷新一次书源状态
   useFocusEffect(
@@ -288,9 +326,8 @@ export function useExploreFeed(active: boolean): ExploreFeed {
         return;
       }
 
-      setActiveEntryUrl(entry.url);
-      setActiveEntryTitle(exploreEntryLabel(entry));
-      void loadBooks(activeSourceId, entry.url, 1);
+      setActiveEntry(entry);
+      void loadBooks(activeSourceId, entry, 1);
     },
     [activeSourceId, loadBooks],
   );
@@ -314,10 +351,9 @@ export function useExploreFeed(active: boolean): ExploreFeed {
         setEntries(next.entries);
         setInfoMap(next.infoMap);
         const selected = selectAvailableCategory(next.entries, activeEntryUrl);
-        setActiveEntryUrl(selected?.url ?? null);
-        setActiveEntryTitle(selected ? exploreEntryLabel(selected) : '');
+        setActiveEntry(selected ?? null);
         if (selected?.url) {
-          void loadBooks(activeSourceId, selected.url, 1);
+          void loadBooks(activeSourceId, selected, 1);
         } else {
           booksRequestRef.current += 1;
           setBooks([]);
@@ -337,22 +373,22 @@ export function useExploreFeed(active: boolean): ExploreFeed {
   );
 
   const prevPage = useCallback(() => {
-    if (activeSourceId && activeEntryUrl && page > 1) {
-      void loadBooks(activeSourceId, activeEntryUrl, page - 1);
+    if (activeSourceId && activeEntry && page > 1) {
+      void loadBooks(activeSourceId, activeEntry, page - 1);
     }
-  }, [activeEntryUrl, activeSourceId, loadBooks, page]);
+  }, [activeEntry, activeSourceId, loadBooks, page]);
 
   const nextPage = useCallback(() => {
-    if (activeSourceId && activeEntryUrl && hasNext) {
-      void loadBooks(activeSourceId, activeEntryUrl, page + 1);
+    if (activeSourceId && activeEntry && hasNext) {
+      void loadBooks(activeSourceId, activeEntry, page + 1);
     }
-  }, [activeEntryUrl, activeSourceId, hasNext, loadBooks, page]);
+  }, [activeEntry, activeSourceId, hasNext, loadBooks, page]);
 
   const refresh = useCallback(
     async (options?: { reloadCategories?: boolean }): Promise<BookSource[] | null> => {
       const reloadCategories = options?.reloadCategories !== false;
       const before = activeSourceIdRef.current;
-      const list = await loadSourceList();
+      const list = await loadSourceList(true);
 
       if (!list) {
         return null;
@@ -375,10 +411,10 @@ export function useExploreFeed(active: boolean): ExploreFeed {
   }, [activeSourceId, loadCategories]);
 
   const retryBooks = useCallback(() => {
-    if (activeSourceId && activeEntryUrl) {
-      void loadBooks(activeSourceId, activeEntryUrl, page);
+    if (activeSourceId && activeEntry) {
+      void loadBooks(activeSourceId, activeEntry, page);
     }
-  }, [activeEntryUrl, activeSourceId, loadBooks, page]);
+  }, [activeEntry, activeSourceId, loadBooks, page]);
 
   return {
     sources,
@@ -389,6 +425,7 @@ export function useExploreFeed(active: boolean): ExploreFeed {
     entries,
     categoryStatus,
     categoryError,
+    activeEntry,
     activeEntryUrl,
     activeEntryTitle,
     infoMap: displayInfoMap,

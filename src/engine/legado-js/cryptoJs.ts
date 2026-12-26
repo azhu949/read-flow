@@ -38,6 +38,10 @@ interface CryptoJsShimModule {
 const CRYPTO_JS_GLOBAL_NAME = 'CryptoJS';
 const RANDOM_WORD_RANGE = 0x100000000;
 
+/** 宿主原生 eval：脚本窗口内全局 eval 被循环检查包装替换后，CryptoJS 初始化仍直接求值内嵌源码 */
+const cryptoJsHostEval: ((source: string) => unknown) | null =
+  typeof eval === 'function' ? (eval as (source: string) => unknown) : null;
+
 let initialized = false;
 let warningReported = false;
 let initializationError: string | null = null;
@@ -461,7 +465,11 @@ function evaluateCryptoJsSource(): unknown {
     'return __cryptoJsResult;',
     '})',
   ].join('\n');
-  const factory = (0, eval)(factorySource) as (...args: unknown[]) => unknown;
+  if (!cryptoJsHostEval) {
+    throw new Error('当前运行环境不支持 eval');
+  }
+
+  const factory = cryptoJsHostEval(factorySource) as (...args: unknown[]) => unknown;
   const result = factory.call(
     sandboxRoot,
     moduleShim,

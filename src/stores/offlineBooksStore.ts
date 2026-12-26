@@ -257,7 +257,7 @@ export const useOfflineBooksStore = create<OfflineBooksState>((set, get) => {
             status: 'queued',
             canceling: false,
             totalChapters: entry.stats.totalChapters,
-            baseCached: entry.stats.cachedChapters,
+            baseCached: entry.stats.cachedChapters - entry.stats.outdatedChapters,
             pendingTotal: entry.stats.pendingChapters,
             done: 0,
             queuedAt: now + index,

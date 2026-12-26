@@ -4,7 +4,11 @@ import { AppError, isScriptAbortError } from '@/utils/errors';
 import { findUrlOptionsSeparator, readOptionJs, splitUrlOptions } from '../legado-js/urlOptions';
 import { resolveUrl } from '../network/url';
 import { parseScriptRule, scriptValueToText } from '../rule/script';
-import { readLegadoSourceConfig, type LegadoBookSourceType } from './legadoConfig';
+import {
+  readLegadoSourceConfig,
+  type LegadoBookSourceType,
+  type LegadoSourceConfig,
+} from './legadoConfig';
 import { createJsonStringEscaper } from './legadoHeader';
 import { replacePageRanges } from './pageRange';
 import { resolveUrlRule, hasUrlScriptSegments } from './urlRule';
@@ -45,6 +49,8 @@ export type ExploreEntryStyle = {
 };
 
 export interface ExploreEntry {
+  /** 同址模块可依赖不同的临时变量，不能用请求地址去重。 */
+  homepage?: { key: string; type: string; args?: string; layoutConfig?: string };
   title: string;
   url: string | null;
   action: string | null;
@@ -59,6 +65,16 @@ export interface ExploreEntry {
   style: ExploreEntryStyle | null;
   /** viewName 求值后的展示文本；未求值或求值失败为 null，展示时回落 title */
   viewText?: string | null;
+}
+
+export function exploreEntryId(entry: ExploreEntry): string {
+  return entry.homepage
+    ? JSON.stringify([entry.homepage.key, entry.url, entry.homepage.args])
+    : (entry.url ?? '');
+}
+
+export function isHomepageRanking(entry: ExploreEntry): boolean {
+  return entry.homepage?.type === 'ranking' || entry.homepage?.type === 'gridRanking';
 }
 
 export type ExploreBarKind = 'category' | 'filter' | 'button';
@@ -142,8 +158,8 @@ export interface ExploreEvalContext {
   baseUrl?: string;
 }
 
-export function readLegadoExploreConfig(rawConfig: string): LegadoExploreConfig {
-  const config = readLegadoSourceConfig(rawConfig);
+export function readLegadoExploreConfig(input: string | LegadoSourceConfig): LegadoExploreConfig {
+  const config = typeof input === 'string' ? readLegadoSourceConfig(input) : input;
 
   return {
     exploreUrl: config.exploreUrl,
@@ -735,13 +751,17 @@ function setQueryParam(url: string, key: string, value: string): string {
  * `{{page}}` 模板与 `<1,2,3>` 页码区间始终按页码替换；没有模板时，第 2 页起按 pageParam（留空用 page）
  * 替换或追加查询参数；地址自带选项 JSON、脚本段或 `<...>` 语法时不改写查询参数。
  */
-export function applyExplorePageUrl(entryUrl: string, page: number, pageParam: string): string {
+export function applyExplorePageUrl(
+  entryUrl: string,
+  page: number,
+  pageParam: string | null,
+): string {
   const safePage = Number.isFinite(page) && page >= 1 ? Math.floor(page) : 1;
   const allowPageParam = supportsExplorePageParam(entryUrl);
   const rendered = entryUrl.replace(EXPLORE_PAGE_TEMPLATE, String(safePage));
   const paged = replaceExplorePageRanges(rendered, safePage);
 
-  if (safePage <= 1 || !allowPageParam) {
+  if (safePage <= 1 || !allowPageParam || pageParam === null) {
     return paged;
   }
 

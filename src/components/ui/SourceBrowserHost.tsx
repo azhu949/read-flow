@@ -48,11 +48,11 @@ export function SourceBrowserHost() {
   return (
     <>
       <SourceWebPage
-        page={page ? { url: page.url, title: page.title, html: page.html } : null}
+        page={page}
         capture={page?.capture === true}
         onClose={(html, meta) => {
           const active = page;
-          setPage(null);
+          setPage((current) => (current === active ? null : current));
           active?.resolve?.({ html, cookie: meta?.cookie, url: meta?.url });
         }}
       />

@@ -290,10 +290,13 @@ function combineItemLists(lists: RuleItem[][], operator: CombineOperator): RuleI
   }
 
   const result: RuleItem[] = [];
-  const longest = lists.reduce((max, list) => Math.max(max, list.length), 0);
+  // Legado 只把有结果的分支加入交错列表，并以第一个有效分支的长度结束。
+  // 不能按最长分支补齐，否则 `a%%b` 会把 b 的尾项错误地追加出来。
+  const activeLists = lists.filter((list) => list.length > 0);
+  const limit = activeLists[0]?.length ?? 0;
 
-  for (let index = 0; index < longest; index += 1) {
-    for (const list of lists) {
+  for (let index = 0; index < limit; index += 1) {
+    for (const list of activeLists) {
       const item = list[index];
 
       if (item) {
@@ -315,10 +318,11 @@ function combineLists<T>(lists: T[][], operator: CombineOperator): T[] {
   }
 
   const result: T[] = [];
-  const longest = lists.reduce((max, list) => Math.max(max, list.length), 0);
+  const activeLists = lists.filter((list) => list.length > 0);
+  const limit = activeLists[0]?.length ?? 0;
 
-  for (let index = 0; index < longest; index += 1) {
-    for (const list of lists) {
+  for (let index = 0; index < limit; index += 1) {
+    for (const list of activeLists) {
       const item = list[index];
 
       if (item !== undefined) {
@@ -355,20 +359,24 @@ function combineFieldValues(
     };
   }
 
-  const lines = values.map((entry) => (entry.value ? entry.value.split('\n') : []));
-  const longest = lines.reduce((max, list) => Math.max(max, list.length), 0);
+  const activeValues = values.filter(
+    (entry): entry is { value: string; htmlDerived: boolean } =>
+      entry.value !== null && entry.value !== '',
+  );
+  const lines = activeValues.map((entry) => entry.value.split('\n'));
+  const limit = lines[0]?.length ?? 0;
   const merged: string[] = [];
   let htmlDerived = true;
   let hasValue = false;
 
-  for (let index = 0; index < longest; index += 1) {
+  for (let index = 0; index < limit; index += 1) {
     for (let partIndex = 0; partIndex < lines.length; partIndex += 1) {
       const line = lines[partIndex]?.[index];
 
       if (line !== undefined && line !== '') {
         merged.push(line);
         hasValue = true;
-        htmlDerived = htmlDerived && (values[partIndex]?.htmlDerived ?? false);
+        htmlDerived = htmlDerived && (activeValues[partIndex]?.htmlDerived ?? false);
       }
     }
   }

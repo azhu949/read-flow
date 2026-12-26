@@ -12,7 +12,9 @@ import {
   InvalidRequestHeaderError,
   readOptionHeaders,
   splitUrlOptions,
+  withoutProxyHeader,
 } from '@/engine/legado-js/urlOptions';
+import { parseHtml } from '@/engine/rule/html';
 import {
   isMediaManifestText,
   isMediaPlaceholder,
@@ -57,6 +59,36 @@ export function playbackUrlLine(...candidates: (string | null | undefined)[]): s
   return null;
 }
 
+/** 订阅返回的是数据。仅校验地址部分，选项交给请求层单独解析，不能求值模板。 */
+export function rssMediaLine(value: string): string | null {
+  const line = value.trim();
+  if (!line || /[\r\n]/.test(line)) return null;
+  const uri = splitMediaUrlLine(line).head.trim();
+  if (/[\s\\\x00-\x1f\x7f<>"{}]/.test(uri) || isMediaPlaceholder(uri)) return null;
+  if (/^file:\/\/\/[^/]/i.test(uri)) return line;
+  const match = /^https?:\/\/(?:\[[\da-f:]+\]|[^/?#:@%]+)(?::(\d{1,5}))?(?:[/?#]|$)/i.exec(uri);
+  if (!match || (match[1] && Number(match[1]) > 65535)) return null;
+  return line;
+}
+
+/** 外部浏览器只能收到纯 HTTP(S) 地址，不能包含请求选项中的登录信息。 */
+export function rssBrowserUrl(value: string): string | null {
+  const line = rssMediaLine(value);
+  return line && isHttpVideoUrl(line) ? splitMediaUrlLine(line).head.trim() : null;
+}
+
+/** 只读取实际媒体元素的 src，忽略 data-src、注释、脚本、图片和无效候选。 */
+export function mediaUrlFromHtml(value: string | null | undefined): string | null {
+  if (!value || !/<(?:video|source|audio)\b/i.test(value)) return null;
+  const root = parseHtml(value);
+  root.querySelectorAll('script,style,template,picture,iframe').forEach((node) => node.remove());
+  for (const node of root.querySelectorAll('video[src],source[src],audio[src]')) {
+    const line = rssMediaLine(node.getAttribute('src') ?? '');
+    if (line) return line;
+  }
+  return null;
+}
+
 /** 目录中的 resourceUrl 可为相对路径，按章节页解析并保留每行的请求选项。 */
 export function chapterPlaybackFallback(chapter: {
   url?: string | null;
@@ -89,7 +121,7 @@ export function parsePlayUrlSource(
 
   try {
     const { url, options } = splitUrlOptions(text);
-    const headers = readOptionHeaders(options);
+    const headers = withoutProxyHeader(readOptionHeaders(options));
     return url ? { uri: url, headers } : null;
   } catch (error) {
     if (!(error instanceof InvalidRequestHeaderError)) {
@@ -118,7 +150,7 @@ export function mergePlaybackHeaders(
     merged[name] = value;
   });
 
-  return merged;
+  return withoutProxyHeader(merged);
 }
 
 /** 章节正文文本 → 播放源 */

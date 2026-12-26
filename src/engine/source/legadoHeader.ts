@@ -10,7 +10,7 @@ import {
   type InlineSegmentValueTransform,
   type RuleScriptRunner,
 } from '../rule/script';
-import { mergeSourceHeader, parseSourceHeaders } from './legadoConfig';
+import { mergeScriptedHeaders, parseSourceHeaders } from './legadoConfig';
 import { hasUrlScriptSegments } from './urlRule';
 
 /**
@@ -189,20 +189,6 @@ export async function resolveSourceHeaders(
   }
 
   return withDefaultUserAgent(staticHeaders);
-}
-
-/** 脚本返回的头覆盖静态头：同名不区分大小写，非法头名与 proxy 在合并时丢弃 */
-function mergeScriptedHeaders(
-  staticHeaders: Record<string, string>,
-  scripted: Record<string, string>,
-): Record<string, string> {
-  const merged: Record<string, string> = { ...staticHeaders };
-
-  Object.entries(scripted).forEach(([name, value]) => {
-    mergeSourceHeader(merged, name, value);
-  });
-
-  return merged;
 }
 
 /** 无 User-Agent 时补网络设置中的默认 UA（与请求层 client 的兜底一致） */

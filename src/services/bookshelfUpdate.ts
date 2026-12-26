@@ -172,6 +172,7 @@ async function runStartupBookshelfUpdateInternal(
 
       try {
         const result = await cacheOnlineBookContent(pending.bookId, {
+          shelfWarm: true,
           chapterIds: pending.chapterIds,
           shouldCancel: options.shouldCancel,
         });

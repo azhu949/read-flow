@@ -1,8 +1,11 @@
 import { fetch as expoFetch } from 'expo/fetch';
 
+import { withoutProxyHeader } from '@/engine/legado-js/urlOptions';
 import { decodeResponseText } from '@/engine/network/charset';
 import { loadNetworkSettings, resolveUserAgent } from '@/services/networkSettings';
 import { AppError, getErrorMessage } from '@/utils/errors';
+
+import { requestNativeSource } from './nativeSourceNetwork';
 
 /**
  * 书源网络请求。
@@ -45,10 +48,10 @@ export interface SourceRequestOptions {
   /**
    * 规则 URL 选项 dnsIp（别名 resolveIp）：自定义域名解析 IP 列表。
    *
-   * RN 的 fetch 无法指定 DNS，这里只透传携带，不改变实际网络行为。
+   * iOS 原生模块会按地址建立连接并保留原始 Host 与 TLS SNI；其他平台沿用系统解析。
    */
   dnsIp?: string;
-  /** 出站代理地址（URL 选项或请求头 proxy）；RN fetch 无法指定代理，只透传携带 */
+  /** 出站代理地址（URL 选项或请求头 proxy）；iOS 原生模块通过 URLSession 配置代理 */
   proxy?: string;
   /** 规则 URL 选项 serverID：只透传携带，不改变网络行为 */
   serverID?: number;
@@ -208,13 +211,57 @@ async function requestSource(
   const headers: Record<string, string> = {
     ...DEFAULT_HEADERS,
     'User-Agent': resolveUserAgent(settings),
-    ...options.headers,
+    ...withoutProxyHeader(options.headers ?? {}),
   };
 
   normalizeUserAgentHeader(headers);
 
   if (method === 'POST' && !hasHeader(headers, 'content-type')) {
     headers['Content-Type'] = 'application/x-www-form-urlencoded';
+  }
+
+  // 只有带 dnsIp / proxy 的 iOS 请求切到原生路径。普通请求继续沿用 fetch，
+  // 这样不会改变现有的连接池、编码和跨平台行为。Expo Go 没有本地模块时保留 fetch 回退，
+  // 由正式 iOS 构建提供 ReadFlowNetwork 模块来实际启用指定 IP 与代理。
+  const useNativeNetwork = Boolean(options.dnsIp?.trim() || options.proxy?.trim());
+
+  if (useNativeNetwork) {
+    try {
+      const nativeResponse = await requestNativeSource(url, {
+        ...options,
+        method,
+        headers,
+        timeoutMs,
+        callTimeoutMs,
+      });
+
+      if (nativeResponse) {
+        if (!nativeResponse.status || nativeResponse.status < 200 || nativeResponse.status >= 300) {
+          if (options.throwOnHttpError !== false) {
+            throw new AppError('NETWORK_ERROR', `请求失败：HTTP ${nativeResponse.status}`);
+          }
+        }
+
+        if (options.maxBytes && nativeResponse.bytes.byteLength > options.maxBytes) {
+          throw new AppError(
+            'NETWORK_ERROR',
+            `返回内容过大（超过 ${Math.round(options.maxBytes / 1024)}KB）`,
+          );
+        }
+
+        return nativeResponse;
+      }
+    } catch (error) {
+      if (error instanceof AppError) {
+        throw error;
+      }
+
+      if (options.signal?.aborted) {
+        throw new AppError('CANCELLED', '请求已取消', error);
+      }
+
+      throw new AppError('NETWORK_ERROR', `请求失败：${getErrorMessage(error)}`, error);
+    }
   }
 
   const controller = new AbortController();

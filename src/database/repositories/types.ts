@@ -245,6 +245,8 @@ export interface BookLocalSourcePatch {
 }
 
 export interface ChapterInput {
+  tocLevel?: number;
+  tocHeadings?: string[];
   title: string;
   /** 正文内容；在线书籍只写目录时传 null */
   content: string | null;
@@ -283,6 +285,7 @@ export interface ChapterCatalogMeta {
 
 export interface ChapterContentState {
   content: string;
+  themeFingerprint: string | null;
   /** 是否由读者手动编辑，刷新章节时不覆盖 */
   editedByUser: boolean;
 }
@@ -299,8 +302,27 @@ export interface ChapterExtrasPatch {
   imgUrl?: string | null;
 }
 
+/** 仅在本次正文写入成功时一并提交的章节字段。 */
+export interface ChapterContentPatch extends ChapterExtrasPatch {
+  title?: string;
+  /** undefined 保留原图标，null 表示标题规则成功返回了纯文本。 */
+  reviewImg?: string | null;
+}
+
+export interface SaveChapterContentOptions {
+  editedByUser?: boolean;
+  overwriteEdited?: boolean;
+  themeFingerprint?: string;
+  /** 目录重建可能复用章节 ID，在线请求写回时核对原地址。 */
+  expectedUrl?: string;
+  chapterPatch?: ChapterContentPatch;
+  /** 等待写事务时，原请求或配色可能已经失效。 */
+  isCurrent?: () => boolean;
+}
+
 export interface ChapterRepository {
-  listByBook(bookId: string): Promise<Chapter[]>;
+  /** 提供配色时只把同色缓存及手改正文标为已缓存。 */
+  listByBook(bookId: string, themeFingerprint?: string): Promise<Chapter[]>;
   countByBook(bookId: string): Promise<number>;
   /** 读取章节正文缓存，未缓存时返回 null */
   getContent(chapterId: string): Promise<string | null>;
@@ -318,7 +340,7 @@ export interface ChapterRepository {
   updateCatalogMeta(bookId: string, metas: readonly ChapterCatalogMeta[]): Promise<number>;
   /** 更新单章标题（正文规则 ruleContent.title 解析出标题时使用） */
   updateTitle(chapterId: string, title: string): Promise<void>;
-  /** 更新单章图标地址（正文规则 ruleContent.title 拆出 imgUrl 时使用；null 表示清空） */
+  /** 更新单章插图（chapter.putImgUrl，null 表示清空） */
   updateImgUrl(chapterId: string, imgUrl: string | null): Promise<void>;
   /** 按需更新章节级扩展字段（变量表、歌词、弹幕、图标），未传的字段保持原值 */
   updateChapterExtras(chapterId: string, patch: ChapterExtrasPatch): Promise<void>;
@@ -326,12 +348,12 @@ export interface ChapterRepository {
   clearContents(bookId: string): Promise<number>;
   /** 统计一本书中手动编辑过的正文条数 */
   countEditedContents(bookId: string): Promise<number>;
-  /** 写入单章正文并标记已缓存；非用户编辑写入默认不覆盖已手改正文 */
+  /** 写入正文并标记已缓存。请求失效或已有受保护的手改正文时返回 false。 */
   saveContent(
     chapterId: string,
     content: string,
-    options?: { editedByUser?: boolean; overwriteEdited?: boolean },
-  ): Promise<void>;
+    options?: SaveChapterContentOptions,
+  ): Promise<boolean>;
 }
 
 export interface SourceDebugLogRepository {

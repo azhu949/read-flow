@@ -18,9 +18,14 @@
  * 下载产物以独立键登记，写新缓存文件前先触发索引加载与清理。
  */
 
-import { File, Paths } from 'expo-file-system';
+import { Directory, File, Paths } from 'expo-file-system';
 
-import { cacheFileExists, deleteCacheFile, readCacheRecordPath } from './fileBridge';
+import {
+  cacheFileExists,
+  deleteCacheFile,
+  FILE_BRIDGE_DIRECTORY,
+  readCacheRecordPath,
+} from './fileBridge';
 
 /** 索引条数上限，超出后按插入顺序淘汰最旧记录，避免索引文件与缓存目录无界增长 */
 export const FILE_CACHE_RECORD_LIMIT = 512;
@@ -181,7 +186,25 @@ function fileBytes(file: File): number {
   return Number.isFinite(size) && size > 0 ? size : 0;
 }
 
-/** 只统计实际存在的索引与已确认归属的根目录文件，不枚举缓存目录。 */
+/** 仅遍历文件桥专用目录，不枚举应用缓存根目录。 */
+function measureExtractedFiles(root: Directory) {
+  let bytes = 0;
+  let count = 0;
+  const pending = [root];
+  while (pending.length) {
+    const directory = pending.pop();
+    if (!directory?.exists) continue;
+    for (const entry of directory.list()) {
+      if (entry instanceof Directory) pending.push(entry);
+      else {
+        count += 1;
+        bytes += fileBytes(entry);
+      }
+    }
+  }
+  return { count, bytes };
+}
+
 export function measureFileBridgeCache(): { count: number; bytes: number } {
   const { indexes, files } = readFileCacheSnapshot();
   let count = 0;
@@ -199,6 +222,13 @@ export function measureFileBridgeCache(): { count: number; bytes: number } {
     }
   }
 
+  try {
+    const extracted = measureExtractedFiles(new Directory(Paths.cache, FILE_BRIDGE_DIRECTORY));
+    count += extracted.count;
+    bytes += extracted.bytes;
+  } catch {
+    // 临时目录不可读时仍保留索引统计。
+  }
   return { count, bytes };
 }
 
@@ -211,6 +241,17 @@ export function clearFileBridgeCache() {
   }
 
   const remaining = new Map<string, string>();
+  try {
+    const directory = new Directory(Paths.cache, FILE_BRIDGE_DIRECTORY);
+    if (directory.exists) {
+      const extracted = measureExtractedFiles(directory);
+      directory.delete();
+      result.removed += extracted.count;
+      result.bytes += extracted.bytes;
+    }
+  } catch {
+    result.failed += 1;
+  }
   const remove = (entry: File | string): boolean => {
     try {
       const file = typeof entry === 'string' ? new File(Paths.cache, entry) : entry;

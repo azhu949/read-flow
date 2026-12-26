@@ -1,4 +1,6 @@
 import { getDatabase } from '@/database';
+import { captureChapterTheme } from '@/engine/legado-js/readBookConfig';
+import { sourceUsesChapterTheme } from '@/engine/source/legadoConfig';
 import { clearOnlineBookContent, type ClearOnlineBookContentResult } from '@/services/onlineBook';
 import { clearChapterCache, invalidateStorageOverview } from '@/services/storage';
 import { AppError, toAppError } from '@/utils/errors';
@@ -19,7 +21,9 @@ export interface OfflineBookItem {
   totalChapters: number;
   /** 已有正文的章节数（含手动编辑过的章节） */
   cachedChapters: number;
-  /** 有章节地址且尚未缓存的章节数 */
+  /** 仍可离线阅读，但配色已失效的章节数 */
+  outdatedChapters: number;
+  /** 有章节地址且缺少当前配色正文的章节数 */
   pendingChapters: number;
   /** 已缓存正文的占用字节数（按 UTF-8 字节计） */
   cachedBytes: number;
@@ -43,24 +47,22 @@ export interface OfflineBooksData {
 export interface OnlineBookOfflineStats {
   totalChapters: number;
   cachedChapters: number;
+  outdatedChapters: number;
   pendingChapters: number;
   cachedBytes: number;
   editedChapters: number;
 }
 
-interface OfflineBookRow {
+interface OfflineBookRow extends OfflineStatsRow {
   book_id: string;
   title: string;
   author: string | null;
   cover_url: string | null;
-  total_chapters: number;
-  cached_chapters: number;
-  pending_chapters: number;
-  cached_bytes: number;
-  edited_chapters: number;
 }
 
 interface OfflineStatsRow {
+  theme_config: string | null;
+  outdated_chapters: number;
   total_chapters: number;
   cached_chapters: number;
   pending_chapters: number;
@@ -69,6 +71,9 @@ interface OfflineStatsRow {
 }
 
 const OFFLINE_STATS_SELECT = `
+  CASE WHEN instr(s.raw_config, 'themeAware') > 0 THEN s.raw_config END AS theme_config,
+  COALESCE(SUM(CASE WHEN cc.edited_by_user = 0 AND cc.theme_fingerprint IS NOT ?
+                    AND c.url IS NOT NULL AND TRIM(c.url) <> '' THEN 1 ELSE 0 END), 0) AS outdated_chapters,
   COUNT(c.id) AS total_chapters,
   COALESCE(SUM(CASE WHEN cc.chapter_id IS NOT NULL THEN 1 ELSE 0 END), 0) AS cached_chapters,
   COALESCE(SUM(CASE WHEN cc.chapter_id IS NULL AND c.url IS NOT NULL AND TRIM(c.url) <> ''
@@ -77,11 +82,25 @@ const OFFLINE_STATS_SELECT = `
     AS cached_bytes,
   COALESCE(SUM(CASE WHEN cc.edited_by_user = 1 THEN 1 ELSE 0 END), 0) AS edited_chapters`;
 
-/** 整本书是否已经全部离线（没有目录时不算离线） */
+function mapOfflineStats(row: OfflineStatsRow): OnlineBookOfflineStats {
+  const outdatedChapters = sourceUsesChapterTheme(row.theme_config) ? row.outdated_chapters : 0;
+  return {
+    totalChapters: row.total_chapters,
+    cachedChapters: row.cached_chapters,
+    outdatedChapters,
+    pendingChapters: row.pending_chapters + outdatedChapters,
+    cachedBytes: row.cached_bytes,
+    editedChapters: row.edited_chapters,
+  };
+}
+
+/** 旧配色仍计入占用、清除与导出，只有当前配色下可直接使用的整本书显示为已离线。 */
 export function isBookOffline(
-  item: Pick<OfflineBookItem, 'totalChapters' | 'cachedChapters'>,
+  item: Pick<OfflineBookItem, 'totalChapters' | 'cachedChapters' | 'outdatedChapters'>,
 ): boolean {
-  return item.totalChapters > 0 && item.cachedChapters >= item.totalChapters;
+  return (
+    item.totalChapters > 0 && item.cachedChapters - item.outdatedChapters >= item.totalChapters
+  );
 }
 
 /** 离线管理页列表：全部在线书 + 汇总信息 */
@@ -95,6 +114,7 @@ export async function loadOfflineBooks(): Promise<OfflineBooksData> {
               b.cover_url AS cover_url,
               ${OFFLINE_STATS_SELECT}
          FROM books b
+         LEFT JOIN book_sources s ON s.id = b.source_id
          LEFT JOIN chapters c ON c.book_id = b.id
          LEFT JOIN chapter_contents cc ON cc.chapter_id = c.id
         WHERE b.format = 'online'
@@ -102,6 +122,7 @@ export async function loadOfflineBooks(): Promise<OfflineBooksData> {
           AND TRIM(b.source_id) <> ''
         GROUP BY b.id
         ORDER BY COALESCE(b.last_read_at, b.updated_at) DESC, b.created_at DESC`,
+      [captureChapterTheme().fingerprint],
     );
 
     const books: OfflineBookItem[] = rows.map((row) => ({
@@ -109,11 +130,7 @@ export async function loadOfflineBooks(): Promise<OfflineBooksData> {
       title: row.title,
       author: row.author,
       coverUrl: row.cover_url,
-      totalChapters: row.total_chapters,
-      cachedChapters: row.cached_chapters,
-      pendingChapters: row.pending_chapters,
-      cachedBytes: row.cached_bytes,
-      editedChapters: row.edited_chapters,
+      ...mapOfflineStats(row),
     }));
 
     const summary = books.reduce<OfflineBooksSummary>(
@@ -146,6 +163,7 @@ export async function loadOnlineBookOfflineStats(bookId: string): Promise<Online
     const row = await db.getFirstAsync<OfflineStatsRow>(
       `SELECT ${OFFLINE_STATS_SELECT}
          FROM books b
+         LEFT JOIN book_sources s ON s.id = b.source_id
          LEFT JOIN chapters c ON c.book_id = b.id
          LEFT JOIN chapter_contents cc ON cc.chapter_id = c.id
         WHERE b.id = ?
@@ -153,20 +171,14 @@ export async function loadOnlineBookOfflineStats(bookId: string): Promise<Online
           AND b.source_id IS NOT NULL
           AND TRIM(b.source_id) <> ''
         GROUP BY b.id`,
-      [bookId],
+      [captureChapterTheme().fingerprint, bookId],
     );
 
     if (!row) {
       throw new AppError('NOT_FOUND', '书籍不存在或不是在线书籍');
     }
 
-    return {
-      totalChapters: row.total_chapters,
-      cachedChapters: row.cached_chapters,
-      pendingChapters: row.pending_chapters,
-      cachedBytes: row.cached_bytes,
-      editedChapters: row.edited_chapters,
-    };
+    return mapOfflineStats(row);
   } catch (error) {
     if (error instanceof AppError) {
       throw error;

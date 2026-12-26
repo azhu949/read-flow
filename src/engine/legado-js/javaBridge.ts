@@ -2753,7 +2753,7 @@ function parseDecimalText(text: string): DecimalParts {
 
   return {
     unscaled: BigInt(digits || '0') * sign,
-    scale: fractionPart.length - exponent,
+    scale: normalizeDecimalScale(fractionPart.length - exponent, 'scale'),
   };
 }
 
@@ -2850,7 +2850,7 @@ function roundQuotient(numerator: bigint, denominator: bigint, mode: number): bi
         break;
       }
       case 7:
-        throw new Error('BigDecimal 舍入模式 UNNECESSARY 不允许丢弃非零尾数');
+        throw new ArithmeticException('BigDecimal 舍入模式 UNNECESSARY 不允许丢弃非零尾数');
       default:
         throw new Error(`不支持的舍入模式：${mode}`);
     }
@@ -3023,6 +3023,59 @@ function resolveRoundingModeValue(value: unknown, fallback = 4): number {
   throw new Error(`不支持的舍入模式：${String(value)}`);
 }
 
+class ArithmeticException extends Error {
+  name = 'ArithmeticException';
+}
+
+class MathContextClass {
+  static readonly UNLIMITED = new MathContextClass(0);
+  static readonly DECIMAL32 = new MathContextClass(7, RoundingModeClass.HALF_EVEN);
+  static readonly DECIMAL64 = new MathContextClass(16, RoundingModeClass.HALF_EVEN);
+  static readonly DECIMAL128 = new MathContextClass(34, RoundingModeClass.HALF_EVEN);
+
+  private readonly digits: number;
+  private readonly mode: RoundingModeValue;
+
+  constructor(precision: unknown, roundingMode?: unknown) {
+    const match =
+      typeof precision === 'string'
+        ? /^precision=(\d+) roundingMode=([A-Z_]+)$/.exec(precision)
+        : null;
+    this.digits = normalizeDecimalScale(match?.[1] ?? precision, 'precision');
+    if (this.digits < 0) throw new RangeError('MathContext precision 不能为负数');
+    this.mode =
+      RoundingModeClass[ROUNDING_MODE_NAMES[resolveRoundingModeValue(match?.[2] ?? roundingMode)]];
+  }
+
+  getPrecision(): number {
+    return this.digits;
+  }
+
+  getRoundingMode(): RoundingModeValue {
+    return this.mode;
+  }
+
+  toString(): string {
+    return `precision=${this.digits} roundingMode=${this.mode}`;
+  }
+}
+
+function decimalContext(value: unknown): MathContextClass {
+  if (!(value instanceof MathContextClass)) throw new TypeError('BigDecimal 需要 MathContext');
+  return value;
+}
+
+/** 从上界开始迭代，返回不超过平方根的最大整数。 */
+function integerSquareRoot(value: bigint): bigint {
+  if (value < 2n) return value;
+  let root = 1n << BigInt(Math.ceil(value.toString(2).length / 2));
+  for (;;) {
+    const next = (root + value / root) / 2n;
+    if (next >= root) return root;
+    root = next;
+  }
+}
+
 class BigDecimalClass {
   private readonly unscaled: bigint;
   private readonly scaleValue: number;
@@ -3042,7 +3095,7 @@ class BigDecimalClass {
   constructor(value?: unknown, parts?: DecimalParts) {
     if (parts) {
       this.unscaled = parts.unscaled;
-      this.scaleValue = parts.scale;
+      this.scaleValue = normalizeDecimalScale(parts.scale, 'scale');
       return;
     }
 
@@ -3300,52 +3353,105 @@ class BigDecimalClass {
     return this.toPlainString();
   }
 
-  private unsupported(method: string): never {
-    throw new Error(`BigDecimal 暂不支持 ${method}`);
+  divideToIntegralValue(other: unknown, context = MathContextClass.UNLIMITED): BigDecimalClass {
+    const divisor = new BigDecimalClass(other);
+    if (!divisor.signum()) throw new ArithmeticException('BigDecimal 除数不能为 0');
+    const precision = decimalContext(context).getPrecision();
+    const preferred = this.scaleValue - divisor.scaleValue;
+    const integer = this.divide(divisor, 0, RoundingModeClass.DOWN);
+    if (!integer.signum()) return integer.setScale(preferred);
+    const minimum = integer.stripTrailingZeros().scale();
+    const maximum = precision ? precision - integer.precision() : Infinity;
+    if (maximum < minimum) throw new ArithmeticException('BigDecimal 整数商超出精度');
+    return integer.setScale(
+      Math.max(minimum, Math.min(preferred, maximum)),
+      RoundingModeClass.UNNECESSARY,
+    );
   }
 
-  divideToIntegralValue(): never {
-    return this.unsupported('divideToIntegralValue');
+  remainder(other: unknown, context = MathContextClass.UNLIMITED): BigDecimalClass {
+    const divisor = new BigDecimalClass(other);
+    return this.subtract(this.divideToIntegralValue(divisor, context).multiply(divisor));
   }
 
-  remainder(): never {
-    return this.unsupported('remainder');
+  sqrt(context: unknown): BigDecimalClass {
+    const mc = decimalContext(context);
+    if (this.unscaled < 0n) throw new ArithmeticException('BigDecimal 负数没有实数平方根');
+    const preferred = Math.trunc(this.scaleValue / 2);
+    if (!this.unscaled) return BigDecimalClass.ZERO.setScale(preferred);
+    const precision = mc.getPrecision();
+    const exponent = Math.floor((this.precision() - this.scaleValue - 1) / 2);
+    const scale = precision ? precision - 1 - exponent : Math.ceil(this.scaleValue / 2);
+    const shift = 2 * scale - this.scaleValue;
+    const numerator = this.unscaled * pow10BigInt(Math.max(0, shift));
+    const denominator = pow10BigInt(Math.max(0, -shift));
+    let root = integerSquareRoot(numerator / denominator);
+    if (root * root * denominator !== numerator) {
+      const mode = mc.getRoundingMode().ordinal();
+      if (!precision || mode === 7) throw new ArithmeticException('BigDecimal 平方根需要舍入');
+      // 比较原数与 (root + 0.5)²，避免先转换为浮点数或二次舍入。
+      const delta = 4n * numerator - (2n * root + 1n) ** 2n * denominator;
+      const fraction = delta < 0n ? 1n : delta > 0n ? 3n : 2n;
+      root = roundQuotient(4n * root + fraction, 4n, mode);
+    }
+    const result = BigDecimalClass.fromParts({ unscaled: root, scale }).round(mc);
+    if (result.scale() <= preferred) return result;
+    return result.setScale(
+      Math.max(preferred, result.stripTrailingZeros().scale()),
+      RoundingModeClass.UNNECESSARY,
+    );
   }
 
-  sqrt(): never {
-    return this.unsupported('sqrt');
+  round(context: unknown): BigDecimalClass {
+    const mc = decimalContext(context);
+    const precision = mc.getPrecision();
+    const excess = this.precision() - precision;
+    if (!precision || excess <= 0) return this;
+    const result = this.setScale(this.scaleValue - excess, mc.getRoundingMode());
+    // 9.99 按两位有效数字舍入时进位成 10，须再移除一个零。
+    return result.precision() > precision
+      ? result.setScale(result.scale() - 1, RoundingModeClass.UNNECESSARY)
+      : result;
   }
 
-  round(): never {
-    return this.unsupported('round');
+  toBigInteger(): BigIntegerClass {
+    return new BigIntegerClass(this.truncatedInteger());
   }
 
-  toBigInteger(): never {
-    return this.unsupported('toBigInteger');
+  private exactInteger(bits?: number): bigint {
+    const integer = this.truncatedInteger();
+    if (this.scaleValue > 0 && this.unscaled % pow10BigInt(this.scaleValue) !== 0n) {
+      throw new ArithmeticException('BigDecimal 精确转换需要舍入');
+    }
+    if (bits && BigInt.asIntN(bits, integer) !== integer) {
+      throw new ArithmeticException(`BigDecimal 超出 ${bits} 位整数范围`);
+    }
+    return integer;
   }
 
-  toBigIntegerExact(): never {
-    return this.unsupported('toBigIntegerExact');
+  toBigIntegerExact(): BigIntegerClass {
+    return new BigIntegerClass(this.exactInteger());
   }
 
-  byteValueExact(): never {
-    return this.unsupported('byteValueExact');
+  byteValueExact(): number {
+    return Number(this.exactInteger(8));
   }
 
-  shortValueExact(): never {
-    return this.unsupported('shortValueExact');
+  shortValueExact(): number {
+    return Number(this.exactInteger(16));
   }
 
-  intValueExact(): never {
-    return this.unsupported('intValueExact');
+  intValueExact(): number {
+    return Number(this.exactInteger(32));
   }
 
-  longValueExact(): never {
-    return this.unsupported('longValueExact');
+  longValueExact(): number | bigint {
+    const integer = this.exactInteger(64);
+    return Number.isSafeInteger(Number(integer)) ? Number(integer) : integer;
   }
 
-  ulp(): never {
-    return this.unsupported('ulp');
+  ulp(): BigDecimalClass {
+    return BigDecimalClass.fromParts({ unscaled: 1n, scale: this.scaleValue });
   }
 }
 
@@ -4149,6 +4255,7 @@ const JavaMath = markJavaPackage(
   {
     BigInteger: markJavaClass(jclass(BigIntegerClass), 'BigInteger'),
     BigDecimal: markJavaClass(jclass(BigDecimalClass), 'BigDecimal'),
+    MathContext: markJavaClass(jclass(MathContextClass), 'MathContext'),
     RoundingMode: markJavaClass(RoundingModeClass, 'RoundingMode'),
   },
   'java.math',
